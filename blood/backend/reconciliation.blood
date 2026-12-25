@@ -1,0 +1,1271 @@
+namespace aboiteau.backend
+
+// Pure operator reconciliation preview/apply decisions from
+// src/conversation/reconciliation.ts. TypeScript keeps storage/DO reads and
+// writes, recovery/usage locks, settings/control HTTP I/O, runtime quiescence
+// orchestration, WebCrypto SHA-256 digests and Response construction.
+
+const RC_SETTLED_MISSING: str = r#"{"error":"a settled current-turn assistant with exact usage is unavailable","blockers":["settled_assistant_usage_missing"]}"#
+const RC_CROSS_MIDNIGHT: str = r#"{"error":"cross-midnight observed usage requires a separate reviewed projection","blockers":["usage_date_differs_from_reservation_date"]}"#
+const RC_usage_missing: str = "terminal assistant usage fields are incomplete"
+
+priv fn rc_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn rc_kind(cursor: std.json.Cursor) -> std.json.Kind {
+    cursor.kind() ?? .Null
+}
+
+priv fn rc_is_object(cursor: std.json.Cursor) -> bool {
+    rc_kind(cursor) == .Object
+}
+
+priv fn rc_member(current: str, name: str, value_json: str) -> str {
+    let out = current.clone()
+    if out.len() > 1 { out.push(",") }
+    out.push(std.json.encode<str>(name))
+    out.push(":")
+    out.push(value_json)
+    out
+}
+
+priv fn rc_error_body(error: str) -> str {
+    "{\"error\":${std.json.encode<str>(error)}}"
+}
+
+priv fn rc_error_blockers_body(error: str, blockers_json: str) -> str {
+    "{\"error\":${std.json.encode<str>(error)},\"blockers\":${blockers_json}}"
+}
+
+priv fn rc_stop(status: i32, body: str) -> str {
+    "{\"ok\":false,\"status\":${status},\"body\":${body}}"
+}
+
+priv fn rc_response(status: i32, body: str) -> str {
+    "{\"status\":${status},\"body\":${body}}"
+}
+
+priv fn rc_string_array_json(items: Vec<str>) -> str {
+    std.json.encode<Vec<str>>(items)
+}
+
+priv fn rc_number_field(cursor: std.json.Cursor, key: str) -> Option<f64> {
+    let found = match cursor_field(cursor, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if rc_kind(found) != .Number { return .None }
+    cursor_as_number(found)
+}
+
+priv fn rc_nonneg_finite_field(cursor: std.json.Cursor, key: str) -> bool {
+    match rc_number_field(cursor, key) {
+        .Some(value) => std.f64.is_finite(value) && value >= 0.0,
+        .None => false
+    }
+}
+
+priv fn rc_strict_bool_field(cursor: std.json.Cursor, key: str) -> bool {
+    match cursor_bool(cursor, key) {
+        .Some(value) => value,
+        .None => false
+    }
+}
+
+priv fn rc_truthy_field(cursor: std.json.Cursor, key: str) -> bool {
+    let found = match cursor_field(cursor, key) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    cursor_truthy(found)
+}
+
+priv fn rc_array_length_field(cursor: std.json.Cursor, key: str) -> Option<u64> {
+    let found = match cursor_field(cursor, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if rc_kind(found) != .Array { return .None }
+    let iter: std.json.Cursor = found
+    let count: u64 = 0
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let _item = item
+        count += 1
+    }
+    .Some(count)
+}
+
+priv fn rc_valid_date_field(cursor: std.json.Cursor, key: str) -> bool {
+    let text = match cursor_string(cursor, key) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    match valid_date_text(text) {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+priv fn rc_sha256_field(cursor: std.json.Cursor, key: str) -> bool {
+    let text = match cursor_string(cursor, key) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    match valid_sha256_text(text) {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+priv fn rc_all_strings_array(cursor: std.json.Cursor, key: str) -> bool {
+    let found = match cursor_field(cursor, key) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if rc_kind(found) != .Array { return false }
+    let iter: std.json.Cursor = found
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if rc_kind(item) != .Str { return false }
+    }
+    true
+}
+
+priv fn rc_queue_length(state: std.json.Cursor) -> u64 {
+    let found = match cursor_field(state, "queue") {
+        .Some(v) => v,
+        .None => { return 0 }
+    }
+    match rc_kind(found) {
+        .Array => {
+            let iter: std.json.Cursor = found
+            let count: u64 = 0
+            loop {
+                let item = match (iter.next_elem() ?? .None) {
+                    .Some(v) => v,
+                    .None => break
+                }
+                let _item = item
+                count += 1
+            }
+            count
+        },
+        .Str => match cursor_string(state, "queue") {
+            .Some(text) => utf16_length(text),
+            .None => 0
+        },
+        _ => 0
+    }
+}
+
+priv fn rc_nonneg(value: f64) -> f64 {
+    if value < 0.0 { 0.0 } else { value }
+}
+
+priv fn rc_marker_json(receipt: std.json.Cursor) -> str {
+    let fields: [str; 6] = ["receiptID", "reservationID", "kind", "createdAt", "usageDate", "actualCostUSD"]
+    let out: str = "{"
+    for field in fields {
+        match cursor_field(receipt, field) {
+            .Some(_) => { out = rc_member(out, field, raw_field_or_null(receipt, field)) },
+            .None => {}
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn rc_message_time_number(message: std.json.Cursor, key: str) -> Option<f64> {
+    let time = match cursor_field(message, "time") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if rc_kind(time) != .Object { return .None }
+    rc_number_field(time, key)
+}
+
+priv fn rc_classify_blockers(state_raw: str, conversation_id: str, ledger: std.json.Cursor) -> Option<Vec<str>> {
+    let auth: str = "{"
+    auth = rc_member(auth, "conversationID", std.json.encode<str>(conversation_id))
+    auth = rc_member(auth, "snapshotID", raw_field_or_null(ledger, "snapshotID"))
+    auth = rc_member(auth, "holds", raw_field_or_null(ledger, "holds"))
+    auth = rc_member(auth, "legacyRows", raw_field_or_null(ledger, "legacyRows"))
+    if rc_truthy_field(ledger, "retirement") {
+        auth = rc_member(auth, "retirement", raw_field_or_null(ledger, "retirement"))
+    }
+    auth.push("}")
+    let combined: str = "{"
+    combined = rc_member(combined, "conversationID", std.json.encode<str>(conversation_id))
+    combined = rc_member(combined, "state", state_raw)
+    combined = rc_member(combined, "authority", auth)
+    combined = rc_member(combined, "live", "{\"admitting\":false,\"pumping\":false}")
+    combined.push("}")
+    let classification = classify_recovery_cursor(std.json.Cursor.new(std.bytes.of_str(combined)), 0.0)
+    if classification.kind != "dispatched" || classification.blockers.len() > 0 {
+        return .Some(classification.blockers)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Static response table and entry gates
+
+pub fn reconciliation_static_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let kind = match cursor_string(root, "kind") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let result: Option<str> = if kind == "live_operation" {
+        .Some(rc_response(409, rc_error_body("conversation has a live local operation")))
+    } else if kind == "digest_mismatch" {
+        .Some(rc_response(400, rc_error_body("quiescence proof digest does not match")))
+    } else if kind == "authority_unavailable" {
+        .Some(rc_response(503, rc_error_body("reconciliation authority is unavailable")))
+    } else if kind == "preview_failed" {
+        .Some(rc_response(503, r#"{"error":"reconciliation preview could not be verified","retryable":true}"#))
+    } else if kind == "quiescence_unverified" {
+        .Some(rc_response(409, r#"{"error":"native session quiescence could not be proved","blockers":["quiescence_unverified"]}"#))
+    } else if kind == "apply_failed" {
+        .Some(rc_response(503, r#"{"error":"operator reconciliation could not be completed","retryable":true}"#))
+    } else if kind == "conflicting_receipt" {
+        .Some(rc_response(409, rc_error_body("a conflicting reconciliation receipt already exists")))
+    } else if kind == "retirement_unconfirmed" {
+        .Some(rc_response(503, rc_error_body("central receipt retirement is not confirmed")))
+    } else if kind == "preview_changed" {
+        .Some(rc_response(409, rc_error_body("proposal no longer matches the reviewed preview")))
+    } else if kind == "ack_unreadable" {
+        .Some(rc_response(502, rc_error_body("central reconciliation acknowledgement is unreadable")))
+    } else if kind == "ack_mismatch" {
+        .Some(rc_response(502, rc_error_body("central reconciliation receipt did not match the reviewed owner")))
+    } else if kind == "local_owner_changed" {
+        .Some(rc_response(409, rc_error_body("central receipt exists, but the local reservation owner has changed")))
+    } else if kind == "local_work_changed" {
+        .Some(rc_response(409, rc_error_body("central receipt exists, but the local owner or work changed")))
+    } else if kind == "snapshot_changed" {
+        .Some(rc_response(409, rc_error_blockers_body("reconciliation evidence changed while quiescence was checked", "[\"snapshot_changed\"]")))
+    } else {
+        .None
+    }
+    let text = match result {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(text, mut out)
+}
+
+@export("reconciliation_static_response")
+pub fn wasm_reconciliation_static_response(input: [u8], mut out: [u8]) -> i32 {
+    reconciliation_static_response_abi(input, mut out)
+}
+
+pub fn reconciliation_live_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let live = match cursor_field(root, "live") {
+        .Some(v) => v,
+        .None => std.json.Cursor.new(b"{}")
+    }
+    if !rc_is_object(live) { return -2 }
+    let recovery_active = rc_truthy_field(root, "recoveryActive")
+    let admitting = rc_truthy_field(live, "admitting")
+    let pumping = rc_truthy_field(live, "pumping")
+    let text = if admitting || pumping || recovery_active {
+        rc_stop(409, rc_error_body("conversation has a live local operation"))
+    } else {
+        "{\"ok\":true}"
+    }
+    write_text(text, mut out)
+}
+
+@export("reconciliation_live_gate")
+pub fn wasm_reconciliation_live_gate(input: [u8], mut out: [u8]) -> i32 {
+    reconciliation_live_gate_abi(input, mut out)
+}
+
+pub fn reconciliation_build_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let state = match cursor_field(root, "state") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    if !rc_is_object(state) { return -2 }
+    let live = match cursor_field(root, "live") {
+        .Some(v) => v,
+        .None => std.json.Cursor.new(b"{}")
+    }
+    if !rc_is_object(live) { return -2 }
+    let recovery_active = rc_truthy_field(root, "recoveryActive")
+    let admitting = rc_truthy_field(live, "admitting")
+    let pumping = rc_truthy_field(live, "pumping")
+    if admitting || pumping || !recovery_active || rc_queue_length(state) > 0 {
+        return write_text(rc_stop(409, rc_error_body("conversation has live or queued work")), mut out)
+    }
+    let reservation = match cursor_field(state, "budgetReservation") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let reservation_ok = rc_is_object(reservation) &&
+        match cursor_bool(reservation, "dispatched") { .Some(true) => true, _ => false } &&
+        rc_valid_date_field(reservation, "date")
+    let session_id = cursor_string(state, "sessionID")
+    let session_ok = match session_id {
+        .Some(text) => text.len() > 0,
+        .None => false
+    }
+    if !reservation_ok || !session_ok {
+        return write_text(rc_stop(409, rc_error_body("a dispatched dated reservation and current session are required")), mut out)
+    }
+    let reservation_id = match cursor_string(reservation, "reservationID") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let date = match cursor_string(reservation, "date") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let session_text = match session_id {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let text: str = "{\"ok\":true,\"reservation\":{\"reservationID\":${std.json.encode<str>(reservation_id)},\"date\":${std.json.encode<str>(date)}},\"sessionID\":${std.json.encode<str>(session_text)}}"
+    write_text(text, mut out)
+}
+
+@export("reconciliation_build_gate")
+pub fn wasm_reconciliation_build_gate(input: [u8], mut out: [u8]) -> i32 {
+    reconciliation_build_gate_abi(input, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Authority snapshot and post-quiescence review gates
+
+pub fn reconciliation_authority_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let conversation_id = match cursor_string(root, "conversationID") { .Some(v) => v, .None => { return -2 } }
+    let session_id = match cursor_string(root, "sessionID") { .Some(v) => v, .None => { return -2 } }
+    let kind = match cursor_string(root, "kind") { .Some(v) => v, .None => { return -2 } }
+    let reservation = match cursor_field(root, "reservation") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(reservation) { return -2 }
+    let reservation_id = match cursor_string(reservation, "reservationID") { .Some(v) => v, .None => { return -2 } }
+    let reservation_date = match cursor_string(reservation, "date") { .Some(v) => v, .None => { return -2 } }
+    let state = match cursor_field(root, "state") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(state) { return -2 }
+    let ledger = match cursor_field(root, "ledger") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(ledger) { return -2 }
+    let central = match cursor_field(root, "central") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(central) { return -2 }
+
+    let holds = match cursor_field(ledger, "holds") { .Some(v) => v, .None => { return -2 } }
+    if rc_kind(holds) != .Array { return -2 }
+    let blockers_len = match rc_array_length_field(ledger, "blockers") { .Some(v) => v, .None => { return -2 } }
+    let legacy_len = match rc_array_length_field(ledger, "legacyRows") { .Some(v) => v, .None => { return -2 } }
+    let holds_len = match rc_array_length_field(ledger, "holds") { .Some(v) => v, .None => { return -2 } }
+    let matching_holds: u64 = 0
+    let hold_iter: std.json.Cursor = holds
+    loop {
+        let hold = match (hold_iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if rc_is_object(hold) &&
+            cursor_field_equals(hold, "kind", "reservation") &&
+            cursor_field_equals(hold, "conversationID", conversation_id) &&
+            cursor_field_equals(hold, "reservationID", reservation_id) &&
+            cursor_field_equals(hold, "date", reservation_date) {
+            matching_holds += 1
+        }
+    }
+    let ledger_ok = cursor_field_equals(ledger, "conversationID", conversation_id) &&
+        blockers_len == 0 && legacy_len == 0 && !rc_truthy_field(ledger, "receipt") &&
+        holds_len == 1 && matching_holds == 1 && !rc_truthy_field(ledger, "retirement")
+    if !ledger_ok {
+        return write_text(rc_stop(409, rc_error_blockers_body("central hold ownership or accounting history is ambiguous", "[\"central_authority_blocked\"]")), mut out)
+    }
+
+    let hold = match cursor_field(central, "hold") { .Some(v) => v, .None => std.json.Cursor.new(b"null") }
+    let projected = match cursor_field(central, "projectedDayBasis") { .Some(v) => v, .None => std.json.Cursor.new(b"null") }
+    let current_budget = match cursor_field(central, "currentBudgetBasis") { .Some(v) => v, .None => std.json.Cursor.new(b"null") }
+    let central_blockers_ok = match rc_array_length_field(central, "blockers") {
+        .Some(0) => true,
+        _ => false
+    }
+    let hold_cost = rc_number_field(hold, "costUSD")
+    let hold_cost_ok = match hold_cost {
+        .Some(value) => std.f64.is_finite(value) && value >= 0.0,
+        .None => false
+    }
+    let snapshot_ok = cursor_field_equals(central, "conversationID", conversation_id) &&
+        cursor_field_equals(central, "sessionID", session_id) &&
+        cursor_field_equals(central, "reservationID", reservation_id) &&
+        cursor_field_equals(central, "originDate", reservation_date) &&
+        rc_sha256_field(central, "snapshotID") &&
+        central_blockers_ok &&
+        rc_is_object(hold) &&
+        cursor_field_equals(hold, "conversationID", conversation_id) &&
+        cursor_field_equals(hold, "reservationID", reservation_id) &&
+        cursor_field_equals(hold, "date", reservation_date) &&
+        hold_cost_ok &&
+        rc_is_object(projected) &&
+        (match rc_array_length_field(central, "observedActualBlockers") { .Some(_) => true, .None => false })
+    if !snapshot_ok {
+        return write_text(rc_stop(409, rc_error_blockers_body("central reconciliation snapshot is blocked", "[\"central_snapshot_invalid\"]")), mut out)
+    }
+    let basis_date = cursor_string(projected, "date")
+    let basis_ok = cursor_field_equals(projected, "basis", "historical_origin_date_attribution") &&
+        match basis_date { .Some(v) => v == reservation_date, .None => false } &&
+        rc_nonneg_finite_field(projected, "actualUSD") &&
+        rc_nonneg_finite_field(projected, "reservedUSD") &&
+        rc_nonneg_finite_field(projected, "attributedUSD") &&
+        rc_is_object(current_budget) &&
+        rc_all_strings_array(central, "observedActualBlockers")
+    if !basis_ok {
+        return write_text(rc_stop(409, rc_error_blockers_body("central projected accounting basis is malformed", "[\"central_basis_invalid\"]")), mut out)
+    }
+    let remaining_ok = match cursor_field(current_budget, "remainingUSD") {
+        .Some(field) => match rc_kind(field) {
+            .Null => true,
+            .Number => rc_nonneg_finite_field(current_budget, "remainingUSD"),
+            _ => false
+        },
+        .None => false
+    }
+    let budget_blockers_ok = match rc_array_length_field(current_budget, "blockers") {
+        .Some(0) => true,
+        _ => false
+    }
+    let current_ok = rc_valid_date_field(current_budget, "date") &&
+        rc_nonneg_finite_field(current_budget, "actualUSD") &&
+        rc_nonneg_finite_field(current_budget, "reservedUSD") &&
+        rc_nonneg_finite_field(current_budget, "budgetUSD") &&
+        rc_nonneg_finite_field(current_budget, "admittedUSD") &&
+        remaining_ok && budget_blockers_ok
+    if !current_ok {
+        return write_text(rc_stop(409, rc_error_blockers_body("current budget basis is malformed", "[\"current_budget_basis_invalid\"]")), mut out)
+    }
+    if kind == "observed_actual" {
+        let observed_blockers = match rc_array_length_field(central, "observedActualBlockers") { .Some(v) => v, .None => 0 }
+        if observed_blockers > 0 {
+            return write_text(rc_stop(409, rc_error_blockers_body("existing usage has ambiguous session ownership", raw_field_or_null(central, "observedActualBlockers"))), mut out)
+        }
+    }
+    if rc_truthy_field(central, "existingReceipt") {
+        return write_text(rc_stop(409, rc_error_body("this reservation already has a reconciliation receipt")), mut out)
+    }
+    let state_raw = raw_field_or_null(root, "state")
+    let classification_blockers = rc_classify_blockers(state_raw, conversation_id, ledger)
+    match classification_blockers {
+        .Some(blockers) => {
+            return write_text(rc_stop(409, rc_error_blockers_body("local reservation ownership is not safe to reconcile", rc_string_array_json(blockers))), mut out)
+        },
+        .None => {
+            let snapshot_raw = raw_field_or_null(central, "snapshotID")
+            let hold_text = js_number_to_string(hold_cost ?? 0.0)
+            let projected_raw = raw_field_or_null(central, "projectedDayBasis")
+            let current_raw = raw_field_or_null(central, "currentBudgetBasis")
+            let text: str = "{\"ok\":true,\"snapshotID\":${snapshot_raw},\"holdUSD\":${hold_text},\"projectedDayBasis\":${projected_raw},\"currentBudgetBasis\":${current_raw}}"
+            return write_text(text, mut out)
+        }
+    }
+}
+
+@export("reconciliation_authority_gate")
+pub fn wasm_reconciliation_authority_gate(input: [u8], mut out: [u8]) -> i32 {
+    reconciliation_authority_gate_abi(input, mut out)
+}
+
+pub fn reconciliation_review_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let conversation_id = match cursor_string(root, "conversationID") { .Some(v) => v, .None => { return -2 } }
+    let session_id = match cursor_string(root, "sessionID") { .Some(v) => v, .None => { return -2 } }
+    let reservation = match cursor_field(root, "reservation") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(reservation) { return -2 }
+    let reservation_id = match cursor_string(reservation, "reservationID") { .Some(v) => v, .None => { return -2 } }
+    let reservation_date = match cursor_string(reservation, "date") { .Some(v) => v, .None => { return -2 } }
+    let original_ledger = match cursor_string(root, "originalLedgerSnapshotID") { .Some(v) => v, .None => { return -2 } }
+    let original_central = match cursor_string(root, "originalCentralSnapshotID") { .Some(v) => v, .None => { return -2 } }
+    let review_state = match cursor_field(root, "reviewState") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(review_state) { return -2 }
+    let review_ledger_field = cursor_field(root, "reviewLedger")
+    let review_central_field = cursor_field(root, "reviewCentral")
+    let review_ledger = std.json.Cursor.new(b"null")
+    let review_ledger_present = false
+    match review_ledger_field {
+        .Some(field) => if rc_is_object(field) { review_ledger = field; review_ledger_present = true },
+        .None => {}
+    }
+    let review_central_ok = false
+    match review_central_field {
+        .Some(field) => if rc_is_object(field) { review_central_ok = true },
+        .None => {}
+    }
+    let br_field = cursor_field(review_state, "budgetReservation")
+    let br_ok = false
+    match br_field {
+        .Some(field) => if rc_is_object(field) {
+            br_ok = cursor_field_equals(field, "reservationID", reservation_id) &&
+                cursor_field_equals(field, "date", reservation_date) &&
+                match cursor_bool(field, "dispatched") { .Some(true) => true, _ => false }
+        },
+        .None => {}
+    }
+    let changed = !review_ledger_present || !review_central_ok ||
+        !cursor_field_equals(review_state, "sessionID", session_id) ||
+        rc_queue_length(review_state) > 0 ||
+        !br_ok ||
+        match review_central_field {
+            .Some(field) => !cursor_field_equals(field, "snapshotID", original_central),
+            .None => true
+        } ||
+        match review_ledger_field {
+            .Some(field) => !rc_is_object(field) || !cursor_field_equals(field, "snapshotID", original_ledger),
+            .None => true
+        }
+    if changed {
+        return write_text(rc_stop(409, rc_error_blockers_body("reconciliation evidence changed while quiescence was checked", "[\"snapshot_changed\"]")), mut out)
+    }
+    let state_raw = raw_field_or_null(root, "reviewState")
+    let classification_blockers = rc_classify_blockers(state_raw, conversation_id, review_ledger)
+    match classification_blockers {
+        .Some(blockers) => {
+            return write_text(rc_stop(409, rc_error_blockers_body("local reservation ownership changed during quiescence", rc_string_array_json(blockers))), mut out)
+        },
+        .None => {
+            let auth: str = "{"
+            auth = rc_member(auth, "conversationID", std.json.encode<str>(conversation_id))
+            auth = rc_member(auth, "snapshotID", raw_field_or_null(review_ledger, "snapshotID"))
+            auth = rc_member(auth, "holds", raw_field_or_null(review_ledger, "holds"))
+            auth = rc_member(auth, "legacyRows", raw_field_or_null(review_ledger, "legacyRows"))
+            if rc_truthy_field(review_ledger, "retirement") {
+                auth = rc_member(auth, "retirement", raw_field_or_null(review_ledger, "retirement"))
+            }
+            auth.push("}")
+            return write_text("{\"ok\":true,\"authority\":${auth}}", mut out)
+        }
+    }
+}
+
+@export("reconciliation_review_gate")
+pub fn wasm_reconciliation_review_gate(input: [u8], mut out: [u8]) -> i32 {
+    reconciliation_review_gate_abi(input, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Observed actual selection, draft assembly and response body
+
+pub fn reconciliation_observed_actual_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let kind = match cursor_string(root, "kind") { .Some(v) => v, .None => { return -2 } }
+    let session_id = match cursor_string(root, "sessionID") { .Some(v) => v, .None => { return -2 } }
+    let reservation_date = match cursor_string(root, "reservationDate") { .Some(v) => v, .None => { return -2 } }
+    let state = match cursor_field(root, "state") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(state) { return -2 }
+
+    if kind != "observed_actual" {
+        let evidence_reference = "opencode://session/${encode_uri_component(session_id)}/quiescent-context"
+        let text: str = "{\"ok\":true,\"kind\":\"acknowledged_unknown\",\"usageDatePresent\":false,\"usageDate\":null,\"actualCostUSD\":null,\"input\":null,\"output\":null,\"assistantMessageIDPresent\":false,\"assistantMessageID\":null,\"evidenceReference\":${std.json.encode<str>(evidence_reference)},\"evidenceSource\":\"quiescent_session_context\",\"attributionLimit\":false}"
+        return write_text(text, mut out)
+    }
+
+    let messages = match cursor_field(root, "messages") {
+        .Some(v) => v,
+        .None => {
+            return write_text(rc_stop(409, RC_SETTLED_MISSING), mut out)
+        }
+    }
+    if rc_kind(messages) != .Array {
+        return write_text(rc_stop(409, RC_SETTLED_MISSING), mut out)
+    }
+    let baseline_present = false
+    let baseline_text = ""
+    match cursor_field(state, "turnBaseline") {
+        .Some(_) => {
+            baseline_present = true
+            let baseline = match cursor_string(state, "turnBaseline") {
+                .Some(v) => v,
+                .None => ""
+            }
+            let found = false
+            if baseline.len() > 0 {
+                let scan: std.json.Cursor = messages
+                loop {
+                    let message = match (scan.next_elem() ?? .None) {
+                        .Some(v) => v,
+                        .None => break
+                    }
+                    if cursor_field_equals(message, "id", baseline) { found = true }
+                }
+            }
+            if !found {
+                return write_text(rc_stop(409, RC_SETTLED_MISSING), mut out)
+            }
+            baseline_text = baseline
+        },
+        .None => {}
+    }
+    let run_started = match rc_number_field(state, "runStartedAt") {
+        .Some(value) => if std.f64.is_finite(value) && value > 0.0 { value } else {
+            return write_text(rc_stop(409, RC_SETTLED_MISSING), mut out)
+        },
+        .None => {
+            return write_text(rc_stop(409, RC_SETTLED_MISSING), mut out)
+        }
+    }
+    let settled = is_settled_cursor(messages, baseline_present, baseline_text)
+    if !settled {
+        return write_text(rc_stop(409, RC_SETTLED_MISSING), mut out)
+    }
+    let current_start: u64 = if baseline_present { turn_start_cursor(messages, true, baseline_text) } else { 0 }
+    let index: u64 = 0
+    let invalid_type = false
+    let users_count: u64 = 0
+    let assistants_count: u64 = 0
+    let user_created: Option<f64> = .None
+    let first_assistant_id: Option<str> = .None
+    let first_assistant_created: Option<f64> = .None
+    let first_assistant_completed: Option<f64> = .None
+    let first_assistant_cost: Option<f64> = .None
+    let first_assistant_input: Option<f64> = .None
+    let first_assistant_output: Option<f64> = .None
+    let iter: std.json.Cursor = messages
+    loop {
+        let message = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let current = index
+        index += 1
+        if current < current_start { continue }
+        let message_type = cursor_string(message, "type")
+        let is_user = false
+        let is_assistant = false
+        match message_type {
+            .Some(text) => {
+                if text == "user" { is_user = true }
+                else if text == "assistant" { is_assistant = true }
+                else if text == "idle" || text == "model-switched" {}
+                else { invalid_type = true }
+            },
+            .None => { invalid_type = true }
+        }
+        if is_user {
+            users_count += 1
+            if users_count == 1 {
+                user_created = rc_message_time_number(message, "created")
+            }
+        }
+        if is_assistant {
+            assistants_count += 1
+            if assistants_count == 1 {
+                first_assistant_id = match cursor_string(message, "id") {
+                    .Some(v) => if v.len() > 0 { .Some(v) } else { .None },
+                    .None => .None
+                }
+                first_assistant_created = rc_message_time_number(message, "created")
+                first_assistant_completed = rc_message_time_number(message, "completed")
+                first_assistant_cost = rc_number_field(message, "cost")
+                match cursor_field(message, "tokens") {
+                    .Some(tokens) => if rc_is_object(tokens) {
+                        first_assistant_input = rc_number_field(tokens, "input")
+                        first_assistant_output = rc_number_field(tokens, "output")
+                    },
+                    .None => {}
+                }
+            }
+        }
+    }
+    let terminal_ok = assistants_count == 1
+    let terminal_id: Option<str> = if terminal_ok { first_assistant_id } else { .None }
+    let terminal_created: Option<f64> = if terminal_ok { first_assistant_created } else { .None }
+    let terminal_completed: Option<f64> = if terminal_ok { first_assistant_completed } else { .None }
+    let terminal_cost: Option<f64> = if terminal_ok { first_assistant_cost } else { .None }
+    let terminal_input: Option<f64> = if terminal_ok { first_assistant_input } else { .None }
+    let terminal_output: Option<f64> = if terminal_ok { first_assistant_output } else { .None }
+
+    let blockers: Vec<str> = []
+    if invalid_type { blockers.push("current_turn_contains_unpriced_or_auxiliary_entries") }
+    if users_count != 1 { blockers.push("current_turn_user_boundary_ambiguous") }
+    if assistants_count != 1 { blockers.push("current_turn_assistant_steps_ambiguous") }
+    let user_time_bad = match user_created {
+        .Some(value) => !std.f64.is_finite(value) || value <= 0.0 || to_millis(value) < run_started,
+        .None => true
+    }
+    if user_time_bad { blockers.push("current_turn_user_time_unverified") }
+    let assistant_time_bad = match terminal_created {
+        .Some(value) => {
+            if !std.f64.is_finite(value) || value <= 0.0 || to_millis(value) < run_started {
+                true
+            } else {
+                match user_created {
+                    .Some(user) => to_millis(value) < to_millis(user),
+                    .None => false
+                }
+            }
+        },
+        .None => true
+    }
+    if assistant_time_bad { blockers.push("assistant_creation_time_unverified") }
+    if terminal_id is .None { blockers.push("assistant_id_missing") }
+    let completed_bad = match terminal_completed {
+        .Some(value) => {
+            if !std.f64.is_finite(value) || value <= 0.0 || to_millis(value) < run_started {
+                true
+            } else {
+                match terminal_created {
+                    .Some(created) => to_millis(value) < to_millis(created),
+                    .None => false
+                }
+            }
+        },
+        .None => true
+    }
+    if completed_bad { blockers.push("completed_time_missing_or_unordered") }
+    let cost_bad = match terminal_cost {
+        .Some(value) => !std.f64.is_finite(value) || value < 0.0,
+        .None => true
+    }
+    if cost_bad { blockers.push("assistant_cost_missing") }
+    let input_bad = match terminal_input {
+        .Some(value) => !std.f64.is_finite(value) || value < 0.0,
+        .None => true
+    }
+    if input_bad { blockers.push("input_tokens_missing") }
+    let output_bad = match terminal_output {
+        .Some(value) => !std.f64.is_finite(value) || value < 0.0,
+        .None => true
+    }
+    if output_bad { blockers.push("output_tokens_missing") }
+    if blockers.len() > 0 {
+        return write_text(rc_stop(409, rc_error_blockers_body(RC_usage_missing, rc_string_array_json(blockers))), mut out)
+    }
+    let completed_value = terminal_completed ?? 0.0
+    let usage_date = iso_date(to_millis(completed_value))
+    if usage_date != reservation_date {
+        return write_text(rc_stop(409, RC_CROSS_MIDNIGHT), mut out)
+    }
+    let actual_cost = terminal_cost ?? 0.0
+    let input_tokens = terminal_input ?? 0.0
+    let output_tokens = terminal_output ?? 0.0
+    let assistant_id = terminal_id ?? ""
+    let query_source = if baseline_present { "settled-current-turn" } else { "first-turn-context-and-timing" }
+    let evidence_source = if baseline_present { "settled_current_turn_assistant" } else { "first_turn_context_and_timing" }
+    let evidence_reference = "opencode://session/${encode_uri_component(session_id)}/assistant/${encode_uri_component(assistant_id)}?source=${query_source}"
+    let attribution_limit = !baseline_present
+    let text: str = "{\"ok\":true,\"kind\":\"observed_actual\",\"usageDatePresent\":true,\"usageDate\":${std.json.encode<str>(usage_date)},\"actualCostUSD\":${js_number_to_string(actual_cost)},\"input\":${js_number_to_string(input_tokens)},\"output\":${js_number_to_string(output_tokens)},\"assistantMessageIDPresent\":true,\"assistantMessageID\":${std.json.encode<str>(assistant_id)},\"evidenceReference\":${std.json.encode<str>(evidence_reference)},\"evidenceSource\":${std.json.encode<str>(evidence_source)},\"attributionLimit\":${rc_bool_text(attribution_limit)}}"
+    write_text(text, mut out)
+}
+
+@export("reconciliation_observed_actual")
+pub fn wasm_reconciliation_observed_actual(input: [u8], mut out: [u8]) -> i32 {
+    reconciliation_observed_actual_abi(input, mut out)
+}
+
+pub fn reconciliation_draft_base_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let conversation_id = match cursor_string(root, "conversationID") { .Some(v) => v, .None => { return -2 } }
+    let session_id = match cursor_string(root, "sessionID") { .Some(v) => v, .None => { return -2 } }
+    let reservation_id = match cursor_string(root, "reservationID") { .Some(v) => v, .None => { return -2 } }
+    let origin_date = match cursor_string(root, "originDate") { .Some(v) => v, .None => { return -2 } }
+    let kind = match cursor_string(root, "kind") { .Some(v) => v, .None => { return -2 } }
+    let observed = match cursor_field(root, "observed") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(observed) { return -2 }
+    let proof = match cursor_field(root, "evidenceProof") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(proof) { return -2 }
+    let evidence_digest = match cursor_string(root, "evidenceDigest") { .Some(v) => v, .None => { return -2 } }
+    let central_snapshot_id = match cursor_string(root, "centralSnapshotID") { .Some(v) => v, .None => { return -2 } }
+    let local_snapshot_id = match cursor_string(root, "localSnapshotID") { .Some(v) => v, .None => { return -2 } }
+    let hold_usd = match rc_number_field(root, "centralHoldUSD") { .Some(v) => v, .None => { return -2 } }
+    let projected = match cursor_field(root, "projectedDayBasis") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(projected) { return -2 }
+    let current_budget = match cursor_field(root, "currentBudgetBasis") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(current_budget) { return -2 }
+    let context_digest = match cursor_string(proof, "contextDigest") { .Some(v) => v, .None => { return -2 } }
+    let observed_kind = match cursor_string(observed, "kind") { .Some(v) => v.clone(), .None => kind.clone() }
+    let observed_actual = observed_kind == "observed_actual"
+    let usage_present = rc_truthy_field(observed, "usageDatePresent")
+    let usage_date = cursor_string(observed, "usageDate") ?? ""
+    let actual_cost = rc_number_field(observed, "actualCostUSD") ?? 0.0
+    let input_tokens = rc_number_field(observed, "input") ?? 0.0
+    let output_tokens = rc_number_field(observed, "output") ?? 0.0
+    let assistant_present = rc_truthy_field(observed, "assistantMessageIDPresent")
+    let assistant_id = cursor_string(observed, "assistantMessageID") ?? ""
+    let evidence_reference = cursor_string(observed, "evidenceReference") ?? ""
+    let evidence_source = cursor_string(observed, "evidenceSource") ?? ""
+    let attribution_limit = rc_truthy_field(observed, "attributionLimit")
+
+    let usage_json: str = if usage_present { std.json.encode<str>(usage_date) } else { "null" }
+    let draft: str = "{"
+    draft = rc_member(draft, "conversationID", std.json.encode<str>(conversation_id))
+    draft = rc_member(draft, "sessionID", std.json.encode<str>(session_id))
+    draft = rc_member(draft, "reservationID", std.json.encode<str>(reservation_id))
+    draft = rc_member(draft, "originDate", std.json.encode<str>(origin_date))
+    draft = rc_member(draft, "usageDate", usage_json)
+    draft = rc_member(draft, "expectedLedgerSnapshotID", std.json.encode<str>(central_snapshot_id))
+    draft = rc_member(draft, "expectedLocalSnapshotID", std.json.encode<str>(local_snapshot_id))
+    draft = rc_member(draft, "quiescence", raw_field_or_null(root, "evidenceProof"))
+    draft = rc_member(draft, "quiescenceDigest", std.json.encode<str>(evidence_digest))
+    draft = rc_member(draft, "kind", std.json.encode<str>(kind))
+    draft = rc_member(draft, "actualCostUSD", if observed_actual { js_number_to_string(actual_cost) } else { "null" })
+    draft = rc_member(draft, "input", if observed_actual { js_number_to_string(input_tokens) } else { "null" })
+    draft = rc_member(draft, "output", if observed_actual { js_number_to_string(output_tokens) } else { "null" })
+    if assistant_present {
+        draft = rc_member(draft, "assistantMessageID", std.json.encode<str>(assistant_id))
+    }
+    draft = rc_member(draft, "evidenceReference", std.json.encode<str>(evidence_reference))
+    draft = rc_member(draft, "evidenceSHA256", std.json.encode<str>(context_digest))
+    draft.push("}")
+
+    let evidence: str = if observed_actual {
+        let text: str = "{"
+        text = rc_member(text, "source", std.json.encode<str>(evidence_source))
+        text = rc_member(text, "assistantMessageID", std.json.encode<str>(assistant_id))
+        text = rc_member(text, "usageDate", usage_json)
+        if attribution_limit {
+            text = rc_member(text, "attributionLimit", std.json.encode<str>("Uses the sole timestamped user/assistant turn after runStartedAt; no prompt ID proves exclusivity, so this requires operator review of an isolated run with no other writer."))
+        }
+        text.push("}")
+        text
+    } else {
+        r#"{"source":"quiescent_session_context","usageDate":null}"#
+    }
+
+    let basis_date = cursor_string(projected, "date") ?? ""
+    let attributed_usd = rc_number_field(projected, "attributedUSD") ?? 0.0
+    let current_date = cursor_string(current_budget, "date") ?? ""
+    let current_actual = rc_number_field(current_budget, "actualUSD") ?? 0.0
+    let current_reserved = rc_number_field(current_budget, "reservedUSD") ?? 0.0
+    let current_budget_usd = rc_number_field(current_budget, "budgetUSD") ?? 0.0
+    let current_admitted = rc_number_field(current_budget, "admittedUSD") ?? 0.0
+    let remaining_before: str = match cursor_field(current_budget, "remainingUSD") {
+        .Some(field) => match rc_kind(field) {
+            .Null => "null",
+            .Number => js_number_to_string(rc_number_field(current_budget, "remainingUSD") ?? 0.0),
+            _ => "null"
+        },
+        .None => "null"
+    }
+    let actual_usd = if observed_actual { actual_cost } else { 0.0 }
+    let historical_after = rc_nonneg(attributed_usd - hold_usd + actual_usd)
+    let current_actual_after = current_actual + (if observed_actual && usage_present && usage_date == current_date { actual_usd } else { 0.0 })
+    let current_reserved_after = rc_nonneg(current_reserved - hold_usd)
+    let current_admitted_after = current_actual_after + current_reserved_after
+    let current_remaining_after: str = if current_budget_usd > 0.0 {
+        js_number_to_string(rc_nonneg(current_budget_usd - current_admitted_after))
+    } else {
+        "null"
+    }
+    let amount: str = if observed_actual {
+        "Measured actual: $$${std.text.fmt_f64_fixed(actual_usd, 7)}; ${js_number_to_string(input_tokens)} input / ${js_number_to_string(output_tokens)} output tokens."
+    } else {
+        "Actual amount: unknown (null, not $0). Releasing the $$${std.text.fmt_f64_fixed(hold_usd, 4)} reservation does not establish that no historical charge occurred."
+    }
+    let uncertainty: str = if kind == "acknowledged_unknown" {
+        "Reported spend and available headroom exclude any possible historical charge represented by this unknown amount."
+    } else {
+        "Measured from the settled assistant usage fields; provider billing may differ."
+    }
+    let historical: str = "{"
+    let h = historical
+    h = rc_member(h, "date", std.json.encode<str>(basis_date))
+    h = rc_member(h, "beforeUSD", js_number_to_string(attributed_usd))
+    h = rc_member(h, "afterUSD", js_number_to_string(historical_after))
+    h.push("}")
+    let current: str = "{"
+    let c = current
+    c = rc_member(c, "date", std.json.encode<str>(current_date))
+    c = rc_member(c, "reportedSpendBeforeUSD", js_number_to_string(current_actual))
+    c = rc_member(c, "reportedSpendAfterUSD", js_number_to_string(current_actual_after))
+    c = rc_member(c, "reservedBeforeUSD", js_number_to_string(current_reserved))
+    c = rc_member(c, "reservedAfterUSD", js_number_to_string(current_reserved_after))
+    c = rc_member(c, "admittedBeforeUSD", js_number_to_string(current_admitted))
+    c = rc_member(c, "admittedAfterUSD", js_number_to_string(current_admitted_after))
+    c = rc_member(c, "budgetUSD", js_number_to_string(current_budget_usd))
+    c = rc_member(c, "remainingBeforeUSD", remaining_before)
+    c = rc_member(c, "remainingAfterUSD", current_remaining_after)
+    c.push("}")
+    let accounting: str = "{"
+    let a = accounting
+    a = rc_member(a, "originDate", std.json.encode<str>(origin_date))
+    a = rc_member(a, "usageDate", usage_json)
+    a = rc_member(a, "reservationUSD", js_number_to_string(hold_usd))
+    a = rc_member(a, "historicalOriginDateAttribution", h)
+    a = rc_member(a, "currentBudget", c)
+    a = rc_member(a, "uncertainty", std.json.encode<str>(uncertainty))
+    a = rc_member(a, "summary", std.json.encode<str>(amount))
+    a.push("}")
+    let tail: str = "{"
+    let t = tail
+    t = rc_member(t, "evidence", evidence)
+    t = rc_member(t, "accounting", a)
+    t = rc_member(t, "localSnapshotID", std.json.encode<str>(local_snapshot_id))
+    t = rc_member(t, "centralSnapshotID", std.json.encode<str>(central_snapshot_id))
+    t.push("}")
+    let text: str = "{\"draftBaseJson\":${std.json.encode<str>(draft)},\"tailJson\":${std.json.encode<str>(t)}}"
+    write_text(text, mut out)
+}
+
+@export("reconciliation_draft_base")
+pub fn wasm_reconciliation_draft_base(input: [u8], mut out: [u8]) -> i32 {
+    reconciliation_draft_base_abi(input, mut out)
+}
+
+pub fn reconciliation_draft_body_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let kind = match cursor_string(root, "kind") { .Some(v) => v, .None => { return -2 } }
+    let receipt_id = match cursor_string(root, "receiptID") { .Some(v) => v, .None => { return -2 } }
+    let draft_base = match cursor_string(root, "draftBaseJson") { .Some(v) => v, .None => { return -2 } }
+    let tail = match cursor_string(root, "tailJson") { .Some(v) => v, .None => { return -2 } }
+    if draft_base.len() < 2 || tail.len() < 2 { return -2 }
+    if draft_base.byte(0) != '{' || draft_base.byte(draft_base.len() - 1) != '}' { return -2 }
+    if tail.byte(0) != '{' || tail.byte(tail.len() - 1) != '}' { return -2 }
+    let body: str = "{\"ok\":true,\"canApply\":true,\"kind\":${std.json.encode<str>(kind)},\"proposal\":{\"receiptID\":${std.json.encode<str>(receipt_id)},"
+    body.push(draft_base[1..draft_base.len()].clone())
+    body.push(",")
+    body.push(tail[1..tail.len()].clone())
+    write_text(body, mut out)
+}
+
+@export("reconciliation_draft_body")
+pub fn wasm_reconciliation_draft_body(input: [u8], mut out: [u8]) -> i32 {
+    reconciliation_draft_body_abi(input, mut out)
+}
+
+const RC_REVIEW_FIELDS: [str; 16] = [
+    "conversationID", "sessionID", "reservationID", "originDate", "usageDate",
+    "expectedLedgerSnapshotID", "expectedLocalSnapshotID", "quiescence", "quiescenceDigest",
+    "kind", "actualCostUSD", "input", "output", "assistantMessageID", "evidenceReference", "evidenceSHA256",
+]
+
+pub fn reconciliation_same_review_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let draft_base = match cursor_string(root, "draftBaseJson") { .Some(v) => v, .None => { return -2 } }
+    let receipt_id = match cursor_string(root, "receiptID") { .Some(v) => v, .None => { return -2 } }
+    let proposal = match cursor_field(root, "proposal") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(proposal) { return -2 }
+    let draft_bytes = std.bytes.of_str(draft_base)
+    match read_json(draft_bytes) { .Some(_) => {}, .None => { return -2 } }
+    let draft = std.json.Cursor.new(draft_bytes)
+    if !rc_is_object(draft) { return -2 }
+    let matches = match cursor_string(proposal, "receiptID") {
+        .Some(v) => v == receipt_id,
+        .None => false
+    }
+    if matches {
+        for field in RC_REVIEW_FIELDS {
+            if raw_field_or_null(draft, field) != raw_field_or_null(proposal, field) {
+                matches = false
+                break
+            }
+        }
+    }
+    if matches { 1 } else { 0 }
+}
+
+@export("reconciliation_same_review")
+pub fn wasm_reconciliation_same_review(input: [u8]) -> i32 {
+    reconciliation_same_review_abi(input)
+}
+
+// ---------------------------------------------------------------------------
+// Apply gates and acknowledgement / local clear plans
+
+pub fn reconciliation_apply_entry_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let conversation_id = match cursor_string(root, "conversationID") { .Some(v) => v, .None => { return -2 } }
+    let proposal_conversation = match cursor_string(root, "proposalConversationID") { .Some(v) => v, .None => { return -2 } }
+    let text = if conversation_id == proposal_conversation {
+        "{\"ok\":true}"
+    } else {
+        rc_stop(409, rc_error_body("conversation owner does not match this route"))
+    }
+    write_text(text, mut out)
+}
+
+@export("reconciliation_apply_entry")
+pub fn wasm_reconciliation_apply_entry(input: [u8], mut out: [u8]) -> i32 {
+    reconciliation_apply_entry_abi(input, mut out)
+}
+
+pub fn reconciliation_apply_existing_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let proposal = match cursor_field(root, "proposal") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(proposal) { return -2 }
+    let central = match cursor_field(root, "central") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(central) { return -2 }
+    let digest = match cursor_string(root, "digest") { .Some(v) => v, .None => { return -2 } }
+    let existing_field = cursor_field(central, "existingReceipt")
+    let existing_present = false
+    let existing = std.json.Cursor.new(b"null")
+    match existing_field {
+        .Some(field) => if rc_is_object(field) {
+            existing = field
+            existing_present = true
+        },
+        .None => {}
+    }
+    if !existing_present {
+        return write_text("{\"action\":\"none\"}", mut out)
+    }
+    let receipt_id = match cursor_string(proposal, "receiptID") { .Some(v) => v, .None => { return -2 } }
+    let conversation_id = match cursor_string(proposal, "conversationID") { .Some(v) => v, .None => { return -2 } }
+    let session_id = match cursor_string(proposal, "sessionID") { .Some(v) => v, .None => { return -2 } }
+    let reservation_id = match cursor_string(proposal, "reservationID") { .Some(v) => v, .None => { return -2 } }
+    let matches = cursor_field_equals(existing, "requestDigest", digest) &&
+        cursor_field_equals(existing, "receiptID", receipt_id) &&
+        cursor_field_equals(existing, "conversationID", conversation_id) &&
+        cursor_field_equals(existing, "sessionID", session_id) &&
+        cursor_field_equals(existing, "reservationID", reservation_id)
+    if !matches {
+        return write_text("{\"action\":\"conflict\"}", mut out)
+    }
+    let receipt_raw = raw_field_or_null(central, "existingReceipt")
+    let text: str = "{\"action\":\"existing\",\"receipt\":${receipt_raw}}"
+    write_text(text, mut out)
+}
+
+@export("reconciliation_apply_existing_gate")
+pub fn wasm_reconciliation_apply_existing_gate(input: [u8], mut out: [u8]) -> i32 {
+    reconciliation_apply_existing_gate_abi(input, mut out)
+}
+
+pub fn reconciliation_retirement_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let proposal = match cursor_field(root, "proposal") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(proposal) { return -2 }
+    let conversation_id = match cursor_string(proposal, "conversationID") { .Some(v) => v, .None => { return -2 } }
+    let reservation_id = match cursor_string(proposal, "reservationID") { .Some(v) => v, .None => { return -2 } }
+    let origin_date = match cursor_string(proposal, "originDate") { .Some(v) => v, .None => { return -2 } }
+    let receipt_id = match cursor_string(proposal, "receiptID") { .Some(v) => v, .None => { return -2 } }
+    let ledger_field = cursor_field(root, "ledger")
+    let retirement = std.json.Cursor.new(b"null")
+    let present = false
+    match ledger_field {
+        .Some(ledger) => if rc_is_object(ledger) {
+            match cursor_field(ledger, "retirement") {
+                .Some(field) => if rc_is_object(field) {
+                    retirement = field
+                    present = true
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    if !present {
+        return write_text("{\"ok\":false}", mut out)
+    }
+    let matches = cursor_field_equals(retirement, "conversationID", conversation_id) &&
+        cursor_field_equals(retirement, "reservationID", reservation_id) &&
+        cursor_field_equals(retirement, "date", origin_date) &&
+        cursor_field_equals(retirement, "reason", "released") &&
+        match cursor_bool(retirement, "released") { .Some(true) => true, _ => false } &&
+        cursor_field_equals(retirement, "operatorReceiptID", receipt_id)
+    if matches {
+        match ledger_field {
+            .Some(ledger) => {
+                let retirement_raw = raw_field_or_null(ledger, "retirement")
+                let text: str = "{\"ok\":true,\"retirement\":${retirement_raw}}"
+                write_text(text, mut out)
+            },
+            .None => { write_text("{\"ok\":false}", mut out) }
+        }
+    } else {
+        write_text("{\"ok\":false}", mut out)
+    }
+}
+
+@export("reconciliation_retirement_gate")
+pub fn wasm_reconciliation_retirement_gate(input: [u8], mut out: [u8]) -> i32 {
+    reconciliation_retirement_gate_abi(input, mut out)
+}
+
+pub fn reconciliation_apply_ack_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let proposal = match cursor_field(root, "proposal") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(proposal) { return -2 }
+    let digest = match cursor_string(root, "digest") { .Some(v) => v, .None => { return -2 } }
+    let http_ok = match cursor_bool(root, "httpOk") { .Some(v) => v, .None => { return -2 } }
+    let http_status = match rc_number_field(root, "httpStatus") { .Some(v) => v, .None => { return -2 } }
+    let status_text = js_number_to_string(http_status)
+    let result_field = cursor_field(root, "result")
+    let result = std.json.Cursor.new(b"null")
+    let result_is_object = false
+    match result_field {
+        .Some(field) => {
+            result = field
+            if rc_is_object(field) { result_is_object = true }
+        },
+        .None => {}
+    }
+    if !http_ok {
+        let result_raw = raw_field_or_null(root, "result")
+        let text: str = if result_is_object {
+            "{\"action\":\"response\",\"status\":${status_text},\"body\":${result_raw}}"
+        } else {
+            rc_response_body_action(http_status, rc_error_body("central reconciliation rejected"))
+        }
+        return write_text(text, mut out)
+    }
+    let receipt_field: Option<std.json.Cursor> = if result_is_object { cursor_field(result, "receipt") } else { .None }
+    let retirement_field: Option<std.json.Cursor> = if result_is_object { cursor_field(result, "retirement") } else { .None }
+    let receipt = std.json.Cursor.new(b"null")
+    let retirement = std.json.Cursor.new(b"null")
+    let receipt_ok = false
+    let retirement_ok = false
+    match receipt_field {
+        .Some(field) => if rc_is_object(field) { receipt = field; receipt_ok = true },
+        .None => {}
+    }
+    match retirement_field {
+        .Some(field) => if rc_is_object(field) { retirement = field; retirement_ok = true },
+        .None => {}
+    }
+    let ok_true = result_is_object && match cursor_bool(result, "ok") { .Some(true) => true, _ => false }
+    if !ok_true || !receipt_ok || !retirement_ok {
+        return write_text(rc_response_body_action(502.0, rc_error_body("central reconciliation acknowledgement is unreadable")), mut out)
+    }
+    let receipt_id = match cursor_string(proposal, "receiptID") { .Some(v) => v, .None => { return -2 } }
+    let conversation_id = match cursor_string(proposal, "conversationID") { .Some(v) => v, .None => { return -2 } }
+    let session_id = match cursor_string(proposal, "sessionID") { .Some(v) => v, .None => { return -2 } }
+    let reservation_id = match cursor_string(proposal, "reservationID") { .Some(v) => v, .None => { return -2 } }
+    let origin_date = match cursor_string(proposal, "originDate") { .Some(v) => v, .None => { return -2 } }
+    let created_at = rc_number_field(receipt, "createdAt")
+    let created_ok = match created_at {
+        .Some(value) => std.f64.is_finite(value) && value > 0.0,
+        .None => false
+    }
+    let matches = cursor_field_equals(receipt, "requestDigest", digest) &&
+        cursor_field_equals(receipt, "receiptID", receipt_id) &&
+        cursor_field_equals(receipt, "conversationID", conversation_id) &&
+        cursor_field_equals(receipt, "sessionID", session_id) &&
+        cursor_field_equals(receipt, "reservationID", reservation_id) &&
+        cursor_field_equals(retirement, "conversationID", conversation_id) &&
+        cursor_field_equals(retirement, "reservationID", reservation_id) &&
+        cursor_field_equals(retirement, "date", origin_date) &&
+        cursor_field_equals(retirement, "reason", "released") &&
+        match cursor_bool(retirement, "released") { .Some(true) => true, _ => false } &&
+        cursor_field_equals(retirement, "operatorReceiptID", receipt_id) &&
+        created_ok
+    if !matches {
+        return write_text(rc_response_body_action(502.0, rc_error_body("central reconciliation receipt did not match the reviewed owner")), mut out)
+    }
+    let replayed = rc_truthy_field(result, "replayed")
+    let receipt_raw = raw_field_or_null(result, "receipt")
+    let retirement_raw = raw_field_or_null(result, "retirement")
+    let text: str = "{\"action\":\"clear\",\"replayed\":${rc_bool_text(replayed)},\"receipt\":${receipt_raw},\"retirement\":${retirement_raw}}"
+    write_text(text, mut out)
+}
+
+priv fn rc_response_body_action(status: f64, body: str) -> str {
+    "{\"action\":\"response\",\"status\":${js_number_to_string(status)},\"body\":${body}}"
+}
+
+@export("reconciliation_apply_ack_plan")
+pub fn wasm_reconciliation_apply_ack_plan(input: [u8], mut out: [u8]) -> i32 {
+    reconciliation_apply_ack_plan_abi(input, mut out)
+}
+
+pub fn reconciliation_clear_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let proposal = match cursor_field(root, "proposal") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(proposal) { return -2 }
+    let receipt = match cursor_field(root, "receipt") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(receipt) { return -2 }
+    let state = match cursor_field(root, "state") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(state) { return -2 }
+    let replayed = match cursor_bool(root, "replayed") { .Some(v) => v, .None => { return -2 } }
+    let marker = rc_marker_json(receipt)
+    let has_reservation = rc_truthy_field(state, "budgetReservation")
+    if !has_reservation {
+        let receipt_id = match cursor_string(receipt, "receiptID") {
+            .Some(v) => v,
+            .None => ""
+        }
+        let proposal_session = match cursor_string(proposal, "sessionID") {
+            .Some(v) => v,
+            .None => ""
+        }
+        let op_field = cursor_field(state, "operatorReconciliation")
+        let op_match = false
+        match op_field {
+            .Some(op) => if rc_is_object(op) && cursor_field_equals(op, "receiptID", receipt_id) { op_match = true },
+            .None => {}
+        }
+        let session_match = cursor_field_equals(state, "sessionID", proposal_session)
+        let retirement_raw = raw_field_or_null(root, "retirement")
+        let text: str = if op_match && session_match {
+            "{\"action\":\"response\",\"status\":200,\"body\":{\"ok\":true,\"replayed\":true,\"localCleared\":false,\"receipt\":${marker},\"retirement\":${retirement_raw}}}"
+        } else {
+            rc_response_body_action(409.0, rc_error_body("central receipt exists, but the local reservation owner has changed"))
+        }
+        return write_text(text, mut out)
+    }
+    let proposal_session = match cursor_string(proposal, "sessionID") { .Some(v) => v, .None => { return -2 } }
+    let proposal_reservation = match cursor_string(proposal, "reservationID") { .Some(v) => v, .None => { return -2 } }
+    let proposal_date = match cursor_string(proposal, "originDate") { .Some(v) => v, .None => { return -2 } }
+    let plan: str = "{\"sessionID\":${std.json.encode<str>(proposal_session)},\"reservationID\":${std.json.encode<str>(proposal_reservation)},\"date\":${std.json.encode<str>(proposal_date)},\"marker\":${marker}}"
+    let text: str = "{\"action\":\"clear\",\"replayed\":${rc_bool_text(replayed)},\"plan\":${plan}}"
+    write_text(text, mut out)
+}
+
+@export("reconciliation_clear_plan")
+pub fn wasm_reconciliation_clear_plan(input: [u8], mut out: [u8]) -> i32 {
+    reconciliation_clear_plan_abi(input, mut out)
+}
+
+pub fn reconciliation_clear_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if !rc_is_object(root) { return -2 }
+    let cleared = match cursor_bool(root, "cleared") { .Some(v) => v, .None => { return -2 } }
+    let replayed = match cursor_bool(root, "replayed") { .Some(v) => v, .None => { return -2 } }
+    let receipt = match cursor_field(root, "receipt") { .Some(v) => v, .None => { return -2 } }
+    if !rc_is_object(receipt) { return -2 }
+    if !cleared {
+        return write_text(rc_response(409, rc_error_body("central receipt exists, but the local owner or work changed")), mut out)
+    }
+    let marker = rc_marker_json(receipt)
+    let retirement_raw = raw_field_or_null(root, "retirement")
+    let body: str = "{\"ok\":true,\"replayed\":${rc_bool_text(replayed)},\"localCleared\":true,\"receipt\":${marker},\"retirement\":${retirement_raw}}"
+    write_text(rc_response(200, body), mut out)
+}
+
+@export("reconciliation_clear_reply")
+pub fn wasm_reconciliation_clear_reply(input: [u8], mut out: [u8]) -> i32 {
+    reconciliation_clear_reply_abi(input, mut out)
+}

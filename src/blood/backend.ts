@@ -40,8 +40,9 @@ import { workspacePublishBackend } from "./api-workspace-publish.js"
 import { workspaceFileToolsBackend } from "./api-workspace-file-tools.js"
 import { messagePipelineBackend } from "./api-message-pipeline.js"
 import { workspaceCheckDispatcherBackend } from "./api-workspace-check-dispatcher.js"
+import { reconciliationBackend } from "./api-reconciliation.js"
 
 export { BloodRefusalError, jsonForBlood } from "./runtime.js"
 export type * from "./types.js"
 
-export const backend = { ... baseBackend, ... policyBackend, ... workBackend, ... turnsBackend, ... grantsBackend, ... workspaceLifecycleBackend, ... workspaceSyncBackend, ... turnRepliesBackend, ... turnRetryBackend, ... conversationTurnObservationBackend, ... budgetReservationsBackend, ... accountingCutoverBackend, ... conversationRuntimeUpgradesBackend, ... deliveryControlsBackend, ... conversationLeaseBackend, ... conversationAdmissionsBackend, ... conversationAdmissionRuntimeBackend, ... workspaceChecksBackend, ... workspaceAccessBackend, ... workspaceReviewBackend, ... workspacePublishBackend, ... workspaceCheckDispatcherBackend, ... workspaceFileToolsBackend, ... messagePipelineBackend, ... checkpointsBackend }
+export const backend = { ... baseBackend, ... policyBackend, ... workBackend, ... turnsBackend, ... grantsBackend, ... workspaceLifecycleBackend, ... workspaceSyncBackend, ... turnRepliesBackend, ... turnRetryBackend, ... conversationTurnObservationBackend, ... budgetReservationsBackend, ... accountingCutoverBackend, ... conversationRuntimeUpgradesBackend, ... deliveryControlsBackend, ... conversationLeaseBackend, ... conversationAdmissionsBackend, ... conversationAdmissionRuntimeBackend, ... workspaceChecksBackend, ... workspaceAccessBackend, ... workspaceReviewBackend, ... workspacePublishBackend, ... workspaceCheckDispatcherBackend, ... workspaceFileToolsBackend, ... messagePipelineBackend, ... checkpointsBackend, ... reconciliationBackend }
