@@ -1,0 +1,499 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/agent_providers.blood.
+
+priv fn apt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "fetchGate" { agent_providers_fetch_gate_abi(data, mut out) }
+    else if kind == "queueAfter" { agent_providers_queue_after_abi(data, mut out) }
+    else if kind == "failureReply" { agent_providers_failure_reply_abi(data, mut out) }
+    else if kind == "projectCatalogue" { agent_providers_project_catalogue_abi(data, mut out) }
+    else if kind == "projectModels" { agent_providers_project_models_abi(data, mut out) }
+    else if kind == "renewRetry" { agent_providers_renew_retry_at_abi(data, mut out) }
+    else if kind == "handlePlan" { agent_providers_handle_plan_abi(data, mut out) }
+    else if kind == "readPlan" { agent_providers_read_plan_abi(data, mut out) }
+    else if kind == "connectPlan" { agent_providers_connect_plan_abi(data, mut out) }
+    else if kind == "oauthResult" { agent_providers_oauth_result_abi(data, mut out) }
+    else if kind == "pollPlan" { agent_providers_poll_plan_abi(data, mut out) }
+    else if kind == "pollStatus" { agent_providers_poll_status_abi(data, mut out) }
+    else if kind == "commitPlan" { agent_providers_commit_plan_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn apt_flag(kind: str, input: str) -> i32 {
+    let data = std.bytes.of_str(input)
+    if kind == "browse" { agent_providers_browse_command_abi(data) }
+    else if kind == "page" { agent_providers_page_ready_abi(data) }
+    else if kind == "load" { agent_providers_load_gate_abi(data) }
+    else { 999 }
+}
+
+test "agent providers fetch gate preserves path and method precedence" {
+    assert apt_out("fetchGate", r#"{"pathname":"/agent-providers","method":"POST"}"#) ==
+        r#"{"action":"continue","status":0.0,"body":""}"#
+    let forbidden = r#"{"action":"reply","status":403.0,"body":"{\"error\":\"Forbidden.\"}"}"#
+    for input in [
+        r#"{"pathname":"/agent-providers","method":"GET"}"#,
+        r#"{"pathname":"/agent-providers","method":"PUT"}"#,
+        r#"{"pathname":"/agent-providers","method":"post"}"#,
+        r#"{"pathname":"/agent-providers","method":""}"#,
+        r#"{"pathname":"/agent-providers/","method":"POST"}"#,
+        r#"{"pathname":"/other","method":"POST"}"#,
+        r#"{"pathname":"","method":"POST"}"#,
+        r#"{}"#,
+    ] {
+        assert apt_out("fetchGate", input) == forbidden
+    }
+    assert apt_out("fetchGate", r#"{"pathname":"/custom","method":"POST","providerPath":"/custom"}"#) ==
+        r#"{"action":"continue","status":0.0,"body":""}"#
+    assert apt_out("fetchGate", r#"{"pathname":"/agent-providers","method":"POST","providerPath":"/custom"}"#) == forbidden
+    assert apt_out("fetchGate", r#"{"pathname":"/agent-providers","method":"POST","providerPath":""}"#) == forbidden
+    for bad in ["{", "", "[]", "null", r#"{"pathname":1,"method":"POST"}"#, r#"{"pathname":"/agent-providers","method":null}"#] {
+        assert apt_out("fetchGate", bad) == "REFUSED:-2"
+    }
+    let tiny: [u8; 4] = [0; 4]
+    let valid = std.bytes.of_str(r#"{"pathname":"/agent-providers","method":"POST"}"#)
+    assert agent_providers_fetch_gate_abi(valid, mut tiny) == -1
+}
+
+test "agent providers browse command follows operation and JS owner truthiness" {
+    assert apt_flag("browse", r#"{"command":{"operation":"models","owner":"scope"}}"#) == 1
+    assert apt_flag("browse", r#"{"command":{"operation":"integrations","owner":"scope"}}"#) == 1
+    assert apt_flag("browse", r#"{"command":{"operation":"models","owner":"0"}}"#) == 1
+    assert apt_flag("browse", r#"{"command":{"operation":"models","owner":1}}"#) == 1
+    assert apt_flag("browse", r#"{"command":{"operation":"models","owner":true}}"#) == 1
+    assert apt_flag("browse", r#"{"command":{"operation":"models","owner":[]}}"#) == 1
+    assert apt_flag("browse", r#"{"command":{"operation":"models","owner":{}}}"#) == 1
+    assert apt_flag("browse", r#"{"command":{"operation":"models","owner":""}}"#) == 0
+    assert apt_flag("browse", r#"{"command":{"operation":"models","owner":null}}"#) == 0
+    assert apt_flag("browse", r#"{"command":{"operation":"models","owner":0}}"#) == 0
+    assert apt_flag("browse", r#"{"command":{"operation":"models","owner":false}}"#) == 0
+    assert apt_flag("browse", r#"{"command":{"operation":"models"}}"#) == 0
+    assert apt_flag("browse", r#"{"command":{"operation":"refresh","owner":"scope"}}"#) == 0
+    assert apt_flag("browse", r#"{"command":{"operation":"models","owner":"scope","refresh":"no"}}"#) == 1
+    for bad in ["{", "", "[]", "null", r#"{"command":null}"#, r#"{"command":[]}"#, r#"{"command":"models"}"#] {
+        assert apt_flag("browse", bad) == -2
+    }
+}
+
+test "agent providers queue completion and failure reply" {
+    assert apt_out("queueAfter", r#"{"queued":1,"hasAttempt":false}"#) == r#"{"queued":0.0,"release":true}"#
+    assert apt_out("queueAfter", r#"{"queued":2,"hasAttempt":false}"#) == r#"{"queued":1.0,"release":false}"#
+    assert apt_out("queueAfter", r#"{"queued":1,"hasAttempt":true}"#) == r#"{"queued":0.0,"release":false}"#
+    assert apt_out("queueAfter", r#"{"queued":0,"hasAttempt":false}"#) == r#"{"queued":-1.0,"release":false}"#
+    assert apt_out("queueAfter", r#"{"queued":3.5,"hasAttempt":false}"#) == r#"{"queued":2.5,"release":false}"#
+    assert apt_out("queueAfter", "{}") == r#"{"queued":-1.0,"release":false}"#
+    assert apt_out("failureReply", "{}") ==
+        r#"{"status":503.0,"body":"{\"error\":\"Could not confirm the provider state. Refresh and retry.\"}"}"#
+    assert apt_out("failureReply", r#"{"extra":true}"#) == apt_out("failureReply", "{}")
+    for bad in ["{", "", "[]", "null"] {
+        assert apt_out("failureReply", bad) == "REFUSED:-2"
+    }
+    let tiny: [u8; 4] = [0; 4]
+    assert agent_providers_queue_after_abi(std.bytes.of_str("{}"), mut tiny) == -1
+}
+
+test "agent providers page readiness checks model list and opencode device method" {
+    assert apt_flag("page", r#"{"kind":"models","data":[{}]}"#) == 1
+    assert apt_flag("page", r#"{"kind":"models","data":[]}"#) == 0
+    assert apt_flag("page", r#"{"kind":"models","data":null}"#) == 0
+    assert apt_flag("page", r#"{"kind":"models","data":{}}"#) == 0
+    assert apt_flag("page", r#"{"kind":"models","data":"x"}"#) == 0
+    assert apt_flag("page", r#"{"kind":"integrations","data":[{"id":"opencode","methods":[{"type":"oauth","id":"device"}]}]}"#) == 1
+    assert apt_flag("page", r#"{"kind":"catalogue","data":[{"id":"opencode","methods":[{"type":"oauth","id":"device"}]}]}"#) == 1
+    assert apt_flag("page", r#"{"kind":"integrations","data":[{"id":"opencode","methods":[{"type":"oauth","id":"browser"}]}]}"#) == 0
+    assert apt_flag("page", r#"{"kind":"integrations","data":[{"id":"opencode","methods":[{"type":"key","id":"device"}]}]}"#) == 0
+    assert apt_flag("page", r#"{"kind":"integrations","data":[{"id":"other","methods":[{"type":"oauth","id":"device"}]}]}"#) == 0
+    assert apt_flag("page", r#"{"kind":"integrations","data":[{"id":"opencode"}]}"#) == 0
+    assert apt_flag("page", r#"{"kind":"integrations","data":[{"id":"opencode","methods":null}]}"#) == 0
+    assert apt_flag("page", r#"{"kind":"integrations","data":[null,{"id":"opencode","methods":[{"type":"oauth","id":"device"}]}]}"#) == 1
+    assert apt_flag("page", r#"{"kind":"integrations","data":[]}"#) == 0
+    assert apt_flag("page", r#"{"kind":"other","data":[{"id":"opencode","methods":[{"type":"oauth","id":"device"}]}]}"#) == 0
+    assert apt_flag("page", "{}") == 0
+    for bad in ["{", "", "[]", "null", r#"{"kind":1,"data":[]}"#] {
+        assert apt_flag("page", bad) == -2
+    }
+}
+
+test "agent providers catalogue projection normalizes methods, flags needsAuth and enforces fields" {
+    let expected = r#"{"ok":true,"error":"","data":[{"id":"opencode","name":"OpenCode","methods":[{"type":"key","id":"key","label":"API key"},{"type":"key","id":"key","label":"API key"},{"type":"key","id":"key","label":""},{"type":"key","id":"key","label":"Defaulted"},{"type":"key","id":"key","label":"Flagged"},{"type":"oauth","id":"device","label":"Account"}],"needsAuth":true},{"id":"novel","name":"Novel","methods":[{"type":"key","id":"key","label":"Novel key"}],"needsAuth":false},{"id":"sparse","methods":[],"needsAuth":false},{"id":"nullid","name":null,"methods":[],"needsAuth":true}]}"#
+    let input = r#"{"data":[{"id":"opencode","name":"OpenCode","extra":"drop","connections":[{"type":"env","name":"secret"},{"type":"credential","id":"other","status":{"status":"needs_auth"}},{"type":"credential","id":"cred_oc","status":{"status":"needs_auth","message":"private"}}],"methods":[{"type":"env","names":["TOKEN"]},{"type":"key"},{"type":"key","label":null},{"type":"key","label":""},{"type":"key","label":"Named","form":[{"type":"string","key":"a","required":true}]},{"type":"key","label":"Defaulted","form":[{"type":"string","key":"a","required":true,"default":null}]},{"type":"key","label":"Flagged","form":[{"type":"string","key":"a","required":false}]},{"type":"oauth","id":"device","label":"Account","form":[{"type":"string","key":"server","required":true,"default":"issuer","hidden":true}]},{"type":"oauth","id":"browser","label":"Browser"},{"type":"external","id":"shell"}]},{"id":"novel","name":"Novel","connections":[{"type":"credential","id":"cred_n"}],"methods":[{"type":"key","label":"Novel key"},{"type":"oauth","id":"device","label":"Should drop"}]},{"id":"sparse","methods":[],"connections":[]},{"id":"nullid","name":null,"methods":[],"connections":[{"type":"credential","status":{"status":"needs_auth"}}]}],"credentials":[{"id":"cred_oc","integrationID":"opencode","value":{"type":"oauth","expires":999}},{"id":"cred_n","integrationID":"novel","value":{"type":"key","key":"secret"}}]}"#
+    let out = apt_out("projectCatalogue", input)
+    assert out == expected
+    assert !out.contains("secret")
+    assert !out.contains("private")
+    assert !out.contains("drop")
+}
+
+test "agent providers catalogue projection refuses incomplete and malformed shapes" {
+    let incomplete = r#"{"data":[{"id":"opencode","name":"OpenCode","methods":[{"type":"oauth","id":"device","label":"Account","form":[{"type":"string","required":true}]}],"connections":[]}],"credentials":[]}"#
+    assert apt_out("projectCatalogue", incomplete) ==
+        r#"{"ok":false,"error":"incomplete provider catalogue","data":[]}"#
+    assert apt_out("projectCatalogue", r#"{"data":[],"credentials":[]}"#) ==
+        r#"{"ok":false,"error":"incomplete provider catalogue","data":[]}"#
+    let only_key = r#"{"data":[{"id":"opencode","name":"OpenCode","methods":[{"type":"key"}],"connections":[]}],"credentials":[]}"#
+    assert apt_out("projectCatalogue", only_key) ==
+        r#"{"ok":false,"error":"incomplete provider catalogue","data":[]}"#
+    let defaulted = r#"{"data":[{"id":"opencode","name":"OpenCode","methods":[{"type":"oauth","id":"device","form":[{"type":"string","required":true,"default":null}]}],"connections":[]}],"credentials":[]}"#
+    assert apt_out("projectCatalogue", defaulted) ==
+        r#"{"ok":true,"error":"","data":[{"id":"opencode","name":"OpenCode","methods":[{"type":"oauth","id":"device"}],"needsAuth":false}]}"#
+    for bad in [
+        "{",
+        "",
+        "[]",
+        "null",
+        r#"{"credentials":[]}"#,
+        r#"{"data":[]}"#,
+        r#"{"data":null,"credentials":[]}"#,
+        r#"{"data":[],"credentials":null}"#,
+        r#"{"data":[null],"credentials":[]}"#,
+        r#"{"data":[{"id":"opencode","methods":[],"connections":[]}],"credentials":{}}"#,
+        r#"{"data":[{"id":"opencode","methods":null,"connections":[]}],"credentials":[]}"#,
+        r#"{"data":[{"id":"opencode","methods":[],"connections":null}],"credentials":[]}"#,
+        r#"{"data":[{"id":"opencode","methods":[],"connections":[null]}],"credentials":[]}"#,
+        r#"{"data":[{"id":"opencode","methods":["bad"],"connections":[]}],"credentials":[]}"#,
+    ] {
+        assert apt_out("projectCatalogue", bad) == "REFUSED:-2"
+    }
+    let tiny: [u8; 4] = [0; 4]
+    let minimal = std.bytes.of_str(r#"{"data":[],"credentials":[]}"#)
+    assert agent_providers_project_catalogue_abi(minimal, mut tiny) == -1
+}
+
+test "agent providers model projection filters chat turn models and expands variants" {
+    let input = r#"{"data":[{"providerID":"custom","name":"Model","id":"org/model","enabled":true,"type":"chat","headers":{"authorization":"secret"},"variants":[{"id":"fast","body":{"secret":"x"}},{"id":"slow"}]},{"providerID":"custom","name":"Off","id":"disabled","enabled":false},{"providerID":"custom","name":"Default type","id":"default","enabled":"yes","type":null,"variants":[]},{"providerID":"custom","name":"Empty type","id":"empty","enabled":0,"type":""},{"providerID":"custom","name":"Image","id":"image","type":"image","enabled":true},{"providerID":"bad provider","name":"Bad","id":"x","enabled":true},{"providerID":"custom","name":"Bad id","id":"bad id","enabled":true,"variants":[{"id":"good"}]},{"providerID":"custom","name":"Bad variant","id":"ok","enabled":true,"variants":[{"id":"bad variant"}]},{"name":"No provider","id":"id","enabled":true}]}"#
+    let expected = r#"{"ok":true,"error":"","models":[{"ref":"custom/org/model","name":"Model","id":"org/model","providerID":"custom","enabled":true},{"ref":"custom/org/model#fast","name":"Model","id":"org/model","providerID":"custom","enabled":true},{"ref":"custom/org/model#slow","name":"Model","id":"org/model","providerID":"custom","enabled":true},{"ref":"custom/disabled","name":"Off","id":"disabled","providerID":"custom","enabled":false},{"ref":"custom/default","name":"Default type","id":"default","providerID":"custom","enabled":false},{"ref":"custom/empty","name":"Empty type","id":"empty","providerID":"custom","enabled":false},{"ref":"custom/ok","name":"Bad variant","id":"ok","providerID":"custom","enabled":true},{"ref":"undefined/id","name":"No provider","id":"id","enabled":true}]}"#
+    let out = apt_out("projectModels", input)
+    assert out == expected
+    assert !out.contains("secret")
+    assert !out.contains("image")
+    assert !out.contains("bad provider")
+    assert !out.contains("bad id")
+    assert !out.contains("#bad variant")
+}
+
+test "agent providers model projection reports empty catalogues and refuses malformed shapes" {
+    assert apt_out("projectModels", r#"{"data":[]}"#) ==
+        r#"{"ok":false,"error":"incomplete model catalogue","models":[]}"#
+    assert apt_out("projectModels", r#"{"data":[{"providerID":"custom","id":"image","name":"Image","type":"image","enabled":true}]}"#) ==
+        r#"{"ok":false,"error":"incomplete model catalogue","models":[]}"#
+    assert apt_out("projectModels", r#"{"data":[{"providerID":"custom","id":"x","name":"X"}]}"#) ==
+        r#"{"ok":true,"error":"","models":[{"ref":"custom/x","name":"X","id":"x","providerID":"custom","enabled":false}]}"#
+    for bad in [
+        "{",
+        "",
+        "[]",
+        "null",
+        r#"{"data":null}"#,
+        r#"{"data":{}}"#,
+        r#"{"data":[null]}"#,
+        r#"{"data":[{"providerID":"custom","id":"x","variants":"bad"}]}"#,
+        r#"{"data":[{"providerID":"custom","id":"x","variants":[null]}]}"#,
+    ] {
+        assert apt_out("projectModels", bad) == "REFUSED:-2"
+    }
+    let tiny: [u8; 4] = [0; 4]
+    assert agent_providers_project_models_abi(std.bytes.of_str(r#"{"data":[]}"#), mut tiny) == -1
+}
+
+test "agent providers load gate and renew retry respect integrationID presence and strict window" {
+    assert apt_flag("load", r#"{"command":{"operation":"models"},"now":100,"retryAfter":0}"#) == 1
+    assert apt_flag("load", r#"{"command":{},"now":10,"retryAfter":20}"#) == 0
+    assert apt_flag("load", r#"{"command":{},"now":19.999,"retryAfter":20}"#) == 0
+    assert apt_flag("load", r#"{"command":{},"now":20,"retryAfter":20}"#) == 1
+    assert apt_flag("load", r#"{"command":{},"now":21,"retryAfter":20}"#) == 1
+    assert apt_flag("load", r#"{"command":{"integrationID":null},"now":100,"retryAfter":0}"#) == 0
+    assert apt_flag("load", r#"{"command":{"integrationID":"opencode"},"now":100,"retryAfter":0}"#) == 0
+    assert apt_flag("load", r#"{"command":{"operation":"refresh","integrationID":"x"},"now":100,"retryAfter":1000}"#) == 0
+    for bad in [
+        "{",
+        "",
+        "[]",
+        "null",
+        r#"{"command":null}"#,
+        r#"{"command":[],"now":0,"retryAfter":0}"#,
+        r#"{"command":{},"now":"x","retryAfter":0}"#,
+        r#"{"command":{},"now":0,"retryAfter":null}"#,
+    ] {
+        assert apt_flag("load", bad) == -2
+    }
+    assert apt_out("renewRetry", r#"{"now":1000}"#) == r#"{"retryAfter":61000.0}"#
+    assert apt_out("renewRetry", "{}") == r#"{"retryAfter":60000.0}"#
+    for bad in ["{", "", "[]", r#"{"now":"x"}"#] {
+        assert apt_out("renewRetry", bad) == "REFUSED:-2"
+    }
+}
+
+test "agent providers handle plan preserves refresh, poll, integration, conflict and disconnect precedence" {
+    let refresh = apt_out("handlePlan", r#"{"command":{"operation":"refresh"},"snapshot":{"revision":5},"now":100,"attempt":{"expires":10}}"#)
+    assert refresh == r#"{"action":"refresh","status":200.0,"body":"{\"revision\":5}","attempt":{"expires":10},"integrationID":"","pendingLabel":null,"checkEncryption":false,"clearAttemptAfterSave":false}"#
+    let refresh_missing = apt_out("handlePlan", r#"{"command":{"operation":"refresh"},"snapshot":{},"now":100,"attempt":null}"#)
+    assert refresh_missing.contains(r#""body":"{}""#)
+    let poll = apt_out("handlePlan", r#"{"command":{"operation":"status","attemptID":"a","integrationID":"opencode","owner":"o"},"snapshot":{"credentials":[]},"now":100,"attempt":{"expires":100,"label":"old"}}"#)
+    assert poll.contains(r#""action":"poll""#)
+    assert poll.contains(r#""attempt":null"#)
+    let poll_live = apt_out("handlePlan", r#"{"command":{"operation":"status","attemptID":"a"},"snapshot":{"credentials":[]},"now":100,"attempt":{"expires":101,"label":"live"}}"#)
+    assert poll_live.contains(r#""attempt":{"expires":101,"label":"live"}"#)
+    let conflict = apt_out("handlePlan", r#"{"command":{"operation":"key","integrationID":"opencode","key":"k"},"snapshot":{"credentials":[{"integrationID":"opencode","id":"cred_1"}]},"now":100,"attempt":{"label":"live","expires":200}}"#)
+    assert conflict == r#"{"action":"conflict","status":409.0,"body":"{\"error\":\"The provider connection changed. Refresh before trying again.\"}","attempt":{"label":"live","expires":200},"integrationID":"opencode","pendingLabel":null,"checkEncryption":false,"clearAttemptAfterSave":false}"#
+    let replace_conflict = apt_out("handlePlan", r#"{"command":{"operation":"key","integrationID":"opencode","key":"k","replace":null},"snapshot":{"credentials":[]},"now":100,"attempt":null}"#)
+    assert replace_conflict.contains(r#""action":"conflict""#)
+    let connect = apt_out("handlePlan", r#"{"command":{"operation":"key","integrationID":"opencode","key":"k"},"snapshot":{"credentials":[]},"now":100,"attempt":{"label":"live","expires":200}}"#)
+    assert connect == r#"{"action":"connect","status":0.0,"body":"","attempt":{"label":"live","expires":200},"integrationID":"opencode","pendingLabel":"live","checkEncryption":true,"clearAttemptAfterSave":false}"#
+    let connect_expired = apt_out("handlePlan", r#"{"command":{"operation":"key","integrationID":"opencode","key":"k"},"snapshot":{"credentials":[]},"now":100,"attempt":{"label":"old","expires":99}}"#)
+    assert connect_expired == r#"{"action":"connect","status":0.0,"body":"","attempt":null,"integrationID":"opencode","pendingLabel":null,"checkEncryption":true,"clearAttemptAfterSave":false}"#
+    let connect_replaced = apt_out("handlePlan", r#"{"command":{"operation":"oauth","integrationID":"opencode","methodID":"device","owner":"o","replace":"cred_1"},"snapshot":{"credentials":[{"integrationID":"opencode","id":"cred_1"}]},"now":100,"attempt":null}"#)
+    assert connect_replaced.contains(r#""action":"connect""#)
+    assert connect_replaced.contains(r#""checkEncryption":true"#)
+    let disconnect = apt_out("handlePlan", r#"{"command":{"operation":"disconnect","integrationID":"opencode","replace":"cred_1"},"snapshot":{"credentials":[{"integrationID":"opencode","id":"cred_1"}]},"now":100,"attempt":{"label":"live","expires":200}}"#)
+    assert disconnect == r#"{"action":"disconnect","status":200.0,"body":"{\"ok\":true}","attempt":{"label":"live","expires":200},"integrationID":"opencode","pendingLabel":null,"checkEncryption":true,"clearAttemptAfterSave":true}"#
+    let first_wins = apt_out("handlePlan", r#"{"command":{"operation":"disconnect","integrationID":"opencode","replace":"cred_2"},"snapshot":{"credentials":[{"integrationID":"opencode","id":"cred_1"},{"integrationID":"opencode","id":"cred_2"}]},"now":100,"attempt":null}"#)
+    assert first_wins.contains(r#""action":"conflict""#)
+    let catalogue = apt_out("handlePlan", r#"{"command":{"operation":"integrations"},"snapshot":{"credentials":[]},"now":100,"attempt":{"label":"live","expires":200}}"#)
+    assert catalogue == r#"{"action":"catalogue","status":0.0,"body":"","attempt":{"label":"live","expires":200},"integrationID":"","pendingLabel":null,"checkEncryption":false,"clearAttemptAfterSave":false}"#
+    for bad in [
+        "{",
+        "",
+        "[]",
+        "null",
+        r#"{"command":null,"snapshot":{}}"#,
+        r#"{"command":{},"snapshot":null}"#,
+        r#"{"command":{"integrationID":"x"},"snapshot":{"credentials":null}}"#,
+        r#"{"command":{"attemptID":"a"},"snapshot":{},"attempt":null,"now":"x"}"#,
+    ] {
+        assert apt_out("handlePlan", bad) == "REFUSED:-2"
+    }
+    let tiny: [u8; 4] = [0; 4]
+    let valid = std.bytes.of_str(r#"{"command":{"operation":"refresh"},"snapshot":{"revision":1},"now":100,"attempt":null}"#)
+    assert agent_providers_handle_plan_abi(valid, mut tiny) == -1
+}
+
+test "agent providers read plan gates pending sign-in before choosing metadata kind" {
+    assert apt_out("readPlan", r#"{"command":{"operation":"models"},"hasAttempt":true}"#) ==
+        r#"{"action":"reply","status":409.0,"body":"{\"error\":\"Finish signing in before refreshing.\"}","kind":""}"#
+    assert apt_out("readPlan", r#"{"command":{"operation":"models"},"hasAttempt":false}"#) ==
+        r#"{"action":"fetch","status":0.0,"body":"","kind":"models"}"#
+    assert apt_out("readPlan", r#"{"command":{"operation":"integrations"},"hasAttempt":false}"#) ==
+        r#"{"action":"fetch","status":0.0,"body":"","kind":"integrations"}"#
+    assert apt_out("readPlan", r#"{"command":{"operation":"refresh"},"hasAttempt":false}"#) ==
+        r#"{"action":"fetch","status":0.0,"body":"","kind":"integrations"}"#
+    assert apt_out("readPlan", r#"{"command":{},"hasAttempt":false}"#) ==
+        r#"{"action":"fetch","status":0.0,"body":"","kind":"integrations"}"#
+    assert apt_out("readPlan", r#"{"command":{"operation":"models"}}"#).contains(r#""action":"fetch""#)
+    for bad in ["{", "", "[]", "null", r#"{"command":null}"#, r#"{"command":[]}"#] {
+        assert apt_out("readPlan", bad) == "REFUSED:-2"
+    }
+}
+
+test "agent providers connect plan selects provider method and clears attempt after availability" {
+    let key = apt_out("connectPlan", r#"{"command":{"operation":"key","integrationID":"opencode","key":"k"},"catalogue":{"data":[{"id":"opencode","methods":[{"type":"key","id":"key"},{"type":"oauth","id":"device"},{"type":"other","id":"x"}]}]}}"#)
+    assert key == r#"{"action":"key","status":200.0,"body":"{\"ok\":true}","clearAttempt":true}"#
+    let oauth = apt_out("connectPlan", r#"{"command":{"operation":"oauth","integrationID":"opencode","methodID":"device","owner":"o"},"catalogue":{"data":[{"id":"opencode","methods":[{"type":"oauth","id":"device"}]}]}}"#)
+    assert oauth == r#"{"action":"oauth","status":0.0,"body":"","clearAttempt":true}"#
+    let wrong_method = apt_out("connectPlan", r#"{"command":{"operation":"oauth","integrationID":"opencode","methodID":"browser"},"catalogue":{"data":[{"id":"opencode","methods":[{"type":"oauth","id":"device"}]}]}}"#)
+    assert wrong_method == r#"{"action":"unavailable","status":400.0,"body":"{\"error\":\"Provider method unavailable.\"}","clearAttempt":false}"#
+    let missing_provider = apt_out("connectPlan", r#"{"command":{"operation":"key","integrationID":"missing","key":"k"},"catalogue":{"data":[]}}"#)
+    assert missing_provider == r#"{"action":"unavailable","status":400.0,"body":"{\"error\":\"Provider method unavailable.\"}","clearAttempt":false}"#
+    let models_catalogue = apt_out("connectPlan", r#"{"command":{"operation":"key","integrationID":"opencode","key":"k"},"catalogue":{"models":[]}}"#)
+    assert models_catalogue == r#"{"action":"unavailable","status":400.0,"body":"{\"error\":\"Provider method unavailable.\"}","clearAttempt":false}"#
+    let conflict = apt_out("connectPlan", r#"{"command":{"operation":"other","integrationID":"opencode"},"catalogue":{"data":[{"id":"opencode","methods":[{"type":"other"}]}]}}"#)
+    assert conflict == r#"{"action":"conflict","status":409.0,"body":"{\"error\":\"The provider connection changed. Refresh before trying again.\"}","clearAttempt":true}"#
+    let undefined_match = apt_out("connectPlan", r#"{"command":{"operation":"oauth","integrationID":"opencode"},"catalogue":{"data":[{"id":"opencode","methods":[{"type":"oauth"}]}]}}"#)
+    assert undefined_match.contains(r#""action":"oauth""#)
+    for bad in [
+        "{",
+        "",
+        "[]",
+        "null",
+        r#"{"command":null,"catalogue":{}}"#,
+        r#"{"command":{},"catalogue":null}"#,
+        r#"{"command":{"operation":"key","integrationID":"opencode"},"catalogue":{"data":null}}"#,
+        r#"{"command":{"operation":"key","integrationID":"opencode"},"catalogue":{"data":[null]}}"#,
+        r#"{"command":{"operation":"key","integrationID":"opencode"},"catalogue":{"data":[{"id":"opencode","methods":[null]}]}}"#,
+    ] {
+        assert apt_out("connectPlan", bad) == "REFUSED:-2"
+    }
+    let tiny: [u8; 4] = [0; 4]
+    let valid = std.bytes.of_str(r#"{"command":{"operation":"key","integrationID":"opencode"},"catalogue":{"data":[]}}"#)
+    assert agent_providers_connect_plan_abi(valid, mut tiny) == -1
+}
+
+test "agent providers oauth result validates link and projects public and internal attempts" {
+    let input = r#"{"command":{"integrationID":"opencode","owner":"owner","replace":"cred_1"},"attempt":{"attemptID":"att","url":"https://auth.example.test/device","mode":"auto","instructions":"Use code","paste":true,"time":{"created":50,"expires":200,"extra":1},"secret":"drop"},"protocol":"https:","username":"","password":"","now":100,"label":"label_1"}"#
+    let out = apt_out("oauthResult", input)
+    assert out.contains(r#""ok":true,"error":"","status":200.0"#)
+    assert out.contains(r#""body":"{\"attemptID\":\"att\",\"url\":\"https://auth.example.test/device\",\"mode\":\"auto\",\"instructions\":\"Use code\",\"paste\":true,\"time\":{\"created\":50,\"expires\":200}}""#)
+    assert !out.contains("secret")
+    assert !out.contains("extra")
+    assert out.contains(r#""attempt":{"integrationID":"opencode","owner":"owner","replace":"cred_1","attemptID":"att","expires":200,"label":"label_1"}"#)
+    let minimal = apt_out("oauthResult", r#"{"command":{},"attempt":{"attemptID":"a","url":"https://x.test","mode":"code","instructions":"i","time":{"created":1,"expires":11}},"protocol":"https:","username":"","password":"","now":10,"label":"l"}"#)
+    assert minimal.contains(r#""attempt":{"attemptID":"a","expires":11,"label":"l"}"#)
+    assert !minimal.contains("paste")
+    let replace_null = apt_out("oauthResult", r#"{"command":{"integrationID":"i","owner":null,"replace":null},"attempt":{"attemptID":"a","url":"https://x.test","mode":"code","instructions":"i","time":{"created":1,"expires":11}},"protocol":"https:","username":"","password":"","now":10,"label":"l"}"#)
+    assert replace_null.contains(r#""attempt":{"integrationID":"i","owner":null,"replace":null,"attemptID":"a","expires":11,"label":"l"}"#)
+    let invalid = r#"{"ok":false,"error":"invalid sign-in link","status":0.0,"body":"","attempt":null}"#
+    let base = r#""command":{},"attempt":{"attemptID":"a","url":"https://x.test","mode":"auto","instructions":"i","time":{"created":1,"expires":11}},"label":"l""#
+    assert apt_out("oauthResult", "{\"protocol\":\"http:\",\"username\":\"\",\"password\":\"\",\"now\":10,${base}}") == invalid
+    assert apt_out("oauthResult", "{\"protocol\":\"https:\",\"username\":\"u\",\"password\":\"\",\"now\":10,${base}}") == invalid
+    assert apt_out("oauthResult", "{\"protocol\":\"https:\",\"username\":\"\",\"password\":\"p\",\"now\":10,${base}}") == invalid
+    assert apt_out("oauthResult", "{\"protocol\":\"https:\",\"username\":\"\",\"password\":\"\",\"now\":11,${base}}") == invalid
+    assert apt_out("oauthResult", "{\"protocol\":\"https:\",\"username\":\"\",\"password\":\"\",\"now\":12,${base}}") == invalid
+    let missing_expires = apt_out("oauthResult", r#"{"command":{},"attempt":{"attemptID":"a","url":"https://x.test","mode":"auto","instructions":"i","time":{"created":1}},"protocol":"https:","username":"","password":"","now":10,"label":"l"}"#)
+    assert missing_expires.contains(r#""ok":true"#)
+    let null_expires = apt_out("oauthResult", r#"{"command":{},"attempt":{"attemptID":"a","url":"https://x.test","mode":"auto","instructions":"i","time":{"created":1,"expires":null}},"protocol":"https:","username":"","password":"","now":10,"label":"l"}"#)
+    assert null_expires == invalid
+    for bad in [
+        "{",
+        "",
+        "[]",
+        r#"{"command":null,"attempt":{}}"#,
+        r#"{"command":{},"attempt":null}"#,
+        r#"{"command":{},"attempt":{"time":null}}"#,
+        r#"{"command":{},"attempt":{"time":{}},"protocol":1}"#,
+    ] {
+        assert apt_out("oauthResult", bad) == "REFUSED:-2"
+    }
+    let tiny: [u8; 4] = [0; 4]
+    assert agent_providers_oauth_result_abi(std.bytes.of_str(input), mut tiny) == -1
+}
+
+test "agent providers poll plan preserves receipt, expired, recovered, conflict and operation precedence" {
+    let pending = r#"{"owner":"o","integrationID":"opencode","attemptID":"a","label":"L","replace":"cred_1","expires":200}"#
+    let command = r#"{"operation":"status","owner":"o","integrationID":"opencode","attemptID":"a"}"#
+    let snapshot = r#"{"credentials":[{"integrationID":"opencode","label":"L","id":"cred_1"}]}"#
+    let active_other = r#"{"credentials":[{"integrationID":"opencode","label":"X","id":"cred_1"}]}"#
+    let receipt = apt_out("pollPlan", "{\"command\":${command},\"snapshot\":{\"credentials\":[{\"integrationID\":\"opencode\",\"label\":\"L\"}]},\"now\":100,\"attempt\":${pending},\"completed\":{\"owner\":\"o\",\"integrationID\":\"opencode\",\"attemptID\":\"a\",\"label\":\"L\",\"expires\":101}}")
+    assert receipt.contains(r#""action":"receipt""#)
+    assert receipt.contains(r#""status":200.0"#)
+    assert receipt.contains(r#""body":"{\"status\":\"complete\"}""#)
+    let receipt_cancel = apt_out("pollPlan", r#"{"command":{"operation":"cancel","owner":"o","integrationID":"opencode","attemptID":"a"},"snapshot":{"credentials":[{"integrationID":"opencode","label":"L"}]},"now":100,"attempt":null,"completed":{"owner":"o","integrationID":"opencode","attemptID":"a","label":"L","expires":101}}"#)
+    assert receipt_cancel.contains(r#""action":"receipt""#)
+    assert receipt_cancel.contains(r#""status":409.0"#)
+    let receipt_expired = apt_out("pollPlan", "{\"command\":${command},\"snapshot\":{\"credentials\":[{\"integrationID\":\"opencode\",\"label\":\"L\"}]},\"now\":101,\"attempt\":${pending},\"completed\":{\"owner\":\"o\",\"integrationID\":\"opencode\",\"attemptID\":\"a\",\"label\":\"L\",\"expires\":101}}")
+    assert !receipt_expired.contains(r#""action":"receipt""#)
+    let receipt_owner = apt_out("pollPlan", "{\"command\":${command},\"snapshot\":{\"credentials\":[{\"integrationID\":\"opencode\",\"label\":\"L\"}]},\"now\":100,\"attempt\":null,\"completed\":{\"owner\":\"x\",\"integrationID\":\"opencode\",\"attemptID\":\"a\",\"label\":\"L\",\"expires\":101}}")
+    assert !receipt_owner.contains(r#""action":"receipt""#)
+    let receipt_label = apt_out("pollPlan", "{\"command\":${command},\"snapshot\":{\"credentials\":[{\"integrationID\":\"opencode\",\"label\":\"X\"}]},\"now\":100,\"attempt\":null,\"completed\":{\"owner\":\"o\",\"integrationID\":\"opencode\",\"attemptID\":\"a\",\"label\":\"L\",\"expires\":101}}")
+    assert !receipt_label.contains(r#""action":"receipt""#)
+    let expired_null = apt_out("pollPlan", "{\"command\":${command},\"snapshot\":{\"credentials\":[]},\"now\":100,\"attempt\":null,\"completed\":null}")
+    assert expired_null.contains(r#""action":"expired""#)
+    assert expired_null.contains(r#""status":200.0"#)
+    assert expired_null.contains(r#""body":"{\"status\":\"expired\"}""#)
+    let expired_mismatch = apt_out("pollPlan", "{\"command\":${command},\"snapshot\":{\"credentials\":[]},\"now\":100,\"attempt\":{\"owner\":\"x\",\"integrationID\":\"opencode\",\"attemptID\":\"a\"},\"completed\":null}")
+    assert expired_mismatch.contains(r#""action":"expired""#)
+    let expired_cancel = apt_out("pollPlan", r#"{"command":{"operation":"cancel","owner":"o","integrationID":"opencode","attemptID":"a"},"snapshot":{"credentials":[]},"now":100,"attempt":null,"completed":null}"#)
+    assert expired_cancel.contains(r#""status":409.0"#)
+    let recovered = apt_out("pollPlan", "{\"command\":${command},\"snapshot\":${snapshot},\"now\":100,\"attempt\":${pending},\"completed\":null}")
+    assert recovered.contains(r#""action":"recovered""#)
+    assert recovered.contains(r#""status":200.0"#)
+    assert recovered.contains(r#""body":"{\"status\":\"complete\"}""#)
+    assert recovered.contains(r#""completed":{"owner":"o","integrationID":"opencode","attemptID":"a","label":"L","replace":"cred_1","expires":200}"#)
+    assert recovered.contains(r#""clearAttempt":true"#)
+    let recovered_conflict = apt_out("pollPlan", r#"{"command":{"operation":"complete","owner":"o","integrationID":"opencode","attemptID":"a"},"snapshot":{"credentials":[{"integrationID":"opencode","label":"L"}]},"now":100,"attempt":{"owner":"o","integrationID":"opencode","attemptID":"a","label":"L","replace":"x"},"completed":null}"#)
+    assert recovered_conflict.contains(r#""action":"recovered""#)
+    assert recovered_conflict.contains(r#""status":409.0"#)
+    let conflict = apt_out("pollPlan", "{\"command\":${command},\"snapshot\":{\"credentials\":[{\"integrationID\":\"opencode\",\"label\":\"X\",\"id\":\"cred_2\"}]},\"now\":100,\"attempt\":${pending},\"completed\":null}")
+    assert conflict == r#"{"action":"conflict","status":409.0,"body":"{\"error\":\"The provider connection changed. Refresh before trying again.\"}","integrationID":"opencode","pending":{"owner":"o","integrationID":"opencode","attemptID":"a","label":"L","replace":"cred_1","expires":200},"completed":null,"clearAttempt":false}"#
+    let cancel = apt_out("pollPlan", "{\"command\":{\"operation\":\"cancel\",\"owner\":\"o\",\"integrationID\":\"opencode\",\"attemptID\":\"a\"},\"snapshot\":${active_other},\"now\":100,\"attempt\":${pending},\"completed\":null}")
+    assert cancel == r#"{"action":"cancel","status":200.0,"body":"{\"ok\":true}","integrationID":"opencode","pending":{"owner":"o","integrationID":"opencode","attemptID":"a","label":"L","replace":"cred_1","expires":200},"completed":null,"clearAttempt":true}"#
+    let complete = apt_out("pollPlan", "{\"command\":{\"operation\":\"complete\",\"owner\":\"o\",\"integrationID\":\"opencode\",\"attemptID\":\"a\"},\"snapshot\":${active_other},\"now\":100,\"attempt\":${pending},\"completed\":null}")
+    assert complete.contains(r#""action":"complete""#)
+    assert complete.contains(r#""clearAttempt":false"#)
+    let status = apt_out("pollPlan", "{\"command\":${command},\"snapshot\":${active_other},\"now\":100,\"attempt\":${pending},\"completed\":null}")
+    assert status == r#"{"action":"status","status":0.0,"body":"","integrationID":"opencode","pending":{"owner":"o","integrationID":"opencode","attemptID":"a","label":"L","replace":"cred_1","expires":200},"completed":null,"clearAttempt":false}"#
+    let weird = apt_out("pollPlan", "{\"command\":{\"operation\":\"weird\",\"owner\":\"o\",\"integrationID\":\"opencode\",\"attemptID\":\"a\"},\"snapshot\":${active_other},\"now\":100,\"attempt\":${pending},\"completed\":null}")
+    assert weird.contains(r#""action":"status""#)
+    let undefined_match = apt_out("pollPlan", r#"{"command":{"operation":"cancel","owner":"o","integrationID":"opencode","attemptID":"a"},"snapshot":{"credentials":[]},"now":100,"attempt":{"owner":"o","integrationID":"opencode","attemptID":"a","label":"L"},"completed":null}"#)
+    assert undefined_match.contains(r#""action":"cancel""#)
+    for bad in [
+        "{",
+        "",
+        "[]",
+        r#"{"command":null,"snapshot":{}}"#,
+        r#"{"command":{},"snapshot":null}"#,
+        r#"{"command":{},"snapshot":{"credentials":null}}"#,
+        r#"{"command":{},"snapshot":{"credentials":[]},"attempt":5}"#,
+        r#"{"command":{},"snapshot":{"credentials":[]},"completed":[]}"#,
+    ] {
+        assert apt_out("pollPlan", bad) == "REFUSED:-2"
+    }
+    let tiny: [u8; 4] = [0; 4]
+    let valid = std.bytes.of_str(r#"{"command":{"operation":"status"},"snapshot":{"credentials":[]},"now":100,"attempt":null,"completed":null}"#)
+    assert agent_providers_poll_plan_abi(valid, mut tiny) == -1
+}
+
+test "agent providers poll status plans commit and state updates with completion expiry" {
+    let pending = r#"{"owner":"o","integrationID":"opencode","attemptID":"a","label":"L","expires":150,"extra":true}"#
+    let complete = apt_out("pollStatus", "{\"status\":\"complete\",\"pending\":${pending},\"now\":1000}")
+    assert complete == r#"{"commit":true,"setCompleted":true,"completed":{"owner":"o","integrationID":"opencode","attemptID":"a","label":"L","expires":301000,"extra":true},"clearAttempt":true,"status":200.0,"body":"{\"status\":\"complete\"}"}"#
+    let expired = apt_out("pollStatus", "{\"status\":\"expired\",\"pending\":${pending},\"now\":1000}")
+    assert expired == r#"{"commit":false,"setCompleted":false,"completed":null,"clearAttempt":true,"status":200.0,"body":"{\"status\":\"expired\"}"}"#
+    let failed = apt_out("pollStatus", "{\"status\":\"failed\",\"pending\":${pending},\"now\":1000}")
+    assert failed == r#"{"commit":false,"setCompleted":false,"completed":null,"clearAttempt":true,"status":200.0,"body":"{\"status\":\"failed\"}"}"#
+    let waiting = apt_out("pollStatus", "{\"status\":\"pending\",\"pending\":${pending},\"now\":1000}")
+    assert waiting == r#"{"commit":false,"setCompleted":false,"completed":null,"clearAttempt":false,"status":200.0,"body":"{\"status\":\"pending\"}"}"#
+    let other = apt_out("pollStatus", "{\"status\":\"other\",\"pending\":${pending},\"now\":1000}")
+    assert other.contains(r#""clearAttempt":false"#)
+    assert other.contains(r#""body":"{\"status\":\"other\"}""#)
+    let null_status = apt_out("pollStatus", "{\"status\":null,\"pending\":${pending},\"now\":1000}")
+    assert null_status.contains(r#""clearAttempt":false"#)
+    assert null_status.contains(r#""body":"{\"status\":null}""#)
+    let missing_status = apt_out("pollStatus", "{\"pending\":${pending},\"now\":1000}")
+    assert missing_status.contains(r#""commit":false,"setCompleted":false,"completed":null,"clearAttempt":false"#)
+    assert missing_status.contains(r#""body":"{}""#)
+    for bad in [
+        "{",
+        "",
+        "[]",
+        r#"{"pending":null}"#,
+        r#"{"status":"complete","pending":null}"#,
+    ] {
+        assert apt_out("pollStatus", bad) == "REFUSED:-2"
+    }
+    let numeric_status = apt_out("pollStatus", r#"{"status":1,"pending":{}}"#)
+    assert numeric_status.contains(r#""clearAttempt":false"#)
+    assert numeric_status.contains(r#""body":"{\"status\":1}""#)
+    let tiny: [u8; 4] = [0; 4]
+    assert agent_providers_poll_status_abi(std.bytes.of_str(r#"{"pending":{}}"#), mut tiny) == -1
+}
+
+test "agent providers commit plan selects first credential and validates OAuth device grants" {
+    let device = r#"{"id":"cred_1","integrationID":"opencode","label":"L","active":true,"value":{"type":"oauth","methodID":"device","access":"a","refresh":"r","expires":100,"metadata":{"server":"https://opencode.ai/console","orgID":"o"}}}"#
+    let entries = "[{\"id\":\"other\",\"integrationID\":\"opencode\",\"label\":\"L\",\"value\":{\"type\":\"key\"}},${device}]"
+    let key_entries = r#"[{"id":"cred_key","integrationID":"opencode","label":"L","value":{"type":"key","key":"secret"},"extra":1}]"#
+    let key = apt_out("commitPlan", "{\"entries\":${key_entries},\"id\":\"opencode\",\"label\":\"L\",\"type\":\"key\"}")
+    assert key == r#"{"ok":true,"error":"","credential":{"id":"cred_key","integrationID":"opencode","label":"L","value":{"type":"key","key":"secret"},"extra":1}}"#
+    let oauth = apt_out("commitPlan", "{\"entries\":${entries},\"id\":\"opencode\",\"label\":\"L\",\"type\":\"oauth\"}")
+    assert oauth == "{\"ok\":true,\"error\":\"\",\"credential\":${device}}"
+    let missing = apt_out("commitPlan", "{\"entries\":${entries},\"id\":\"opencode\",\"label\":\"X\",\"type\":\"oauth\"}")
+    assert missing == r#"{"ok":false,"error":"OpenCode credential missing","credential":null}"#
+    let wrong_type = apt_out("commitPlan", "{\"entries\":${key_entries},\"id\":\"opencode\",\"label\":\"L\",\"type\":\"oauth\"}")
+    assert wrong_type == r#"{"ok":false,"error":"OpenCode credential missing","credential":null}"#
+    let first_bad = "[{\"id\":\"first\",\"integrationID\":\"opencode\",\"label\":\"L\",\"value\":{\"type\":\"oauth\",\"methodID\":\"device\",\"access\":\"a\",\"refresh\":\"\",\"expires\":1,\"metadata\":{\"server\":\"https://opencode.ai/console\"}}},${device}]"
+    let first_bad_out = apt_out("commitPlan", "{\"entries\":${first_bad},\"id\":\"opencode\",\"label\":\"L\",\"type\":\"oauth\"}")
+    assert first_bad_out == r#"{"ok":false,"error":"OpenCode credential missing","credential":null}"#
+    let invalid_oauth = r#"{"ok":false,"error":"OpenCode credential missing","credential":null}"#
+    for bad_entry in [
+        r#"{"id":"c","integrationID":"other","label":"L","value":{"type":"oauth","methodID":"device","access":"a","refresh":"r","expires":100,"metadata":{"server":"https://opencode.ai/console"}}}"#,
+        r#"{"id":"c","integrationID":"opencode","label":"L","value":{"type":"oauth","methodID":"browser","access":"a","refresh":"r","expires":100,"metadata":{"server":"https://opencode.ai/console"}}}"#,
+        r#"{"id":"c","integrationID":"opencode","label":"L","value":{"type":"oauth","methodID":"device","access":"a","refresh":"r","expires":100}}"#,
+        r#"{"id":"c","integrationID":"opencode","label":"L","value":{"type":"oauth","methodID":"device","access":"a","refresh":"r","expires":100,"metadata":{"server":"https://example.test"}}}"#,
+        r#"{"id":"c","integrationID":"opencode","label":"L","value":{"type":"oauth","methodID":"device","access":"","refresh":"r","expires":100,"metadata":{"server":"https://opencode.ai/console"}}}"#,
+        r#"{"id":"c","integrationID":"opencode","label":"L","value":{"type":"oauth","methodID":"device","access":"a","refresh":null,"expires":100,"metadata":{"server":"https://opencode.ai/console"}}}"#,
+        r#"{"id":"c","integrationID":"opencode","label":"L","value":{"type":"oauth","methodID":"device","access":"a","refresh":"r","expires":1.5,"metadata":{"server":"https://opencode.ai/console"}}}"#,
+        r#"{"id":"c","integrationID":"opencode","label":"L","value":{"type":"oauth","methodID":"device","access":"a","refresh":"r","expires":9007199254740992,"metadata":{"server":"https://opencode.ai/console"}}}"#,
+        r#"{"id":"c","integrationID":"opencode","label":"L","value":{"type":"oauth","methodID":"device","access":"a","refresh":"r","expires":"100","metadata":{"server":"https://opencode.ai/console"}}}"#,
+        r#"{"id":"c","integrationID":"opencode","label":"L","value":{"type":"oauth","methodID":"device","access":"a","refresh":"r","expires":null,"metadata":{"server":"https://opencode.ai/console"}}}"#,
+    ] {
+        let input = "{\"entries\":[${bad_entry}],\"id\":\"opencode\",\"label\":\"L\",\"type\":\"oauth\"}"
+        assert apt_out("commitPlan", input) == invalid_oauth
+    }
+    for bad in ["{", "", "[]", r#"{"entries":null}"#, r#"{"entries":{},"id":"i","label":"l","type":"key"}"#] {
+        assert apt_out("commitPlan", bad) == "REFUSED:-2"
+    }
+    let tiny: [u8; 4] = [0; 4]
+    assert agent_providers_commit_plan_abi(std.bytes.of_str(r#"{"entries":[]}"#), mut tiny) == -1
+}
