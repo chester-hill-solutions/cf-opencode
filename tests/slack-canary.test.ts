@@ -91,3 +91,42 @@ test("unknown ownership, missing claim acknowledgement and stalled probes fail c
   expect((await handleSlackCanaryRoute(event(), "unknown", f.options)).status).toBe(400)
   expect((await handleSlackCanaryRoute("x".repeat(256 * 1024 + 1), "events", f.options)).status).toBe(400)
 })
+
+test("canary orders configuration, envelope and thread validation before lookup", async () => {
+  const { options, calls } = fixture()
+  const probe = (changes: Record<string, unknown>) => handleSlackCanaryRoute(event(changes), "events", options)
+  expect((await handleSlackCanaryRoute("{", null, { ...options, newThreads: "TRUE" })).status).toBe(503)
+  expect((await probe({ channel: "G1", thread_ts: null })).status).toBe(400)
+  for (const skip of [{ bot_id: null }, { subtype: null }, { ts: "012345678.000001" }, { channel: "G" }]) {
+    expect(await (await probe({ ...skip, thread_ts: null })).json()).toEqual({ route: "legacy", channel: null, threadTs: null })
+  }
+  const padded = event({ text: "é".repeat(131072) })
+  expect((await handleSlackCanaryRoute(padded, "events", options)).status).toBe(400)
+  expect(calls).toEqual([])
+  const boundary = event({ user: "W1", subtype: "file_share", files: [null] }).padEnd(262144)
+  expect((await handleSlackCanaryRoute(boundary, "events", { ...options, startTS: TS })).status).toBe(200)
+  expect(calls.map(([action]) => action)).toEqual(["lookup", "claim"])
+})
+
+test("canary checks nested button JSON only for recognized actions and rejects conflicting evidence", async () => {
+  const { options, calls } = fixture()
+  const channel = SLACK_CANARY_CHANNEL
+  const button = (action_id: unknown, value: string, thread_ts: unknown = TS) => handleSlackCanaryRoute(
+    new URLSearchParams({ payload: JSON.stringify({ type: "block_actions", channel: { id: channel },
+      actions: [{ action_id, value }], message: { thread_ts } }) }).toString(), "interactivity", options)
+  expect((await button("unknown", "{")).status).toBe(200)
+  for (const value of ["{", "null", '{"channel":null}', '{"key":null}', '{"channel":"G1"}']) {
+    expect((await button("form_cancel", value)).status).toBe(400)
+  }
+  expect((await button("form_answer", JSON.stringify({ key: channel + ":" + TS }), null)).status).toBe(400)
+  expect(calls).toEqual([])
+  expect((await button(["connect_workspace"], "{}")).status).toBe(200)
+  expect(calls).toEqual([["lookup", channel, TS]])
+})
+
+test("canary keeps distinct UTF-16 user IDs separate across the Wasm boundary", async () => {
+  const { options, calls } = fixture()
+  const body = event({ user: "\ud800", thread_ts: TS })
+  for (const botUserID of ["\ud800", "\ufffd"]) await handleSlackCanaryRoute(body, "events", { ...options, botUserID })
+  expect(calls).toEqual([["lookup", SLACK_CANARY_CHANNEL, TS]])
+})

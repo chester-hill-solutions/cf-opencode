@@ -1,5 +1,4 @@
-import { agentKeyPrefix, parseConversationKey } from "./tenancy"
-import { WORKSPACE_ACCESS_ACTION } from "./workspace-access"
+import { slackIngressBackend } from "./blood/api-slack-ingress"
 
 export const SLACK_CANARY_CHANNEL = "C0A5YNXLP6C"
 export interface SlackCanaryOptions {
@@ -10,86 +9,95 @@ export interface SlackCanaryOptions {
   ownership(action: "claim" | "lookup", channel: string, threadTs: string): Promise<boolean>
 }
 export interface SlackCanaryDecision { route: "canary" | "legacy"; channel: string | null; threadTs: string | null }
-const timestamp = (value: unknown): value is string => typeof value === "string" && /^[1-9]\d{8,12}\.\d{6}$/.test(value)
 const record = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === "object" && !Array.isArray(value))
 const reply = (value: SlackCanaryDecision) => Response.json(value, { headers: { "cache-control": "no-store" } })
 const legacy = () => reply({ route: "legacy", channel: null, threadTs: null })
 const unavailable = () => Response.json({ error: "Canary thread ownership is unavailable." }, { status: 503, headers: { "cache-control": "no-store" } })
 
-interface Candidate { channel: string; threadTs: string; mayClaim: boolean }
-function eventCandidate(payload: unknown, botUserID?: string): Candidate | undefined {
-  if (!record(payload) || payload.type !== "event_callback" || !record(payload.event)) return undefined
-  const event = payload.event
-  const fileShare = event.subtype === "file_share" && Array.isArray(event.files) && event.files.length > 0
-  if (event.bot_id !== undefined || (event.subtype !== undefined && !fileShare) || (botUserID && event.user === botUserID) || event.channel_type === "im") return undefined
-  if (typeof event.channel !== "string" || !/^[CG][A-Z0-9]{1,63}$/.test(event.channel) || !timestamp(event.ts)) return undefined
-  if (event.type !== "app_mention" && event.type !== "message") return undefined
-  // A root channel message is never adopted. A mention inside an existing
-  // thread is lookup-only, even if no owner has been recorded for that thread.
-  if (event.thread_ts !== undefined) {
-    if (!timestamp(event.thread_ts)) throw new Error("invalid thread")
-    return { channel: event.channel, threadTs: event.thread_ts, mayClaim: false }
-  }
-  if (event.type !== "app_mention" || typeof event.user !== "string" || !/^[UW][A-Z0-9]{1,63}$/.test(event.user)) return undefined
-  return { channel: event.channel, threadTs: event.ts, mayClaim: true }
+const invalid = () => new Response("Invalid canary probe.", { status: 400 })
+const plan = slackIngressBackend.slackCanaryPlan
+
+// Project only scalar fields. Missing and explicitly malformed fields have
+// different meanings; opaque Slack text and file contents stay on the host.
+function text(value: unknown) {
+  if (value === undefined) return undefined
+  if (typeof value !== "string") return null
+  // Quote ill-formed UTF-16 without merging distinct bot/user IDs. Reserve
+  // the leading quote for this encoding; no accepted Slack token uses it.
+  return /^"|[\uD800-\uDFFF]/u.test(value) ? JSON.stringify(value) : value
 }
 
-function keyThread(value: unknown, channel: string): string | undefined {
-  if (typeof value !== "string" || value.length > 256 || !/^[A-Za-z0-9:._-]+$/.test(value)) return undefined
-  const agent = parseConversationKey(value)
-  const legacyKey = agent ? value.slice(agentKeyPrefix(agent).length) : value
-  const parts = legacyKey.split(":")
-  return parts.length === 2 && parts[0] === channel && timestamp(parts[1]) ? parts[1] : undefined
+function field(value: unknown, name: string) {
+  return record(value) ? text(value[name]) : undefined
 }
 
-function interactionCandidate(body: string): Candidate | undefined {
+function eventCandidate(payload: unknown, bot?: string) {
+  const envelope = record(payload) ? payload : {}
+  const event = record(envelope.event) ? envelope.event : {}
+  return plan("events", {
+    target: SLACK_CANARY_CHANNEL, type: text(envelope.type), eventType: text(event.type),
+    botPresent: event.bot_id !== undefined, bot: text(bot), user: text(event.user),
+    subtype: text(event.subtype), files: Array.isArray(event.files) ? event.files.length : 0,
+    channel: text(event.channel), channelType: text(event.channel_type), ts: text(event.ts), thread: text(event.thread_ts),
+  })
+}
+
+function interactionCandidate(body: string) {
   const values = new URLSearchParams(body).getAll("payload")
-  if (values.length !== 1) throw new Error("invalid interaction")
-  const payload: unknown = JSON.parse(values[0])
-  if (!record(payload) || payload.type !== "block_actions" || !record(payload.channel) ||
-    typeof payload.channel.id !== "string" || !/^[CG][A-Z0-9]{1,63}$/.test(payload.channel.id)) return undefined
-  const channel = payload.channel.id
-  if (!Array.isArray(payload.actions) || payload.actions.length !== 1 || !record(payload.actions[0])) return undefined
-  const action = payload.actions[0]
-  if (!["oc_perm_once", "oc_perm_always", "oc_perm_reject", "oc_perm_inspect", "oc_perm_tools", "form_answer", "form_cancel", WORKSPACE_ACCESS_ACTION].includes(String(action.action_id)) || typeof action.value !== "string") return undefined
-  const embedded: unknown = JSON.parse(action.value)
-  if (!record(embedded) || (embedded.channel !== undefined && embedded.channel !== channel)) throw new Error("interaction channel mismatch")
-  const fromKey = keyThread(embedded.key, channel)
-  if (embedded.key !== undefined && !fromKey) throw new Error("invalid interaction key")
-  const fromMessage = record(payload.message) ? payload.message.thread_ts : undefined
-  if (fromMessage !== undefined && !timestamp(fromMessage)) throw new Error("invalid interaction thread")
-  if (fromKey && fromMessage && fromKey !== fromMessage) throw new Error("interaction thread mismatch")
-  const threadTs = fromMessage ?? fromKey
-  return timestamp(threadTs) ? { channel, threadTs, mayClaim: false } : undefined
+  if (values.length !== 1 || values[0] === undefined) throw new Error("invalid interaction")
+  const parsed: unknown = JSON.parse(values[0])
+  const payload = record(parsed) ? parsed : {}
+  const actions = Array.isArray(payload.actions) ? payload.actions : []
+  const action = record(actions[0]) ? actions[0] : {}
+  // Coercion and nested JSON errors only matter after the outer gates pass.
+  let id: string | undefined, embedded: unknown
+  try {
+    id = String(action.action_id)
+    if (typeof action.value === "string") embedded = JSON.parse(action.value)
+  } catch { /* Blood checks the missing ID or embedded record in order. */ }
+  return plan("interactivity", {
+    target: SLACK_CANARY_CHANNEL, type: text(payload.type), actions: actions.length, id: text(id),
+    channel: field(payload.channel, "id"),
+    thread: field(payload.message, "thread_ts"),
+    hasValue: typeof action.value === "string", embedded: record(embedded),
+    embeddedChannel: field(embedded, "channel"),
+    key: field(embedded, "key"),
+  })
 }
 
 /** Called only after the existing Slack HMAC middleware verifies the raw body.
  * This probe neither dispatches conversations nor calls Slack/model services. */
 export async function handleSlackCanaryRoute(body: string, kind: string | null, options: SlackCanaryOptions): Promise<Response> {
-  if (options.channel !== SLACK_CANARY_CHANNEL || !["true", "false"].includes(options.newThreads ?? "")) return unavailable()
-  if (new TextEncoder().encode(body).byteLength > 256 * 1024 || (kind !== "events" && kind !== "interactivity")) return new Response("Invalid canary probe.", { status: 400 })
-  let candidate: Candidate | undefined
-  try { candidate = kind === "events" ? eventCandidate(JSON.parse(body), options.botUserID) : interactionCandidate(body) }
-  catch { return new Response("Invalid canary probe.", { status: 400 }) }
-  if (!candidate || candidate.channel !== options.channel) return legacy()
-  const selected = candidate
+  const gate = plan("gate", {
+    target: SLACK_CANARY_CHANNEL, channel: text(options.channel), newThreads: text(options.newThreads),
+    kind: text(kind), bytes: new TextEncoder().encode(body).byteLength,
+  })
+  if (gate.action === "unavailable") return unavailable()
+  if (gate.action === "invalid") return invalid()
+  let selected: ReturnType<typeof eventCandidate>
+  try { selected = gate.action === "events" ? eventCandidate(JSON.parse(body), options.botUserID) : interactionCandidate(body) }
+  catch { return invalid() }
+  if (selected.action === "invalid") return invalid()
+  if (selected.action !== "lookup") return legacy()
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const decision = (async (): Promise<SlackCanaryDecision> => {
-      const owned = await options.ownership("lookup", selected.channel, selected.threadTs)
-      if (typeof owned !== "boolean") throw new Error("invalid ownership")
-      if (owned) return { route: "canary", channel: selected.channel, threadTs: selected.threadTs }
-      if (!selected.mayClaim || options.newThreads !== "true") return { route: "legacy", channel: selected.channel, threadTs: selected.threadTs }
-      // A delayed retry of a pre-cutover root mention must not move an existing
-      // legacy task. The release operator pins this lower bound once.
-      if (!timestamp(options.startTS)) throw new Error("missing cutover timestamp")
-      const micros = (ts: string) => { const [seconds, fraction] = ts.split("."); return BigInt(seconds) * 1_000_000n + BigInt(fraction) }
-      if (micros(selected.threadTs) < micros(options.startTS)) return { route: "legacy", channel: selected.channel, threadTs: selected.threadTs }
-      const claimed = await options.ownership("claim", selected.channel, selected.threadTs)
-      if (claimed !== true) throw new Error("claim not acknowledged")
-      return { route: "canary", channel: selected.channel, threadTs: selected.threadTs }
+      const { channel, threadTs } = selected
+      const owned = await options.ownership("lookup", channel, threadTs)
+      let { action } = plan("lookup", {
+        owned: typeof owned === "boolean" ? owned : null, mayClaim: selected.mayClaim,
+        threadTs, newThreads: text(options.newThreads), startTS: text(options.startTS),
+      })
+      if (action === "claim") {
+        const claimed = await options.ownership("claim", channel, threadTs)
+        action = plan("claim", { owned: typeof claimed === "boolean" ? claimed : null }).action
+      }
+      if (action !== "legacy" && action !== "canary") throw new Error("ownership unavailable")
+      return { route: action, channel, threadTs }
     })()
-    return reply(await Promise.race([decision, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("ownership deadline")), 1200) })]))
+    return reply(await Promise.race([decision, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("ownership deadline")), selected.timeout)
+    })]))
   } catch { return unavailable() }
   finally { if (timer) clearTimeout(timer) }
 }

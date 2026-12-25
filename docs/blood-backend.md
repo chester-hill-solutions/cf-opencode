@@ -5262,3 +5262,28 @@ Wasm: 18,057,715 bytes (+782), zero imports, SHA-256
 `d76e6debfca509bef29a93eda482e5ec03a4180d1e50da5c5338c0ab0a5f189b`.
 Blood check and lint passed, as did 1,427 Blood tests, 38 targeted Bun tests,
 typecheck and quality checks with unchanged baselines.
+
+### Slack canary routing
+
+`slack_canary_plan` in `blood/backend/slack_canary.blood` gates configuration
+and UTF-8 size, selects event and button candidates, and decides what follows
+each ownership call. It reuses the thread ownership validators, tenancy key
+parser and prefix, and workspace access action. The host parses forms and JSON,
+projects scalar facts, and owns the callbacks, responses and single 1,200 ms
+deadline. As before, timing out does not cancel an in-flight ownership operation.
+
+Only a valid root mention can claim after a negative lookup. Replies and buttons
+only look up ownership. A positive lookup bypasses cutover validation. The
+timestamp grammar requires 9–13 seconds digits without leading zeros and six
+fraction digits, so comparing length and then equal-width strings preserves
+every microsecond. A non-boolean lookup or unacknowledged claim returns 503.
+
+Against `git show 0c0ac8f9:src/slack-canary.ts`, 8,156 cases matched on status,
+headers, body and ordered ownership calls. Bun 1.4.4 median µs/probe before →
+after (stubbed ownership, two warm-ups and seven alternating batches of 1,000):
+ignored bot 0.76 → 4.13, owned reply 1.21 → 7.21, new claim 1.74 → 7.68,
+owned button 1.68 → 7.63. These timings include JSON ABI overhead and exclude
+network latency.
+
+Wasm: 18,074,799 bytes (+17,084), zero imports, SHA-256
+`f71f2012b1c5396988a2444b03b219918972312ad5501f787332e89c921e5935`.

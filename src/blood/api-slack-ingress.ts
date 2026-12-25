@@ -19,7 +19,26 @@ interface Plans {
   retry: Reply
 }
 
+interface CanaryLookup {
+  action: "lookup"
+  channel: string
+  threadTs: string
+  mayClaim: boolean
+  timeout: number
+}
+
+interface CanaryPlans {
+  gate: { action: "events" | "interactivity" | "invalid" | "unavailable" }
+  events: CanaryLookup | { action: "invalid" | "ignore" }
+  interactivity: CanaryPlans["events"]
+  lookup: { action: "claim" | "legacy" | "canary" | "unavailable" }
+  claim: { action: "canary" | "unavailable" }
+}
+
 export const slackIngressBackend = {
+  slackCanaryPlan<K extends keyof CanaryPlans>(step: K, facts: Record<string, unknown>): CanaryPlans[K] {
+    return callJson({ ...facts, step }, (p, l, o, ol) => wasm.slack_canary_plan(p, l, o, ol))
+  },
   slackReceiptTarget(configured: boolean, target: { channel?: string; ts?: string }): target is { channel: string; ts: string } {
     return bool(wasm.slack_receipt_target(+configured, target.channel ? 1 : 0, target.ts ? 1 : 0))
   },
