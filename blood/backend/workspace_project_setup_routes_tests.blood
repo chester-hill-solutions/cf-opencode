@@ -1,0 +1,444 @@
+namespace aboiteau.backend
+
+// Blood regression tests for workspace_project_setup_routes.blood.
+
+priv fn wpsr_t_req_id() -> str { "55555555-5555-4555-8555-555555555555" }
+priv fn wpsr_t_binding_id() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn wpsr_t_other_binding_id() -> str { "44444444-4444-4444-8444-444444444444" }
+priv fn wpsr_t_collector() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn wpsr_t_other_collector() -> str { "33333333-3333-4333-8333-333333333333" }
+priv fn wpsr_t_commit() -> str { "a".repeat(40) }
+priv fn wpsr_t_tree() -> str { "b".repeat(40) }
+priv fn wpsr_t_source_sha() -> str { "c".repeat(64) }
+priv fn wpsr_t_approval_sha() -> str { "d".repeat(64) }
+priv fn wpsr_t_inventory_sha() -> str { "e".repeat(64) }
+priv fn wpsr_t_cache_sha() -> str { "f".repeat(64) }
+priv fn wpsr_t_manifest_sha() -> str { "1".repeat(64) }
+priv fn wpsr_t_lockfile_sha() -> str { "2".repeat(64) }
+priv fn wpsr_t_manifest_oid() -> str { "3".repeat(40) }
+priv fn wpsr_t_lockfile_oid() -> str { "4".repeat(40) }
+priv fn wpsr_t_image() -> str { "sha256:${"5".repeat(64)}" }
+priv fn wpsr_t_repository() -> str { "https://github.com/example/work-project" }
+
+priv fn wpsr_t_text(value: std.json.Value, key: str) -> Option<str> {
+    match json_property(value, key) {
+        .Some(field) => match field {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn wpsr_t_binding(binding_id: str) -> str {
+    let text: str = "{\"repository\":"
+    text.push(std.json.encode<str>(wpsr_t_repository()))
+    text.push(",\"baseBranch\":\"main\",\"workingBranch\":\"task/setup\",\"schemaVersion\":1,\"bindingID\":")
+    text.push(std.json.encode<str>(binding_id))
+    text.push(",\"status\":\"bound\",\"baseCommit\":")
+    text.push(std.json.encode<str>(wpsr_t_commit()))
+    text.push("}")
+    text
+}
+
+priv fn wpsr_t_approval() -> str {
+    let text: str = "{\"schemaVersion\":1,\"profile\":{\"schemaVersion\":1,\"source\":{\"repository\":"
+    text.push(std.json.encode<str>(wpsr_t_repository()))
+    text.push(",\"commit\":")
+    text.push(std.json.encode<str>(wpsr_t_commit()))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(wpsr_t_tree()))
+    text.push(",\"manifestSHA256\":")
+    text.push(std.json.encode<str>(wpsr_t_manifest_sha()))
+    text.push(",\"lockfileSHA256\":")
+    text.push(std.json.encode<str>(wpsr_t_lockfile_sha()))
+    text.push("},\"checker\":{\"imageID\":")
+    text.push(std.json.encode<str>(wpsr_t_image()))
+    text.push(",\"platform\":\"linux/amd64\",\"bunVersion\":\"1.4.5\"},\"registry\":\"https://registry.npmjs.org\",\"cache\":{\"sha256\":")
+    text.push(std.json.encode<str>(wpsr_t_cache_sha()))
+    text.push(",\"bytes\":5000}},\"inputs\":{\"manifestOID\":")
+    text.push(std.json.encode<str>(wpsr_t_manifest_oid()))
+    text.push(",\"lockfileOID\":")
+    text.push(std.json.encode<str>(wpsr_t_lockfile_oid()))
+    text.push("},\"inventory\":{\"count\":1,\"sha256\":")
+    text.push(std.json.encode<str>(wpsr_t_inventory_sha()))
+    text.push("}}")
+    text
+}
+
+priv fn wpsr_t_report_with(collector: str, approval_sha: str, binding_id: str, started_at: str, finished_at: str, source_sha: str) -> str {
+    let text: str = "{\"schemaVersion\":2,\"collectorID\":"
+    text.push(std.json.encode<str>(collector))
+    text.push(",\"approval\":")
+    text.push(wpsr_t_approval())
+    text.push(",\"receipt\":{\"requestID\":")
+    text.push(std.json.encode<str>(wpsr_t_req_id()))
+    text.push(",\"approvalSHA256\":")
+    text.push(std.json.encode<str>(approval_sha))
+    text.push(",\"binding\":")
+    text.push(wpsr_t_binding(binding_id))
+    text.push(",\"commitOID\":")
+    text.push(std.json.encode<str>(wpsr_t_commit()))
+    text.push(",\"treeOID\":")
+    text.push(std.json.encode<str>(wpsr_t_tree()))
+    text.push(",\"sourceSHA256\":")
+    text.push(std.json.encode<str>(source_sha))
+    text.push(",\"startedAt\":")
+    text.push(started_at)
+    text.push(",\"finishedAt\":")
+    text.push(finished_at)
+    text.push(",\"outcome\":\"passed\",\"exitCode\":0,\"cleanupConfirmed\":true,\"freshness\":{\"before\":\"matched\",\"after\":\"matched\"},\"inventory\":{\"count\":1,\"sha256\":")
+    text.push(std.json.encode<str>(wpsr_t_inventory_sha()))
+    text.push("}}}")
+    text
+}
+
+priv fn wpsr_t_report() -> str {
+    wpsr_t_report_with(wpsr_t_collector(), wpsr_t_approval_sha(), wpsr_t_binding_id(), "1000000", "1010000", wpsr_t_source_sha())
+}
+
+priv fn wpsr_t_intent_with(request_id: str, binding_id: str, commit: str, argv_json: str, image: str, timeout: str,
+    status: str, source_json: str, created_at: str, target_json: str) -> str {
+    let binding = wpsr_t_binding(binding_id)
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(request_id))
+    text.push(",\"expectedBindingID\":")
+    text.push(std.json.encode<str>(binding_id))
+    text.push(",\"commitOID\":")
+    text.push(std.json.encode<str>(commit))
+    text.push(",\"argv\":")
+    text.push(argv_json)
+    text.push(",\"imageID\":")
+    text.push(std.json.encode<str>(image))
+    text.push(",\"timeoutMs\":")
+    text.push(timeout)
+    if target_json != "" {
+        text.push(",\"target\":")
+        text.push(target_json)
+    }
+    text.push(",\"schemaVersion\":1,\"mode\":\"committed_only\",\"binding\":")
+    text.push(binding)
+    text.push(",\"status\":")
+    text.push(std.json.encode<str>(status))
+    text.push(",\"checksNotRun\":true,\"createdAt\":")
+    text.push(created_at)
+    text.push(",\"source\":")
+    text.push(source_json)
+    text.push(",\"worktreeChanges\":\"unverified\"}")
+    text
+}
+
+priv fn wpsr_t_argv() -> str {
+    "[\"aboiteau-project-setup-v1\",${std.json.encode<str>(wpsr_t_approval_sha())}]"
+}
+
+priv fn wpsr_t_source() -> str {
+    "{\"treeOID\":${std.json.encode<str>(wpsr_t_tree())},\"sourceSHA256\":${std.json.encode<str>(wpsr_t_source_sha())}}"
+}
+
+priv fn wpsr_t_intent() -> str {
+    wpsr_t_intent_with(wpsr_t_req_id(), wpsr_t_binding_id(), wpsr_t_commit(), wpsr_t_argv(), wpsr_t_image(), "120000",
+        "exported", wpsr_t_source(), "990000", "")
+}
+
+priv fn wpsr_t_intent_input_json(inner: str, approval_sha: str, commit: str, image: str) -> str {
+    let text: str = "{\"input\":"
+    text.push(inner)
+    text.push(",\"approvalSHA256\":")
+    text.push(std.json.encode<str>(approval_sha))
+    text.push(",\"commitOID\":")
+    text.push(std.json.encode<str>(commit))
+    text.push(",\"imageID\":")
+    text.push(std.json.encode<str>(image))
+    text.push("}")
+    text
+}
+
+priv fn wpsr_t_gate_input(report: str, intent: str) -> str {
+    "{\"report\":${report},\"intent\":${intent}}"
+}
+
+priv fn wpsr_t_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "method" { workspace_project_setup_routes_method_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "configGate" { workspace_project_setup_routes_config_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "intentInput" { workspace_project_setup_routes_intent_input_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reportGate" { workspace_project_setup_routes_report_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "intentGate" { workspace_project_setup_routes_intent_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "timeGate" { workspace_project_setup_routes_time_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "createError" { workspace_project_setup_routes_create_error_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "retainError" { workspace_project_setup_routes_retain_error_plan_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wpsr_t_flag(input: str) -> i32 {
+    workspace_project_setup_routes_still_approved_abi(std.bytes.of_str(input))
+}
+
+test "workspace project setup method and config gates are exact" {
+    let post = wpsr_method_plan_value("POST")
+    assert post.kind == "proceed" && post.status == 0.0 && post.message == "" && post.allow == "" && post.cacheControl == ""
+    for method in ["GET", "PUT", "DELETE", "PATCH", "post", ""] {
+        let plan = wpsr_method_plan_value(method)
+        assert plan.kind == "method_not_allowed"
+        assert plan.status == 405.0
+        assert plan.message == "method not allowed"
+        assert plan.allow == "POST"
+        assert plan.cacheControl == "no-store"
+    }
+    assert wpsr_t_out("method", "{\"method\":\"POST\"}") == r#"{"kind":"proceed","status":0.0,"message":"","allow":"","cacheControl":""}"#
+    assert wpsr_t_out("method", "{\"method\":\"GET\"}") == r#"{"kind":"method_not_allowed","status":405.0,"message":"method not allowed","allow":"POST","cacheControl":"no-store"}"#
+    let disabled = wpsr_config_gate_value(false)
+    assert disabled.kind == "refused" && disabled.status == 503.0 && disabled.code == "PROJECT_SETUP_DISABLED"
+    assert disabled.error == "Project setup request could not be verified." && disabled.cacheControl == "no-store"
+    let enabled = wpsr_config_gate_value(true)
+    assert enabled.kind == "proceed" && enabled.status == 0.0 && enabled.code == "" && enabled.error == ""
+    assert wpsr_t_out("configGate", "{\"configPresent\":false}") == r#"{"kind":"refused","status":503.0,"code":"PROJECT_SETUP_DISABLED","error":"Project setup request could not be verified.","cacheControl":"no-store"}"#
+    assert wpsr_t_out("configGate", "{\"configPresent\":true}") == r#"{"kind":"proceed","status":0.0,"code":"","error":"","cacheControl":""}"#
+}
+
+test "workspace project setup approval-change comparison" {
+    let approval = wpsr_t_approval_sha()
+    let collector = wpsr_t_collector()
+    let current = "{\"approvalSHA256\":${std.json.encode<str>(approval)},\"collectorID\":${std.json.encode<str>(collector)}}"
+    let base = "{\"current\":${current},\"approvalSHA256\":${std.json.encode<str>(approval)},\"collectorID\":${std.json.encode<str>(collector)}}"
+    assert wpsr_t_flag(base) == 1
+    let wrong_collector_current = "{\"approvalSHA256\":${std.json.encode<str>(approval)},\"collectorID\":${std.json.encode<str>(wpsr_t_other_collector())}}"
+    let wrong_collector = "{\"current\":${wrong_collector_current},\"approvalSHA256\":${std.json.encode<str>(approval)},\"collectorID\":${std.json.encode<str>(collector)}}"
+    assert wpsr_t_flag(wrong_collector) == 0
+    let wrong_sha_current = "{\"approvalSHA256\":${std.json.encode<str>("0".repeat(64))},\"collectorID\":${std.json.encode<str>(collector)}}"
+    let wrong_sha = "{\"current\":${wrong_sha_current},\"approvalSHA256\":${std.json.encode<str>(approval)},\"collectorID\":${std.json.encode<str>(collector)}}"
+    assert wpsr_t_flag(wrong_sha) == 0
+    assert wpsr_t_flag("{\"current\":null,\"approvalSHA256\":\"${approval}\",\"collectorID\":\"${collector}\"}") == 0
+    assert wpsr_t_flag("{\"current\":{},\"approvalSHA256\":\"${approval}\",\"collectorID\":\"${collector}\"}") == 0
+    assert wpsr_t_flag("{\"current\":{\"approvalSHA256\":\"\",\"collectorID\":\"\"},\"approvalSHA256\":\"\",\"collectorID\":\"\"}") == 1
+}
+
+test "workspace project setup intent body validation and request projection" {
+    let approval = wpsr_t_approval_sha()
+    let commit = wpsr_t_commit()
+    let image = wpsr_t_image()
+    let body = "{\"requestID\":${std.json.encode<str>(wpsr_t_req_id())},\"expectedBindingID\":${std.json.encode<str>(wpsr_t_binding_id())},\"approvalSHA256\":${std.json.encode<str>(approval)}}"
+    let ok_value = wpsr_intent_input_value(std.json.decode<std.json.Value>(body) ?? .Null, approval, commit, image)
+    assert ok_value.ok && ok_value.status == 0.0 && ok_value.code == ""
+    let request: std.json.Value = match ok_value.request {
+        .Some(value) => value,
+        .None => .Null,
+    }
+    assert wpsr_t_text(request, "requestID") == .Some(wpsr_t_req_id())
+    assert wpsr_t_text(request, "expectedBindingID") == .Some(wpsr_t_binding_id())
+    assert wpsr_t_text(request, "commitOID") == .Some(commit.clone())
+    assert wpsr_t_text(request, "imageID") == .Some(image.clone())
+    match json_property(request, "argv") {
+        .Some(.List { items }) => {
+            assert items.len() == 2
+            match items[0] {
+                .Str { value } => assert value == "aboiteau-project-setup-v1",
+                _ => assert false,
+            }
+            match items[1] {
+                .Str { value } => assert value == approval,
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    match json_property(request, "timeoutMs") {
+        .Some(.Number { value }) => assert (number_as_f64(value) ?? 0.0) == 120000.0,
+        _ => assert false,
+    }
+    assert wpsr_t_text(request, "target") == .None
+
+    // Wrong approval hash / wrong key count are 409 approval mismatches.
+    let wrong_approval = body.replace(approval, "0".repeat(64))
+    let wrong = wpsr_intent_input_value(std.json.decode<std.json.Value>(wrong_approval) ?? .Null, approval, commit, image)
+    assert !wrong.ok && wrong.status == 409.0 && wrong.code == "PROJECT_SETUP_APPROVAL_MISMATCH" && wrong.request is .None
+    let extra_key = body.replace("}", ",\"extra\":true}")
+    let extra = wpsr_intent_input_value(std.json.decode<std.json.Value>(extra_key) ?? .Null, approval, commit, image)
+    assert !extra.ok && extra.status == 409.0 && extra.code == "PROJECT_SETUP_APPROVAL_MISMATCH"
+    let two_keys = "{\"requestID\":${std.json.encode<str>(wpsr_t_req_id())},\"approvalSHA256\":${std.json.encode<str>(approval)}}"
+    let short = wpsr_intent_input_value(std.json.decode<std.json.Value>(two_keys) ?? .Null, approval, commit, image)
+    assert !short.ok && short.status == 409.0 && short.code == "PROJECT_SETUP_APPROVAL_MISMATCH"
+
+    // null body is invalid (400); other non-objects mismatch (409) as Object.keys does.
+    let null_body = wpsr_intent_input_value(.Null, approval, commit, image)
+    assert !null_body.ok && null_body.status == 400.0 && null_body.code == "INVALID_PROJECT_SETUP_INTENT"
+    let number_body = wpsr_intent_input_value(std.json.decode<std.json.Value>("5") ?? .Null, approval, commit, image)
+    assert !number_body.ok && number_body.status == 409.0 && number_body.code == "PROJECT_SETUP_APPROVAL_MISMATCH"
+    let array_body = wpsr_intent_input_value(std.json.decode<std.json.Value>("[1,2,3]") ?? .Null, approval, commit, image)
+    assert !array_body.ok && array_body.status == 409.0 && array_body.code == "PROJECT_SETUP_APPROVAL_MISMATCH"
+
+    // Matching three keys with invalid/missing request identity are 400.
+    let bad_id = body.replace(wpsr_t_req_id(), "not-a-uuid")
+    let bad_id_result = wpsr_intent_input_value(std.json.decode<std.json.Value>(bad_id) ?? .Null, approval, commit, image)
+    assert !bad_id_result.ok && bad_id_result.status == 400.0 && bad_id_result.code == "INVALID_PROJECT_SETUP_INTENT"
+    let missing_binding = body.replace(",\"expectedBindingID\":${std.json.encode<str>(wpsr_t_binding_id())}", ",\"unrelated\":true")
+    let missing_binding_result = wpsr_intent_input_value(std.json.decode<std.json.Value>(missing_binding) ?? .Null, approval, commit, image)
+    assert !missing_binding_result.ok && missing_binding_result.status == 400.0 && missing_binding_result.code == "INVALID_PROJECT_SETUP_INTENT"
+    let missing_request = body.replace("\"requestID\":${std.json.encode<str>(wpsr_t_req_id())}", "\"unrelated\":true")
+    let missing_request_result = wpsr_intent_input_value(std.json.decode<std.json.Value>(missing_request) ?? .Null, approval, commit, image)
+    assert !missing_request_result.ok && missing_request_result.status == 400.0 && missing_request_result.code == "INVALID_PROJECT_SETUP_INTENT"
+    let bad_request_value = body.replace(std.json.encode<str>(wpsr_t_req_id()), "17")
+    let bad_request_result = wpsr_intent_input_value(std.json.decode<std.json.Value>(bad_request_value) ?? .Null, approval, commit, image)
+    assert !bad_request_result.ok && bad_request_result.status == 400.0 && bad_request_result.code == "INVALID_PROJECT_SETUP_INTENT"
+
+    // Invalid approval/commit/image configuration also refuses projection.
+    let bad_approval_body = body.replace(approval, "not-a-digest")
+    let invalid_approval_cfg = wpsr_intent_input_value(std.json.decode<std.json.Value>(bad_approval_body) ?? .Null, "not-a-digest", commit, image)
+    assert !invalid_approval_cfg.ok && invalid_approval_cfg.status == 400.0
+    let invalid_commit_cfg = wpsr_intent_input_value(std.json.decode<std.json.Value>(body) ?? .Null, approval, "abc", image)
+    assert !invalid_commit_cfg.ok && invalid_commit_cfg.status == 400.0
+    let invalid_image_cfg = wpsr_intent_input_value(std.json.decode<std.json.Value>(body) ?? .Null, approval, commit, "sha256:abc")
+    assert !invalid_image_cfg.ok && invalid_image_cfg.status == 400.0
+
+    let via_abi = wpsr_t_out("intentInput", wpsr_t_intent_input_json(body, approval, commit, image))
+    assert via_abi.contains("\"ok\":true")
+    assert via_abi.contains("\"requestID\":\"${wpsr_t_req_id()}\"")
+    assert via_abi.contains("\"argv\":[\"aboiteau-project-setup-v1\",\"${approval}\"]")
+    assert via_abi.contains("\"timeoutMs\":120000")
+    let refused_abi = wpsr_t_out("intentInput", wpsr_t_intent_input_json(wrong_approval, approval, commit, image))
+    assert refused_abi.contains("\"ok\":false") && refused_abi.contains("PROJECT_SETUP_APPROVAL_MISMATCH")
+}
+
+test "workspace project setup report presence and approval gates" {
+    let approval = wpsr_t_approval_sha()
+    let gate_in = "{\"report\":${wpsr_t_report()},\"collectorID\":${std.json.encode<str>(wpsr_t_collector())},\"approvalSHA256\":${std.json.encode<str>(approval)}}"
+    let ok = wpsr_report_gate_value(std.json.decode<std.json.Value>(wpsr_t_report()) ?? .Null, wpsr_t_collector(), approval)
+    assert ok.kind == "proceed" && ok.status == 0.0
+    assert wpsr_t_out("reportGate", gate_in) == r#"{"kind":"proceed","status":0.0,"code":"","error":"","cacheControl":""}"#
+
+    let absent = wpsr_report_gate_value(.Null, wpsr_t_collector(), approval)
+    assert absent.kind == "refused" && absent.status == 400.0 && absent.code == "INVALID_PROJECT_SETUP_REPORT"
+    assert absent.error == "Project setup request could not be verified." && absent.cacheControl == "no-store"
+    let non_object = wpsr_report_gate_value(std.json.decode<std.json.Value>("5") ?? .Null, wpsr_t_collector(), approval)
+    assert non_object.status == 400.0 && non_object.code == "INVALID_PROJECT_SETUP_REPORT"
+
+    let wrong_collector = wpsr_report_gate_value(std.json.decode<std.json.Value>(wpsr_t_report()) ?? .Null, wpsr_t_other_collector(), approval)
+    assert wrong_collector.kind == "refused" && wrong_collector.status == 403.0 && wrong_collector.code == "PROJECT_SETUP_APPROVAL_MISMATCH"
+    let wrong_sha = wpsr_report_gate_value(std.json.decode<std.json.Value>(wpsr_t_report()) ?? .Null, wpsr_t_collector(), "0".repeat(64))
+    assert wrong_sha.status == 403.0 && wrong_sha.code == "PROJECT_SETUP_APPROVAL_MISMATCH"
+    let wrong_both = wpsr_report_gate_value(std.json.decode<std.json.Value>(wpsr_t_report()) ?? .Null, wpsr_t_other_collector(), "0".repeat(64))
+    assert wrong_both.status == 403.0 && wrong_both.code == "PROJECT_SETUP_APPROVAL_MISMATCH"
+    let missing_receipt = wpsr_report_gate_value(std.json.decode<std.json.Value>("{\"collectorID\":\"${wpsr_t_collector()}\"}") ?? .Null, wpsr_t_collector(), approval)
+    assert missing_receipt.status == 403.0 && missing_receipt.code == "PROJECT_SETUP_APPROVAL_MISMATCH"
+}
+
+test "workspace project setup stored-intent match gate is exact" {
+    let report = wpsr_t_report()
+    let intent = wpsr_t_intent()
+    let report_value = std.json.decode<std.json.Value>(report) ?? .Null
+    let intent_value = std.json.decode<std.json.Value>(intent) ?? .Null
+    let ok = wpsr_intent_gate_value(report_value, intent_value)
+    assert ok.kind == "proceed" && ok.status == 0.0 && ok.code == ""
+    assert ok.startedAt == 1000000.0 && ok.finishedAt == 1010000.0
+    assert ok.createdAt == 990000.0 && ok.timeoutMs == 120000.0
+    assert wpsr_t_out("intentGate", wpsr_t_gate_input(report, intent)) == r#"{"kind":"proceed","status":0.0,"code":"","error":"","cacheControl":"","startedAt":1000000.0,"finishedAt":1010000.0,"createdAt":990000.0,"timeoutMs":120000.0}"#
+
+    let missing = wpsr_intent_gate_value(report_value, .Null)
+    assert missing.kind == "refused" && missing.status == 404.0 && missing.code == "PROJECT_SETUP_INTENT_NOT_FOUND"
+    assert missing.error == "Project setup request could not be verified." && missing.cacheControl == "no-store"
+    assert wpsr_t_out("intentGate", wpsr_t_gate_input(report, "null")) == r#"{"kind":"refused","status":404.0,"code":"PROJECT_SETUP_INTENT_NOT_FOUND","error":"Project setup request could not be verified.","cacheControl":"no-store","startedAt":0.0,"finishedAt":0.0,"createdAt":0.0,"timeoutMs":0.0}"#
+    assert missing.startedAt == 0.0 && missing.finishedAt == 0.0 && missing.createdAt == 0.0 && missing.timeoutMs == 0.0
+
+    // Every identity/status/source/argv/binding mismatch is 409.
+    let requested = intent.replace("\"status\":\"exported\"", "\"status\":\"requested\"").replace("\"source\":${wpsr_t_source()}", "\"source\":null")
+    let requested_gate = wpsr_intent_gate_value(report_value, std.json.decode<std.json.Value>(requested) ?? .Null)
+    assert requested_gate.status == 409.0 && requested_gate.code == "PROJECT_SETUP_INTENT_MISMATCH"
+    let targeted = wpsr_t_intent_with(wpsr_t_req_id(), wpsr_t_binding_id(), wpsr_t_commit(), wpsr_t_argv(), wpsr_t_image(), "120000",
+        "exported", wpsr_t_source(), "990000", "\"bound_base\"")
+    let target_gate = wpsr_intent_gate_value(report_value, std.json.decode<std.json.Value>(targeted) ?? .Null)
+    assert target_gate.status == 409.0 && target_gate.code == "PROJECT_SETUP_INTENT_MISMATCH"
+    let wrong_request = intent.replace(wpsr_t_req_id(), wpsr_t_other_binding_id())
+    assert wpsr_intent_gate_value(report_value, std.json.decode<std.json.Value>(wrong_request) ?? .Null).status == 409.0
+    let wrong_commit = wpsr_t_intent_with(wpsr_t_req_id(), wpsr_t_binding_id(), "0".repeat(40), wpsr_t_argv(), wpsr_t_image(), "120000",
+        "exported", wpsr_t_source(), "990000", "")
+    assert wpsr_intent_gate_value(report_value, std.json.decode<std.json.Value>(wrong_commit) ?? .Null).status == 409.0
+    let wrong_argv = wpsr_t_intent_with(wpsr_t_req_id(), wpsr_t_binding_id(), wpsr_t_commit(), "[\"bun\",\"test\"]", wpsr_t_image(), "120000",
+        "exported", wpsr_t_source(), "990000", "")
+    assert wpsr_intent_gate_value(report_value, std.json.decode<std.json.Value>(wrong_argv) ?? .Null).status == 409.0
+    let wrong_image = wpsr_t_intent_with(wpsr_t_req_id(), wpsr_t_binding_id(), wpsr_t_commit(), wpsr_t_argv(), "sha256:${"6".repeat(64)}", "120000",
+        "exported", wpsr_t_source(), "990000", "")
+    assert wpsr_intent_gate_value(report_value, std.json.decode<std.json.Value>(wrong_image) ?? .Null).status == 409.0
+    let wrong_timeout = wpsr_t_intent_with(wpsr_t_req_id(), wpsr_t_binding_id(), wpsr_t_commit(), wpsr_t_argv(), wpsr_t_image(), "119999",
+        "exported", wpsr_t_source(), "990000", "")
+    assert wpsr_intent_gate_value(report_value, std.json.decode<std.json.Value>(wrong_timeout) ?? .Null).status == 409.0
+    let wrong_tree = intent.replace(wpsr_t_tree(), "7".repeat(40))
+    assert wpsr_intent_gate_value(report_value, std.json.decode<std.json.Value>(wrong_tree) ?? .Null).status == 409.0
+    let wrong_source_sha = intent.replace(wpsr_t_source_sha(), "8".repeat(64))
+    assert wpsr_intent_gate_value(report_value, std.json.decode<std.json.Value>(wrong_source_sha) ?? .Null).status == 409.0
+    let wrong_status = intent.replace("\"status\":\"exported\"", "\"status\":\"requested\"")
+    assert wpsr_intent_gate_value(report_value, std.json.decode<std.json.Value>(wrong_status) ?? .Null).status == 409.0
+    let no_source = intent.replace(",\"source\":${wpsr_t_source()}", ",\"source\":null")
+    assert wpsr_intent_gate_value(report_value, std.json.decode<std.json.Value>(no_source) ?? .Null).status == 409.0
+    let other_binding_intent = wpsr_t_intent_with(wpsr_t_req_id(), wpsr_t_other_binding_id(), wpsr_t_commit(), wpsr_t_argv(), wpsr_t_image(), "120000",
+        "exported", wpsr_t_source(), "990000", "")
+    assert wpsr_intent_gate_value(report_value, std.json.decode<std.json.Value>(other_binding_intent) ?? .Null).status == 409.0
+    let other_report = wpsr_t_report_with(wpsr_t_collector(), wpsr_t_approval_sha(), wpsr_t_other_binding_id(), "1000000", "1010000", wpsr_t_source_sha())
+    assert wpsr_intent_gate_value(std.json.decode<std.json.Value>(other_report) ?? .Null, intent_value).status == 409.0
+    // Malformed intent and report shapes are mismatches, not crashes.
+    assert wpsr_intent_gate_value(report_value, std.json.decode<std.json.Value>("{}") ?? .Null).status == 409.0
+    assert wpsr_intent_gate_value(std.json.decode<std.json.Value>("{}") ?? .Null, intent_value).status == 409.0
+}
+
+test "workspace project setup report time fences are inclusive at the boundaries" {
+    // startedAt >= createdAt - 60_000
+    assert wpsr_time_gate_value(10000.0, 20000.0, 70000.0, 120000.0, 0.0).kind == "proceed"
+    let early = wpsr_time_gate_value(9999.0, 20000.0, 70000.0, 120000.0, 0.0)
+    assert early.status == 409.0 && early.code == "PROJECT_SETUP_INTENT_MISMATCH"
+
+    // finishedAt <= now + 60_000 (now is passed in by TypeScript)
+    assert wpsr_time_gate_value(0.0, 60000.0, 0.0, 120000.0, 0.0).kind == "proceed"
+    let late = wpsr_time_gate_value(0.0, 60001.0, 0.0, 120000.0, 0.0)
+    assert late.status == 409.0 && late.code == "PROJECT_SETUP_INTENT_MISMATCH"
+    assert wpsr_time_gate_value(0.0, 60001.0, 0.0, 120000.0, 1.0).kind == "proceed"
+
+    // finishedAt - startedAt <= timeoutMs + 180_000 (inclusive)
+    assert wpsr_time_gate_value(0.0, 300000.0, 0.0, 120000.0, 300000.0).kind == "proceed"
+    let over = wpsr_time_gate_value(0.0, 300001.0, 0.0, 120000.0, 300001.0)
+    assert over.status == 409.0 && over.code == "PROJECT_SETUP_INTENT_MISMATCH"
+
+    let ok_input = "{\"startedAt\":10000,\"finishedAt\":20000,\"createdAt\":70000,\"timeoutMs\":120000,\"now\":0}"
+    assert wpsr_t_out("timeGate", ok_input).contains("\"kind\":\"proceed\"")
+    let late_input = "{\"startedAt\":0,\"finishedAt\":60001,\"createdAt\":0,\"timeoutMs\":120000,\"now\":0}"
+    assert wpsr_t_out("timeGate", late_input).contains("\"kind\":\"refused\"")
+}
+
+test "workspace project setup catch and error plans preserve status and code" {
+    let check = wpsr_create_error_plan_value(true, 413.0, "WORKSPACE_CHECK_SIZE_LIMIT")
+    assert check.kind == "refused" && check.status == 413.0 && check.code == "WORKSPACE_CHECK_SIZE_LIMIT"
+    assert check.error == "Project setup request could not be verified." && check.cacheControl == "no-store"
+    let check_mismatch = wpsr_create_error_plan_value(true, 409.0, "PROJECT_SETUP_APPROVAL_MISMATCH")
+    assert check_mismatch.status == 409.0 && check_mismatch.code == "PROJECT_SETUP_APPROVAL_MISMATCH"
+    let create_other = wpsr_create_error_plan_value(false, 500.0, "SHOULD_NOT_LEAK")
+    assert create_other.kind == "refused" && create_other.status == 503.0 && create_other.code == "PROJECT_SETUP_INTENT_UNAVAILABLE"
+    assert create_other.error == "Project setup request could not be verified." && create_other.cacheControl == "no-store"
+    assert wpsr_t_out("createError", "{\"isCheckError\":false,\"status\":500.0,\"code\":\"X\"}") ==
+        r#"{"kind":"refused","status":503.0,"code":"PROJECT_SETUP_INTENT_UNAVAILABLE","error":"Project setup request could not be verified.","cacheControl":"no-store"}"#
+
+    let intake = wpsr_retain_error_plan_value(true, 429.0, "PROJECT_SETUP_REPORT_LIMIT")
+    assert intake.kind == "refused" && intake.status == 429.0 && intake.code == "PROJECT_SETUP_REPORT_LIMIT" && intake.cacheControl == "no-store"
+    let retain_other = wpsr_retain_error_plan_value(false, 500.0, "SHOULD_NOT_LEAK")
+    assert retain_other.kind == "refused" && retain_other.status == 503.0 && retain_other.code == "PROJECT_SETUP_REPORT_UNAVAILABLE"
+    assert wpsr_t_out("retainError", "{\"isIntakeError\":true,\"status\":409.0,\"code\":\"PROJECT_SETUP_INTENT_STALE\"}") ==
+        r#"{"kind":"refused","status":409.0,"code":"PROJECT_SETUP_INTENT_STALE","error":"Project setup request could not be verified.","cacheControl":"no-store"}"#
+}
+
+test "workspace project setup routes malformed JSON and tiny output refusals" {
+    for kind in ["method", "configGate", "intentInput", "reportGate", "intentGate", "timeGate", "createError", "retainError"] {
+        assert wpsr_t_out(kind, "{") == "REFUSED:-2"
+        assert wpsr_t_out(kind, "") == "REFUSED:-2"
+    }
+    assert wpsr_t_flag("{") == -2
+    assert wpsr_t_flag("not json") == -2
+    let out: [u8; 4] = [0; 4]
+    assert workspace_project_setup_routes_method_abi(std.bytes.of_str(r#"{"method":"POST"}"#), mut out) == -1
+    assert workspace_project_setup_routes_config_gate_abi(std.bytes.of_str(r#"{"configPresent":true}"#), mut out) == -1
+    assert workspace_project_setup_routes_intent_input_abi(std.bytes.of_str(wpsr_t_intent_input_json("null", wpsr_t_approval_sha(), wpsr_t_commit(), wpsr_t_image())), mut out) == -1
+    assert workspace_project_setup_routes_report_gate_abi(std.bytes.of_str("{\"report\":null,\"collectorID\":\"\",\"approvalSHA256\":\"\"}"), mut out) == -1
+    assert workspace_project_setup_routes_intent_gate_abi(std.bytes.of_str(r#"{"report":null,"intent":null}"#), mut out) == -1
+    assert workspace_project_setup_routes_time_gate_abi(std.bytes.of_str(r#"{"report":null,"intent":null,"now":0}"#), mut out) == -1
+    assert workspace_project_setup_routes_create_error_plan_abi(std.bytes.of_str(r#"{"isCheckError":false}"#), mut out) == -1
+    assert workspace_project_setup_routes_retain_error_plan_abi(std.bytes.of_str(r#"{"isIntakeError":false}"#), mut out) == -1
+}
