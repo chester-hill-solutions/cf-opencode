@@ -28,6 +28,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-turn-retry.ts` | Same-turn retry active/resume/gate/schedule/delivery decision methods |
 | `src/blood/api-event-stream.ts` | Conversation event-stream constants, cursor/open/response, enqueue/post/drop, heartbeat and reschedule decision methods |
 | `src/blood/wasm-event-stream.ts` | Wasm export signatures for conversation event-stream decision methods |
+| `src/blood/api-conversation-jobs.ts` | Conversation-job schedule validation/plan and dispatch-plan decision methods |
+| `src/blood/wasm-conversation-jobs.ts` | Wasm export signatures for conversation-job decision methods |
 | `src/blood/api-conversation-turn-observation.ts` | Conversation turn-observation active/fresh/expectation, skip/busy/resume, stale/settlement/timeout, poll/cadence, branch and stop-observation methods |
 | `src/blood/api-budget-reservations.ts` | Conversation budget-reservation acquire plan/response/saved, dispatch plan/observation and release plan/response decision methods |
 | `src/blood/api-accounting-cutover.ts` | Conversation accounting-cutover proof check, durable-log state machine, inspection, preview build/plan/response, apply ledger/plan/response and error-response decision methods |
@@ -195,6 +197,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/slack-reply-segments.ts` | `slack_reply_segments.blood` | UTF-16 code-unit Markdown segmentation: byte/char limits, line/fence detection, surrogate/CRLF-safe cuts, fence reopening, Slack notification neutralisation, bounded fallback | constants read from Blood; no JS regex or string slicing |
 | `src/events.ts` | `events.blood` | slow-subscriber threshold, cursor-based SSE frame construction (`id`, `event`, original JSON `data`) with `JSON.stringify` parity | header-name constant and event types |
 | `src/conversation/event-stream.ts` | `event_stream.blood` (reusing `events.blood`, `slack_forms.blood`, `conversation_admissions.blood`, `messages.blood` and `abi.blood` helpers) | Last-Event-ID `Number(header ?? "0") \|\| 0` normalization (hex/binary/octal, whitespace, -0, NaN, Infinity), reset/replay/connected open frame plans and response headers, subscriber membership/slow-queue/post-enqueue/drop plans, heartbeat cancel/keep/push job descriptor, heartbeat frame and pre/post-delivery reschedule plans | EventReplayStore reads, ReadableStream/Response construction, TextEncoder encoding, lifecycle job RPC, Date.now() clocks, subscriber Set membership and async orchestration |
+| `src/conversation/jobs.ts` | `conversation_jobs.blood` (reusing `job_descriptors.blood`, `conversation_admissions.blood` and `abi.blood` helpers) | kind-before-time schedule validation, exact error messages, safe-integer epoch check, owner-coalesced effective deadline, ordered payload spread with `dueAt`, durable Lifecycle push body, function-to-kind/handler dispatch classification and payload normalization | Lifecycle capability services, `jobs.list`/`get`/`push`/`cancel`, host-context hops, handler dispatch, host task/alarm-work tracking, `Date.now()` clocks and error throwing |
 | `src/github-review-trigger.ts` | `github_review_trigger.blood` | payload normalisation and validation (repository, IDs, SHA, labels, reviewer exclusivity, state), deterministic match reasons, revalidation ordering, occurrence identity | HMAC signature verification via WebCrypto, typed result projection |
 | `src/internet-policy.ts` | `internet_policy.blood` | hostname canonicalisation/refusal, pattern tokenizer and character classes, bounded DP matcher, policy parsing/error messages, combined allow check, settings policy list |
   | `openInternet` constant |
@@ -485,8 +488,8 @@ Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 - full `bun run test:workers` was intentionally left to the parent integration run
 
-Blood backend totals: 170 domain modules, 295 `.blood` sources, 125 `*_tests.blood` suites,
-1,701 `@export` wrappers, 1,142 Blood tests and 138,462 lines of Blood.
+Blood backend totals: 176 domain modules, 307 `.blood` sources, 131 `*_tests.blood` suites,
+1,779 `@export` wrappers, 1,200 Blood tests and 143,502 lines of Blood.
 
 ## Performance
 
@@ -2993,9 +2996,65 @@ typecheck`, `bun run check:quality`, `bun run check:config` and `bun run
 build:ui && bun run check:client-bundle` exited 0; `bun run test:workers` was
 left to parent integration.
 
+### Wave added on 2026-12-25 (conversation jobs schedule and dispatch decisions)
+
+A 329-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/jobs.ts` (import rewritten to a minimal LifecycleCapability
+stand-in so both versions load in the same Bun process) with the Blood-backed
+wrapper using identical fake Lifecycle job queues, ordered effect logs and a
+fixed clock. Schedule validation precedence, exact unknown-kind/timestamp error
+messages, all 13 job kinds, unsafe/non-finite/non-number time fences, payload
+spread order and `dueAt` overwrite position, prior-owner coalescing across
+every owner field and function/time boundary, push failure propagation,
+`onStart`, `cancel`/`getPayload`/`has`, host-task/alarm-work/memory-limit
+delegation, and `onJob`/`onJobError` matched/stale function classification
+(with normalized payload field order and filtered invalid values) matched
+exactly (0 diffs).
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5,000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `conversationJobsScheduleValidate` (valid) | 1.126 us |
+| `conversationJobsScheduleValidate` (invalid) | 1.020 us |
+| `conversationJobsSchedulePlan` (no prior) | 5.053 us |
+| `conversationJobsSchedulePlan` (coalesced prior) | 8.371 us |
+| `conversationJobsDispatchPlan` (matched) | 3.892 us |
+| `conversationJobsDispatchPlan` (unmatched) | 1.310 us |
+
+Same-process wrapper comparison (warmed, 3,000 iterations, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `ConversationJobs.schedule` | 1.739 us | 6.460 us | 3.71x |
+| `ConversationJobs.onJob` (matched) | 3.366 us | 4.172 us | 1.24x |
+
+Schedule descriptor/timestamp validation, safe-integer ordering, owner-
+coalesced effective time, ordered payload spread with `dueAt` and the durable
+Lifecycle push body, plus function-to-kind/handler dispatch classification and
+payload normalization now run in `conversation_jobs.blood`. TypeScript retains
+Lifecycle capability installation, SDK queue schema initialization
+(`jobs.list`), prior-row reads (`jobs.get`), push/cancel RPC, host-context hops,
+handler dispatch, host-task/alarm-work tracking and error throwing. Reused
+instead of duplicating: `job_descriptors.blood` kind/function tables,
+`payload_from_cursor` and `coalesced_time_value`,
+`conversation_admissions.blood` ordered-object/JSON field helpers and
+`abi.blood` JSON input helpers. The module adds no top-level wasm
+initialization.
+
+Verification for this wave: `bun run build:blood` produced 15,405,100 bytes
+(sha256 `a94dd2f8cfbfd5d968512aceec8e2a2122c1bcea5a12b7dfafb3ead881c22782`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,200 tests (6 new); `bun test tests` passed
+1,409 tests / 186 files; targeted worker suite
+`test/conversation-jobs.test.ts` passed 11 tests; `bun run typecheck`, `bun run check:quality`,
+`bun run check:config` and `bun run build:ui && bun run check:client-bundle`
+exited 0; `bun run test:workers` was left to parent integration.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 14,826,210 bytes raw, 3,918,970 bytes gzip (sha256 `ad4ef6261c9fb33d248f6ac461bbd109f67e500c45e3d57a8d7d85670e9a84e0`).
+- `blood/backend/aboiteau_backend.wasm`: 15,405,100 bytes raw, 4,049,077 bytes gzip (sha256 `a94dd2f8cfbfd5d968512aceec8e2a2122c1bcea5a12b7dfafb3ead881c22782`).
 - Fresh-process import + instantiation of `src/blood/backend.ts`: 121.2 ms median (7 runs, 119.9–126.0 ms). The integrated wasm contains all ported workspace, conversation, provider and repository policy modules with the ABI composition in `wasm-exports.ts` and shared stored-JSON helpers in `stored-json.ts`.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
