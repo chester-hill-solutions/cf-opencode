@@ -1,0 +1,161 @@
+namespace aboiteau.backend
+
+// Pure recycle-route policy from src/conversation/recycle-route.ts.
+//
+// The ordered lock/usage-lifecycle gate plan, outcome precedence, failure
+// strings, status codes and JSON body field order live here. Callback
+// invocation, lock/usage-lifecycle wrappers, Response construction, restart
+// abort and async error propagation stay in TypeScript. This module reuses
+// conversation_admissions.blood ordered JSON-object helpers and abi.blood JSON
+// helpers instead of duplicating them.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   recycle_route_plan {restart?}
+//     -> {locked,usageLifecycle,lockSteps,usageSteps,success}
+
+const RR_UPGRADE_ERROR: str = "runtime upgrade is pending; resume it before recycling"
+const RR_STREAM_ERROR: str = "runtime stream did not drain; not recycling"
+const RR_CAPTURE_ERROR: str = "checkpoint failed; not recycling"
+const RR_STOP_ERROR: str = "container stop was not confirmed; not recycling"
+const RR_LEASE_ERROR: str = "container lease release is pending; not recycling"
+const RR_CONFLICT_STATUS: f64 = 409.0
+const RR_FAILURE_STATUS: f64 = 503.0
+const RR_SUCCESS_STATUS: f64 = 200.0
+
+@derive(std.Json)
+pub struct RecycleRouteReplyOut {
+    action: str
+    status: f64
+    body: std.json.Value
+}
+
+@derive(std.Json)
+pub struct RecycleRouteStepOut {
+    name: str
+    mode: str
+    onTrue: RecycleRouteReplyOut
+    onFalse: RecycleRouteReplyOut
+}
+
+@derive(Copy, std.Json)
+pub struct RecycleRoutePlanIn {
+    restart: bool = false
+}
+
+@derive(std.Json)
+pub struct RecycleRoutePlanOut {
+    locked: bool
+    usageLifecycle: bool
+    lockSteps: Vec<RecycleRouteStepOut>
+    usageSteps: Vec<RecycleRouteStepOut>
+    success: RecycleRouteReplyOut
+}
+
+priv fn rr_continue() -> RecycleRouteReplyOut {
+    RecycleRouteReplyOut {
+        action: "continue",
+        status: 0.0,
+        body: .Null,
+    }
+}
+
+priv fn rr_blocked() -> RecycleRouteReplyOut {
+    RecycleRouteReplyOut {
+        action: "blocked",
+        status: 0.0,
+        body: .Null,
+    }
+}
+
+priv fn rr_failure_body(message: str) -> std.json.Value {
+    let body = ca_empty_object()
+    let body = ca_set(body, "ok", .Bool { value: false })
+    ca_set(body, "error", .Str { value: message.clone() })
+}
+
+priv fn rr_conflict_body(message: str) -> std.json.Value {
+    let body = ca_empty_object()
+    ca_set(body, "error", .Str { value: message.clone() })
+}
+
+priv fn rr_failure(message: str) -> RecycleRouteReplyOut {
+    RecycleRouteReplyOut {
+        action: "respond",
+        status: RR_FAILURE_STATUS,
+        body: rr_failure_body(message),
+    }
+}
+
+priv fn rr_conflict(message: str) -> RecycleRouteReplyOut {
+    RecycleRouteReplyOut {
+        action: "respond",
+        status: RR_CONFLICT_STATUS,
+        body: rr_conflict_body(message),
+    }
+}
+
+priv fn rr_success() -> RecycleRouteReplyOut {
+    let body = ca_empty_object()
+    let body = ca_set(body, "ok", .Bool { value: true })
+    RecycleRouteReplyOut {
+        action: "respond",
+        status: RR_SUCCESS_STATUS,
+        body: body,
+    }
+}
+
+priv fn rr_step(name: str, mode: str, move on_true: RecycleRouteReplyOut, move on_false: RecycleRouteReplyOut) -> RecycleRouteStepOut {
+    RecycleRouteStepOut {
+        name: name.clone(),
+        mode: mode.clone(),
+        onTrue: on_true,
+        onFalse: on_false,
+    }
+}
+
+pub fn recycle_route_plan_value(input: RecycleRoutePlanIn) -> RecycleRoutePlanOut {
+    let lock_steps: Vec<RecycleRouteStepOut> = []
+    lock_steps.push(rr_step("upgradesPending", "await",
+        move rr_conflict(RR_UPGRADE_ERROR), move rr_continue()))
+    lock_steps.push(rr_step("blocked", "await",
+        move rr_blocked(), move rr_continue()))
+    lock_steps.push(rr_step("stopStream", "await",
+        move rr_continue(), move rr_failure(RR_STREAM_ERROR)))
+
+    let usage_steps: Vec<RecycleRouteStepOut> = []
+    usage_steps.push(rr_step("capture", "await",
+        move rr_continue(), move rr_failure(RR_CAPTURE_ERROR)))
+    usage_steps.push(rr_step("stop", "await",
+        move rr_continue(), move rr_failure(RR_STOP_ERROR)))
+    usage_steps.push(rr_step("releaseLease", "await",
+        move rr_continue(), move rr_failure(RR_LEASE_ERROR)))
+    usage_steps.push(rr_step("clearSnapshot", "await",
+        move rr_continue(), move rr_continue()))
+    if input.restart {
+        usage_steps.push(rr_step("restart", "sync",
+            move rr_continue(), move rr_continue()))
+    }
+
+    RecycleRoutePlanOut {
+        locked: true,
+        usageLifecycle: true,
+        lockSteps: lock_steps,
+        usageSteps: usage_steps,
+        success: rr_success(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn recycle_route_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RecycleRoutePlanIn = try { std.json.decode_bytes<RecycleRoutePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<RecycleRoutePlanOut>(recycle_route_plan_value(parsed)), mut out)
+}
+
+@export("recycle_route_plan")
+pub fn wasm_recycle_route_plan(input: [u8], mut out: [u8]) -> i32 {
+    recycle_route_plan_abi(input, mut out)
+}
