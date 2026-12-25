@@ -279,6 +279,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/lease.ts` | `conversation_lease.blood` (distinct from `leases.blood` and `lease_state.blood`) | conversation-side lease intent/retry decisions: status unreadable error, ensureHeld disabled/released/current branches, renew/maintain missing/released/acquire classification, releaseAfterStop/releaseUnused gates and stop confirmations, release-pending retry records with cleared errorCode, ordered persist/clear/count/telemetry/throw effect descriptors, acquire pending/acknowledgement timing and 429/non-OK/network/ack failure decisions, release failure/success decisions and acknowledgement JSON object strict `ok === true` validation | storage reads/transactions, Settings fetch, `AbortSignal` timeouts, job schedule/cancel, advisory counters, telemetry emission, `withSpan`, clocks (`Date.now`), serialization queue and orchestration |
 | `src/conversation/admissions.ts` | `conversation_admissions.blood`, `conversation_admission_runtime.blood` | enqueue recovery/maintenance gates, queue entry construction and field order, blocked/branch/waiting-key ordering, branch task expired/conflict/replayed decisions, begin-turn/store-job/abandon plans, accepted outcome announce and queued Slack text/blocks notices, queued retry patches and wake-head timing; claim gates/start plan, drain gates/telemetry, head eligibility/time/phase fences, queued turn/session selection, session-failure precedence and retry/finish plans, revision release/block gates, automation hold reconciliation/disposition classification/cleanup plans, budget denied/conflict/unavailable/already-dispatched/granted decisions, dispatch marker/scope/ambiguous/success plans, accepted-turn bookkeeping failure/settled telemetry, resume-dispatched advance/wake plans and start-run time/patch/turn/job/turn-started plans; reuses `turns.blood` (`waiting_key`, `claimed_queued_revision`), `queue.blood` constants/capacity and `budget.blood` `next_budget_reset` | storage/store transactions and `mutateConversation`, locks, UUIDs, clocks (`Date.now`), error message extraction, `verifyRevision`, session/prompt/settings/startStream, job scheduling, delivery/telemetry emission, budget/session/automation calls, `withLock`/claim scope and orchestration |
 | `src/conversation/workspace-checks.ts` | `workspace_checks.blood` (distinct from `workspace_check.blood`, `workspace_check_dispatch.blood` and `workspace_check_snapshot.blood`) | turn-owner matching (matching binding, active turn match/reserved/safe), owner parsing/identity/grant validation, public check request projection and base-operator refusal, freshness status/body current/stale/unknown and embedded revision rules, read deadline/chunk limits, upload descriptor header/digest validation, stored-source metadata/length/framing and stream source/digest acceptance, source metadata and offline/project setup gates, embedded reuse/recovery/head fencing/requested/exported intent projection, list/create/intent-limit/busy/eligibility/binding-conflict gates, route/method/id/operation plans, exact error/response plans, review evidence classification and review payload projection | storage/R2/DO reads/writes/transactions, decryption/encryption, crypto keys and SHA-256 hashing, container control HTTP/git/network I/O, streams, `AbortSignal`/timeouts, clocks (`Date.now`), error classes/throw mapping, orchestration and `Response` construction |
+| `src/conversation/workspace-check-source.ts` | `workspace_check_source.blood` (reusing `workspace_check.blood` OID predicate, `workspace_check_snapshot.blood` base paths, `workspace_repository.blood` receipt parsing/canonical binding JSON, `conversation_admissions.blood` JSON helpers, `alerts.blood` number formatting and `abi.blood`) | OID predicate; bound-base vs working HEAD and snapshot request path/body plans with exact field order and own-undefined preservation; checked-HEAD receipt/binding/JSON-equality/mode/worktree/commit/tree/width/target validation with invalid-receipt vs unavailable precedence and exact 409 unavailable decision | `CheckError`/`WorkspaceRepositoryValidationError` classes and throw mapping (including native TypeError for nullish bodies), `AbortSignal`/timeouts and control fetch orchestration |
 | `src/conversation/workspace-access.ts` | `workspace_access.blood` (reusing `turns.blood`, `control_auth.blood` and `slack_forms.blood`) | issue/submit/tool input validation (actor/turn/capability patterns, workspace-key bounds, strict tool keys, UTF-16 limits), route/method/auth/scope gates, request/live-link/active/scope classification, catalog/error/lookup/saved-status/workspace-source projections, request-access and migration plans, prompt claim/message/posted projections, stage/verified/expired/remembered record plans with explicit undefined-marker preservation, credential preimage projection, connection JSON equality, observe/continue/expire/resume/can-resume/patch/synthetic decisions and prompt/status text | Durable Object storage/transactions, vault and Settings credential RPC, Slack/workspace HTTP, WebCrypto SHA-256, UUID/capability randomness, clocks (`Date.now`), logging/error throws, `Response` construction and orchestration |
 | `src/conversation/checkpoints.ts` | `checkpoints.blood` (reusing `archive_policy.blood`, `workspace_profile.blood` and `objective_evidence.blood`) | constants/prefix/part-key/archive request plans (strict encrypted match, encoded `since`, timeout), source quiescence and crypto-key/decrypt gates, latest manifest/recorded/legacy mode and selection, missing manifest/recorded errors with telemetry reasons, split verification precedence (incomplete, metadata, plaintext policy, object mismatch, stream overflow, empty), prune retention/delete ordering, upload mode/metadata/head verification, require-part and legacy/state/workspace response-gate error precedence, publication manifest/patch field order, retry gate/abandon/recovered/retry ordered effects, capture success/failure patch/telemetry/timing plans and explicit undefined markers | storage/R2/DO reads/writes/transactions, container HTTP/streams, archive crypto/keys/hashing, clocks (`Date.now`), `checkpointFailure` classification and error classes/throws, `withSpan`/telemetry emission, runtime-use wrapper and orchestration |
 | `src/conversation/source-checkpoint.ts` | `source_checkpoint.blood` (reusing `workspace_patch.blood` and `checkpoints.blood`) | constants/path/route/request plans (method/allow precedence, capture request URL/body/header/timeout/redirect and response 413/504/non-OK precedence), matching-source binding/base equality and public receipt projection preserving key order, status field order (workspace checkpoint time, strict pending, activity-after-capture turns, failure/restore nullish projections), `checkpointFailure` size-limit-over-timeout classification, key/presence/metadata/length/digest verification gates with error-code precedence, publish base/binding/patch-key/source-record/patch plans, download plan/recheck/header/error mapping (404/409/503 and corrupt/missing/unavailable precedence) | store/R2/container I/O, streams/timers, archive crypto/keys, SHA-256 hashing, clocks (`Date.now`), restore-record parsing in `workspace-source-checkpoint.ts`, error classes/throws and orchestration |
@@ -403,19 +404,19 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 13616861 bytes -> blood/backend/aboiteau_backend.wasm (sha256 4ad076e1f455aa426940f8a1d07927075a896c163c5642db46f91f4aa439192e)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=1046 executed=13 passed=1046 failed=0 skipped=0 refused=0 cached=1033` (exit 0)
+- `bun run build:blood` — `built 13809601 bytes -> blood/backend/aboiteau_backend.wasm (sha256 9295abe073a2daa5cb23b3f1f039cc1f284feda689e2042ffc937c5279673361)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=1066 executed=7 passed=1066 failed=0 skipped=0 refused=0 cached=1059` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- targeted workspace-check/offline-setup/project-setup/tenancy/vault/blood-backend suites (`bun test tests/workspace-check.test.ts tests/workspace-check-runner.test.ts tests/workspace-check-report.test.ts tests/workspace-offline-setup.test.ts tests/workspace-offline-setup-report.test.ts tests/workspace-offline-setup-bootstrap.test.ts tests/workspace-project-setup-work.test.ts tests/workspace-project-setup-host.test.ts tests/workspace-project-setup-guest.test.ts tests/workspace-project-setup-profile.test.ts tests/tenancy.test.ts tests/tenancy-isolation.test.ts tests/vault.test.ts tests/blood-backend.test.ts`) — 90 pass, 0 fail, 692 expect() calls, 14 files in 2.02 s (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 92.85 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- targeted workspace-check/repository/blood-backend suites (`bun test tests/workspace-check-snapshot.test.ts tests/workspace-repository-import.test.ts tests/workspace-check.test.ts tests/workspace-repository.test.ts tests/blood-backend.test.ts`) — 68 pass, 0 fail, 529 expect() calls, 5 files in 7.16 s (exit 0)
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 93.96 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
-- `bun run check:quality` — exit 0 (tenancy boundaries 421 files / 18 allowlisted legacy sites / 0 violations, lint ratchet 772 existing identities with no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
+- `bun run check:quality` — exit 0 (tenancy boundaries 427 files / 18 allowlisted legacy sites / 0 violations, lint ratchet 1229 files / 772 existing identities with no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 - full `bun run test:workers` was intentionally left to the parent integration run
 
-Blood backend totals: 153 domain modules, 271 `.blood` sources, 113 `*_tests.blood` suites,
-1536 `@export` wrappers, 1046 Blood tests and 126,587 lines of Blood.
+Blood backend totals: 161 domain modules, 277 `.blood` sources, 116 `*_tests.blood` suites,
+1563 `@export` wrappers, 1066 Blood tests and 128,798 lines of Blood.
 
 ## Performance
 ## Performance
@@ -2702,14 +2703,65 @@ initialization. The next single-file candidate is
 alongside `src/conversation/session-host.ts` and the remaining conversation
 maintenance/settings-usage routes.
 
+### Wave added on 2026-12-25 (workspace-check-source decisions)
+
+A 563-scenario JSON-contract differential run compared the archived `git archive HEAD`
+`src/conversation/workspace-check-source.ts` (imports rewritten to this
+checkout's modules) with the Blood-backed wrapper in the same Bun process
+across OID strings (40/64 lowercase hex, wrong lengths, uppercase/non-hex,
+whitespace/newline, non-strings), head request options (canonical, pinned,
+reordered and extra-field bindings; `bound_base`/other/null/undefined/empty/
+non-string targets; undefined/null/string ancestors), snapshot intents
+(bound-base vs working path, present/absent/null commitOID, missing binding,
+extra fields) and checked-HEAD responses (valid 40/64 OIDs, bound-base commit
+match/mismatch, invalid/pending/null-base/extra-key receipts, binding key-order/
+extra-key/field mismatches, mode/worktree/commit/tree/width gates, nullish vs
+primitive bodies, matching bindings across all targets). Values including own
+undefined keys and key order, JSON strings, and thrown error names/messages/
+status/code matched exactly (0 diffs); a separate out-of-contract BigInt input
+(non-JSON portal input) throws instead of returning false. Reused instead of
+duplicating: `workspace_check_oid_text` (`workspace_check.blood`),
+`WORKSPACE_BASE_CHECK_HEAD_PATH`/`WORKSPACE_BASE_CHECK_SNAPSHOT_PATH`
+(`workspace_check_snapshot.blood`), `workspace_repository_parse_receipt_cursor`
+and `workspace_repository_binding_json` (`workspace_repository.blood`),
+`ca_opt_field`/`ca_raw_json`/`ca_input_object` (`conversation_admissions.blood`),
+`format_number` (`alerts.blood`) and `abi.blood` JSON helpers. The module adds
+no top-level wasm initialization. TypeScript keeps error classes/throw mapping
+(including the native nullish-body TypeError), control fetch/`AbortSignal`
+timeouts and orchestration.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 10,000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `workspaceCheckSourceIsOID` | 0.249 us |
+| `workspaceCheckSourceHeadRequest` | 3.415 us |
+| `workspaceCheckSourceSnapshotRequest` | 4.767 us |
+| `workspaceCheckSourceCheckedHead` | 8.699 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, 5,000 iterations,
+median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `isOID(commit)` | 0.034 us | 0.287 us | 8.55x |
+| `checkHeadRequest(base)` | 0.017 us | 3.385 us | 198.84x |
+| `snapshotRequest(head)` | 0.023 us | 4.609 us | 201.70x |
+| `checkedHead(valid)` | 5.050 us | 8.780 us | 1.74x |
+
+The next single-file candidate is `src/github-review-preview.ts` (preview
+validation and reply decisions), alongside `src/conversation/session-host.ts`
+and the remaining conversation maintenance/settings-usage routes.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm` — 13,616,861 bytes
-  (`sha256 4ad076e1f455aa426940f8a1d07927075a896c163c5642db46f91f4aa439192e`),
+- `blood/backend/aboiteau_backend.wasm` — 13,809,601 bytes
+  (`sha256 9295abe073a2daa5cb23b3f1f039cc1f284feda689e2042ffc937c5279673361`),
   zero-import self-contained cdylib; the journal/collector/automation/registration
-  modules add no top-level initialization and load with the single instance. The
-  committed wasm keeps `typecheck`, `test` and deploys working without Blood
-  installed.
+  and workspace-check source modules add no top-level initialization and load
+  with the single instance. The committed wasm keeps `typecheck`, `test` and
+  deploys working without Blood installed.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
