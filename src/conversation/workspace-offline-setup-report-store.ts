@@ -1,11 +1,14 @@
 import type { ConversationStore } from "../state"
-import { sameWorkspaceCheckRequest, type WorkspaceCheckIntent } from "../workspace-check"
+import { WorkspaceCheckValidationError, type WorkspaceCheckIntent } from "../workspace-check"
 import {
-  WORKSPACE_OFFLINE_SETUP_REPORT_LIMIT, workspaceOfflineSetupReportSHA256,
+  workspaceOfflineSetupReportSHA256,
   parseWorkspaceOfflineSetupRecord, type WorkspaceOfflineSetupRecord, type WorkspaceOfflineSetupReport,
 } from "../workspace-offline-setup-report"
+import { backend } from "../blood/backend"
 
-const PREFIX = "workspaceOfflineSetupReport:"
+const CONSTANTS = backend.workspaceOfflineSetupReportStoreConstants()
+const PREFIX = CONSTANTS.prefix
+const SCAN_LIMIT = CONSTANTS.scanLimit
 
 export class WorkspaceOfflineSetupReportStore {
   constructor(private readonly storage: DurableObjectStorage, private readonly store: Pick<ConversationStore, "get">,
@@ -14,39 +17,52 @@ export class WorkspaceOfflineSetupReportStore {
   async retain(report: WorkspaceOfflineSetupReport, expected: WorkspaceCheckIntent, reportedAt: number, setupConfigCurrent: () => boolean): Promise<WorkspaceOfflineSetupRecord> {
     return this.admission(async () => {
       const [current, state] = await Promise.all([this.getIntent(expected.requestID), this.store.get()])
-      if (!current || current.status !== "exported" || JSON.stringify(current) !== JSON.stringify(expected) ||
-        JSON.stringify(state.workspaceRepository) !== JSON.stringify(expected.binding) ||
-        !sameWorkspaceCheckRequest(current, report.receipt.request)) throw new WorkspaceOfflineSetupReportStoreError(409, "WORKSPACE_OFFLINE_SETUP_STALE")
-      if (!setupConfigCurrent()) throw new WorkspaceOfflineSetupReportStoreError(409, "OFFLINE_SETUP_REPORT_CONFIG_ROTATED")
-      const ack = { requestID: current.requestID, reportSHA256: workspaceOfflineSetupReportSHA256(report), reportedAt }
-      const key = PREFIX + current.requestID
-      const prior = await this.storage.get<unknown>(key)
+      const gate = backend.workspaceOfflineSetupReportStoreRetainGate({
+        report, expected, current: current ?? null, workspaceRepository: state.workspaceRepository,
+      })
+      if (!gate.ok) {
+        if (gate.kind === "invalid") throw new WorkspaceCheckValidationError()
+        throw new WorkspaceOfflineSetupReportStoreError(gate.status, gate.code)
+      }
+      const config = backend.workspaceOfflineSetupReportStoreConfigGate({ configCurrent: setupConfigCurrent() })
+      if (!config.ok) throw new WorkspaceOfflineSetupReportStoreError(config.status, config.code)
+      const reportSHA256 = workspaceOfflineSetupReportSHA256(report)
+      const plan = backend.workspaceOfflineSetupReportStoreRetainPlan({ requestID: gate.requestID, reportedAt, reportSHA256 })
+      const prior = await this.storage.get<unknown>(plan.key)
       if (prior !== undefined) {
         const retained = parseWorkspaceOfflineSetupRecord(prior)
-        if (retained.ack.reportSHA256 !== ack.reportSHA256) throw new WorkspaceOfflineSetupReportStoreError(409, "WORKSPACE_OFFLINE_SETUP_CONFLICT")
+        const replay = backend.workspaceOfflineSetupReportStoreReplayPlan({ ack: retained.ack, reportSHA256 })
+        if (replay.action === "invalid") throw new Error(replay.code)
+        if (replay.action === "conflict") throw new WorkspaceOfflineSetupReportStoreError(replay.status, replay.code)
         return retained
       }
-      const rows = await this.storage.list({ prefix: PREFIX, limit: WORKSPACE_OFFLINE_SETUP_REPORT_LIMIT + 1 })
-      if (rows.size >= WORKSPACE_OFFLINE_SETUP_REPORT_LIMIT) throw new WorkspaceOfflineSetupReportStoreError(429, "WORKSPACE_OFFLINE_SETUP_LIMIT")
-      const record = parseWorkspaceOfflineSetupRecord({ schemaVersion: 1, report, ack })
-      await this.storage.put(key, record)
+      const rows = await this.storage.list({ prefix: PREFIX, limit: SCAN_LIMIT })
+      const capacity = backend.workspaceOfflineSetupReportStoreRetainCapacity({ rowCount: rows.size })
+      if (!capacity.ok) throw new WorkspaceOfflineSetupReportStoreError(capacity.status, capacity.code)
+      const record = parseWorkspaceOfflineSetupRecord({ schemaVersion: 1, report, ack: plan.ack })
+      const save = backend.workspaceOfflineSetupReportStoreSavePlan({ ack: record.ack })
+      if (save.action === "invalid") throw new Error(save.code)
+      await this.storage.put(save.key, record)
       return record
     })
   }
 
   async list(): Promise<WorkspaceOfflineSetupRecord[]> {
-    const rows = await this.storage.list<unknown>({ prefix: PREFIX, limit: WORKSPACE_OFFLINE_SETUP_REPORT_LIMIT + 1 })
-    if (rows.size > WORKSPACE_OFFLINE_SETUP_REPORT_LIMIT) throw new WorkspaceOfflineSetupReportStoreError(503, "WORKSPACE_OFFLINE_SETUP_STATE_UNAVAILABLE")
+    const rows = await this.storage.list<unknown>({ prefix: PREFIX, limit: SCAN_LIMIT })
+    const gate = backend.workspaceOfflineSetupReportStoreListGate({ rowCount: rows.size })
+    if (!gate.ok) throw new WorkspaceOfflineSetupReportStoreError(gate.status, gate.code)
     return Array.from(rows, ([key, value]) => {
       const record = parseWorkspaceOfflineSetupRecord(value)
-      if (key !== PREFIX + record.ack.requestID) throw new WorkspaceOfflineSetupReportStoreError(503, "WORKSPACE_OFFLINE_SETUP_STATE_UNAVAILABLE")
+      const row = backend.workspaceOfflineSetupReportStoreListRow({ key, ack: record.ack })
+      if (!row.ok) throw new WorkspaceOfflineSetupReportStoreError(row.status, row.code)
       return record
     })
   }
 
   async clear(): Promise<void> {
-    const rows = await this.storage.list({ prefix: PREFIX, limit: WORKSPACE_OFFLINE_SETUP_REPORT_LIMIT + 1 })
-    await Promise.all([...rows.keys()].map(key => this.storage.delete(key)))
+    const rows = await this.storage.list({ prefix: PREFIX, limit: SCAN_LIMIT })
+    const plan = backend.workspaceOfflineSetupReportStoreClearPlan({ keys: [...rows.keys()] })
+    await Promise.all(plan.keys.map(key => this.storage.delete(key)))
   }
 }
 
