@@ -1,0 +1,250 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/webhook_settings.blood.
+
+priv fn wh_test_doc(text: str) -> std.json.Value {
+    try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn wh_test_enc(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value)
+}
+
+priv fn wh_test_opt(value: Option<std.json.Value>) -> str {
+    match value {
+        .Some(found) => wh_test_enc(found),
+        .None => "NONE",
+    }
+}
+
+priv fn wh_test_id() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn wh_test_other_id() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn wh_test_version() -> str { "33333333-3333-4333-8333-333333333333" }
+priv fn wh_test_owner() -> str { "owner-hash" }
+
+priv fn wh_test_hook() -> str {
+    r#"{"event":"issue.updated","enabled":true,"fields":["number","label"],"path":"/api/automations/webhooks/old","owner":"owner-hash","version":"33333333-3333-4333-8333-333333333333"}"#
+}
+
+priv fn wh_test_stored_no_hook() -> str {
+    "{\"rule\":{\"ruleID\":\"${wh_test_id()}\",\"revision\":2},\"scope\":{},\"runs\":[]}"
+}
+
+priv fn wh_test_stored_with_hook() -> str {
+    "{\"rule\":{\"ruleID\":\"${wh_test_id()}\",\"revision\":2},\"scope\":{},\"runs\":[],\"webhook\":${wh_test_hook()}}"
+}
+
+priv fn wh_test_fence(version_json: str) -> str {
+    "\"expectedRuleID\":\"${wh_test_id()}\",\"expectedRevision\":2,\"expectedWebhookVersion\":${version_json}"
+}
+
+priv fn wh_test_map(hook: str, payload: str) -> Option<std.json.Value> {
+    webhook_settings_map_data_value(wh_test_doc("{\"hook\":${hook},\"payload\":${payload}}"))
+}
+
+priv fn wh_test_manage(stored: str, input: str, has_input: bool) -> Option<std.json.Value> {
+    webhook_settings_manage_value(wh_test_doc("{\"stored\":${stored},\"input\":${input},\"hasInput\":${if has_input { "true" } else { "false" }},\"owner\":\"${wh_test_owner()}\"}"))
+}
+
+priv fn wh_test_apply(input: str) -> Option<std.json.Value> {
+    webhook_settings_apply_value(wh_test_doc(input))
+}
+
+test "webhook settings mapHookData validates payload, event and scalar fields in order" {
+    let hook = wh_test_hook()
+    assert wh_test_opt(wh_test_map(hook, "null")) == "NONE"
+    assert wh_test_opt(wh_test_map(hook, "[]")) == "NONE"
+    assert wh_test_opt(wh_test_map(hook, "\"x\"")) == "NONE"
+    assert wh_test_opt(wh_test_map(hook, "{\"number\":1}")) == "NONE"
+    assert wh_test_opt(wh_test_map(hook, "{\"event\":\"\",\"number\":1,\"label\":\"x\"}")) == "NONE"
+    assert wh_test_opt(wh_test_map(hook, "{\"event\":\"bad event\",\"number\":1,\"label\":\"x\"}")) == "NONE"
+    let long_event = "a".repeat(65)
+    assert wh_test_opt(wh_test_map(hook, "{\"event\":\"${long_event}\",\"number\":1,\"label\":\"x\"}")) == "NONE"
+    let max_event = "a".repeat(64)
+    assert wh_test_opt(wh_test_map(hook, "{\"event\":\"${max_event}\",\"number\":1,\"label\":\"x\"}")) ==
+        "{\"matched\":false,\"data\":{}}"
+    assert wh_test_opt(wh_test_map(hook, "{\"event\":\"issue.updated\"}")) == "NONE"
+    assert wh_test_opt(wh_test_map(hook, "{\"event\":\"other\"}")) == "{\"matched\":false,\"data\":{}}"
+    // Event mismatch wins before field validation.
+    assert wh_test_opt(wh_test_map(hook, "{\"event\":\"other\",\"number\":{}}")) == "{\"matched\":false,\"data\":{}}"
+
+    // Hook field order, not payload order, shapes the mapped data object.
+    assert wh_test_opt(wh_test_map(hook,
+        "{\"event\":\"issue.updated\",\"label\":\"bug\",\"number\":18,\"ignored\":\"secret\"}")) ==
+        "{\"matched\":true,\"data\":{\"number\":18,\"label\":\"bug\"}}"
+    assert wh_test_opt(wh_test_map(hook,
+        "{\"event\":\"issue.updated\",\"number\":null,\"label\":true}")) ==
+        "{\"matched\":true,\"data\":{\"number\":null,\"label\":true}}"
+    assert wh_test_opt(wh_test_map(hook,
+        "{\"event\":\"issue.updated\",\"number\":1.5,\"label\":\"x\"}")) ==
+        "{\"matched\":true,\"data\":{\"number\":1.5,\"label\":\"x\"}}"
+    let ok1024 = "x".repeat(1024)
+    assert wh_test_opt(wh_test_map(hook,
+        "{\"event\":\"issue.updated\",\"number\":18,\"label\":\"${ok1024}\"}")).contains(ok1024)
+    let bad1025 = "x".repeat(1025)
+    assert wh_test_opt(wh_test_map(hook,
+        "{\"event\":\"issue.updated\",\"number\":18,\"label\":\"${bad1025}\"}")) == "NONE"
+    // Zod v4 max length counts Unicode code points, not UTF-16 units.
+    let emoji1024 = "😀".repeat(1024)
+    assert wh_test_opt(wh_test_map(hook,
+        "{\"event\":\"issue.updated\",\"number\":18,\"label\":\"${emoji1024}\"}")).contains(emoji1024)
+    let emoji1025 = "😀".repeat(1025)
+    assert wh_test_opt(wh_test_map(hook,
+        "{\"event\":\"issue.updated\",\"number\":18,\"label\":\"${emoji1025}\"}")) == "NONE"
+    for bad in ["{}", "[]", "{\"__aboiteauNonFiniteNumber__\":true}"] {
+        assert wh_test_opt(wh_test_map(hook,
+            "{\"event\":\"issue.updated\",\"number\":${bad},\"label\":\"x\"}")) == "NONE"
+    }
+}
+
+test "webhook settings manage reads existing view and validates strict edits with exact precedence" {
+    assert wh_test_opt(wh_test_manage(wh_test_stored_no_hook(), "null", false)) ==
+        r#"{"kind":"response","status":200,"body":{"webhook":null}}"#
+    assert wh_test_opt(wh_test_manage(wh_test_stored_with_hook(), "null", false)) ==
+        r#"{"kind":"response","status":200,"body":{"webhook":{"version":"33333333-3333-4333-8333-333333333333","path":"/api/automations/webhooks/old","enabled":true,"event":"issue.updated","fields":["number","label"]}}}"#
+
+    // Owner mismatch hides the saved hook, so GET returns null and create is current.
+    let mismatch = "{\"stored\":${wh_test_stored_with_hook()},\"input\":null,\"hasInput\":false,\"owner\":\"other-owner\"}"
+    assert wh_test_opt(webhook_settings_manage_value(wh_test_doc(mismatch))) ==
+        r#"{"kind":"response","status":200,"body":{"webhook":null}}"#
+    let create_mismatch = "{\"stored\":${wh_test_stored_with_hook()},\"input\":{\"expectedRuleID\":\"${wh_test_id()}\",\"expectedRevision\":2,\"expectedWebhookVersion\":null,\"action\":\"create\",\"enabled\":true,\"event\":\"issue.updated\",\"fields\":[]},\"hasInput\":true,\"owner\":\"other-owner\"}"
+    assert wh_test_opt(webhook_settings_manage_value(wh_test_doc(create_mismatch))).contains(r#""kind":"apply""#)
+
+    let invalid_body = r#"{"kind":"response","status":400,"body":{"error":"Check the event name and selected scalar fields."}}"#
+    let fence = wh_test_fence("null")
+    for input in [
+        "null", "[]", "\"x\"", "{}",
+        "{\"expectedRuleID\":\"bad\",\"expectedRevision\":2,\"expectedWebhookVersion\":null,\"action\":\"revoke\"}",
+        "{\"expectedRuleID\":\"${wh_test_id()}\",\"expectedRevision\":0,\"expectedWebhookVersion\":null,\"action\":\"revoke\"}",
+        "{\"expectedRuleID\":\"${wh_test_id()}\",\"expectedRevision\":1.5,\"expectedWebhookVersion\":null,\"action\":\"revoke\"}",
+        "{\"expectedRuleID\":\"${wh_test_id()}\",\"expectedRevision\":9007199254740992,\"expectedWebhookVersion\":null,\"action\":\"revoke\"}",
+        "{\"expectedRuleID\":\"${wh_test_id()}\",\"expectedRevision\":2,\"expectedWebhookVersion\":\"bad\",\"action\":\"revoke\"}",
+        "{\"expectedRuleID\":\"${wh_test_id()}\",\"expectedRevision\":2,\"action\":\"revoke\"}",
+        "{\"expectedRuleID\":\"${wh_test_id()}\",\"expectedRevision\":2,\"expectedWebhookVersion\":null,\"action\":\"other\"}",
+        "{\"expectedRuleID\":\"${wh_test_id()}\",\"expectedRevision\":2,\"expectedWebhookVersion\":null,\"action\":\"revoke\",\"extra\":1}",
+        "{\"expectedRuleID\":\"${wh_test_id()}\",\"expectedRevision\":2,\"expectedWebhookVersion\":null,\"action\":\"rotate\",\"enabled\":true}",
+        "{\"expectedRuleID\":\"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF\",\"expectedRevision\":2,\"expectedWebhookVersion\":null,\"action\":\"revoke\"}",
+        "{\"expectedRuleID\":\"${wh_test_id()}\",\"expectedRevision\":2,\"expectedWebhookVersion\":null,\"action\":\"create\"}",
+        "{${fence},\"action\":\"create\",\"enabled\":true,\"event\":\"issue.updated\",\"fields\":[\"a\",\"a\"]}",
+        "{${fence},\"action\":\"create\",\"enabled\":true,\"event\":\"bad event\",\"fields\":[\"a\"]}",
+        "{${fence},\"action\":\"create\",\"enabled\":true,\"event\":\"issue.updated\",\"fields\":[\"Token\"]}",
+        "{${fence},\"action\":\"create\",\"enabled\":true,\"event\":\"issue.updated\",\"fields\":[\"__proto__\"]}",
+        "{${fence},\"action\":\"create\",\"enabled\":true,\"event\":\"issue.updated\",\"fields\":[\"1bad\"]}",
+        "{${fence},\"action\":\"create\",\"enabled\":true,\"event\":\"issue.updated\",\"fields\":\"x\"}",
+        "{${fence},\"action\":\"test\"}",
+        "{${fence},\"action\":\"test\",\"sample\":[]}",
+        "{${fence},\"action\":\"test\",\"sample\":null}",
+        "{${fence},\"action\":\"test\",\"sample\":{},\"extra\":1}",
+    ] {
+        assert wh_test_opt(wh_test_manage(wh_test_stored_no_hook(), input, true)) == invalid_body
+    }
+    // Boundary field list: 8 accepted, 9 rejected; case-distinct duplicates accepted.
+    let eight = "[\"a\",\"A\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\"]"
+    let nine = "[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\"]"
+    let ok_eight = "{${fence},\"action\":\"create\",\"enabled\":true,\"event\":\"e\",\"fields\":${eight}}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_no_hook(), ok_eight, true)).contains(r#""kind":"apply""#)
+    let bad_nine = "{${fence},\"action\":\"create\",\"enabled\":true,\"event\":\"e\",\"fields\":${nine}}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_no_hook(), bad_nine, true)) == invalid_body
+    // Nil UUID and max sentinel UUID are accepted by z.uuid(); max lowercase f reaches stale.
+    let nil_ok = "{\"expectedRuleID\":\"00000000-0000-0000-0000-000000000000\",\"expectedRevision\":2,\"expectedWebhookVersion\":null,\"action\":\"revoke\"}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_with_hook(), nil_ok, true)) ==
+        r#"{"kind":"response","status":409,"body":{"error":"The automation changed. Reload it before editing."}}"#
+    let max_ok = "{\"expectedRuleID\":\"ffffffff-ffff-ffff-ffff-ffffffffffff\",\"expectedRevision\":2,\"expectedWebhookVersion\":null,\"action\":\"revoke\"}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_with_hook(), max_ok, true)) ==
+        r#"{"kind":"response","status":409,"body":{"error":"The automation changed. Reload it before editing."}}"#
+}
+
+test "webhook settings manage enforces fence, owner and action precedence" {
+    let stale = r#"{"kind":"response","status":409,"body":{"error":"The automation changed. Reload it before editing."}}"#
+    let fence = wh_test_fence("\"${wh_test_version()}\"")
+    // Current fence with saved hook succeeds.
+    let revoke = "{${fence},\"action\":\"revoke\"}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_with_hook(), revoke, true)) ==
+        r#"{"kind":"revoke","status":200,"body":{"webhook":null}}"#
+    // Wrong expected rule/revision/version and create-with-prior are stale.
+    let wrong_rule = "{\"expectedRuleID\":\"${wh_test_other_id()}\",\"expectedRevision\":2,\"expectedWebhookVersion\":\"${wh_test_version()}\",\"action\":\"revoke\"}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_with_hook(), wrong_rule, true)) == stale
+    let wrong_rev = "{\"expectedRuleID\":\"${wh_test_id()}\",\"expectedRevision\":3,\"expectedWebhookVersion\":\"${wh_test_version()}\",\"action\":\"revoke\"}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_with_hook(), wrong_rev, true)) == stale
+    let wrong_version = "{\"expectedRuleID\":\"${wh_test_id()}\",\"expectedRevision\":2,\"expectedWebhookVersion\":\"${wh_test_other_id()}\",\"action\":\"revoke\"}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_with_hook(), wrong_version, true)) == stale
+    let null_version = "{\"expectedRuleID\":\"${wh_test_id()}\",\"expectedRevision\":2,\"expectedWebhookVersion\":null,\"action\":\"revoke\"}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_with_hook(), null_version, true)) == stale
+    let create_prior = "{${fence},\"action\":\"create\",\"enabled\":true,\"event\":\"issue.updated\",\"fields\":[]}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_with_hook(), create_prior, true)) == stale
+    // No prior rejects update/rotate/revoke/test even with null version.
+    let no_prior_fence = wh_test_fence("null")
+    for action_input in [
+        "{${no_prior_fence},\"action\":\"update\",\"enabled\":true,\"event\":\"issue.updated\",\"fields\":[]}",
+        "{${no_prior_fence},\"action\":\"rotate\"}",
+        "{${no_prior_fence},\"action\":\"revoke\"}",
+        "{${no_prior_fence},\"action\":\"test\",\"sample\":{}}",
+    ] {
+        assert wh_test_opt(wh_test_manage(wh_test_stored_no_hook(), action_input, true)) == stale
+    }
+    // Owner mismatch treats saved hook as absent: revoke with prior version is stale, null create is valid.
+    let mismatch_revoke = "{\"stored\":${wh_test_stored_with_hook()},\"input\":{${fence},\"action\":\"revoke\"},\"hasInput\":true,\"owner\":\"other-owner\"}"
+    assert wh_test_opt(webhook_settings_manage_value(wh_test_doc(mismatch_revoke))) == stale
+}
+
+test "webhook settings test preview maps samples without saving" {
+    let fence = wh_test_fence("\"${wh_test_version()}\"")
+    let sample = "{\"event\":\"issue.updated\",\"number\":22,\"label\":\"x\",\"ignored\":\"drop\"}"
+    let input = "{${fence},\"action\":\"test\",\"sample\":${sample}}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_with_hook(), input, true)) ==
+        r#"{"kind":"response","status":200,"body":{"webhook":{"version":"33333333-3333-4333-8333-333333333333","path":"/api/automations/webhooks/old","enabled":true,"event":"issue.updated","fields":["number","label"]},"preview":{"matched":true,"data":{"number":22,"label":"x"}}}}"#
+    // Event mismatch is still a valid preview with matched:false.
+    let mismatch = "{${fence},\"action\":\"test\",\"sample\":{\"event\":\"other\"}}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_with_hook(), mismatch, true)) ==
+        r#"{"kind":"response","status":200,"body":{"webhook":{"version":"33333333-3333-4333-8333-333333333333","path":"/api/automations/webhooks/old","enabled":true,"event":"issue.updated","fields":["number","label"]},"preview":{"matched":false,"data":{}}}}"#
+    // Invalid mapping (missing field or non-scalar) returns the 400 envelope.
+    let missing = "{${fence},\"action\":\"test\",\"sample\":{\"event\":\"issue.updated\",\"number\":1}}"
+    let bad_scalar = "{${fence},\"action\":\"test\",\"sample\":{\"event\":\"issue.updated\",\"number\":{},\"label\":\"x\"}}"
+    let no_event = "{${fence},\"action\":\"test\",\"sample\":{}}"
+    for case_input in [missing, bad_scalar, no_event] {
+        assert wh_test_opt(wh_test_manage(wh_test_stored_with_hook(), case_input, true)) ==
+            r#"{"kind":"response","status":400,"body":{"error":"Check the event name and selected scalar fields."}}"#
+    }
+}
+
+test "webhook settings manage plans create, update and rotate then applies credentials" {
+    let no_hook_fence = wh_test_fence("null")
+    let create_input = "{${no_hook_fence},\"action\":\"create\",\"enabled\":true,\"event\":\"issue.updated\",\"fields\":[\"number\",\"label\"]}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_no_hook(), create_input, true)) ==
+        r#"{"kind":"apply","action":"create","reusePath":false,"priorPath":null,"config":{"event":"issue.updated","enabled":true,"fields":["number","label"]},"prior":null}"#
+
+    let config = r#"{"event":"issue.updated","enabled":true,"fields":["number","label"]}"#
+    let applied_create = wh_test_apply("{\"action\":\"create\",\"prior\":null,\"config\":${config},\"path\":\"/api/automations/webhooks/new\",\"owner\":\"owner-hash\",\"version\":\"44444444-4444-4444-8444-444444444444\",\"hasSecret\":true,\"secret\":\"secret-1\"}")
+    assert wh_test_opt(applied_create) ==
+        r#"{"webhook":{"event":"issue.updated","enabled":true,"fields":["number","label"],"path":"/api/automations/webhooks/new","owner":"owner-hash","version":"44444444-4444-4444-8444-444444444444"},"body":{"webhook":{"version":"44444444-4444-4444-8444-444444444444","path":"/api/automations/webhooks/new","enabled":true,"event":"issue.updated","fields":["number","label"]},"secret":"secret-1"}}"#
+
+    let hook_fence = wh_test_fence("\"${wh_test_version()}\"")
+    let update_input = "{${hook_fence},\"action\":\"update\",\"enabled\":false,\"event\":\"issue.closed\",\"fields\":[\"number\"]}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_with_hook(), update_input, true)) ==
+        r#"{"kind":"apply","action":"update","reusePath":true,"priorPath":"/api/automations/webhooks/old","config":{"event":"issue.closed","enabled":false,"fields":["number"]},"prior":null}"#
+    let applied_update = wh_test_apply("{\"action\":\"update\",\"prior\":null,\"config\":{\"event\":\"issue.closed\",\"enabled\":false,\"fields\":[\"number\"]},\"path\":\"/api/automations/webhooks/old\",\"owner\":\"owner-hash\",\"version\":\"44444444-4444-4444-8444-444444444444\",\"hasSecret\":false,\"secret\":null}")
+    assert wh_test_opt(applied_update) ==
+        r#"{"webhook":{"event":"issue.closed","enabled":false,"fields":["number"],"path":"/api/automations/webhooks/old","owner":"owner-hash","version":"44444444-4444-4444-8444-444444444444"},"body":{"webhook":{"version":"44444444-4444-4444-8444-444444444444","path":"/api/automations/webhooks/old","enabled":false,"event":"issue.closed","fields":["number"]}}}"#
+
+    let rotate_input = "{${hook_fence},\"action\":\"rotate\"}"
+    assert wh_test_opt(wh_test_manage(wh_test_stored_with_hook(), rotate_input, true)) ==
+        "{\"kind\":\"apply\",\"action\":\"rotate\",\"reusePath\":false,\"priorPath\":null,\"config\":null,\"prior\":${wh_test_hook()}}"
+    // Rotation spreads the prior hook, preserving extra keys and key positions while overriding path/owner/version.
+    let prior = r#"{"event":"issue.updated","enabled":true,"fields":["number"],"note":"keep","path":"/old","owner":"old-owner","version":"33333333-3333-4333-8333-333333333333"}"#
+    let applied_rotate = wh_test_apply("{\"action\":\"rotate\",\"prior\":${prior},\"config\":null,\"path\":\"/new\",\"owner\":\"owner-hash\",\"version\":\"44444444-4444-4444-8444-444444444444\",\"hasSecret\":true,\"secret\":\"secret-2\"}")
+    assert wh_test_opt(applied_rotate) ==
+        r#"{"webhook":{"event":"issue.updated","enabled":true,"fields":["number"],"note":"keep","path":"/new","owner":"owner-hash","version":"44444444-4444-4444-8444-444444444444"},"body":{"webhook":{"version":"44444444-4444-4444-8444-444444444444","path":"/new","enabled":true,"event":"issue.updated","fields":["number"]},"secret":"secret-2"}}"#
+}
+
+test "webhook settings ABI wrappers refuse malformed input and preserve null mapping" {
+    let out: [u8; 1024] = [0; 1024]
+    assert wasm_webhook_settings_map_data(std.bytes.of_str("not-json"), mut out) == -2
+    assert wasm_webhook_settings_map_data(std.bytes.of_str("[]"), mut out) == -2
+    let n = wasm_webhook_settings_map_data(std.bytes.of_str("{\"hook\":${wh_test_hook()},\"payload\":[]}"), mut out)
+    assert (std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "") == "null"
+    assert wasm_webhook_settings_manage(std.bytes.of_str("not-json"), mut out) == -2
+    assert wasm_webhook_settings_manage(std.bytes.of_str("[]"), mut out) == -2
+    assert wasm_webhook_settings_apply(std.bytes.of_str("not-json"), mut out) == -2
+    assert wasm_webhook_settings_apply(std.bytes.of_str("{\"action\":\"watch\"}"), mut out) == -2
+    assert wasm_webhook_settings_apply(std.bytes.of_str("{\"action\":\"rotate\",\"prior\":null}"), mut out) == -2
+}

@@ -68,6 +68,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
 | `src/blood/wasm-slack-adapter.ts` | Wasm export signatures for Slack adapter decision methods |
 | `src/blood/wasm-automations.ts` | Wasm export signatures for conversation automation decision methods |
+| `src/blood/api-webhook-settings.ts` | Webhook-settings field mapping, strict edit validation, fence/owner/version/action gates, preview, view and post-credential apply decision methods |
+| `src/blood/wasm-webhook-settings.ts` | Wasm export signatures for webhook-settings decision methods |
 | `src/blood/wasm-control-plane.ts` | Wasm export signatures for conversation control-plane decision methods |
 | `src/blood/wasm-images.ts` | Wasm export signatures for conversation image-selection decision methods |
 | `src/blood/stored-json.ts` | Shared stored-record undefined-marker decoding, decoded/boolean/flag JSON-call helpers reused by admissions and workspace APIs |
@@ -164,6 +166,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/workspace-publish.ts` | `workspace_publish.blood` | route/reply and error precedence plans, retained-metadata and binding/access/selection gates, review projection, start/resume/reconcile/stage and push-result/confirm plans, pull-request defaults, receipt/journal projection, evidence selection/composition/update/summary decisions | storage/DO and GitHub/runtime I/O, Response assembly, clocks, error classes and orchestration |
 | `src/conversation/workspace-file-tools.ts` | `workspace_file_tools.blood` | tool names and registration descriptors/schemas, plugin gate, path grants, read/edit/head/observe input validation, canonical edit input and handle/ledger keys, proposed intent, claim/save plans, receipt/result/queue-position validation and projection, edit/inspect/read/head response plans, post failure text and dispatch gate | Request/Response and workspace fetch, ledger transactions, SHA-256/random UUIDs, timeouts, error-class throws and orchestration |
 | `src/conversation/automations.ts` | `automations.blood` (reusing `turns.blood`, `branch_grant.blood`, `workspace_review_evidence.blood`, `work_turn_link.blood`, `conversation_admissions.blood` helpers and `abi.blood`) | control path and route/method precedence, scope/owner/destination fences, rule-fence and manual-run strict validation, stale-schedule and save/removal gates, stored-record and prior-run projection, public run/receipt ordering, live/bounded receipt selection, occurrence/admission/owner decisions, wake/arm scheduling plans, delivery readiness/destination verification/retry/exhaustion plans, stable status-view sorting and decoration, exact error/reply envelopes | Intl schedule planning, storage/DO transactions and locks, clocks, random UUIDs, Slack/GitHub/workspace I/O, error-class/Response construction and orchestration |
+| `src/conversation/webhook-settings.ts` | `webhook_settings.blood` (reusing `branch_grant.blood` UUID validation, `conversation_admissions.blood` JSON helpers and `abi.blood`) | `mapHookData` payload/event/Unicode-code-point scalar projection and field order, strict create/update/rotate/revoke/test edit validation (UUID version/sentinel, safe-integer revision, event/field/reserved/duplicate/max-8 bounds, sample record), fence/owner/version/action current-gate precedence, test preview mapping, saved-hook view field order, ordered create/update/rotate/revoke effect plans and post-credential webhook/body assembly including rotation spread key order and secret omission | `webhookCredentials` cryptography, `crypto.randomUUID`, storage transaction/save orchestration, error class/`Response` construction |
 | `src/conversation/control-plane.ts` | `control_plane.blood` (reusing `questions.blood`, `slack_forms.blood`, `workspace_review_evidence.blood`, `conversation_admissions.blood` and `control_auth.blood`/`abi.blood` helpers) | constants and denial feedback JS-trim/UTF-16 bound, answer input validation and fallback order, answer plan state/repository-turn gates, answer error classification precedence, owner/session/phase and pending-form gates, pending-forms access, question precheck/filter/projection and unavailable plans, Slack input/state gates and form selection/secret/field/answer validation, permission scoped/fallback/owner-session/reply-decision/live/error/generic-gate/scoped-result plans and permission telemetry descriptors, repository turn, reply-upgrade/form plans, form observation payload with explicit undefined markers, ok response and Slack catch envelopes | storage/DO reads and writes, transactions and locks, OpenCode client calls, SecretField sealing, clocks (`Date.now`), crypto/token generation, telemetry emission, error classes/throw mapping, `Response` construction and orchestration |
 | `src/conversation/webhook-delivery.ts` | `webhook_delivery.blood` (reusing `automations.blood` route-path constants, `tenancy.blood` conversation-key parsing, `slack_forms.blood` JS number formatting, `provider_catalog_cache.blood` numeric JSON values, `conversation_admissions.blood` JSON/option helpers and `abi.blood`) | route/settings predicates, request/owner/ingest-owner/scope gates, receive hook/path/timestamp gates, 60-second 30-request rate plan, 7-day receipt liveness/key/expiry range/delete/log-key plans, duplicate conflict/replay plans, hook event-pattern validation and scalar payload mapping/projection, evaluation precedence, untrusted task assembly, blocked-entry/receipt/acknowledgement/error response plans | Durable Object storage/transactions/locks, D1 owner-identity reads, SHA-256 digests, random UUIDs, clocks (`Date.now`), `Request.json` parsing, `Response` construction and orchestration |
 | `src/decision.ts` | `decision.blood` | System One envelope validation, answer/probability clamping and order, memory verdict, rules marker regex, 4000-unit trim | network fetch, System One constants, memory candidate request object |
@@ -351,9 +354,8 @@ transports. Relative to the open tickets:
   image-selection/start/freshness/snapshot decisions now run in Blood
   alongside accounting and reservations; `recovery-actions` is already
   covered by `recovery_actions.blood`. The next high-value ticket-aligned
-  candidates are `src/conversation/webhook-settings.ts`,
-  `src/workspace-source-checkpoint.ts`, `src/conversation/readiness.ts` and
-  the remaining conversation maintenance and settings/usage route decisions.
+  candidates are `src/conversation/startup-context.ts` and the remaining
+  conversation maintenance and settings/usage route decisions.
   decisions, checkpoint archive/publication/retry/capture decisions and
   conversation readiness restore/configure/start/provider-sync decisions now
   run in Blood alongside accounting and reservations; `recovery-actions` is
@@ -2458,10 +2460,10 @@ lifecycle metadata, `workspace_publish.blood` retained-publication metadata,
 validation, `abi.blood` value helpers, and the existing `images.blood`
 benign-command/history helpers (exposed publicly rather than copied). The route
 is an opt-in binding path, so every pure decision stays under 7.1 us with
-storage/list effects preserving the original read order. The next single-file
-candidate is `src/conversation/webhook-settings.ts` (owner/hook validation,
-event/field mapping and saved-hook projection), alongside
-`src/conversation/startup-context.ts` and the remaining conversation
+storage/list effects preserving the original read order.
+`src/conversation/webhook-settings.ts` is now ported in the following wave.
+The next single-file candidate is `src/conversation/startup-context.ts` (startup
+context projection and selection), alongside the remaining conversation
 maintenance/settings-usage routes.
 ### Wave added on 2026-12-25 (GitHub review journal decisions)
 
