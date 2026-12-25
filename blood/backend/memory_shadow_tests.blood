@@ -1,0 +1,143 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/memory_shadow.blood.
+
+priv fn ms_constants_out() -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = memory_shadow_constants_abi(mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn ms_config_out(input: str) -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = memory_shadow_config_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn ms_record_out(input: str) -> str {
+    let out: [u8; 8192] = [0; 8192]
+    let n = memory_shadow_record_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn ms_list_out(input: str) -> str {
+    let out: [u8; 8192] = [0; 8192]
+    let n = memory_shadow_list_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn ms_append_out(input: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = memory_shadow_append_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "memory shadow: constants and deployment configuration" {
+    assert ms_constants_out() == r#"{"key":"memoryShadow","limit":20,"defaultModel":"jev-1.13"}"#
+    assert ms_config_out(r#"{"url":"https://decision.test/v1/systemone","apiKey":"k"}"#) ==
+        r#"{"configured":true,"url":"https://decision.test/v1/systemone","apiKey":"k","model":"jev-1.13"}"#
+    assert ms_config_out(r#"{"url":"https://decision.test/v1/systemone","apiKey":"k","model":"jev-2"}"#) ==
+        r#"{"configured":true,"url":"https://decision.test/v1/systemone","apiKey":"k","model":"jev-2"}"#
+    assert ms_config_out(r#"{"url":"u","apiKey":"k","model":""}"#) ==
+        r#"{"configured":true,"url":"u","apiKey":"k","model":""}"#
+    assert ms_config_out(r#"{"url":"u","apiKey":"k","model":0}"#) ==
+        r#"{"configured":true,"url":"u","apiKey":"k","model":0}"#
+    assert ms_config_out(r#"{"url":"u","apiKey":"k","model":null}"#) ==
+        r#"{"configured":true,"url":"u","apiKey":"k","model":"jev-1.13"}"#
+    for missing in [
+        r#"{}"#,
+        r#"{"url":"https://decision.test/v1/systemone"}"#,
+        r#"{"apiKey":"k"}"#,
+        r#"{"url":"","apiKey":"k"}"#,
+        r#"{"url":"u","apiKey":""}"#,
+        r#"{"url":"u","apiKey":null}"#,
+        r#"{"url":null,"apiKey":"k"}"#,
+        r#"{"url":false,"apiKey":"k"}"#,
+        r#"{"url":0,"apiKey":"k"}"#,
+    ] {
+        assert ms_config_out(missing) == "{\"configured\":false}"
+    }
+    for bad in ["{", "", "null", "[]", "1"] {
+        assert ms_config_out(bad) == "REFUSED:-2"
+    }
+}
+
+test "memory shadow: record projection order, omission and fallback error" {
+    let full = r#"{"started":1000,"source":"model","verdict":{"decision":"accept","probability":0.97,"scope":"user","scopeConfidence":0.4},"modelPresent":true,"model":"jev-1.13","inputTokensPresent":true,"inputTokens":700,"latencyMs":40,"errorPresent":false}"#
+    assert ms_record_out(full) ==
+        r#"{"at":1000,"source":"model","decision":"accept","probability":0.97,"scope":"user","scopeConfidence":0.4,"model":"jev-1.13","inputTokens":700,"latencyMs":40}"#
+    let absent = r#"{"started":1000,"source":"model","verdict":{"decision":"absent"},"modelPresent":false,"inputTokensPresent":false,"latencyMs":40,"errorPresent":false}"#
+    assert ms_record_out(absent) ==
+        r#"{"at":1000,"source":"model","decision":"absent","latencyMs":40}"#
+    let reject = r#"{"started":1500,"source":"model","verdict":{"decision":"reject","probability":0.2},"modelPresent":true,"model":"jev-1.13","inputTokensPresent":true,"inputTokens":0,"latencyMs":0,"errorPresent":false}"#
+    assert ms_record_out(reject) ==
+        r#"{"at":1500,"source":"model","decision":"reject","probability":0.2,"model":"jev-1.13","inputTokens":0,"latencyMs":0}"#
+    let fallback = r#"{"started":2000,"source":"rules","verdict":{"decision":"accept","probability":1},"modelPresent":false,"inputTokensPresent":false,"latencyMs":7,"errorPresent":true,"error":"provider returned 529"}"#
+    assert ms_record_out(fallback) ==
+        r#"{"at":2000,"source":"rules","decision":"accept","probability":1,"latencyMs":7,"error":"provider returned 529"}"#
+    assert ms_record_out(r#"{"started":0,"source":"rules","verdict":{"decision":"accept","probability":0,"scope":"","scopeConfidence":0},"modelPresent":true,"model":null,"inputTokensPresent":false,"latencyMs":0,"errorPresent":true,"error":""}"#) ==
+        r#"{"at":0,"source":"rules","decision":"accept","probability":0,"scope":"","scopeConfidence":0,"model":null,"latencyMs":0,"error":""}"#
+    assert ms_record_out(r#"{"started":"t0","source":"model","verdict":{"decision":"absent"},"latencyMs":3.5}"#) ==
+        r#"{"at":"t0","source":"model","decision":"absent","latencyMs":3.5}"#
+    for bad in [
+        "{}", "[]", "null", "1", "{",
+        r#"{"started":1,"source":"other","verdict":{"decision":"accept"},"latencyMs":1}"#,
+        r#"{"started":1,"source":"model","verdict":{"decision":"maybe"},"latencyMs":1}"#,
+        r#"{"started":1,"source":"model","verdict":"accept","latencyMs":1}"#,
+        r#"{"started":1,"source":"model","latencyMs":1}"#,
+        r#"{"source":"model","verdict":{"decision":"accept"},"latencyMs":1}"#,
+        r#"{"started":1,"source":"model","verdict":{"decision":"accept"}}"#,
+        r#"{"started":1,"source":"model","verdict":{},"latencyMs":1}"#,
+    ] {
+        assert ms_record_out(bad) == "REFUSED:-2"
+    }
+}
+
+test "memory shadow: stored list normalization and bounded newest-first append" {
+    assert ms_list_out(r#"{"stored":[{"at":1},{"at":2}]}"#) == r#"[{"at":1},{"at":2}]"#
+    assert ms_list_out(r#"{"stored":[]}"#) == "[]"
+    for not_array in [
+        "{}", r#"{"stored":{}}"#, r#"{"stored":"x"}"#, r#"{"stored":1}"#,
+        r#"{"stored":true}"#, r#"{"stored":null}"#,
+    ] {
+        assert ms_list_out(not_array) == "[]"
+    }
+    for bad in ["{", "", "null", "[]", "1"] {
+        assert ms_list_out(bad) == "REFUSED:-2"
+    }
+
+    let rec = r#"{"at":30,"source":"model","decision":"accept","latencyMs":1}"#
+    assert ms_append_out("{\"stored\":[{\"at\":3}],\"record\":${rec}}") ==
+        "[${rec},{\"at\":3}]"
+    assert ms_append_out("{\"record\":${rec}}") == "[${rec}]"
+    assert ms_append_out("{\"stored\":null,\"record\":${rec}}") == "[${rec}]"
+    assert ms_append_out("{\"stored\":{},\"record\":${rec}}") == "[${rec}]"
+    assert ms_append_out("{\"stored\":\"x\",\"record\":${rec}}") == "[${rec}]"
+    for bad in [
+        "{}",
+        "{\"record\":null}",
+        "{\"record\":[]}",
+        "{\"stored\":[],\"record\":\"x\"}",
+        "{",
+    ] {
+        assert ms_append_out(bad) == "REFUSED:-2"
+    }
+
+    let existing: str = "["
+    for i in 0..20 {
+        if i > 0 { existing.push(",") }
+        existing.push("{\"at\":__I__}".replace("__I__", format_number(i.to_f64())))
+    }
+    existing.push("]")
+    let expected: str = "[${rec}"
+    for i in 0..19 {
+        expected.push(",{\"at\":__I__}".replace("__I__", format_number(i.to_f64())))
+    }
+    expected.push("]")
+    assert ms_append_out("{\"stored\":${existing},\"record\":${rec}}") == expected
+}

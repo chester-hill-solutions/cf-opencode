@@ -1,3 +1,5 @@
+import { backend } from "../blood/backend"
+import type { MemoryShadowRecordJson } from "../blood/types"
 import { memoryCandidateRequest, memoryVerdict, rulesDecision, systemOneDecision, type DecisionPort } from "../decision"
 
 /**
@@ -5,25 +7,18 @@ import { memoryCandidateRequest, memoryVerdict, rulesDecision, systemOneDecision
  * worth remembering — and record the decision instead of acting on it. Nothing
  * here writes memory, starts a runtime, or touches the turn: the review runs
  * after settlement and its failure is invisible to the conversation.
+ *
+ * Configuration, record field-order projection, list normalization and the
+ * bounded newest-first append plan run in blood/backend/memory_shadow.blood.
+ * Storage reads/writes, the clock, provider calls and fallback stay here.
  */
 
-export const MEMORY_SHADOW_KEY = "memoryShadow"
-export const MEMORY_SHADOW_LIMIT = 20
+const SHADOW = backend.memoryShadowConstants()
+export const MEMORY_SHADOW_KEY = SHADOW.key
+export const MEMORY_SHADOW_LIMIT = SHADOW.limit
 
-export interface MemoryShadowRecord {
-  at: number
-  /** Which provider answered: the configured model, or the offline rules baseline. */
-  source: "model" | "rules"
-  decision: "accept" | "reject" | "absent"
-  probability?: number
-  scope?: string
-  scopeConfidence?: number
-  model?: string
-  inputTokens?: number
-  latencyMs: number
-  /** Present when the model failed and the rules baseline answered instead. */
-  error?: string
-}
+/** One recorded shadow review; fields and order live in MemoryShadowRecordJson. */
+export interface MemoryShadowRecord extends MemoryShadowRecordJson {}
 
 export interface MemoryShadowOptions {
   storage: DurableObjectStorage
@@ -43,46 +38,52 @@ export class ConversationMemoryShadow {
     const started = this.now()
     let record: MemoryShadowRecord
     try {
-      record = await this.measure("model", model, turn, started)
+      record = await this.measure("model", model, turn, { started })
     } catch (error) {
       // Fall back to the offline baseline, but keep the failure on the record so
       // a quiet provider problem cannot look like a working filter.
       const reason = error instanceof Error ? error.message : String(error)
-      record = { ...await this.measure("rules", this.options.rules(), turn, started), error: reason }
+      record = await this.measure("rules", this.options.rules(), turn, { started, error: reason })
     }
     await this.append(record)
   }
 
   async list(): Promise<MemoryShadowRecord[]> {
     const stored = await this.options.storage.get<MemoryShadowRecord[]>(MEMORY_SHADOW_KEY).catch(() => undefined)
-    return Array.isArray(stored) ? stored : []
+    return backend.memoryShadowList({ stored })
   }
 
   private async measure(
     source: MemoryShadowRecord["source"],
     port: DecisionPort,
     turn: { user: string; assistant: string },
-    started: number,
+    timing: { started: number; error?: string },
   ): Promise<MemoryShadowRecord> {
     const result = await port.decide(memoryCandidateRequest(turn))
     const verdict = memoryVerdict(result)
-    return {
-      at: started,
+    const modelPresent = result.model !== undefined
+    const model = modelPresent ? result.model : null
+    const inputTokensPresent = result.inputTokens !== undefined
+    const inputTokens = inputTokensPresent ? result.inputTokens : null
+    return backend.memoryShadowRecord({
+      started: timing.started,
       source,
-      decision: verdict.decision,
-      ...(verdict.probability === undefined ? {} : { probability: verdict.probability }),
-      ...(verdict.scope === undefined ? {} : { scope: verdict.scope }),
-      ...(verdict.scopeConfidence === undefined ? {} : { scopeConfidence: verdict.scopeConfidence }),
-      ...(result.model === undefined ? {} : { model: result.model }),
-      ...(result.inputTokens === undefined ? {} : { inputTokens: result.inputTokens }),
-      latencyMs: this.now() - started,
-    }
+      verdict,
+      modelPresent,
+      model,
+      inputTokensPresent,
+      inputTokens,
+      latencyMs: this.now() - timing.started,
+      errorPresent: timing.error !== undefined,
+      error: timing.error ?? null,
+    })
   }
 
   /** Newest first, bounded so evidence cannot grow the conversation state forever. */
   private async append(record: MemoryShadowRecord): Promise<void> {
-    const existing = await this.list()
-    await this.options.storage.put(MEMORY_SHADOW_KEY, [record, ...existing].slice(0, MEMORY_SHADOW_LIMIT)).catch(() => {})
+    const stored = await this.options.storage.get<MemoryShadowRecord[]>(MEMORY_SHADOW_KEY).catch(() => undefined)
+    const next = backend.memoryShadowAppend({ stored, record })
+    await this.options.storage.put(MEMORY_SHADOW_KEY, next).catch(() => {})
   }
 
   private now(): number {
@@ -99,12 +100,16 @@ export function memoryShadowFor(
     storage,
     // Built per call so a settings-driven restart or a test override is honoured.
     model: () => {
-      const url = env.DECISION_URL
-      const apiKey = env.DECISION_API_KEY
-      if (!url || !apiKey) return undefined
-      return systemOneDecision({ url, apiKey, model: env.DECISION_MODEL ?? "jev-1.13" })
+      const endpoint = backend.memoryShadowConfig({ url: env.DECISION_URL, apiKey: env.DECISION_API_KEY })
+      if (!endpoint.configured) return undefined
+      const config = backend.memoryShadowConfig({
+        url: endpoint.url,
+        apiKey: endpoint.apiKey,
+        model: env.DECISION_MODEL,
+      })
+      if (!config.configured) return undefined
+      return systemOneDecision({ url: config.url, apiKey: config.apiKey, model: config.model })
     },
     rules: () => rulesDecision(),
   })
 }
-
