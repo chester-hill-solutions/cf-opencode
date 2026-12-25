@@ -42,8 +42,9 @@ import { workspaceFileToolsBackend } from "./api-workspace-file-tools.js"
 import { messagePipelineBackend } from "./api-message-pipeline.js"
 import { workspaceCheckDispatcherBackend } from "./api-workspace-check-dispatcher.js"
 import { slackAdapterBackend } from "./api-slack-adapter.js"
+import { automationsBackend } from "./api-automations.js"
 
 export { BloodRefusalError, jsonForBlood } from "./runtime.js"
 export type * from "./types.js"
 
-export const backend = { ... baseBackend, ... policyBackend, ... workBackend, ... turnsBackend, ... grantsBackend, ... workspaceLifecycleBackend, ... workspaceSyncBackend, ... turnRepliesBackend, ... turnRetryBackend, ... conversationTurnObservationBackend, ... budgetReservationsBackend, ... accountingCutoverBackend, ... conversationRuntimeUpgradesBackend, ... deliveryControlsBackend, ... conversationLeaseBackend, ... conversationAdmissionsBackend, ... conversationAdmissionRuntimeBackend, ... workspaceChecksBackend, ... workspaceAccessBackend, ... workspaceReviewBackend, ... workspacePublishBackend, ... workspaceCheckDispatcherBackend, ... workspaceFileToolsBackend, ... messagePipelineBackend, ... checkpointsBackend, ... sourceCheckpointBackend, ... slackAdapterBackend }
+export const backend = { ... baseBackend, ... policyBackend, ... workBackend, ... turnsBackend, ... grantsBackend, ... workspaceLifecycleBackend, ... workspaceSyncBackend, ... turnRepliesBackend, ... turnRetryBackend, ... conversationTurnObservationBackend, ... budgetReservationsBackend, ... accountingCutoverBackend, ... conversationRuntimeUpgradesBackend, ... deliveryControlsBackend, ... conversationLeaseBackend, ... conversationAdmissionsBackend, ... conversationAdmissionRuntimeBackend, ... workspaceChecksBackend, ... workspaceAccessBackend, ... workspaceReviewBackend, ... workspacePublishBackend, ... workspaceCheckDispatcherBackend, ... workspaceFileToolsBackend, ... messagePipelineBackend, ... checkpointsBackend, ... sourceCheckpointBackend, ... slackAdapterBackend, ... automationsBackend }
