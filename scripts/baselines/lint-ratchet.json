@@ -112,8 +112,6 @@
       "src/conversation.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",
       "src/conversation.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#2",
       "src/conversation/final-replies.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",
-      "src/conversation/runtime-gate.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",
-      "src/conversation/runtime-gate.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#2",
       "src/conversation/scheduler.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",
       "src/conversation/slack-adapter.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",
       "src/index.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",

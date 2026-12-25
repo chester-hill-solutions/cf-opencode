@@ -1,0 +1,266 @@
+namespace aboiteau.backend
+
+// Pure runtime use/exclusive gate policy from src/conversation/runtime-gate.ts.
+//
+// Admission precedence (immediate use, immediate exclusive, queued waiter and
+// drain order), demand epoch accounting, pending-writer accounting, release
+// transitions, queue/kind validation and ordered admit plans live here.
+// Promise waiters/resolvers, async operation invocation, try/finally release
+// orchestration and the Waiter callback queue stay in TypeScript. Reuses
+// abi.blood read_json/write_text and conversation_admissions.blood ordered
+// JSON-object helpers instead of duplicating them.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   runtime_gate_acquire
+//     {"kind":"use"|"exclusive","runningUses":n,"runningExclusive":bool,
+//      "pendingWriters":n,"epoch":n,"queue":["use"|"exclusive",...]}
+//     -> {"runningUses":n,"runningExclusive":bool,"pendingWriters":n,
+//         "epoch":n,"enqueue":bool,"admitted":["use"|"exclusive",...]}
+//   runtime_gate_release
+//     same input shape, where kind is the operation being released
+//     -> same output shape, with enqueue=false and the ordered drain batch
+//
+// The admitted list names queued waiters to start from the front of the
+// caller's queue, in order: one exclusive writer, or one contiguous reader
+// batch stopping at the next writer fence. Use increments epoch synchronously
+// even when the caller queues; exclusive does not touch epoch.
+
+const RG_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+
+priv struct RgInput {
+    kind: str
+    runningUses: f64
+    runningExclusive: bool
+    pendingWriters: f64
+    epoch: f64
+    queue: Vec<str>
+}
+
+priv struct RgDrain {
+    runningUses: f64
+    runningExclusive: bool
+    pendingWriters: f64
+    admitted: Vec<str>
+}
+
+priv fn rg_kind_valid(kind: str) -> bool {
+    kind == "use" || kind == "exclusive"
+}
+
+priv fn rg_int_field(document: std.json.Value, key: str) -> Option<f64> {
+    let value = match ca_field_number(document, key) {
+        .Some(found) => found,
+        .None => { return .None }
+    }
+    if !std.f64.is_finite(value) { return .None }
+    if std.f64.floor(value) != value { return .None }
+    if std.f64.abs(value) > RG_MAX_SAFE_INTEGER { return .None }
+    if value < 0.0 { return .None }
+    .Some(value)
+}
+
+priv fn rg_queue_field(document: std.json.Value) -> Option<Vec<str>> {
+    let queue = match ca_opt_field(document, "queue") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let kinds: Vec<str> = []
+    for i in 0..queue.len() {
+        match queue[i].clone() {
+            .Str { value } => {
+                if !rg_kind_valid(value) { return .None }
+                kinds.push(value)
+            },
+            _ => { return .None },
+        }
+    }
+    .Some(kinds)
+}
+
+priv fn rg_parse(document: std.json.Value) -> Option<RgInput> {
+    let kind = match ca_field_string(document, "kind") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !rg_kind_valid(kind) { return .None }
+    let running_uses = match rg_int_field(document, "runningUses") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let running_exclusive = match ca_field_bool(document, "runningExclusive") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let pending_writers = match rg_int_field(document, "pendingWriters") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let epoch = match rg_int_field(document, "epoch") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let queue = match rg_queue_field(document) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    .Some(RgInput {
+        kind: kind.clone(),
+        runningUses: running_uses,
+        runningExclusive: running_exclusive,
+        pendingWriters: pending_writers,
+        epoch,
+        queue,
+    })
+}
+
+/// Admit one writer, or a contiguous reader batch up to the next writer fence.
+priv fn rg_drain(queue: Vec<str>, running_uses: f64, running_exclusive: bool, pending_writers: f64) -> RgDrain {
+    let admitted: Vec<str> = []
+    if running_exclusive || running_uses > 0.0 || queue.len() == 0 {
+        return RgDrain {
+            runningUses: running_uses,
+            runningExclusive: running_exclusive,
+            pendingWriters: pending_writers,
+            admitted,
+        }
+    }
+    if queue[0] == "exclusive" {
+        admitted.push("exclusive")
+        return RgDrain {
+            runningUses: running_uses,
+            runningExclusive: true,
+            pendingWriters: pending_writers - 1.0,
+            admitted,
+        }
+    }
+    let uses = running_uses
+    let index: u64 = 0
+    while index < queue.len() && queue[index] == "use" {
+        admitted.push("use")
+        uses += 1.0
+        index += 1
+    }
+    RgDrain {
+        runningUses: uses,
+        runningExclusive: running_exclusive,
+        pendingWriters: pending_writers,
+        admitted,
+    }
+}
+
+priv fn rg_plan_json(
+    running_uses: f64,
+    running_exclusive: bool,
+    pending_writers: f64,
+    epoch: f64,
+    enqueue: bool,
+    admitted: Vec<str>,
+) -> str {
+    let out = "{"
+    let out = ca_member(out, "runningUses", ca_num_json(running_uses))
+    let out = ca_member(out, "runningExclusive", ca_bool_json(running_exclusive))
+    let out = ca_member(out, "pendingWriters", ca_num_json(pending_writers))
+    let out = ca_member(out, "epoch", ca_num_json(epoch))
+    let out = ca_member(out, "enqueue", ca_bool_json(enqueue))
+    let out = ca_member(out, "admitted", std.json.encode<Vec<str>>(admitted))
+    out.push("}")
+    out
+}
+
+pub fn runtime_gate_acquire_value(document: std.json.Value) -> Option<str> {
+    let input = match rg_parse(document) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let is_use = input.kind == "use"
+    let epoch = if is_use { input.epoch + 1.0 } else { input.epoch }
+    let immediate = if is_use {
+        !input.runningExclusive && input.queue.len() == 0
+    } else {
+        !input.runningExclusive && input.runningUses == 0.0 && input.queue.len() == 0
+    }
+    if immediate {
+        let admitted: Vec<str> = []
+        if is_use {
+            return .Some(rg_plan_json(
+                input.runningUses + 1.0,
+                input.runningExclusive,
+                input.pendingWriters,
+                epoch,
+                false,
+                admitted,
+            ))
+        }
+        return .Some(rg_plan_json(
+            input.runningUses,
+            true,
+            input.pendingWriters,
+            epoch,
+            false,
+            admitted,
+        ))
+    }
+    let queue: Vec<str> = []
+    for i in 0..input.queue.len() { queue.push(input.queue[i].clone()) }
+    queue.push(input.kind.clone())
+    let pending = if is_use { input.pendingWriters } else { input.pendingWriters + 1.0 }
+    let drained = rg_drain(queue, input.runningUses, input.runningExclusive, pending)
+    .Some(rg_plan_json(
+        drained.runningUses,
+        drained.runningExclusive,
+        drained.pendingWriters,
+        epoch,
+        true,
+        drained.admitted,
+    ))
+}
+
+pub fn runtime_gate_release_value(document: std.json.Value) -> Option<str> {
+    let input = match rg_parse(document) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let is_use = input.kind == "use"
+    if is_use {
+        if input.runningUses < 1.0 { return .None }
+    } else {
+        if !input.runningExclusive { return .None }
+    }
+    let uses = if is_use { input.runningUses - 1.0 } else { input.runningUses }
+    let exclusive = if is_use { input.runningExclusive } else { false }
+    let drained = rg_drain(input.queue, uses, exclusive, input.pendingWriters)
+    .Some(rg_plan_json(
+        drained.runningUses,
+        drained.runningExclusive,
+        drained.pendingWriters,
+        input.epoch,
+        false,
+        drained.admitted,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn runtime_gate_acquire_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match runtime_gate_acquire_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("runtime_gate_acquire")
+pub fn wasm_runtime_gate_acquire(input: [u8], mut out: [u8]) -> i32 {
+    runtime_gate_acquire_abi(input, mut out)
+}
+
+pub fn runtime_gate_release_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match runtime_gate_release_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("runtime_gate_release")
+pub fn wasm_runtime_gate_release(input: [u8], mut out: [u8]) -> i32 {
+    runtime_gate_release_abi(input, mut out)
+}

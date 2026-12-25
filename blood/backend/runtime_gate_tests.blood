@@ -1,0 +1,111 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/runtime_gate.blood.
+
+priv fn rgt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "acquire" { runtime_gate_acquire_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "release" { runtime_gate_release_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn rgt_input(kind: str, uses: str, exclusive: str, pending: str, epoch: str, queue: str) -> str {
+    "{\"kind\":\"${kind}\",\"runningUses\":${uses},\"runningExclusive\":${exclusive},\"pendingWriters\":${pending},\"epoch\":${epoch},\"queue\":${queue}}"
+}
+
+priv fn rgt_plan(uses: str, exclusive: str, pending: str, epoch: str, enqueue: str, admitted: str) -> str {
+    "{\"runningUses\":${uses},\"runningExclusive\":${exclusive},\"pendingWriters\":${pending},\"epoch\":${epoch},\"enqueue\":${enqueue},\"admitted\":${admitted}}"
+}
+
+test "runtime_gate rejects malformed and invalid wrappers" {
+    for kind in ["acquire", "release"] {
+        assert rgt_out(kind, "{") == "REFUSED:-2"
+        assert rgt_out(kind, "[]") == "REFUSED:-2"
+        assert rgt_out(kind, "null") == "REFUSED:-2"
+        assert rgt_out(kind, r#"{}"#) == "REFUSED:-2"
+        // Unknown kind and wrong field types.
+        assert rgt_out(kind, r#"{"kind":"read","runningUses":0,"runningExclusive":false,"pendingWriters":0,"epoch":0,"queue":[]}"#) == "REFUSED:-2"
+        assert rgt_out(kind, r#"{"kind":"use","runningUses":0,"runningExclusive":false,"pendingWriters":0,"epoch":0}"#) == "REFUSED:-2"
+        assert rgt_out(kind, r#"{"kind":"use","runningUses":"0","runningExclusive":false,"pendingWriters":0,"epoch":0,"queue":[]}"#) == "REFUSED:-2"
+        assert rgt_out(kind, r#"{"kind":"use","runningUses":0,"runningExclusive":"false","pendingWriters":0,"epoch":0,"queue":[]}"#) == "REFUSED:-2"
+        assert rgt_out(kind, r#"{"kind":"use","runningUses":0,"runningExclusive":false,"pendingWriters":0,"epoch":0,"queue":null}"#) == "REFUSED:-2"
+        assert rgt_out(kind, r#"{"kind":"use","runningUses":0,"runningExclusive":false,"pendingWriters":0,"epoch":0,"queue":["use",1]}"#) == "REFUSED:-2"
+        assert rgt_out(kind, r#"{"kind":"use","runningUses":0,"runningExclusive":false,"pendingWriters":0,"epoch":0,"queue":["write"]}"#) == "REFUSED:-2"
+        // Non-integer, negative, unsafe and non-finite numbers are refused.
+        assert rgt_out(kind, r#"{"kind":"use","runningUses":0.5,"runningExclusive":false,"pendingWriters":0,"epoch":0,"queue":[]}"#) == "REFUSED:-2"
+        assert rgt_out(kind, r#"{"kind":"use","runningUses":-1,"runningExclusive":false,"pendingWriters":0,"epoch":0,"queue":[]}"#) == "REFUSED:-2"
+        assert rgt_out(kind, r#"{"kind":"use","runningUses":0,"runningExclusive":false,"pendingWriters":"1","epoch":0,"queue":[]}"#) == "REFUSED:-2"
+        assert rgt_out(kind, r#"{"kind":"use","runningUses":0,"runningExclusive":false,"pendingWriters":0,"epoch":-1,"queue":[]}"#) == "REFUSED:-2"
+        assert rgt_out(kind, r#"{"kind":"use","runningUses":0,"runningExclusive":false,"pendingWriters":0,"epoch":9007199254740992,"queue":[]}"#) == "REFUSED:-2"
+        assert rgt_out(kind, r#"{"kind":"use","runningUses":0,"runningExclusive":false,"pendingWriters":0,"epoch":{"__aboiteauNonFiniteNumber__":true},"queue":[]}"#) == "REFUSED:-2"
+    }
+    // Release requires a matching active operation.
+    assert rgt_out("release", rgt_input("use", "0", "false", "0", "0", "[]")) == "REFUSED:-2"
+    assert rgt_out("release", rgt_input("exclusive", "0", "false", "0", "0", "[]")) == "REFUSED:-2"
+    // Extra fields are tolerated, matching the other ported wrappers.
+    assert rgt_out("acquire", r#"{"kind":"use","runningUses":0,"runningExclusive":false,"pendingWriters":0,"epoch":0,"queue":[],"extra":true}"#) ==
+        rgt_plan("1", "false", "0", "1", "false", "[]")
+    // A tiny output buffer asks the caller to grow and retry.
+    let tiny: [u8; 2] = [0; 2]
+    let valid = rgt_input("use", "0", "false", "0", "0", "[]")
+    assert runtime_gate_acquire_abi(std.bytes.of_str(valid), mut tiny) == -1
+    assert runtime_gate_release_abi(std.bytes.of_str(rgt_input("use", "1", "false", "0", "0", "[]")), mut tiny) == -1
+}
+
+test "runtime_gate acquire admits immediate use and exclusive with exact precedence" {
+    // Use increments epoch and active uses immediately.
+    assert rgt_out("acquire", rgt_input("use", "0", "false", "0", "0", "[]")) ==
+        rgt_plan("1", "false", "0", "1", "false", "[]")
+    // Concurrent uses overlap while no writer is queued.
+    assert rgt_out("acquire", rgt_input("use", "2", "false", "0", "7", "[]")) ==
+        rgt_plan("3", "false", "0", "8", "false", "[]")
+    // Exclusive is immediate only with no active use, no writer and an empty queue.
+    assert rgt_out("acquire", rgt_input("exclusive", "0", "false", "0", "4", "[]")) ==
+        rgt_plan("0", "true", "0", "4", "false", "[]")
+    // Exclusive queues behind an active use without taking the writer slot yet.
+    assert rgt_out("acquire", rgt_input("exclusive", "2", "false", "0", "4", "[]")) ==
+        rgt_plan("2", "false", "1", "4", "true", "[]")
+    // Use queues behind an active writer, counts demand, and leaves state alone.
+    assert rgt_out("acquire", rgt_input("use", "0", "true", "0", "9", "[]")) ==
+        rgt_plan("0", "true", "0", "10", "true", "[]")
+    // Use queues behind readers that are waiting behind a writer; FIFO is preserved.
+    assert rgt_out("acquire", rgt_input("use", "1", "false", "1", "3", "[\"use\"]")) ==
+        rgt_plan("1", "false", "1", "4", "true", "[]")
+    // Second writer increments pendingWriters behind an active writer and reads.
+    assert rgt_out("acquire", rgt_input("exclusive", "0", "true", "1", "5", "[\"use\",\"exclusive\"]")) ==
+        rgt_plan("0", "true", "2", "5", "true", "[]")
+    // Exact algorithm edge: acquiring a use behind a queued writer with no active
+    // operation drains the queued writer before the new reader (invalid reachable
+    // state, but same drain rule as the original gate).
+    assert rgt_out("acquire", rgt_input("use", "0", "false", "1", "4", "[\"exclusive\"]")) ==
+        rgt_plan("0", "true", "0", "5", "true", "[\"exclusive\"]")
+}
+
+test "runtime_gate release drains writer fences and reader batches in order" {
+    // Releasing one of several uses does not drain queued waiters.
+    assert rgt_out("release", rgt_input("use", "2", "false", "0", "2", "[\"exclusive\"]")) ==
+        rgt_plan("1", "false", "0", "2", "false", "[]")
+    // Releasing the last use admits a contiguous reader batch and stops at a writer.
+    assert rgt_out("release", rgt_input("use", "1", "false", "1", "6", "[\"use\",\"use\",\"exclusive\",\"use\"]")) ==
+        rgt_plan("2", "false", "1", "6", "false", "[\"use\",\"use\"]")
+    // Releasing the writer admits the queued writer next and clears its pending count.
+    assert rgt_out("release", rgt_input("exclusive", "0", "true", "1", "6", "[\"exclusive\",\"use\"]")) ==
+        rgt_plan("0", "true", "0", "6", "false", "[\"exclusive\"]")
+    // Releasing a writer behind readers waits for active uses (drain fence).
+    assert rgt_out("release", rgt_input("exclusive", "1", "true", "1", "6", "[\"use\"]")) ==
+        rgt_plan("1", "false", "1", "6", "false", "[]")
+    // Releasing a writer with an empty queue admits nothing.
+    assert rgt_out("release", rgt_input("exclusive", "0", "true", "0", "6", "[]")) ==
+        rgt_plan("0", "false", "0", "6", "false", "[]")
+    // Releasing the last use with a reader batch only admits all readers.
+    assert rgt_out("release", rgt_input("use", "1", "false", "0", "6", "[\"use\",\"use\"]")) ==
+        rgt_plan("2", "false", "0", "6", "false", "[\"use\",\"use\"]")
+    // Releasing the last use with no queue is an empty drain.
+    assert rgt_out("release", rgt_input("use", "1", "false", "0", "6", "[]")) ==
+        rgt_plan("0", "false", "0", "6", "false", "[]")
+    // A reader batch stops at the next writer fence.
+    assert rgt_out("release", rgt_input("exclusive", "0", "true", "1", "6", "[\"use\",\"exclusive\",\"use\"]")) ==
+        rgt_plan("1", "false", "1", "6", "false", "[\"use\"]")
+}
