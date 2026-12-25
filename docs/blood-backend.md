@@ -48,6 +48,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-workspace-revision.ts` | Conversation workspace-revision submit/session/receipt decision plans and binding/checkout/remote verification gates |
 | `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
 | `src/blood/api-workspace-repository-route.ts` | Workspace repository-route route/method, selection/preflight/default/selection, stored-metadata/tombstone/snapshot, fresh-gate and reply decision methods |
+| `src/blood/api-workspace-team-store.ts` | Workspace team constants/names/actions, delegation/email/expiry rules, exact bodies, authority and view projection, invite/cancel/update/commit/join/manage plans, directory routing/gates/dispatch and hint-index decision methods |
 | `src/blood/api-repository-import.ts` | Repository-import constants, response status/parse/scope classification, scope/token gates, stored binding/identity and receipt gates, request plan, revision input/id/verification and persist-gate decision methods |
 | `src/blood/api-repository-inspection.ts` | Repository-inspection conversation constants, upgrade/owner/request/apply/client/redirect gates, active-grant/grant plans, reply/ack/result plans and reply-gate decision methods |
 | `src/blood/api-workspace-project-setup-routes.ts` | Workspace project setup route method/config gates, intent body validation/projection, approval-change comparison, report/intent/time gates and error-plan decision methods |
@@ -153,6 +154,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-workspace-publish.ts` | Wasm export signatures for workspace publish methods |
 | `src/blood/wasm-workspace-review.ts` | Wasm export signatures for workspace review methods |
 | `src/blood/wasm-workspace-revision.ts` | Wasm export signatures for conversation workspace-revision decision methods |
+| `src/blood/wasm-workspace-team-store.ts` | Wasm export signatures for workspace team-store decision methods |
 | `src/blood/types.ts` | JSON result/query interfaces crossed by the portal |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
@@ -468,12 +470,12 @@ transports. Relative to the open tickets:
   question decisions, repository-import, GitHub review journal/automation/
   runner, turn-native-check, native-check registration/maintenance/revoke/passive-route,
   webhook delivery/settings, Slack adapter,
+  workspace team directory/membership/invite/join/role/route/index decisions,
   conversation readiness, control-plane and conversation-automation decisions
   now run in Blood alongside accounting and reservations; `recovery-actions`
   is already covered by `recovery_actions.blood`. The next high-value
-  ticket-aligned candidates are `src/github-review-preview.ts`,
-  `src/workspace-team-store.ts` and the remaining conversation maintenance and
-  settings/usage route decisions.
+  ticket-aligned candidates are `src/github-review-preview.ts` and the
+  remaining conversation maintenance and settings/usage route decisions.
 
 ## Build and test
 
@@ -3255,6 +3257,74 @@ test/workspace-revision.test.ts` passed 9 tests / 1 file; `bun test tests`
 passed 1,412 tests / 187 files; `bun run typecheck`, `bun run check:quality`,
 `bun run check:config` and `bun run build:ui && bun run check:client-bundle`
 exited 0; `bun run test:workers` was left to parent integration.
+
+### Wave added on 2026-12-25 (workspace team-store decisions)
+
+A 175-scenario differential run compared the archived `git archive HEAD`
+`src/workspace-team-store.ts` with the Blood-backed wrapper in the same Bun
+process using mocked D1/Tenancy statements, Durable Object storage, Settings
+hint/slack stubs, deterministic UUIDs and clocks, and ordered effect logs.
+Response status/headers/JSON body field order, storage snapshots, workspace
+hints and DB/storage/settings/UUID call order matched with 0 behavioral diffs
+across 172 exact scenarios and 3 malformed null/undefined internal-body
+scenarios that throw the same TypeError type in the same precedence position
+(only Bun/JSC call-site message text differs; both call `Object.keys` /
+property access and produce the standard V8 TypeError message). Coverage
+included names/actions JS coercion, hint fetch success/failure, route prefix
+and tenant/name boundaries, hint-index GET/POST/invalid JSON, authority
+owner/member/legacy/bootstrap/stamp mismatch, privileged view projection and
+expiry/recipient filtering, commit expiry filtering, invite validation/owner/
+member/duplicate/100-limit/expiry boundaries, email Unicode normalization and
+regex/length cases, cancel/edit/remove gates and invitation cleanup, token
+verification gate order with preview/accept/repeat/hint-write-before-commit and
+hint failure, manage access/people/mutation/role/revision precedence,
+slack-check and slack browser dispatch, and malformed-payload error order.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `workspaceTeamNames` | 0.972 us | `workspaceTeamAction` | 0.828 us |
+| `workspaceTeamDelegates` | 0.756 us | `workspaceTeamInactive` | 1.132 us |
+| `workspaceTeamAuthority` | 5.390 us | `workspaceTeamView` (admin) | 11.625 us |
+| `workspaceTeamInvite` (proceed) | 13.800 us | `workspaceTeamCancel` (proceed) | 8.361 us |
+| `workspaceTeamUpdate` (edit) | 7.078 us | `workspaceTeamManage` (people) | 5.791 us |
+| `workspaceTeamRoute` | 2.047 us | `workspaceTeamDirectoryGate` | 1.109 us |
+| `workspaceTeamDirectoryDispatch` (slack) | 3.249 us | `workspaceTeamIndex` (new) | 2.789 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `workspaceAction` | 0.009 us | 0.841 us | 94.8x |
+| `teamStore` people (mocked seams, body consumed) | 11.650 us | 55.560 us | 4.77x |
+
+Workspace team role/delegation rules, exact request bodies, email
+normalization (including JavaScript U+0130 expansion and Greek final-sigma
+context) and matching, invitation validation/expiry checks, authority
+resolution, view/projection ordering, invite/cancel/edit/remove/commit plans,
+invitation-token gate ordering, join/preview/hint plans, management action
+routing, Durable Object route/name validation, directory gates/dispatch and
+hint-index validation/dedupe now run in `workspace_team_store.blood`.
+TypeScript retains D1 statements, Durable Object storage and Settings RPC,
+opaque token generation/hash/verification, UUID generation, clocks
+(`Date.now`), `Response` construction, malformed-body TypeError boundary
+mapping and async orchestration. Reused instead of duplicating:
+`tenancy.blood` `valid_tenant_id_text`, `control_plane.blood`
+`ctrlp_js_string`, `slack_forms.blood` JS number formatting, `abi.blood`
+UTF-16/trim/whitespace/JSON helpers and `conversation_admissions.blood`
+ordered JSON/object helpers. The module adds no top-level wasm initialization.
+
+Verification for this wave: `bun run build:blood` produced 16,344,916 bytes
+(sha256 `3011af1b06d0cd9a2ffc4006f64f444d1e848f8d549ea18617c931c4a5787cad`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,282 tests (13 new); targeted `bunx vitest run
+test/auth-foundation.test.ts test/slack-policy.test.ts` passed 31 tests /
+2 files; `bun test tests` passed 1,418 tests / 188 files; `bun run
+typecheck`, `bun run check:quality`, `bun run check:config` and `bun run
+build:ui && bun run check:client-bundle` exited 0; `bun run test:workers` was
+left to parent integration.
 
 ### Startup and footprint
 

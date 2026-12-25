@@ -1,16 +1,12 @@
 import { slackPolicyStore } from "./slack-policy-store"
 import type { Env } from "./env"
-import { emailsMatch, generateOpaqueToken, hashOpaqueToken, invitationalRolesFor, normalizeEmail, verifyOpaqueToken } from "@chester-hill-solutions/auth"
+import { generateOpaqueToken, hashOpaqueToken, verifyOpaqueToken } from "@chester-hill-solutions/auth"
 import { accessResponse } from "./agent-access-grant"
 import type { DelegatedRole, TeamRole, WorkspaceTeam } from "./workspace-team"
-import { validTenantID, type TenancyDatabase } from "./tenancy"
+import type { TenancyDatabase } from "./tenancy"
 import type { SettingsEnv } from "./vault"
+import { backend } from "./blood/backend"
 
-const roles = [
-  { id: "owner", rank: 3, invites: ["admin", "member"] },
-  { id: "admin", rank: 2, invites: ["member"] },
-  { id: "member", rank: 1, invites: [] },
-]
 type Person = { userID: string; email: string; created: number }
 type Member = Person & { role: DelegatedRole; incarnation: string }
 type Invitation = WorkspaceTeam["invitations"][number] & { hash: string; issuer: string; recipient?: string }
@@ -20,186 +16,254 @@ type Authority = { who: Person; workspace: Projection; directory: Directory; rol
 type Input = Record<string, unknown>
 type Context = { storage: DurableObjectStorage; env: SettingsEnv; authority: Authority; body: Input }
 
-const denied = () => accessResponse({ error: "Workspace access denied" }, 403)
-const invalid = () => accessResponse({ error: "Check the workspace request." }, 400)
-const stale = () => accessResponse({ error: "Workspace changed. Reload before continuing." }, 409)
-const expires = () => Date.now() + 7 * 86400000
-const slot = "team-directory"
-const inner = "https://settings/agent-access/team/"
-const directoryName = (id: string) => "workspace-directory:" + id
-const hintName = (id: string) => "user-workspaces:" + id
-export const workspaceDirectory = (env: SettingsEnv, id: string) => env.SETTINGS.getByName(directoryName(id))
-export const workspaceAction = (action: string) => inner + action
+const team = backend.workspaceTeamConstants()
 
-function inactive(invite: Invitation) { return invite.expiresAt <= Date.now() }
-function exact(input: Input, ...keys: string[]) { return Object.keys(input).length === keys.length && keys.every(key => Object.hasOwn(input, key)) }
-function delegates(role: TeamRole | undefined, target: unknown): target is DelegatedRole {
-  return typeof target === "string" && Boolean(role && invitationalRolesFor(role, roles).includes(target))
+function failurePlan(plan: { status: number; error: string }) {
+  return accessResponse({ error: plan.error }, plan.status)
+}
+function failure(kind: "invalid" | "denied" | "stale" | "expired") {
+  return failurePlan(backend.workspaceTeamError({ kind }))
+}
+const denied = () => failure("denied")
+const stale = () => failure("stale")
+
+// Malformed internal payloads surface the same JavaScript property/key errors
+// as the original handler instead of inventing a validation response.
+function throwKeys(input: object): never {
+  const keys = Object.keys(input)
+  throw new Error(String(keys))
+}
+function throwRevision(body: Input): never {
+  const value = body.expectedRevision
+  throw new Error(String(value))
+}
+function throwAgentID(body: Input): never {
+  const value = body.agentID
+  throw new Error(String(value))
+}
+function throwBoundary(target: "keys" | "revision" | "agentID", body: Input): never {
+  if (target === "keys") return throwKeys(body)
+  if (target === "agentID") return throwAgentID(body)
+  return throwRevision(body)
+}
+
+export const workspaceDirectory = (env: SettingsEnv, id: string) =>
+  env.SETTINGS.getByName(backend.workspaceTeamNames({ id }).directoryName)
+export const workspaceAction = (action: string) => backend.workspaceTeamAction({ action }).url
+
+function view(authority: Authority): WorkspaceTeam {
+  return backend.workspaceTeamView({
+    workspace: authority.workspace,
+    directory: authority.directory,
+    role: authority.role,
+    now: Date.now(),
+  }) as WorkspaceTeam
 }
 
 async function authority(storage: DurableObjectStorage, db: TenancyDatabase, tenant: string, user: string | null): Promise<Authority | null> {
   const [workspace, who, saved] = await Promise.all([
     db.prepare(`SELECT t.id workspaceID, t.name workspaceName, t.owner_user_id ownerID, t.created_at created, u.email ownerEmail
       FROM tenants t LEFT JOIN "user" u ON u.id=t.owner_user_id WHERE t.id=?1`).bind(tenant).first<Projection>(),
-    user === null ? { userID: "", email: "", created: 0 } : db.prepare('SELECT id userID, email, created_at created FROM "user" WHERE id=?1 AND email_verified=1').bind(user).first<Person>(),
-    storage.get<Directory>(slot),
+    user === null ? Promise.resolve<Person>({ userID: "", email: "", created: 0 }) : db.prepare('SELECT id userID, email, created_at created FROM "user" WHERE id=?1 AND email_verified=1').bind(user).first<Person>(),
+    storage.get<Directory>(team.slot),
   ])
-  if (!workspace || !who || (user === null && workspace.ownerID !== null)) return null
-  const stamp = JSON.stringify([workspace.workspaceID, workspace.ownerID, workspace.created])
-  const directory = saved ?? { stamp, revision: "initial", members: [], invitations: [] }
-  if (stamp !== directory.stamp) return null
-  const member = directory.members.find(item => item.userID === user && item.created === who.created)
-  const role = workspace.ownerID === user ? "owner" : member?.role
-  return { who, workspace, directory, member, role }
+  if (!workspace) return null
+  const plan = backend.workspaceTeamAuthority({
+    user,
+    workspace,
+    who: who ?? null,
+    saved: saved ?? null,
+  })
+  if (!plan.ok) return null
+  const directory = plan.directory as Directory
+  const memberIndex = plan.memberIndex ?? -1
+  const member = memberIndex >= 0 ? directory.members[memberIndex] : undefined
+  return {
+    who: plan.who as Person,
+    workspace,
+    directory,
+    role: plan.role as TeamRole | undefined,
+    member,
+  }
 }
 
-function view({ directory, role, workspace }: Authority): WorkspaceTeam {
-  const { workspaceID, workspaceName, ownerID, ownerEmail } = workspace
-  const base = { workspaceID, workspaceName, revision: directory.revision, role: role ?? "legacy" as const }
-  if (role !== "admin" && role !== "owner") return { ...base, members: [], invitations: [] }
-  const members: WorkspaceTeam["members"] = directory.members.map(({ userID, role, email }) => ({ userID, role, email }))
-  if (ownerID && ownerEmail) members.unshift({ userID: ownerID, role: "owner", email: ownerEmail })
-  const invitations = directory.invitations.filter(i => !inactive(i) && !i.recipient)
-    .map(({ email, invitationID, role, expiresAt }) => ({ email, invitationID, role, expiresAt }))
-  return { ...base, members, invitations }
+async function commit(ctx: Context) {
+  const revision = crypto.randomUUID()
+  const plan = backend.workspaceTeamCommit({
+    directory: ctx.authority.directory,
+    now: Date.now(),
+    revision,
+  })
+  const directory = plan.directory as Directory
+  ctx.authority.directory = directory
+  await ctx.storage.put(team.slot, directory)
 }
-
-async function commit({ storage, authority: { directory } }: Context) {
-  directory.revision = crypto.randomUUID()
-  directory.invitations = directory.invitations.filter(i => !inactive(i))
-  await storage.put(slot, directory)
-}
-
-function isOwner(email: string, workspace: Projection) { return workspace.ownerEmail && emailsMatch(email, workspace.ownerEmail) }
 
 async function invite(ctx: Context) {
   const { authority: { who, role, workspace, directory }, body } = ctx
-  if (!exact(body, "email", "role", "expectedRevision") || typeof body.email !== "string") return invalid()
-  if (!delegates(role, body.role)) return denied()
-  const email = normalizeEmail(body.email)
-  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return invalid()
-  if (isOwner(email, workspace)) return stale()
-  if (directory.members.some(m => emailsMatch(email, m.email))) return stale()
-  const active = directory.invitations.filter(i => !inactive(i))
-  if (active.length >= 100 || active.some(i => !i.recipient && emailsMatch(i.email, email))) return stale()
+  const plan = backend.workspaceTeamInvite({
+    workspace,
+    who,
+    directory,
+    role,
+    body,
+    now: Date.now(),
+  })
+  if (plan.action !== "proceed") return failurePlan(plan)
   const token = generateOpaqueToken()
-  const receipt = { workspaceID: workspace.workspaceID, invitationID: crypto.randomUUID(), expiresAt: expires() }
-  directory.invitations.push({ ...receipt, role: body.role, issuer: who.userID, email, hash: hashOpaqueToken(token) })
+  const receipt = { workspaceID: workspace.workspaceID, invitationID: crypto.randomUUID(), expiresAt: Date.now() + team.invitationLifetimeMs }
+  directory.invitations.push({ ...receipt, role: plan.role, issuer: who.userID, email: plan.email, hash: hashOpaqueToken(token) })
   await commit(ctx)
   return accessResponse({ ...receipt, token })
 }
 
 async function cancel(ctx: Context) {
   const { authority: { directory, role }, body } = ctx
-  if (!exact(body, "invitationID", "expectedRevision")) return invalid()
-  const target = directory.invitations.find(i => i.invitationID === body.invitationID)
-  if (!target || target.recipient || !delegates(role, target.role)) return denied()
-  directory.invitations = directory.invitations.filter(i => i !== target)
+  const plan = backend.workspaceTeamCancel({ directory, role, body })
+  if (plan.action !== "proceed") return failurePlan(plan)
+  ctx.authority.directory = plan.directory as Directory
   await commit(ctx)
   return accessResponse(view(ctx.authority))
 }
 
 async function update(ctx: Context, remove: boolean) {
   const { authority: { directory, role }, body } = ctx
-  if (!exact(body, "userID", "expectedRevision", ...remove ? [] : ["role"])) return invalid()
-  const target = directory.members.find(m => m.userID === body.userID)
-  if (!target || !delegates(role, target.role)) return denied()
-  if (remove) directory.members = directory.members.filter(m => m !== target)
-  else {
-    if (!delegates(role, body.role)) return denied()
-    target.role = body.role
-    target.incarnation = crypto.randomUUID()
+  const plan = backend.workspaceTeamUpdate({ directory, role, body, remove })
+  if (plan.action !== "proceed" && plan.action !== "edit") return failurePlan(plan)
+  if (plan.action === "proceed") {
+    ctx.authority.directory = plan.directory as Directory
+  } else {
+    const incarnation = crypto.randomUUID()
+    const applied = backend.workspaceTeamUpdateApply({
+      directory,
+      memberIndex: plan.memberIndex,
+      role: plan.role,
+      incarnation,
+    })
+    ctx.authority.directory = applied.directory as Directory
   }
-  directory.invitations = directory.invitations.filter(i => i.recipient !== target.userID && i.issuer !== target.userID)
   await commit(ctx)
   return accessResponse(view(ctx.authority))
 }
 
-function validateInvitation(ctx: Context) {
+function validateInvitation(ctx: Context): Response | { index: number } {
   const { authority: { who, workspace, directory }, body } = ctx
-  if (!exact(body, "workspaceID", "invitationID", "token") || workspace.workspaceID !== body.workspaceID || typeof body.token !== "string") return invalid()
-  const target = directory.invitations.find(i => i.invitationID === body.invitationID)
-  if (!target || !emailsMatch(who.email, target.email) || !verifyOpaqueToken(body.token, target.hash)) return denied()
-  if (inactive(target)) return accessResponse({ error: "Invitation expired" }, 410)
-  return target
+  const plan = backend.workspaceTeamInvitation({ who, workspace, directory, body })
+  if (plan.action === "throw") return throwBoundary(plan.target, body)
+  if (plan.action !== "verify") return failurePlan(plan)
+  const target = directory.invitations[plan.targetIndex]
+  if (!target || !verifyOpaqueToken(plan.token, target.hash)) return denied()
+  if (backend.workspaceTeamInactive({ invite: target, now: Date.now() }).inactive) return failure("expired")
+  return { index: plan.targetIndex }
 }
 
 async function join(ctx: Context, preview: boolean) {
-  const target = validateInvitation(ctx)
-  if (target instanceof Response) return target
+  const validated = validateInvitation(ctx)
+  if (validated instanceof Response) return validated
   const { who, workspace, directory, role } = ctx.authority
-  const receipt = { workspaceID: workspace.workspaceID, workspaceName: workspace.workspaceName }
-  if (target.recipient) {
-    if (target.recipient !== who.userID || role !== target.role) return denied()
-    return accessResponse(preview ? { ...receipt, role, expiresAt: target.expiresAt } : receipt)
-  }
-  if (role || directory.members.length >= 100) return stale()
-  if (preview) return accessResponse({ ...receipt, role: target.role, expiresAt: target.expiresAt })
+  const plan = backend.workspaceTeamJoin({
+    who,
+    workspace,
+    directory,
+    role,
+    targetIndex: validated.index,
+    preview,
+  })
+  if (plan.action !== "reply" && plan.action !== "hint") return failurePlan(plan)
+  if (plan.action === "reply") return accessResponse(plan.body)
+  const hintName = backend.workspaceTeamNames({ id: who.userID }).hintName
+  const hintURL = backend.workspaceTeamAction({ action: "index" }).url
   // An index is only a discovery hint. Write before the authoritative commit to
   // avoid an accepted invitation becoming invisible on a response failure.
-  const hint = await ctx.env.SETTINGS.getByName(hintName(who.userID)).fetch(inner + "index", {
-    method: "POST", body: JSON.stringify({ tenant: workspace.workspaceID }),
+  const hint = await ctx.env.SETTINGS.getByName(hintName).fetch(hintURL, {
+    method: "POST", body: JSON.stringify(plan.hintBody),
   })
   if (!hint.ok) return stale()
-  target.recipient = who.userID
-  directory.members.push({ ...who, role: target.role, incarnation: crypto.randomUUID() })
+  const incarnation = crypto.randomUUID()
+  const accepted = backend.workspaceTeamJoinAccept({
+    who,
+    directory,
+    targetIndex: validated.index,
+    incarnation,
+  })
+  ctx.authority.directory = accepted.directory as Directory
   await commit(ctx)
-  return accessResponse(receipt)
+  return accessResponse(plan.body)
 }
 
 async function manage(ctx: Context, action: string) {
-  const { authority: auth, body } = ctx
-  if (action === "accept" || action === "preview") return join(ctx, action === "preview")
-  if (action === "access") return accessResponse({ role: auth.role, incarnation: auth.member?.incarnation, workspaceName: auth.workspace.workspaceName })
-  if (action === "people") return accessResponse(view(auth))
-  if (!auth.role || auth.role === "member") return denied()
-  if (body.expectedRevision !== auth.directory.revision) return stale()
-  return mutation(ctx, action)
-}
-
-async function mutation(ctx: Context, action: string) {
-  if (action === "invite") return invite(ctx)
-  if (action === "cancel") return cancel(ctx)
-  if (action === "edit" || action === "remove") return update(ctx, action === "remove")
-  return denied()
+  const { authority, body } = ctx
+  const plan = backend.workspaceTeamManage({
+    action,
+    workspace: authority.workspace,
+    directory: authority.directory,
+    role: authority.role,
+    member: authority.member,
+    body,
+  })
+  if (plan.action === "throw") return throwBoundary(plan.target, body)
+  if (plan.action === "join") return join(ctx, plan.preview)
+  if (plan.action === "reply") return accessResponse(plan.body)
+  if (plan.action === "view") return accessResponse(view(authority))
+  if (plan.action === "invite") return invite(ctx)
+  if (plan.action === "cancel") return cancel(ctx)
+  if (plan.action === "update") return update(ctx, plan.remove)
+  return failurePlan(plan)
 }
 
 async function index(request: Request, storage: DurableObjectStorage) {
   const ids = await storage.get<string[]>("workspace-hints") ?? []
-  if (request.method === "GET") return accessResponse(ids)
+  if (request.method === "GET") {
+    const plan = backend.workspaceTeamIndex({ method: request.method, ids })
+    if (plan.action === "invalid") return failurePlan(plan)
+    return accessResponse(plan.body, plan.status)
+  }
   const { tenant } = await request.json<{ tenant: string }>()
-  if (!validTenantID(tenant)) return invalid()
-  if (!ids.includes(tenant)) await storage.put("workspace-hints", [...ids, tenant])
-  return accessResponse({ ok: true })
+  const plan = backend.workspaceTeamIndex({ method: request.method, ids, tenant })
+  if (plan.action === "invalid") return failurePlan(plan)
+  if (plan.store) await storage.put("workspace-hints", plan.hints as string[])
+  return accessResponse(plan.body, plan.status)
 }
 
 export async function workspaceHints(env: SettingsEnv, user: string) {
-  const response = await env.SETTINGS.getByName(hintName(user)).fetch(inner + "index")
+  const hintName = backend.workspaceTeamNames({ id: user }).hintName
+  const hintURL = backend.workspaceTeamAction({ action: "index" }).url
+  const response = await env.SETTINGS.getByName(hintName).fetch(hintURL)
   if (!response.ok) throw new Error("Workspace list unavailable")
   return response.json<string[]>()
 }
 
 /** The enclosing Settings queue serializes all membership checks and writes. */
 export async function teamStore(request: Request, ctx: DurableObjectState, env: Env) {
-  const action = new URL(request.url).pathname.slice("/agent-access/team/".length)
+  const pathname = new URL(request.url).pathname
   const name = ctx.id.name
-  if (action === "index" && name?.startsWith("user-workspaces:")) return index(request, ctx.storage)
-  const tenant = name?.slice("workspace-directory:".length)
-  if (!env.TENANCY || !validTenantID(tenant) || !tenant || directoryName(tenant) !== name) return denied()
-  return serveDirectory({ db: env.TENANCY, storage: ctx.storage, env, tenantID: tenant }, action, request)
+  const plan = backend.workspaceTeamRoute({ pathname, name: name ?? null, hasTenancy: Boolean(env.TENANCY) })
+  if (plan.kind === "index") return index(request, ctx.storage)
+  if (plan.kind === "denied") return failurePlan(plan)
+  if (!env.TENANCY) return failure("denied")
+  return serveDirectory({ db: env.TENANCY, storage: ctx.storage, env, tenantID: plan.tenant }, plan.action, request)
 }
 
 async function serveDirectory(target: { db: TenancyDatabase; storage: DurableObjectStorage; env: Env; tenantID: string }, action: string, request: Request) {
   const { db, storage, env, tenantID } = target
-  if (action === "slack-check") {
+  const phase = backend.workspaceTeamServePhase({ action })
+  if (phase.kind === "slack-check") {
     const { agentID } = await request.json<{ agentID: string }>()
     return slackPolicyStore(target, agentID, { internal: true })
   }
   const { userID, body } = await request.json<{ userID: string | null; body: Input }>()
-  if (userID === null && !["people", "invite", "cancel", "remove"].includes(action)) return denied()
+  const gate = backend.workspaceTeamDirectoryGate({ action, userID })
+  if (!gate.allowed) return failurePlan(gate)
   const auth = await authority(storage, db, tenantID, userID)
-  if (action === "slack" && auth && typeof body.agentID === "string") {
-    return slackPolicyStore(target, body.agentID, { role: auth.role, value: body.value })
+  const dispatch = backend.workspaceTeamDirectoryDispatch({ action, auth: auth ?? null, body })
+  if (dispatch.kind === "throw") return throwBoundary(dispatch.target, body)
+  if (dispatch.kind === "denied") return failurePlan(dispatch)
+  if (dispatch.kind === "slack") {
+    return slackPolicyStore(target, dispatch.agentID, {
+      role: dispatch.rolePresent ? dispatch.role as TeamRole : undefined,
+      value: dispatch.valuePresent ? dispatch.value : undefined,
+    })
   }
-  return auth ? manage({ storage, authority: auth, body, env }, action) : denied()
+  if (!auth) return failure("denied")
+  return manage({ storage, authority: auth, body, env }, action)
 }

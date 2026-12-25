@@ -1,0 +1,421 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/workspace_team_store.blood.
+
+priv fn wts_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { workspace_team_constants_abi(data, mut out) }
+    else if kind == "names" { workspace_team_names_abi(data, mut out) }
+    else if kind == "action" { workspace_team_action_abi(data, mut out) }
+    else if kind == "error" { workspace_team_error_abi(data, mut out) }
+    else if kind == "delegates" { workspace_team_delegates_abi(data, mut out) }
+    else if kind == "inactive" { workspace_team_inactive_abi(data, mut out) }
+    else if kind == "exact" { workspace_team_exact_abi(data, mut out) }
+    else if kind == "authority" { workspace_team_authority_abi(data, mut out) }
+    else if kind == "view" { workspace_team_view_abi(data, mut out) }
+    else if kind == "commit" { workspace_team_commit_abi(data, mut out) }
+    else if kind == "invite" { workspace_team_invite_abi(data, mut out) }
+    else if kind == "cancel" { workspace_team_cancel_abi(data, mut out) }
+    else if kind == "update" { workspace_team_update_abi(data, mut out) }
+    else if kind == "updateApply" { workspace_team_update_apply_abi(data, mut out) }
+    else if kind == "invitation" { workspace_team_invitation_abi(data, mut out) }
+    else if kind == "join" { workspace_team_join_abi(data, mut out) }
+    else if kind == "joinAccept" { workspace_team_join_accept_abi(data, mut out) }
+    else if kind == "manage" { workspace_team_manage_abi(data, mut out) }
+    else if kind == "route" { workspace_team_route_abi(data, mut out) }
+    else if kind == "servePhase" { workspace_team_serve_phase_abi(data, mut out) }
+    else if kind == "directoryGate" { workspace_team_directory_gate_abi(data, mut out) }
+    else if kind == "directoryDispatch" { workspace_team_directory_dispatch_abi(data, mut out) }
+    else if kind == "index" { workspace_team_index_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wts_tiny(kind: str, input: str) -> i32 {
+    let out: [u8; 1] = [0; 1]
+    let data = std.bytes.of_str(input)
+    if kind == "names" { workspace_team_names_abi(data, mut out) }
+    else if kind == "action" { workspace_team_action_abi(data, mut out) }
+    else if kind == "error" { workspace_team_error_abi(data, mut out) }
+    else if kind == "delegates" { workspace_team_delegates_abi(data, mut out) }
+    else if kind == "inactive" { workspace_team_inactive_abi(data, mut out) }
+    else if kind == "exact" { workspace_team_exact_abi(data, mut out) }
+    else if kind == "authority" { workspace_team_authority_abi(data, mut out) }
+    else if kind == "view" { workspace_team_view_abi(data, mut out) }
+    else if kind == "commit" { workspace_team_commit_abi(data, mut out) }
+    else if kind == "invite" { workspace_team_invite_abi(data, mut out) }
+    else if kind == "cancel" { workspace_team_cancel_abi(data, mut out) }
+    else if kind == "update" { workspace_team_update_abi(data, mut out) }
+    else if kind == "updateApply" { workspace_team_update_apply_abi(data, mut out) }
+    else if kind == "invitation" { workspace_team_invitation_abi(data, mut out) }
+    else if kind == "join" { workspace_team_join_abi(data, mut out) }
+    else if kind == "joinAccept" { workspace_team_join_accept_abi(data, mut out) }
+    else if kind == "manage" { workspace_team_manage_abi(data, mut out) }
+    else if kind == "route" { workspace_team_route_abi(data, mut out) }
+    else if kind == "servePhase" { workspace_team_serve_phase_abi(data, mut out) }
+    else if kind == "directoryGate" { workspace_team_directory_gate_abi(data, mut out) }
+    else if kind == "directoryDispatch" { workspace_team_directory_dispatch_abi(data, mut out) }
+    else if kind == "index" { workspace_team_index_abi(data, mut out) }
+    else { -99 }
+}
+
+const wts_workspace: str = r#"{"workspaceID":"room","workspaceName":"Room","ownerID":"u1","created":100,"ownerEmail":"Owner@Example.Test"}"#
+const wts_who_owner: str = r#"{"userID":"u1","email":"owner@example.test","created":10}"#
+const wts_who_member: str = r#"{"userID":"u2","email":"member@example.test","created":20}"#
+const wts_who_guest: str = r#"{"userID":"u3","email":"guest@example.test","created":30}"#
+const wts_empty_directory: str = r#"{"stamp":"[\"room\",\"u1\",100]","revision":"initial","members":[],"invitations":[]}"#
+const wts_stamp: str = r#"[\"room\",\"u1\",100]"#
+const wts_header: str = "[\"\",null,0]"
+
+fn wts_authority_owner() -> str {
+    "{\"user\":\"u1\",\"workspace\":${wts_workspace},\"who\":${wts_who_owner},\"saved\":null}"
+}
+
+fn wts_authority_member() -> str {
+    let directory = r#"{"stamp":"[\"room\",\"u1\",100]","revision":"rev-1","members":[{"userID":"u2","email":"member@example.test","created":20,"role":"admin","incarnation":"inc-1"}],"invitations":[]}"#
+    "{\"user\":\"u2\",\"workspace\":${wts_workspace},\"who\":${wts_who_member},\"saved\":${directory}}"
+}
+
+fn wts_member_directory() -> str {
+    r#"{"stamp":"[\"room\",\"u1\",100]","revision":"rev-1","members":[{"userID":"u2","email":"member@example.test","created":20,"role":"admin","incarnation":"inc-1"},{"userID":"u3","email":"guest@example.test","created":30,"role":"member","incarnation":"inc-2"}],"invitations":[{"workspaceID":"room","invitationID":"inv-1","expiresAt":2000,"role":"member","issuer":"u1","email":"new@example.test","hash":"hash-1"},{"workspaceID":"room","invitationID":"inv-2","expiresAt":100,"role":"member","issuer":"u1","email":"old@example.test","hash":"hash-2"},{"workspaceID":"room","invitationID":"inv-3","expiresAt":2000,"role":"member","issuer":"u1","email":"used@example.test","hash":"hash-3","recipient":"u3"}]}"#
+}
+
+test "workspace team constants, names, actions and exact error plans" {
+    let constants = wts_out("constants", "{}")
+    assert constants.contains("\"slot\":\"team-directory\"")
+    assert constants.contains("\"inner\":\"https://settings/agent-access/team/\"")
+    assert constants.contains("\"invitationLifetimeMs\":604800000")
+    assert constants.contains("\"invitationLimit\":100")
+    assert constants.contains("\"memberLimit\":100")
+    assert constants.contains("\"deniedError\":\"Workspace access denied\"")
+    assert constants.contains("\"invalidError\":\"Check the workspace request.\"")
+    assert constants.contains("\"staleError\":\"Workspace changed. Reload before continuing.\"")
+    assert constants.contains("\"expiredError\":\"Invitation expired\"")
+    assert constants.contains("\"invites\":[\"admin\",\"member\"]")
+    assert wts_out("names", r#"{"id":"room"}"#) ==
+        r#"{"directoryName":"workspace-directory:room","hintName":"user-workspaces:room"}"#
+    assert wts_out("names", r#"{"id":5}"#) ==
+        r#"{"directoryName":"workspace-directory:5","hintName":"user-workspaces:5"}"#
+    assert wts_out("names", "{}") ==
+        r#"{"directoryName":"workspace-directory:undefined","hintName":"user-workspaces:undefined"}"#
+    assert wts_out("action", r#"{"action":"invite"}"#) ==
+        r#"{"url":"https://settings/agent-access/team/invite"}"#
+    assert wts_out("error", r#"{"kind":"invalid"}"#) == r#"{"status":400,"error":"Check the workspace request."}"#
+    assert wts_out("error", r#"{"kind":"denied"}"#) == r#"{"status":403,"error":"Workspace access denied"}"#
+    assert wts_out("error", r#"{"kind":"stale"}"#) == r#"{"status":409,"error":"Workspace changed. Reload before continuing."}"#
+    assert wts_out("error", r#"{"kind":"expired"}"#) == r#"{"status":410,"error":"Invitation expired"}"#
+}
+
+test "workspace team delegation, expiry and exact body checks" {
+    assert wts_out("delegates", r#"{"role":"owner","target":"admin"}"#) == r#"{"allowed":true}"#
+    assert wts_out("delegates", r#"{"role":"owner","target":"member"}"#) == r#"{"allowed":true}"#
+    assert wts_out("delegates", r#"{"role":"owner","target":"owner"}"#) == r#"{"allowed":false}"#
+    assert wts_out("delegates", r#"{"role":"admin","target":"member"}"#) == r#"{"allowed":true}"#
+    assert wts_out("delegates", r#"{"role":"admin","target":"admin"}"#) == r#"{"allowed":false}"#
+    assert wts_out("delegates", r#"{"role":"member","target":"member"}"#) == r#"{"allowed":false}"#
+    assert wts_out("delegates", r#"{"role":"legacy","target":"member"}"#) == r#"{"allowed":false}"#
+    assert wts_out("delegates", r#"{"role":null,"target":"member"}"#) == r#"{"allowed":false}"#
+    assert wts_out("delegates", r#"{"role":"owner","target":null}"#) == r#"{"allowed":false}"#
+    assert wts_out("delegates", r#"{"role":"owner","target":"Member"}"#) == r#"{"allowed":false}"#
+    assert wts_out("inactive", r#"{"invite":{"expiresAt":100},"now":100}"#) == r#"{"inactive":true}"#
+    assert wts_out("inactive", r#"{"invite":{"expiresAt":101},"now":100}"#) == r#"{"inactive":false}"#
+    assert wts_out("inactive", r#"{"invite":{"expiresAt":200},"now":100}"#) == r#"{"inactive":false}"#
+    assert wts_out("inactive", r#"{"invite":{},"now":100}"#) == r#"{"inactive":false}"#
+    assert wts_out("inactive", r#"{"invite":{"expiresAt":null},"now":100}"#) == r#"{"inactive":true}"#
+    assert wts_out("inactive", r#"{"invite":{"expiresAt":"100"},"now":100}"#) == r#"{"inactive":true}"#
+    assert wts_out("inactive", r#"{"invite":{"expiresAt":"soon"},"now":100}"#) == r#"{"inactive":false}"#
+    assert wts_out("exact", r#"{"input":{"a":1,"b":2},"keys":["b","a"]}"#) == r#"{"exact":true}"#
+    assert wts_out("exact", r#"{"input":{"a":1,"b":2},"keys":["a"]}"#) == r#"{"exact":false}"#
+    assert wts_out("exact", r#"{"input":{"a":1,"b":2},"keys":["a","c"]}"#) == r#"{"exact":false}"#
+    assert wts_out("exact", r#"{"input":{"a":1,"b":2,"c":3},"keys":["a","b"]}"#) == r#"{"exact":false}"#
+    assert wts_out("exact", r#"{"input":null,"keys":["a"]}"#) == r#"{"exact":false}"#
+    assert wts_out("exact", r#"{"input":[],"keys":["0"]}"#) == r#"{"exact":false}"#
+}
+
+test "workspace team authority resolves owner, member, legacy and bootstrap roles" {
+    assert wts_out("authority", wts_authority_owner()).contains("\"ok\":true")
+    assert wts_out("authority", wts_authority_owner()).contains("\"role\":\"owner\"")
+    assert wts_out("authority", wts_authority_owner()).contains("\"memberIndex\":-1")
+    assert wts_out("authority", wts_authority_owner()).contains("\"revision\":\"initial\"")
+    let member = wts_out("authority", wts_authority_member())
+    assert member.contains("\"ok\":true")
+    assert member.contains("\"memberIndex\":0")
+    assert member.contains("\"role\":\"admin\"")
+    // Missing workspace, missing verified user and stamp mismatch all deny.
+    assert wts_out("authority", r#"{"user":"u1","workspace":null,"who":{},"saved":null}"#) == r#"{"ok":false}"#
+    assert wts_out("authority", "{\"user\":\"u1\",\"workspace\":${wts_workspace},\"who\":null,\"saved\":null}") == r#"{"ok":false}"#
+    let wrong_stamp = r#"{"stamp":"wrong","revision":"initial","members":[],"invitations":[]}"#
+    assert wts_out("authority", "{\"user\":\"u1\",\"workspace\":${wts_workspace},\"who\":${wts_who_owner},\"saved\":${wrong_stamp}}") == r#"{"ok":false}"#
+    // Ownerless workspace with a null user is the operator bootstrap owner.
+    let ownerless = r#"{"workspaceID":"empty","workspaceName":"Empty","ownerID":null,"created":5,"ownerEmail":null}"#
+    let bootstrap = r#"{"ok":true,"who":{"userID":"","email":"","created":0},"directory":{"stamp":"[\"empty\",null,5]","revision":"initial","members":[],"invitations":[]},"memberIndex":-1,"role":"owner"}"#
+    assert wts_out("authority", "{\"user\":null,\"workspace\":${ownerless},\"who\":null,\"saved\":null}") == bootstrap
+    let owned = r#"{"workspaceID":"room","workspaceName":"Room","ownerID":"u1","created":100,"ownerEmail":null}"#
+    assert wts_out("authority", "{\"user\":null,\"workspace\":${owned},\"who\":null,\"saved\":null}") == r#"{"ok":false}"#
+    // Member creation timestamp and ID must both match.
+    let stale_member = r#"{"stamp":"[\"room\",\"u1\",100]","revision":"rev-1","members":[{"userID":"u2","email":"member@example.test","created":21,"role":"admin","incarnation":"inc-1"}],"invitations":[]}"#
+    let no_member = wts_out("authority", "{\"user\":\"u2\",\"workspace\":${wts_workspace},\"who\":${wts_who_member},\"saved\":${stale_member}}")
+    assert no_member.contains("\"ok\":true") && no_member.ends_with("\"memberIndex\":-1}")
+}
+
+test "workspace team view projects privileged members and active unaccepted invitations" {
+    let input = "{\"workspace\":${wts_workspace},\"directory\":${wts_member_directory()},\"role\":\"admin\",\"now\":1000}"
+    let expected = r#"{"workspaceID":"room","workspaceName":"Room","revision":"rev-1","role":"admin","members":[{"userID":"u1","role":"owner","email":"Owner@Example.Test"},{"userID":"u2","role":"admin","email":"member@example.test"},{"userID":"u3","role":"member","email":"guest@example.test"}],"invitations":[{"email":"new@example.test","invitationID":"inv-1","role":"member","expiresAt":2000}]}"#
+    assert wts_out("view", input) == expected
+    let owner_view = wts_out("view", "{\"workspace\":${wts_workspace},\"directory\":${wts_member_directory()},\"role\":\"owner\",\"now\":2000}")
+    assert owner_view.contains("\"invitations\":[]")
+    let member_view = "{\"workspace\":${wts_workspace},\"directory\":${wts_member_directory()},\"role\":\"member\",\"now\":1000}"
+    assert wts_out("view", member_view) == r#"{"workspaceID":"room","workspaceName":"Room","revision":"rev-1","role":"member","members":[],"invitations":[]}"#
+    let legacy_view = "{\"workspace\":${wts_workspace},\"directory\":${wts_member_directory()},\"role\":null,\"now\":1000}"
+    assert wts_out("view", legacy_view) == r#"{"workspaceID":"room","workspaceName":"Room","revision":"rev-1","role":"legacy","members":[],"invitations":[]}"#
+}
+
+test "workspace team commit sets revision and drops only expired invitations" {
+    let input = "{\"directory\":${wts_member_directory()},\"now\":1000,\"revision\":\"rev-2\"}"
+    let output = wts_out("commit", input)
+    assert output.contains("\"revision\":\"rev-2\"")
+    assert output.contains("\"invitationID\":\"inv-1\"")
+    assert !output.contains("inv-2")
+    assert output.contains("\"invitationID\":\"inv-3\"")
+    assert output.contains("\"recipient\":\"u3\"")
+    // Filter inactive uses the expiry boundary.
+    let edge = r#"{"directory":{"stamp":"s","revision":"r","members":[],"invitations":[{"invitationID":"edge","expiresAt":1000}]},"now":1000,"revision":"n"}"#
+    assert !wts_out("commit", edge).contains("edge")
+}
+
+test "workspace team email normalization matches JavaScript case mapping" {
+    assert wts_normalize_email("  NEW@Example.Test ") == "new@example.test"
+    assert wts_normalize_email("İ@example.test") == "i̇@example.test"
+    assert wts_normalize_email("ΟΣ@example.test") == "ος@example.test"
+    assert wts_normalize_email("AΣ@example.test") == "aς@example.test"
+    assert wts_normalize_email("AΣB@example.test") == "aσb@example.test"
+    assert wts_normalize_email("A1Σ@example.test") == "a1σ@example.test"
+    assert wts_normalize_email("A.Σ@example.test") == "a.ς@example.test"
+    assert wts_normalize_email("A\u{00a0}B@example.test") == "ab@example.test"
+}
+
+test "workspace team invite validates body, delegation, email, owner, members and active limits" {
+    let base = "\"workspace\":${wts_workspace},\"who\":${wts_who_owner},\"directory\":${wts_empty_directory},\"role\":\"owner\",\"now\":1000"
+    let invalid = r#"{"action":"invalid","status":400,"error":"Check the workspace request."}"#
+    let denied = r#"{"action":"denied","status":403,"error":"Workspace access denied"}"#
+    let stale = r#"{"action":"stale","status":409,"error":"Workspace changed. Reload before continuing."}"#
+    assert wts_out("invite", "{${base},\"body\":{\"email\":\"new@example.test\",\"role\":\"member\",\"expectedRevision\":\"initial\"}}") ==
+        r#"{"action":"proceed","status":0,"error":"","email":"new@example.test","role":"member","expiresAt":604801000}"#
+    assert wts_out("invite", "{${base},\"body\":{\"email\":\" NEW@Example.Test \",\"role\":\"admin\",\"expectedRevision\":\"initial\"}}") ==
+        r#"{"action":"proceed","status":0,"error":"","email":"new@example.test","role":"admin","expiresAt":604801000}"#
+    assert wts_out("invite", "{${base},\"body\":{\"email\":\"new@example.test\",\"role\":\"member\"}}") == invalid
+    assert wts_out("invite", "{${base},\"body\":{\"email\":\"new@example.test\",\"role\":\"member\",\"expectedRevision\":\"initial\",\"extra\":1}}") == invalid
+    assert wts_out("invite", "{${base},\"body\":{\"email\":5,\"role\":\"member\",\"expectedRevision\":\"initial\"}}") == invalid
+    assert wts_out("invite", "{${base},\"body\":{\"email\":\"new@example.test\",\"role\":\"owner\",\"expectedRevision\":\"initial\"}}") == denied
+    assert wts_out("invite", "{${base},\"role\":\"admin\",\"body\":{\"email\":\"new@example.test\",\"role\":\"admin\",\"expectedRevision\":\"initial\"}}") == denied
+    assert wts_out("invite", "{${base},\"body\":{\"email\":\"not-an-email\",\"role\":\"member\",\"expectedRevision\":\"initial\"}}") == invalid
+    assert wts_out("invite", "{${base},\"body\":{\"email\":\"a b@example.test\",\"role\":\"member\",\"expectedRevision\":\"initial\"}}") ==
+        r#"{"action":"proceed","status":0,"error":"","email":"ab@example.test","role":"member","expiresAt":604801000}"#
+    assert wts_out("invite", "{${base},\"body\":{\"email\":\"a@b\",\"role\":\"member\",\"expectedRevision\":\"initial\"}}") == invalid
+    assert wts_out("invite", "{${base},\"body\":{\"email\":\"a@b.\",\"role\":\"member\",\"expectedRevision\":\"initial\"}}") == invalid
+    assert wts_out("invite", "{${base},\"body\":{\"email\":\"a@@b.c\",\"role\":\"member\",\"expectedRevision\":\"initial\"}}") == invalid
+    let long_local = "x".repeat(251)
+    assert wts_out("invite", "{${base},\"body\":{\"email\":\"${long_local}@b.c\",\"role\":\"member\",\"expectedRevision\":\"initial\"}}") == invalid
+    let max_local = "x".repeat(250)
+    assert wts_out("invite", "{${base},\"body\":{\"email\":\"${max_local}@b.c\",\"role\":\"member\",\"expectedRevision\":\"initial\"}}").contains("\"action\":\"proceed\"")
+    // Owner email match uses email normalization.
+    assert wts_out("invite", "{${base},\"body\":{\"email\":\"owner@example.test\",\"role\":\"member\",\"expectedRevision\":\"initial\"}}") == stale
+    // Existing member email match uses email normalization.
+    let with_member = r#"{"stamp":"[\"room\",\"u1\",100]","revision":"rev-1","members":[{"userID":"u2","email":"member@example.test","created":20,"role":"admin","incarnation":"inc-1"}],"invitations":[]}"#
+    assert wts_out("invite", "{\"workspace\":${wts_workspace},\"who\":${wts_who_owner},\"directory\":${with_member},\"role\":\"owner\",\"now\":1000,\"body\":{\"email\":\"MEMBER@example.test\",\"role\":\"member\",\"expectedRevision\":\"rev-1\"}}") == stale
+    // Active invitation duplicate blocks only unaccepted invitations; accepted invitations stay active and count.
+    let active = r#"{"stamp":"[\"room\",\"u1\",100]","revision":"rev-1","members":[],"invitations":[{"invitationID":"i1","email":"new@example.test","role":"member","expiresAt":2000,"issuer":"u1","hash":"h"}]}"#
+    assert wts_out("invite", "{\"workspace\":${wts_workspace},\"who\":${wts_who_owner},\"directory\":${active},\"role\":\"owner\",\"now\":1000,\"body\":{\"email\":\"new@example.test\",\"role\":\"member\",\"expectedRevision\":\"rev-1\"}}") == stale
+    let accepted = r#"{"stamp":"[\"room\",\"u1\",100]","revision":"rev-1","members":[],"invitations":[{"invitationID":"i1","email":"new@example.test","role":"member","expiresAt":2000,"issuer":"u1","hash":"h","recipient":"u9"}]}"#
+    assert wts_out("invite", "{\"workspace\":${wts_workspace},\"who\":${wts_who_owner},\"directory\":${accepted},\"role\":\"owner\",\"now\":1000,\"body\":{\"email\":\"new@example.test\",\"role\":\"member\",\"expectedRevision\":\"rev-1\"}}").contains("\"action\":\"proceed\"")
+    let expired = r#"{"stamp":"[\"room\",\"u1\",100]","revision":"rev-1","members":[],"invitations":[{"invitationID":"i1","email":"new@example.test","role":"member","expiresAt":999,"issuer":"u1","hash":"h"}]}"#
+    assert wts_out("invite", "{\"workspace\":${wts_workspace},\"who\":${wts_who_owner},\"directory\":${expired},\"role\":\"owner\",\"now\":1000,\"body\":{\"email\":\"new@example.test\",\"role\":\"member\",\"expectedRevision\":\"rev-1\"}}").contains("\"action\":\"proceed\"")
+    // 100 active invitations block the next one.
+    let many: Vec<str> = []
+    for i in 0..100 {
+        many.push("{\"invitationID\":\"i${i}\",\"email\":\"u${i}@example.test\",\"role\":\"member\",\"expiresAt\":2000,\"issuer\":\"u1\",\"hash\":\"h\"}")
+    }
+    let joined: str = ""
+    for i in 0..many.len() {
+        if i > 0 { joined.push(",") }
+        joined.push(many[i])
+    }
+    let full = "{\"stamp\":\"[\\\"room\\\",\\\"u1\\\",100]\",\"revision\":\"rev-1\",\"members\":[],\"invitations\":[__ITEMS__]}".replace("__ITEMS__", joined)
+    assert wts_out("invite", "{\"workspace\":${wts_workspace},\"who\":${wts_who_owner},\"directory\":${full},\"role\":\"owner\",\"now\":1000,\"body\":{\"email\":\"extra@example.test\",\"role\":\"member\",\"expectedRevision\":\"rev-1\"}}") == stale
+}
+
+test "workspace team cancel and update enforce exact bodies, delegation and invitation cleanup" {
+    let invalid = r#"{"action":"invalid","status":400,"error":"Check the workspace request."}"#
+    let denied = r#"{"action":"denied","status":403,"error":"Workspace access denied"}"#
+    let directory = wts_member_directory()
+    assert wts_out("cancel", "{\"directory\":${directory},\"role\":\"owner\",\"body\":{\"invitationID\":\"inv-1\",\"expectedRevision\":\"rev-1\"}}").contains("\"action\":\"proceed\"")
+    assert wts_out("cancel", "{\"directory\":${directory},\"role\":\"owner\",\"body\":{\"invitationID\":\"inv-1\"}}") == invalid
+    assert wts_out("cancel", "{\"directory\":${directory},\"role\":\"owner\",\"body\":{\"invitationID\":\"missing\",\"expectedRevision\":\"rev-1\"}}") == denied
+    assert wts_out("cancel", "{\"directory\":${directory},\"role\":\"owner\",\"body\":{\"invitationID\":\"inv-3\",\"expectedRevision\":\"rev-1\"}}") == denied
+    assert wts_out("cancel", "{\"directory\":${directory},\"role\":\"admin\",\"body\":{\"invitationID\":\"inv-1\",\"expectedRevision\":\"rev-1\"}}").contains("\"action\":\"proceed\"")
+    // Admin can manage a member but not another admin.
+    let admin_dir = r#"{"stamp":"s","revision":"r","members":[{"userID":"u2","email":"m2@example.test","created":1,"role":"admin","incarnation":"i2"},{"userID":"u3","email":"m3@example.test","created":2,"role":"member","incarnation":"i3"}],"invitations":[]}"#
+    assert wts_out("update", "{\"directory\":${admin_dir},\"role\":\"admin\",\"body\":{\"userID\":\"u2\",\"expectedRevision\":\"r\",\"role\":\"member\"},\"remove\":false}") == denied
+    assert wts_out("update", "{\"directory\":${admin_dir},\"role\":\"admin\",\"body\":{\"userID\":\"u3\",\"expectedRevision\":\"r\",\"role\":\"admin\"},\"remove\":false}") == denied
+    assert wts_out("update", "{\"directory\":${admin_dir},\"role\":\"owner\",\"body\":{\"userID\":\"u3\",\"expectedRevision\":\"r\"},\"remove\":true}").contains("\"action\":\"proceed\"")
+    assert wts_out("update", "{\"directory\":${admin_dir},\"role\":\"owner\",\"body\":{\"userID\":\"u3\",\"expectedRevision\":\"r\",\"role\":\"admin\"},\"remove\":true}") == invalid
+    assert wts_out("update", "{\"directory\":${admin_dir},\"role\":\"owner\",\"body\":{\"userID\":\"u3\",\"expectedRevision\":\"r\",\"role\":\"admin\"},\"remove\":false}") ==
+        r#"{"action":"edit","status":0,"error":"","memberIndex":1,"role":"admin"}"#
+    let applied = wts_out("updateApply", "{\"directory\":${admin_dir},\"memberIndex\":1,\"role\":\"admin\",\"incarnation\":\"inc-new\"}")
+    assert applied.contains("\"role\":\"admin\",\"incarnation\":\"inc-new\"")
+    let with_invites = r#"{"stamp":"s","revision":"r","members":[{"userID":"u2","email":"m2@example.test","created":1,"role":"member","incarnation":"i2"}],"invitations":[{"invitationID":"a","email":"a@example.test","role":"member","expiresAt":9,"issuer":"u1","recipient":"u2"},{"invitationID":"b","email":"b@example.test","role":"member","expiresAt":9,"issuer":"u2"},{"invitationID":"c","email":"c@example.test","role":"member","expiresAt":9,"issuer":"u1"}]}"#
+    let removed = wts_out("update", "{\"directory\":${with_invites},\"role\":\"owner\",\"body\":{\"userID\":\"u2\",\"expectedRevision\":\"r\"},\"remove\":true}")
+    assert !removed.contains("\"userID\":\"u2\"")
+    assert !removed.contains("\"invitationID\":\"a\"")
+    assert !removed.contains("\"invitationID\":\"b\"")
+    assert removed.contains("\"invitationID\":\"c\"")
+}
+
+test "workspace team invitation validation and join plans preserve order and payloads" {
+    let invalid = r#"{"action":"invalid","status":400,"error":"Check the workspace request."}"#
+    let denied = r#"{"action":"denied","status":403,"error":"Workspace access denied"}"#
+    let stale = r#"{"action":"stale","status":409,"error":"Workspace changed. Reload before continuing."}"#
+    let directory = wts_member_directory()
+    let base = "\"who\":{\"userID\":\"u4\",\"email\":\"new@example.test\",\"created\":40},\"workspace\":${wts_workspace},\"directory\":${directory}"
+    let body = r#"{"workspaceID":"room","invitationID":"inv-1","token":"tok"}"#
+    assert wts_out("invitation", "{${base},\"body\":${body}}") ==
+        r#"{"action":"verify","status":0,"error":"","targetIndex":0,"token":"tok"}"#
+    assert wts_out("invitation", "{${base},\"body\":null}") ==
+        r#"{"action":"throw","status":0,"error":"","target":"keys"}"#
+    assert wts_out("invitation", "{${base}}") ==
+        r#"{"action":"throw","status":0,"error":"","target":"keys"}"#
+    assert wts_out("invitation", "{${base},\"body\":{\"workspaceID\":\"room\",\"invitationID\":\"inv-1\",\"token\":5}}") == invalid
+    assert wts_out("invitation", "{${base},\"body\":{\"workspaceID\":\"other\",\"invitationID\":\"inv-1\",\"token\":\"tok\"}}") == invalid
+    assert wts_out("invitation", "{${base},\"body\":{\"workspaceID\":\"room\",\"invitationID\":\"inv-1\",\"token\":\"tok\",\"extra\":1}}") == invalid
+    assert wts_out("invitation", "{${base},\"body\":{\"workspaceID\":\"room\",\"invitationID\":\"missing\",\"token\":\"tok\"}}") == denied
+    assert wts_out("invitation", "{\"who\":${wts_who_owner},\"workspace\":${wts_workspace},\"directory\":${directory},\"body\":${body}}") == denied
+    let recipient_directory = r#"{"stamp":"s","revision":"r","members":[],"invitations":[{"workspaceID":"room","invitationID":"i","email":"guest@example.test","role":"member","expiresAt":2000,"issuer":"u1","hash":"h","recipient":"u3"}]}"#
+    let join_base = "\"who\":${wts_who_guest},\"workspace\":${wts_workspace},\"directory\":${recipient_directory},\"targetIndex\":0"
+    let receipt = r#"{"workspaceID":"room","workspaceName":"Room"}"#
+    assert wts_out("join", "{${join_base},\"role\":\"member\",\"preview\":false}") ==
+        "{\"action\":\"reply\",\"status\":200,\"error\":\"\",\"body\":${receipt}}"
+    assert wts_out("join", "{${join_base},\"role\":\"member\",\"preview\":true}") ==
+        "{\"action\":\"reply\",\"status\":200,\"error\":\"\",\"body\":{\"workspaceID\":\"room\",\"workspaceName\":\"Room\",\"role\":\"member\",\"expiresAt\":2000}}"
+    assert wts_out("join", "{${join_base},\"role\":\"admin\",\"preview\":false}") == denied
+    assert wts_out("join", "{${join_base},\"role\":null,\"preview\":false}") == denied
+    // Unaccepted invitation: existing role or 100 members block.
+    let unaccepted_dir = r#"{"stamp":"s","revision":"r","members":[],"invitations":[{"workspaceID":"room","invitationID":"i","email":"guest@example.test","role":"admin","expiresAt":2000,"issuer":"u1","hash":"h"}]}"#
+    let join_unaccepted = "\"who\":${wts_who_guest},\"workspace\":${wts_workspace},\"directory\":${unaccepted_dir},\"targetIndex\":0"
+    assert wts_out("join", "{${join_unaccepted},\"preview\":true}") ==
+        r#"{"action":"reply","status":200,"error":"","body":{"workspaceID":"room","workspaceName":"Room","role":"admin","expiresAt":2000}}"#
+    assert wts_out("join", "{${join_unaccepted},\"role\":\"member\",\"preview\":false}") == stale
+    assert wts_out("join", "{${join_unaccepted},\"preview\":false}") ==
+        r#"{"action":"hint","status":0,"error":"","hintBody":{"tenant":"room"},"body":{"workspaceID":"room","workspaceName":"Room"}}"#
+    // join_accept marks the recipient and appends the member spread with role/incarnation.
+    let accepted = wts_out("joinAccept", "{\"who\":${wts_who_guest},\"directory\":${unaccepted_dir},\"targetIndex\":0,\"incarnation\":\"inc-9\"}")
+    assert accepted.contains("\"recipient\":\"u3\"")
+    assert accepted.contains("\"members\":[{\"userID\":\"u3\",\"email\":\"guest@example.test\",\"created\":30,\"role\":\"admin\",\"incarnation\":\"inc-9\"}]")
+}
+
+test "workspace team manage routes actions and gates roles and revisions" {
+    let directory = wts_member_directory()
+    let base = "\"workspace\":${wts_workspace},\"directory\":${directory},\"member\":null,\"body\":{\"expectedRevision\":\"rev-1\"}"
+    assert wts_out("manage", r#"{"action":"accept","workspace":{},"directory":{},"body":{}}"#) ==
+        r#"{"action":"join","status":0,"error":"","preview":false}"#
+    assert wts_out("manage", r#"{"action":"preview","workspace":{},"directory":{},"body":{}}"#) ==
+        r#"{"action":"join","status":0,"error":"","preview":true}"#
+    assert wts_out("manage", r#"{"action":"access","workspace":{"workspaceName":"Room"},"directory":{},"role":"admin","body":{}}"#) ==
+        r#"{"action":"reply","status":200,"error":"","body":{"role":"admin","workspaceName":"Room"}}"#
+    assert wts_out("manage", r#"{"action":"access","workspace":{"workspaceName":"Room"},"directory":{},"member":{"incarnation":"i"},"body":{}}"#) ==
+        r#"{"action":"reply","status":200,"error":"","body":{"incarnation":"i","workspaceName":"Room"}}"#
+    assert wts_out("manage", r#"{"action":"people","workspace":{},"directory":{},"body":{}}"#) ==
+        r#"{"action":"view","status":200,"error":""}"#
+    let denied = r#"{"action":"denied","status":403,"error":"Workspace access denied"}"#
+    let stale = r#"{"action":"stale","status":409,"error":"Workspace changed. Reload before continuing."}"#
+    assert wts_out("manage", "{\"action\":\"invite\",${base},\"role\":\"member\"}") == denied
+    assert wts_out("manage", "{\"action\":\"invite\",${base},\"role\":null}") == denied
+    assert wts_out("manage", "{\"action\":\"invite\",${base},\"role\":\"legacy\"}") ==
+        r#"{"action":"invite","status":0,"error":""}"#
+    assert wts_out("manage", "{\"action\":\"invite\",${base},\"role\":\"admin\",\"body\":{\"expectedRevision\":\"old\"}}") == stale
+    assert wts_out("manage", "{\"action\":\"invite\",${base},\"role\":\"admin\"}") ==
+        r#"{"action":"invite","status":0,"error":""}"#
+    assert wts_out("manage", "{\"action\":\"cancel\",${base},\"role\":\"owner\"}") ==
+        r#"{"action":"cancel","status":0,"error":""}"#
+    assert wts_out("manage", "{\"action\":\"edit\",${base},\"role\":\"owner\"}") ==
+        r#"{"action":"update","status":0,"error":"","remove":false}"#
+    assert wts_out("manage", "{\"action\":\"remove\",${base},\"role\":\"owner\"}") ==
+        r#"{"action":"update","status":0,"error":"","remove":true}"#
+    assert wts_out("manage", "{\"action\":\"other\",${base},\"role\":\"owner\"}") == denied
+    // Revision mismatch wins before mutation classification for privileged roles.
+    assert wts_out("manage", "{\"action\":\"other\",${base},\"role\":\"owner\",\"body\":{\"expectedRevision\":\"old\"}}") == stale
+    // Privileged mutation bodies that are null/undefined throw at expectedRevision;
+    // unprivileged roles still deny first.
+    assert wts_out("manage", "{\"action\":\"invite\",${base},\"role\":\"admin\",\"body\":null}") ==
+        r#"{"action":"throw","status":0,"error":"","target":"revision"}"#
+    assert wts_out("manage", "{\"action\":\"invite\",${base},\"role\":\"member\",\"body\":null}") == denied
+}
+
+test "workspace team routes, directory gates and dispatch classify exact actions" {
+    assert wts_out("route", r#"{"pathname":"/agent-access/team/index","name":"user-workspaces:u1","hasTenancy":true}"#) ==
+        r#"{"kind":"index","action":"index","tenant":"","status":0,"error":""}"#
+    assert wts_out("route", r#"{"pathname":"/agent-access/team/people","name":"workspace-directory:room","hasTenancy":true}"#) ==
+        r#"{"kind":"directory","action":"people","tenant":"room","status":0,"error":""}"#
+    assert wts_out("route", r#"{"pathname":"/agent-access/team/people","name":"workspace-directory:Room","hasTenancy":true}"#) ==
+        r#"{"kind":"directory","action":"people","tenant":"Room","status":0,"error":""}"#
+    let denied = r#"{"kind":"denied","action":"people","tenant":"","status":403,"error":"Workspace access denied"}"#
+    assert wts_out("route", r#"{"pathname":"/agent-access/team/people","name":"workspace-directory:room","hasTenancy":false}"#) == denied
+    assert wts_out("route", r#"{"pathname":"/agent-access/team/people","name":"workspace-directory:-bad","hasTenancy":true}"#) == denied
+    assert wts_out("route", r#"{"pathname":"/agent-access/team/people","name":"other:room","hasTenancy":true}"#) == denied
+    assert wts_out("route", r#"{"pathname":"/agent-access/team/people","name":null,"hasTenancy":true}"#) == denied
+    assert wts_out("route", r#"{"pathname":"/short","name":"user-workspaces:u1","hasTenancy":true}"#) ==
+        r#"{"kind":"denied","action":"","tenant":"","status":403,"error":"Workspace access denied"}"#
+    assert wts_out("route", r#"{"pathname":"/agent-access/team/index","name":"user-workspacesx:u1","hasTenancy":true}"#).contains("\"kind\":\"denied\"")
+    assert wts_out("servePhase", r#"{"action":"slack-check"}"#) == r#"{"kind":"slack-check"}"#
+    assert wts_out("servePhase", r#"{"action":"people"}"#) == r#"{"kind":"directory"}"#
+    assert wts_out("directoryGate", r#"{"action":"accept","userID":null}"#) ==
+        r#"{"allowed":false,"status":403,"error":"Workspace access denied"}"#
+    assert wts_out("directoryGate", r#"{"action":"people","userID":null}"#) ==
+        r#"{"allowed":true,"status":0,"error":""}"#
+    assert wts_out("directoryGate", r#"{"action":"invite","userID":null}"#) ==
+        r#"{"allowed":true,"status":0,"error":""}"#
+    assert wts_out("directoryGate", r#"{"action":"people"}"#) ==
+        r#"{"allowed":true,"status":0,"error":""}"#
+    assert wts_out("directoryGate", r#"{"action":"accept","userID":"u1"}"#) ==
+        r#"{"allowed":true,"status":0,"error":""}"#
+    assert wts_out("directoryDispatch", r#"{"action":"people","auth":null,"body":{}}"#) ==
+        r#"{"kind":"denied","status":403,"error":"Workspace access denied"}"#
+    assert wts_out("directoryDispatch", r#"{"action":"people","auth":{"role":"owner"},"body":{}}"#) ==
+        r#"{"kind":"manage","status":0,"error":""}"#
+    assert wts_out("directoryDispatch", r#"{"action":"slack","auth":{"role":"admin"},"body":{"agentID":"agent01","value":null}}"#) ==
+        r#"{"kind":"slack","status":0,"error":"","agentID":"agent01","rolePresent":true,"role":"admin","valuePresent":true,"value":null}"#
+    assert wts_out("directoryDispatch", r#"{"action":"slack","auth":{"role":"admin"},"body":{"agentID":"agent01"}}"#) ==
+        r#"{"kind":"slack","status":0,"error":"","agentID":"agent01","rolePresent":true,"role":"admin","valuePresent":false,"value":null}"#
+    assert wts_out("directoryDispatch", r#"{"action":"slack","auth":{"role":"admin"},"body":{"agentID":5}}"#) ==
+        r#"{"kind":"manage","status":0,"error":""}"#
+    assert wts_out("directoryDispatch", r#"{"action":"slack","auth":null,"body":{"agentID":"agent01"}}"#) ==
+        r#"{"kind":"denied","status":403,"error":"Workspace access denied"}"#
+}
+
+test "workspace team hint index returns ids, validates tenants and dedupes writes" {
+    assert wts_out("index", r#"{"method":"GET","ids":["room","empty"]}"#) ==
+        r#"{"action":"reply","status":200,"error":"","body":["room","empty"],"store":false,"hints":["room","empty"]}"#
+    assert wts_out("index", r#"{"method":"GET","ids":null}"#) ==
+        r#"{"action":"reply","status":200,"error":"","body":[],"store":false,"hints":[]}"#
+    let invalid = r#"{"action":"invalid","status":400,"error":"Check the workspace request."}"#
+    assert wts_out("index", r#"{"method":"POST","ids":["room"],"tenant":"bad id"}"#) == invalid
+    assert wts_out("index", r#"{"method":"POST","ids":["room"]}"#) == invalid
+    assert wts_out("index", r#"{"method":"POST","ids":["room"],"tenant":""}"#) == invalid
+    assert wts_out("index", r#"{"method":"POST","ids":["room"],"tenant":5}"#) == invalid
+    assert wts_out("index", r#"{"method":"POST","ids":["room"],"tenant":"room"}"#) ==
+        r#"{"action":"proceed","status":200,"error":"","body":{"ok":true},"store":false,"hints":["room"]}"#
+    assert wts_out("index", r#"{"method":"POST","ids":["room"],"tenant":"empty"}"#) ==
+        r#"{"action":"proceed","status":200,"error":"","body":{"ok":true},"store":true,"hints":["room","empty"]}"#
+    assert wts_out("index", r#"{"method":"PUT","ids":null,"tenant":"Room"}"#) ==
+        r#"{"action":"proceed","status":200,"error":"","body":{"ok":true},"store":true,"hints":["Room"]}"#
+}
+
+test "workspace team ABI refuses malformed input and small buffers" {
+    for kind in ["names", "action", "error", "delegates", "inactive", "exact", "authority", "view", "commit", "invite", "cancel", "update", "updateApply", "invitation", "join", "joinAccept", "manage", "route", "servePhase", "directoryGate", "directoryDispatch", "index"] {
+        assert wts_out(kind, "{") == "REFUSED:-2"
+        assert wts_out(kind, "[]") == "REFUSED:-2"
+        assert wts_out(kind, "null") == "REFUSED:-2"
+        assert wts_tiny(kind, "{}") == -1
+    }
+}
