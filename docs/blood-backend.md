@@ -22,6 +22,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-base.ts` | Base, budget, lease, queue, usage, GitHub review and publication-receipt methods |
 | `src/blood/api-alert-scheduling.ts` | Scheduled-alert constants, source-failure/partial log descriptors, check request and escalation/failure-log plan methods |
 | `src/blood/wasm-alert-scheduling.ts` | Wasm export signatures for scheduled-alert decision methods |
+| `src/blood/api-automation-timing.ts` | Automation-timing cron normalization, cadence, same-schedule, saved-rule plan and preview plan/projection methods |
+| `src/blood/wasm-automation-timing.ts` | Wasm export signatures for automation-timing decision methods |
 | `src/blood/api-grants.ts` | Native-check grant and admission decision methods |
 | `src/blood/api-policy.ts` | Policy, Slack, memory, repository-inspection, automation and Slack-command methods |
 | `src/blood/api-work.ts` | Workspace patch/profile/revision/check and conversation-state methods |
@@ -230,6 +232,7 @@ listed decisions are resolved inside Blood.
 | `src/archive-policy.ts` | `archive_policy.blood` | plaintext opt-out (`ALLOW_PLAINTEXT_ARCHIVES=1` and no master key), encryption requirement | environment field reads |
 | `src/conversation/archive-keys.ts` | `archive_keys.blood` (reusing `abi.blood` `trim_js`/JSON helpers) | active-first/trimmed-CSV/deduped master parsing, configured-ring empty error, identity selection order/ambiguity/unknown-id error precedence | key fingerprints and derivation via WebCrypto/vault, error-class throwing and async ring orchestration |
 | `src/automation-cron.ts` | `automation_cron.blood` | five-field parser, names, ranges, lists, steps, weekday 7→0, traditional day OR, description, minute expansion, bit masks and mask matching | `Date.getUTC*` extraction |
+| `src/automation-timing.ts` | `automation_timing.blood` (reusing `automation_cron.blood` `cron_parse`, `conversation_admissions.blood` ordered-object and JS-string helpers, `provider_catalog_cache.blood` number projection and `abi.blood` JSON/trim helpers) | cron text trim/uppercase/space-collapse normalization (including common special-casing expansions), cadence v1/v2 selection and key order, nine-field same-schedule comparison with nullish/default handling, saved-rule plan (unchanged gate, revision increment, effectiveAt reuse/now, ruleID reuse vs generation descriptor, default missed-run policy, cron-next validation gate and exact error), preview rule plan/count, and preview result field order/description/cron error precedence | zod schema declarations/structural validation, Intl schedule planning/validation and cursor computation, `crypto.randomUUID`, planner loop orchestration and error throwing |
 | `src/backoff.ts` | `backoff.blood` | JavaScript-Number subset for Retry-After (incl. `0x`/`0o`/`0b`), fallback 1, non-finite/negative refusal, cap | `null` → `""` |
 | `src/budget.ts` | `budget.blood` | disabled cap ≤ 0, non-finite handling, ceiling at `spent >= cap`, next UTC-midnight + one-minute slack with past guard | none |
 | `src/control-auth.ts` | `control_auth.blood` | length-independent equality, bearer prefix check, lowercase hex encoding | SHA-256 via WebCrypto |
@@ -3677,3 +3680,66 @@ new debt; DRY 43/355 at 40 tokens and 29/262 at 50 tokens; telemetry; file size
 4 existing no growth) and `bun run check:config` exited 0; `bun run build:ui &&
 bun run check:client-bundle` exited 0 (`7 assets`); `bun run test:workers` was
 left to parent integration.
+
+### Wave added on 2026-12-25 (automation timing decisions)
+
+A 2,348-scenario differential run compared the archived `git archive HEAD`
+`src/automation-timing.ts` (imports rewritten to this checkout's modules) with
+the Blood-backed wrapper in the same Bun process using a deterministic UUID
+stub. Schema `safeParse` outcomes and issue lists/messages matched exactly
+across valid/invalid timing, cron normalization, strict-key, count, revision,
+UUID, enum and length cases; `savedRule` outputs/rules/errors matched across 14
+inputs × 8 prior shapes × 5 clocks × 2 destination URLs (unchanged/revision/
+effectiveAt/ruleID/default-policy/cadence/v2 schedule/cron failures); and
+`previewRuns` outputs/errors matched across daily and cron inputs × 5 zones ×
+6 clocks × 4 processed cursors, including DST gaps/folds, invalid/empty cron,
+missing future occurrence, counts and all error strings. A separate Unicode
+cron-normalization check matched `toUpperCase` for `é ß ﬁ` (`É SS FI`).
+Returned JSON, errors and issue structures matched exactly (0 diffs).
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `automationTimingNormalizeCron` | 0.996 us | `automationTimingCadence` | 1.033 us |
+| `automationTimingSameSchedule` | 4.637 us | `automationTimingSavedRulePlan` | 8.748 us |
+| `automationTimingPreviewPlan` | 3.588 us | `automationTimingPreviewProject` | 3.740 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7
+rounds, 2000 iterations, deterministic UUID stub, Intl planner included):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `savedRule` (unchanged) | 45.285 us | 57.208 us | 1.26x |
+| `savedRule` (changed) | 45.103 us | 57.059 us | 1.27x |
+| `previewRuns` (daily) | 387.439 us | 419.001 us | 1.08x |
+| `previewRuns` (cron ×3) | 1433.195 us | 1460.106 us | 1.02x |
+
+Cron normalization, cadence selection/key order, same-schedule comparison,
+saved-rule plan/descriptors, preview rule/count plan, preview result field
+order/description and error precedence now run in `automation_timing.blood`.
+TypeScript retains the zod schema declarations (with the cron transform
+delegated to Blood), Intl schedule validation/planning and cursor computation,
+`crypto.randomUUID`, planner loop orchestration, error throwing and storage
+wiring. Reused instead of duplicating: `automation_cron.blood` `cron_parse`,
+`conversation_admissions.blood` `ca_empty_object`/`ca_set`/`ca_opt_field`/
+`ca_field_string`/`ca_field_number`/`ca_strict_option_eq`/
+`ca_truthy_field`/`ca_js_string_option`, `provider_catalog_cache.blood`
+`provider_catalog_number_value`, `slack_forms.blood` `js_number` and
+`abi.blood` `trim_js`/JSON/text helpers.
+
+Verification for this wave: `bun run build:blood` produced 17,512,931 bytes
+(sha256 `482ab0e1a5121b1563b87614a66a2c3bc1b7a9ad671c6e695fa1e5a19dc219e6`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,393 tests (6 new in
+`automation_timing_tests.blood`); targeted `bun test
+tests/automation-schedule.test.ts tests/blood-backend.test.ts` passed 25 tests
+/ 2 files and `bunx vitest run test/workspace-automation.test.ts` passed 8
+tests / 1 file; `bun test tests` passed 1,426 tests / 189 files; `bun run
+typecheck`, `bun run check:quality` (tenancy 515 files / 17 allowlisted legacy
+sites / 0 violations; lint ratchet 1,322 files / 741 existing identities, no
+new debt; strict types 165 existing diagnostics, no new debt; DRY 43/355 at 40
+and 29/262 at 50; telemetry; file size 4 existing no growth) and `bun run
+check:config` exited 0; `bun run build:ui && bun run check:client-bundle`
+exited 0 (`7 assets`); `bun run test:workers` was left to parent integration.
