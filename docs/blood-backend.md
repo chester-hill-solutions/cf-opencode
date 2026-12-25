@@ -55,6 +55,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-workspace-preflight.ts` | Workspace-preflight validation envelope and report projection method |
 | `src/blood/api-workspace-preflight-route.ts` | Workspace-preflight route method/gate, control descriptor, response parse/classification, report validation plan and failure-reply decision methods |
 | `src/blood/api-provider-onboarding.ts` | Provider-onboarding credential/status/debug/route/proxy/response/failure decision methods |
+| `src/blood/api-conversation-telemetry.ts` | Conversation lifecycle telemetry plan and trace-id validation methods |
 | `src/blood/api-turn-native-check.ts` | Turn-native-check identity/owner/command gates, observation/publication/start result projections and wait decisions |
 | `src/blood/api-slack-adapter.ts` | Slack adapter precheck/routing, briefs, prompts, messages, image compatibility, access context, session/turn/patch plans, stop/delivery/permission/final-reply bodies and Slack API retry/result decision methods |
 | `src/blood/api-automations.ts` | Conversation automation constants, control routes, scope/verification gates, rule/run validation, receipt projection, delivery/scheduling and status-view decision methods |
@@ -343,6 +344,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/provider-onboarding.ts` | `provider_onboarding.blood` (reusing `onboarding.blood`, `provider_catalog_cache.blood`, `conversation_admissions.blood` and `abi.blood` helpers) | credential/status gates with exact 403/405 precedence and envelopes, active static-key credential filtering/order, provider connection status, debug empty gate and full field-order projections, route prefix slicing and catalogue detection, settings-restart gate, proxy request/response plans and all 503 failure envelopes | storage/store/identity/provider I/O, control-port fetch, clocks, error classes/throws, Response construction and orchestration |
 | `src/conversation/workspace-project-setup-report-store.ts` | `workspace_project_setup_report_store.blood` (reusing `workspace_project_setup_report.blood`, `workspace_check.blood` and `abi.blood` helpers) | constants/key/prefix and exact key gate, ack/report record probe/finalize plans with field order and explicit undefined markers, intent/binding matching, retain replay/conflict/stale gates and capacity boundaries, list capacity/ordering/row key checks, save and clear plans | storage/DO reads/writes and transactions, admission I/O, clocks, SHA-256 hashing, error classes/throw mapping and orchestration |
 | `src/conversation/workspace-project-setup-source.ts` | `workspace_project_setup_source.blood` (reusing `workspace_project_setup_report.blood`, `workspace_check.blood`, `workspace_repository.blood` and `abi.blood`) | approval-backed pinned source plan/descriptor projection (package.json and bun.lock bounds and digest selection), identity gates, unique path/mode file selection, base64 length guard, decoded size/digest gates, Git object OID equality, ordered blob match plan, stream oid/seen gate and intent/report match decision with invalid-digest classification | Buffer base64 decoding, SHA-256/Git object hashing, seen-set state, error/WorkspaceCheckValidationError mapping and orchestration |
+| `src/conversation/telemetry.ts` | `conversation_telemetry.blood` (reusing `conversation_admissions.blood` JSON/field/string helpers and `abi.blood`) | event allowlist/component classification (39 events across admission/turns/checkpoints/recovery/leases/permissions/runtime), identifier/runtime-generation/reason-code/trace-id validation, allowed result outcomes, safe-integer/non-negative finite numeric field gates, ordered envelope field plan excluding traceId until validated | clock (`new Date().toISOString()`), optional trace getter and try/catch, sink/`logEvent` effects, outer observational try/catch and static telemetry checker contract |
 
 ## What remains in TypeScript
 
@@ -2868,6 +2870,48 @@ decisions), alongside `src/conversation/session-host.ts` and the remaining
 conversation maintenance/settings-usage routes; the near-term provider follow-up
 is `src/conversation/provider-onboarding.ts` once its validation seams are
 isolated.
+
+### Wave added on 2026-12-25 (conversation lifecycle telemetry decisions)
+
+A 254-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/telemetry.ts` (imports resolved to the archived `src/log.ts`)
+with the Blood-backed wrapper in the same Bun process using a fixed clock and
+captured sink envelopes, trace-getter call counts and thrown getter/sink paths.
+Serialized envelopes (including property order), sink calls, trace getter calls
+and observational swallowing matched exactly (0 diffs) across all 39 allowlisted
+events, unknown/missing/non-string events, extra/private fields, identifier,
+runtime-generation, result, reason-code and numeric boundaries (including
+Infinity/NaN markers), trace id valid/invalid/non-string/throw cases and
+non-object inputs.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `conversationTelemetryPlan` (full fields) | 4.269 us |
+| `conversationTelemetryPlan` (minimal) | 0.921 us |
+| `conversationTelemetryPlan` (invalid event) | 0.576 us |
+| `conversationTelemetryTraceId` | 0.536 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `emitConversationTelemetry` (full fields) | 0.361 us | 5.736 us | 15.90x |
+| `emitConversationTelemetry` (minimal) | 0.240 us | 1.213 us | 5.05x |
+| `emitConversationTelemetry` (invalid event) | 0.037 us | 0.649 us | 17.65x |
+
+Event allowlist/component classification, identifier/generation/reason/trace
+validation, result and numeric gates and ordered envelope field projection now
+run in `conversation_telemetry.blood` through `conversation_telemetry_plan`
+and `conversation_telemetry_trace_id`; TypeScript keeps the clock, trace
+getter try/catch, sink/`logEvent` emission, outer observational catch and the
+static telemetry checker's literal contract. Reused instead of duplicating:
+`conversation_admissions.blood` (`ca_input_object`, `ca_opt_field`,
+`ca_field_string`, `ca_field_number`, `ca_str_json`, `ca_num_json`) and
+`abi.blood` JSON/number decoding. The module adds no top-level wasm
+initialization.
 
 ### Startup and footprint
 
