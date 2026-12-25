@@ -1,0 +1,493 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/provider_repair.blood.
+
+priv fn prt_out(kind: str, input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { provider_repair_constants_abi(data, mut out) }
+    else if kind == "stable" { provider_repair_stable_abi(data, mut out) }
+    else if kind == "key" { provider_repair_key_credential_abi(data, mut out) }
+    else if kind == "request" { provider_repair_parse_request_abi(data, mut out) }
+    else if kind == "repair" { provider_repair_parse_repair_abi(data, mut out) }
+    else if kind == "selected" { provider_repair_selected_abi(data, mut out) }
+    else if kind == "source" { provider_repair_source_abi(data, mut out) }
+    else if kind == "prior" { provider_repair_prior_selection_abi(data, mut out) }
+    else if kind == "identity" { provider_repair_identity_abi(data, mut out) }
+    else if kind == "previewPlan" { provider_repair_preview_plan_abi(data, mut out) }
+    else if kind == "capsuleKey" { provider_repair_capsule_key_abi(data, mut out) }
+    else if kind == "capsuleRead" { provider_repair_capsule_read_gate_abi(data, mut out) }
+    else if kind == "eligible" { provider_repair_eligible_abi(data, mut out) }
+    else if kind == "capture" { provider_repair_capture_gate_abi(data, mut out) }
+    else if kind == "checkpoint" { provider_repair_checkpoint_verified_abi(data, mut out) }
+    else if kind == "history" { provider_repair_history_gate_abi(data, mut out) }
+    else if kind == "bundle" { provider_repair_capsule_bundle_gate_abi(data, mut out) }
+    else if kind == "sourceFp" { provider_repair_source_fingerprint_gate_abi(data, mut out) }
+    else if kind == "destFp" { provider_repair_destination_fingerprint_gate_abi(data, mut out) }
+    else if kind == "current" { provider_repair_current_gate_abi(data, mut out) }
+    else if kind == "activation" { provider_repair_activation_gate_abi(data, mut out) }
+    else if kind == "restored" { provider_repair_restored_gate_abi(data, mut out) }
+    else if kind == "pendingGate" { provider_repair_pending_gate_abi(data, mut out) }
+    else if kind == "warmGate" { provider_repair_warm_gate_abi(data, mut out) }
+    else if kind == "prepareGate" { provider_repair_prepare_gate_abi(data, mut out) }
+    else if kind == "previewMatch" { provider_repair_preview_match_gate_abi(data, mut out) }
+    else if kind == "pendingLimit" { provider_repair_pending_limit_gate_abi(data, mut out) }
+    else if kind == "pendingChanged" { provider_repair_pending_changed_gate_abi(data, mut out) }
+    else if kind == "hasPending" { provider_repair_has_pending_abi(data, mut out) }
+    else if kind == "verifyRow" { provider_repair_verify_row_abi(data, mut out) }
+    else if kind == "existing" { provider_repair_existing_plan_abi(data, mut out) }
+    else if kind == "sourceSelect" { provider_repair_source_select_abi(data, mut out) }
+    else if kind == "getRequest" { provider_repair_get_request_gate_abi(data, mut out) }
+    else if kind == "route" { provider_repair_route_abi(data, mut out) }
+    else if kind == "newRepair" { provider_repair_new_repair_abi(data, mut out) }
+    else if kind == "completeRow" { provider_repair_complete_row_abi(data, mut out) }
+    else if kind == "createRequest" { provider_repair_create_request_abi(data, mut out) }
+    else if kind == "activateRequest" { provider_repair_activate_request_abi(data, mut out) }
+    else if kind == "getReply" { provider_repair_get_reply_abi(data, mut out) }
+    else if kind == "previewReply" { provider_repair_preview_reply_abi(data, mut out) }
+    else if kind == "resultReply" { provider_repair_result_reply_abi(data, mut out) }
+    else if kind == "errorReply" { provider_repair_error_reply_abi(data, mut out) }
+    else if kind == "latestTruthy" { provider_repair_latest_truthy_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn prt_value(kind: str, input: str) -> std.json.Value {
+    std.json.Value.parse(prt_out(kind, input)) ?? .Null
+}
+
+priv fn prt_success(kind: str, input: str) -> bool {
+    match json_get(prt_value(kind, input), "ok") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn prt_fail_code(kind: str, input: str) -> str {
+    let result = prt_value(kind, input)
+    match json_get(result, "ok") {
+        .Some(.Bool { value }) => if value { "OK" } else { match json_get(result, "code") {
+            .Some(.Str { value }) => value,
+            _ => "",
+        } },
+        _ => "NOENVELOPE",
+    }
+}
+
+priv fn prt_fail_status(kind: str, input: str) -> f64 {
+    match json_get(prt_value(kind, input), "status") {
+        .Some(.Number { value: number }) => number_as_f64(number) ?? -1.0,
+        _ => -1.0,
+    }
+}
+
+priv fn prt_key_json(id: str, key: str) -> str {
+    "{\"id\":\"${id}\",\"integrationID\":\"opencode\",\"label\":\"Synthetic\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"${key}\"}}"
+}
+
+priv fn prt_request_json(request_id: str, preview_id: str) -> str {
+    "{\"requestID\":\"${request_id}\",\"previewID\":\"${preview_id}\",\"sourceCredentialID\":\"cred_new\",\"expectedCurrentCredentialID\":\"cred_old\"}"
+}
+
+priv fn prt_repair_json(status: str, completed: str, extra: str) -> str {
+    "{\"requestID\":\"11111111-1111-4111-8111-111111111111\",\"previewID\":\"${"a".repeat(64)}\",\"sourceCredentialID\":\"cred_new\",\"expectedCurrentCredentialID\":\"cred_old\",\"schemaVersion\":1,\"status\":\"${status}\",\"createdAt\":100,\"completedAt\":${completed},\"sourceFingerprint\":\"${"b".repeat(64)}\",\"previousFingerprint\":\"${"c".repeat(64)}\",\"sessionID\":null,\"repositoryBindingID\":\"binding\"${extra}}"
+}
+
+test "provider repair ABI refuses malformed JSON, wrong wrappers and small output" {
+    assert prt_out("stable", "{") == "REFUSED:-2"
+    assert prt_out("stable", "[]") == "REFUSED:-2"
+    assert prt_out("stable", "{}") == "REFUSED:-2"
+    assert prt_out("key", "{}") == "REFUSED:-2"
+    assert prt_out("request", "{}") == "REFUSED:-2"
+    assert prt_out("repair", "{}") == "REFUSED:-2"
+    assert prt_out("selected", r#"{"credentials":[]}"#) == "REFUSED:-2"
+    assert prt_out("source", r#"{"value":[]}"#) == "REFUSED:-2"
+    assert prt_out("capsuleKey", r#"{"id":"w"}"#) == "REFUSED:-2"
+    assert prt_out("eligible", r#"{}"#) == "REFUSED:-2"
+    assert prt_out("verifyRow", r#"{}"#) == "REFUSED:-2"
+    assert prt_out("hasPending", r#"{}"#) == "REFUSED:-2"
+    assert prt_out("route", "not-json") == "REFUSED:-2"
+    let small: [u8; 8] = [0; 8]
+    let input = std.bytes.of_str(r#"{"value":{"b":1,"a":2}}"#)
+    assert provider_repair_stable_abi(input, mut small) == -1
+}
+
+test "provider repair constants expose exact storage and policy strings" {
+    let value = prt_value("constants", "{}")
+    assert json_get(value, "prefix") == .Some(.Str { value: "providerCredentialRepair:" })
+    assert json_get(value, "pending") == .Some(.Str { value: "providerCredentialRepairPending" })
+    assert json_get(value, "latest") == .Some(.Str { value: "providerCredentialRepairLatest" })
+    assert json_get(value, "bundleKind") == .Some(.Str { value: "provider-credential-repair" })
+    assert json_get(value, "responseError") == .Some(.Str { value: "Provider credential repair was refused or remains pending. No history was reset." })
+    assert json_get(value, "maxSourceEntries") == .Some(.Number { value: std.json.Number { text: "128" } })
+    assert json_get(value, "maxRepairs") == .Some(.Number { value: std.json.Number { text: "20" } })
+}
+
+test "provider repair stable canonicalizes sorted keys, JS numbers, escapes and depth 16" {
+    let sorted = prt_out("stable", r#"{"value":{"b":1.0,"a":[true,null,"x"],"A":2}}"#)
+    assert sorted == r#"{"ok":true,"value":"{\"A\":2,\"a\":[true,null,\"x\"],\"b\":1}"}"#
+    let escaped = prt_out("stable", r#"{"value":{"z":"a\"b\\c\n\t\r\b\f\u0001","é":"😀"}}"#)
+    assert escaped.contains("\\u0001")
+    assert escaped.contains("😀")
+    let deep = "0"
+    for i in 0..16 { deep = "[${deep}]" }
+    assert prt_success("stable", "{\"value\":${deep}}")
+    let deeper = "0"
+    for i in 0..17 { deeper = "[${deeper}]" }
+    assert prt_fail_code("stable", "{\"value\":${deeper}}") == "PROVIDER_REPAIR_METADATA_UNAVAILABLE"
+    assert prt_fail_status("stable", "{\"value\":${deeper}}") == 503.0
+    assert prt_fail_code("stable", r#"{"value":{"__aboiteauNonFiniteNumber__":true}}"#) == "PROVIDER_REPAIR_METADATA_UNAVAILABLE"
+}
+
+test "provider repair key credential validation preserves precedence and bounds" {
+    let valid = prt_key_json("cred_new", "FAKE_KEY")
+    let validated = prt_value("key", "{\"value\":${valid}}")
+    assert json_get(validated, "ok") == .Some(.Bool { value: true })
+    assert json_get(validated, "value") == .Some(std.json.Value.parse(valid) ?? .Null)
+    assert prt_fail_code("key", r#"{"value":{"id":"bad id"}}"#) == "PROVIDER_REPAIR_METADATA_UNAVAILABLE"
+    assert prt_fail_code("key", r#"{"value":null}"#) == "PROVIDER_REPAIR_METADATA_UNAVAILABLE"
+    assert prt_fail_code("key", r#"{"value":[]}"#) == "PROVIDER_REPAIR_METADATA_UNAVAILABLE"
+    let bad_id = "{\"id\":\"bad id\",\"integrationID\":\"opencode\",\"label\":\"x\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"k\"}}"
+    assert prt_fail_code("key", "{\"value\":${bad_id}}") == "PROVIDER_REPAIR_KEY_UNSUPPORTED"
+    let bad_integration = "{\"id\":\"cred_1\",\"integrationID\":\"other\",\"label\":\"x\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"k\"}}"
+    assert prt_fail_code("key", "{\"value\":${bad_integration}}") == "PROVIDER_REPAIR_KEY_UNSUPPORTED"
+    let long_label = "a".repeat(257)
+    let bad_label = "{\"id\":\"cred_1\",\"integrationID\":\"opencode\",\"label\":\"${long_label}\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"k\"}}"
+    assert prt_fail_code("key", "{\"value\":${bad_label}}") == "PROVIDER_REPAIR_KEY_UNSUPPORTED"
+    let emoji_label = "😀".repeat(128)
+    let ok_label = "{\"id\":\"cred_1\",\"integrationID\":\"opencode\",\"label\":\"${emoji_label}\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"k\"}}"
+    assert prt_success("key", "{\"value\":${ok_label}}")
+    let emoji_over = "😀".repeat(129)
+    let bad_emoji = "{\"id\":\"cred_1\",\"integrationID\":\"opencode\",\"label\":\"${emoji_over}\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"k\"}}"
+    assert prt_fail_code("key", "{\"value\":${bad_emoji}}") == "PROVIDER_REPAIR_KEY_UNSUPPORTED"
+    let bad_active = "{\"id\":\"cred_1\",\"integrationID\":\"opencode\",\"label\":\"x\",\"active\":\"true\",\"value\":{\"type\":\"key\",\"key\":\"k\"}}"
+    assert prt_fail_code("key", "{\"value\":${bad_active}}") == "PROVIDER_REPAIR_KEY_UNSUPPORTED"
+    let bad_type = "{\"id\":\"cred_1\",\"integrationID\":\"opencode\",\"label\":\"x\",\"active\":true,\"value\":{\"type\":\"oauth\",\"key\":\"k\"}}"
+    assert prt_fail_code("key", "{\"value\":${bad_type}}") == "PROVIDER_REPAIR_KEY_UNSUPPORTED"
+    let bad_key = "{\"id\":\"cred_1\",\"integrationID\":\"opencode\",\"label\":\"x\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"bad key\"}}"
+    assert prt_fail_code("key", "{\"value\":${bad_key}}") == "PROVIDER_REPAIR_KEY_UNSUPPORTED"
+    let extra_field = "{\"id\":\"cred_1\",\"integrationID\":\"opencode\",\"label\":\"x\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"k\",\"extra\":1}}"
+    assert prt_fail_code("key", "{\"value\":${extra_field}}") == "PROVIDER_REPAIR_KEY_UNSUPPORTED"
+    let max_key = "k".repeat(8192)
+    let ok_key = prt_key_json("cred_1", max_key)
+    assert prt_success("key", "{\"value\":${ok_key}}")
+    let over_key = "k".repeat(8193)
+    let bad_len = prt_key_json("cred_1", over_key)
+    assert prt_fail_code("key", "{\"value\":${bad_len}}") == "PROVIDER_REPAIR_KEY_UNSUPPORTED"
+    let huge_meta = "m".repeat(16400)
+    let big_json = "{\"id\":\"cred_1\",\"integrationID\":\"opencode\",\"label\":\"x\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"k\",\"metadata\":\"${huge_meta}\"}}"
+    assert prt_fail_code("key", "{\"value\":${big_json}}") == "PROVIDER_REPAIR_KEY_UNSUPPORTED"
+    let deep_meta = "1"
+    for i in 0..17 { deep_meta = "[${deep_meta}]" }
+    let key_deep = "{\"id\":\"cred_1\",\"integrationID\":\"opencode\",\"label\":\"x\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"k\",\"metadata\":${deep_meta}}}"
+    assert prt_fail_code("key", "{\"value\":${key_deep}}") == "PROVIDER_REPAIR_METADATA_UNAVAILABLE"
+}
+
+test "provider repair request validation enforces exact keys and format boundaries" {
+    let uuid = "11111111-1111-4111-8111-111111111111"
+    let sha = "a".repeat(64)
+    let valid = prt_request_json(uuid, sha)
+    let parsed = prt_value("request", "{\"value\":${valid}}")
+    assert json_get(parsed, "ok") == .Some(.Bool { value: true })
+    assert prt_out("request", "{\"value\":${valid}}") ==
+        "{\"ok\":true,\"value\":{\"requestID\":\"11111111-1111-4111-8111-111111111111\",\"previewID\":\"${sha}\",\"sourceCredentialID\":\"cred_new\",\"expectedCurrentCredentialID\":\"cred_old\"}}"
+    assert prt_fail_code("request", "{\"value\":[]}") == "PROVIDER_REPAIR_METADATA_UNAVAILABLE"
+    assert prt_fail_code("request", "{\"value\":null}") == "PROVIDER_REPAIR_METADATA_UNAVAILABLE"
+    let extra = "{\"requestID\":\"${uuid}\",\"previewID\":\"${sha}\",\"sourceCredentialID\":\"cred_new\",\"expectedCurrentCredentialID\":\"cred_old\",\"extra\":1}"
+    assert prt_fail_code("request", "{\"value\":${extra}}") == "INVALID_PROVIDER_REPAIR"
+    assert prt_fail_status("request", "{\"value\":${extra}}") == 400.0
+    let missing = "{\"requestID\":\"${uuid}\",\"previewID\":\"${sha}\",\"sourceCredentialID\":\"cred_new\"}"
+    assert prt_fail_code("request", "{\"value\":${missing}}") == "INVALID_PROVIDER_REPAIR"
+    let uppercase_uuid = prt_request_json("11111111-1111-4111-8111-11111111111A", sha)
+    assert prt_fail_code("request", "{\"value\":${uppercase_uuid}}") == "INVALID_PROVIDER_REPAIR"
+    let zero_ver = prt_request_json("11111111-1111-0111-8111-111111111111", sha)
+    assert prt_fail_code("request", "{\"value\":${zero_ver}}") == "INVALID_PROVIDER_REPAIR"
+    let nine_ver = prt_request_json("11111111-1111-9111-8111-111111111111", sha)
+    assert prt_fail_code("request", "{\"value\":${nine_ver}}") == "INVALID_PROVIDER_REPAIR"
+    let bad_variant = prt_request_json("11111111-1111-4111-c111-111111111111", sha)
+    assert prt_fail_code("request", "{\"value\":${bad_variant}}") == "INVALID_PROVIDER_REPAIR"
+    let short_sha = prt_request_json(uuid, "a".repeat(63))
+    assert prt_fail_code("request", "{\"value\":${short_sha}}") == "INVALID_PROVIDER_REPAIR"
+    let upper_sha = prt_request_json(uuid, "A".repeat(64))
+    assert prt_fail_code("request", "{\"value\":${upper_sha}}") == "INVALID_PROVIDER_REPAIR"
+    let cid160 = "c".repeat(160)
+    let ok_cid = "{\"requestID\":\"${uuid}\",\"previewID\":\"${sha}\",\"sourceCredentialID\":\"${cid160}\",\"expectedCurrentCredentialID\":\"cred_old\"}"
+    assert prt_success("request", "{\"value\":${ok_cid}}")
+    let cid161 = "c".repeat(161)
+    let bad_cid = "{\"requestID\":\"${uuid}\",\"previewID\":\"${sha}\",\"sourceCredentialID\":\"${cid161}\",\"expectedCurrentCredentialID\":\"cred_old\"}"
+    assert prt_fail_code("request", "{\"value\":${bad_cid}}") == "INVALID_PROVIDER_REPAIR"
+    let bad_chars = "{\"requestID\":\"${uuid}\",\"previewID\":\"${sha}\",\"sourceCredentialID\":\"cred.new\",\"expectedCurrentCredentialID\":\"cred_old\"}"
+    assert prt_fail_code("request", "{\"value\":${bad_chars}}") == "INVALID_PROVIDER_REPAIR"
+}
+
+test "provider repair stored repair validation handles spread order and state bounds" {
+    let pending = prt_repair_json("pending", "null", ",\"extra\":1")
+    assert prt_out("repair", "{\"value\":${pending}}") ==
+        "{\"ok\":true,\"value\":{\"requestID\":\"11111111-1111-4111-8111-111111111111\",\"previewID\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceCredentialID\":\"cred_new\",\"expectedCurrentCredentialID\":\"cred_old\",\"schemaVersion\":1,\"status\":\"pending\",\"createdAt\":100,\"completedAt\":null,\"sourceFingerprint\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"previousFingerprint\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"sessionID\":null,\"repositoryBindingID\":\"binding\"}}"
+    let complete = prt_repair_json("complete", "200", "")
+    assert prt_success("repair", "{\"value\":${complete}}")
+    assert prt_fail_code("repair", "{\"value\":[]}") == "PROVIDER_REPAIR_METADATA_UNAVAILABLE"
+    assert prt_fail_code("repair", r#"{"value":{"requestID":"bad"}}"#) == "INVALID_PROVIDER_REPAIR"
+    let bad_schema = "{\"requestID\":\"11111111-1111-4111-8111-111111111111\",\"previewID\":\"${"a".repeat(64)}\",\"sourceCredentialID\":\"cred_new\",\"expectedCurrentCredentialID\":\"cred_old\",\"schemaVersion\":2,\"status\":\"pending\",\"createdAt\":100,\"completedAt\":null,\"sourceFingerprint\":\"${"b".repeat(64)}\",\"previousFingerprint\":\"${"c".repeat(64)}\",\"sessionID\":null,\"repositoryBindingID\":null}"
+    assert prt_fail_code("repair", "{\"value\":${bad_schema}}") == "PROVIDER_REPAIR_STATE_UNAVAILABLE"
+    assert prt_fail_status("repair", "{\"value\":${bad_schema}}") == 503.0
+    let bad_status = prt_repair_json("other", "null", "")
+    assert prt_fail_code("repair", "{\"value\":${bad_status}}") == "PROVIDER_REPAIR_STATE_UNAVAILABLE"
+    let bad_pending_completed = prt_repair_json("pending", "200", "")
+    assert prt_fail_code("repair", "{\"value\":${bad_pending_completed}}") == "PROVIDER_REPAIR_STATE_UNAVAILABLE"
+    let bad_complete_completed = prt_repair_json("complete", "null", "")
+    assert prt_fail_code("repair", "{\"value\":${bad_complete_completed}}") == "PROVIDER_REPAIR_STATE_UNAVAILABLE"
+    let nonint = prt_repair_json("complete", "1.5", "")
+    assert prt_fail_code("repair", "{\"value\":${nonint}}") == "PROVIDER_REPAIR_STATE_UNAVAILABLE"
+    let too_large = prt_repair_json("complete", "9007199254740992", "")
+    assert prt_fail_code("repair", "{\"value\":${too_large}}") == "PROVIDER_REPAIR_STATE_UNAVAILABLE"
+    let max_safe = prt_repair_json("complete", "9007199254740991", "")
+    assert prt_success("repair", "{\"value\":${max_safe}}")
+    let bad_session = "{\"requestID\":\"11111111-1111-4111-8111-111111111111\",\"previewID\":\"${"a".repeat(64)}\",\"sourceCredentialID\":\"cred_new\",\"expectedCurrentCredentialID\":\"cred_old\",\"schemaVersion\":1,\"status\":\"pending\",\"createdAt\":100,\"completedAt\":null,\"sourceFingerprint\":\"${"b".repeat(64)}\",\"previousFingerprint\":\"${"c".repeat(64)}\",\"sessionID\":5,\"repositoryBindingID\":null}"
+    assert prt_fail_code("repair", "{\"value\":${bad_session}}") == "PROVIDER_REPAIR_STATE_UNAVAILABLE"
+    let missing_session = "{\"requestID\":\"11111111-1111-4111-8111-111111111111\",\"previewID\":\"${"a".repeat(64)}\",\"sourceCredentialID\":\"cred_new\",\"expectedCurrentCredentialID\":\"cred_old\",\"schemaVersion\":1,\"status\":\"pending\",\"createdAt\":100,\"completedAt\":null,\"sourceFingerprint\":\"${"b".repeat(64)}\",\"previousFingerprint\":\"${"c".repeat(64)}\",\"repositoryBindingID\":null}"
+    assert prt_fail_code("repair", "{\"value\":${missing_session}}") == "PROVIDER_REPAIR_STATE_UNAVAILABLE"
+}
+
+test "provider repair selection and source matching enforce exact counts and active flags" {
+    let credential = prt_key_json("cred_new", "FAKE_KEY")
+    let integration = "{\"location\":{},\"data\":{\"id\":\"opencode\",\"connections\":[{\"type\":\"credential\",\"id\":\"cred_new\"}]}}"
+    let selectedInput = "{\"credentials\":[${credential}],\"integration\":${integration}}"
+    assert prt_success("selected", selectedInput)
+    let duplicate = "{\"credentials\":[${credential},${credential}],\"integration\":${integration}}"
+    assert prt_fail_code("selected", duplicate) == "PROVIDER_REPAIR_SELECTION_UNSUPPORTED"
+    let wrong_type = "{\"credentials\":[${credential}],\"integration\":{\"data\":{\"connections\":[{\"type\":\"oauth\",\"id\":\"cred_new\"}]}}}"
+    assert prt_fail_code("selected", wrong_type) == "PROVIDER_REPAIR_SELECTION_UNSUPPORTED"
+    let empty_connections = "{\"credentials\":[${credential}],\"integration\":{\"data\":{\"connections\":[]}}}"
+    assert prt_fail_code("selected", empty_connections) == "PROVIDER_REPAIR_SELECTION_UNSUPPORTED"
+    let bad_integration = "{\"credentials\":[${credential}],\"integration\":{\"data\":{}}}"
+    assert prt_fail_code("selected", bad_integration) == "PROVIDER_REPAIR_UNAVAILABLE"
+    let truthy_active = "{\"id\":\"cred_new\",\"integrationID\":\"opencode\",\"label\":\"x\",\"active\":1,\"value\":{\"type\":\"key\",\"key\":\"k\"}}"
+    let truthy_input = "{\"credentials\":[${truthy_active}],\"integration\":${integration}}"
+    assert prt_fail_code("selected", truthy_input) == "PROVIDER_REPAIR_KEY_UNSUPPORTED"
+    let source_value = "[{\"id\":\"cred_other\",\"integrationID\":\"opencode\",\"active\":true,\"label\":\"x\",\"value\":{\"type\":\"key\",\"key\":\"k\"}},${credential}]"
+    assert prt_success("source", "{\"value\":${source_value},\"id\":\"cred_new\"}")
+    assert prt_fail_code("source", "{\"value\":null,\"id\":\"cred_new\"}") == "PROVIDER_REPAIR_SOURCE_UNAVAILABLE"
+    assert prt_fail_status("source", "{\"value\":null,\"id\":\"cred_new\"}") == 503.0
+    let duplicate_source = "[${credential},${credential}]"
+    assert prt_fail_code("source", "{\"value\":${duplicate_source},\"id\":\"cred_new\"}") == "PROVIDER_REPAIR_SOURCE_CHANGED"
+    let numeric_active = "{\"id\":\"cred_new\",\"integrationID\":\"opencode\",\"active\":1,\"label\":\"x\",\"value\":{\"type\":\"key\",\"key\":\"k\"}}"
+    assert prt_fail_code("source", "{\"value\":[${numeric_active}],\"id\":\"cred_new\"}") == "PROVIDER_REPAIR_SOURCE_CHANGED"
+    let nonrecord = "[${credential},null]"
+    assert prt_fail_code("source", "{\"value\":${nonrecord},\"id\":\"cred_new\"}") == "PROVIDER_REPAIR_METADATA_UNAVAILABLE"
+}
+
+test "provider repair prior selection checks integration before key validation" {
+    let bad = "{\"id\":\"cred_new\",\"integrationID\":\"other\",\"value\":null}"
+    assert prt_fail_code("prior", "{\"credentials\":[${bad}],\"sourceCredentialID\":\"cred_new\"}") == "PROVIDER_REPAIR_DESTINATION_CONFLICT"
+    let valid = prt_key_json("cred_new", "FAKE_KEY")
+    let found = prt_value("prior", "{\"credentials\":[${valid}],\"sourceCredentialID\":\"cred_new\"}")
+    assert json_get(found, "ok") == .Some(.Bool { value: true })
+    let value = json_get(found, "value") ?? .Null
+    assert json_get(value, "present") == .Some(.Bool { value: true })
+    let missing = prt_value("prior", "{\"credentials\":[],\"sourceCredentialID\":\"cred_new\"}")
+    let missing_value = json_get(missing, "value") ?? .Null
+    assert json_get(missing_value, "present") == .Some(.Bool { value: false })
+    assert json_get(missing_value, "credential") == .Some(.Null)
+    assert prt_fail_code("prior", "{\"credentials\":null,\"sourceCredentialID\":\"cred_new\"}") == "PROVIDER_REPAIR_UNAVAILABLE"
+    assert prt_fail_code("prior", "{\"credentials\":[null],\"sourceCredentialID\":\"cred_new\"}") == "PROVIDER_REPAIR_UNAVAILABLE"
+    let invalid_key = "{\"id\":\"cred_new\",\"integrationID\":\"opencode\",\"label\":\"x\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"bad key\"}}"
+    assert prt_fail_code("prior", "{\"credentials\":[${invalid_key}],\"sourceCredentialID\":\"cred_new\"}") == "PROVIDER_REPAIR_KEY_UNSUPPORTED"
+}
+
+test "provider repair identity, preview plan and capsule gates track exact fields" {
+    assert prt_out("identity", r#"{"state":{"sessionID":"ses","workspaceRepository":{"bindingID":"bind"}}}"#) ==
+        r#"{"ok":true,"value":{"sessionID":"ses","repositoryBindingID":"bind"}}"#
+    assert prt_out("identity", r#"{"state":{"sessionID":null,"workspaceRepository":null}}"#) ==
+        r#"{"ok":true,"value":{"sessionID":null,"repositoryBindingID":null}}"#
+    assert prt_out("identity", r#"{"state":{}}"#) ==
+        r#"{"ok":true,"value":{"sessionID":null,"repositoryBindingID":null}}"#
+    assert prt_out("identity", r#"{"state":{"sessionID":"","workspaceRepository":"bad"}}"#) ==
+        r#"{"ok":true,"value":{"sessionID":"","repositoryBindingID":null}}"#
+    let preview_input = r#"{"source":{"id":"cred_new"},"current":{"id":"cred_old"},"identity":{"sessionID":"ses","repositoryBindingID":null},"sourceFingerprint":"1111111111111111111111111111111111111111111111111111111111111111","previousFingerprint":"2222222222222222222222222222222222222222222222222222222222222222"}"#
+    let plan = prt_value("previewPlan", preview_input)
+    assert json_get(plan, "ok") == .Some(.Bool { value: true })
+    let plan_value = json_get(plan, "value") ?? .Null
+    let hash_input = match json_get(plan_value, "hashInput") { .Some(.Str { value }) => value, _ => "" }
+    assert hash_input == r#"{"expectedCurrentCredentialID":"cred_old","integrationID":"opencode","previousFingerprint":"2222222222222222222222222222222222222222222222222222222222222222","repositoryBindingID":null,"sessionID":"ses","sourceCredentialID":"cred_new","sourceFingerprint":"1111111111111111111111111111111111111111111111111111111111111111"}"#
+    let preview = json_get(plan_value, "preview") ?? .Null
+    assert std.json.encode<std.json.Value>(preview) ==
+        r#"{"sourceCredentialID":"cred_new","expectedCurrentCredentialID":"cred_old","sourceFingerprint":"1111111111111111111111111111111111111111111111111111111111111111","previousFingerprint":"2222222222222222222222222222222222222222222222222222222222222222","sessionID":"ses","repositoryBindingID":null}"#
+    assert prt_out("capsuleKey", r#"{"id":"ws1","requestID":"11111111-1111-4111-8111-111111111111"}"#) ==
+        r#""workspaces/ws1/provider-repairs/11111111-1111-4111-8111-111111111111.json""#
+    let metadata = r#"{"encrypted":"1","kind":"provider-credential-repair","previewID":"abc"}"#
+    assert prt_out("capsuleRead", "{\"objectPresent\":true,\"customMetadata\":${metadata},\"previewID\":\"abc\",\"size\":32768}") == r#"{"ok":true,"value":"read"}"#
+    assert prt_fail_code("capsuleRead", "{\"objectPresent\":true,\"customMetadata\":${metadata},\"previewID\":\"abc\",\"size\":32769}") == "PROVIDER_REPAIR_BUNDLE_UNAVAILABLE"
+    assert prt_fail_code("capsuleRead", r#"{"objectPresent":true,"customMetadata":null,"previewID":"abc","size":1,"mayWrite":true}"#) == "PROVIDER_REPAIR_BUNDLE_UNAVAILABLE"
+    assert prt_fail_code("capsuleRead", r#"{"objectPresent":true,"customMetadata":{"encrypted":"1","kind":"wrong","previewID":"abc"},"previewID":"abc","size":1}"#) == "PROVIDER_REPAIR_BUNDLE_UNAVAILABLE"
+    assert prt_fail_code("capsuleRead", r#"{"objectPresent":true,"customMetadata":{"encrypted":"1","kind":"provider-credential-repair","previewID":"other"},"previewID":"abc","size":1}"#) == "PROVIDER_REPAIR_BUNDLE_UNAVAILABLE"
+    assert prt_fail_code("capsuleRead", r#"{"objectPresent":false,"mayWrite":false}"#) == "PROVIDER_REPAIR_BUNDLE_UNAVAILABLE"
+    assert prt_out("capsuleRead", r#"{"objectPresent":false,"mayWrite":true}"#) == r#"{"ok":true,"value":"write"}"#
+}
+
+test "provider repair eligibility follows state short-circuit ordering" {
+    assert prt_fail_code("eligible", r#"{"blocked":true,"state":null}"#) == "PROVIDER_REPAIR_WORKSPACE_BUSY"
+    assert prt_success("eligible", r#"{"blocked":false,"state":{"phase":"idle","pending":{}}}"#)
+    assert prt_fail_code("eligible", r#"{"blocked":false,"state":{}}"#) == "PROVIDER_REPAIR_UNAVAILABLE"
+    assert prt_success("eligible", r#"{"blocked":false,"state":{"phase":null,"pending":{},"queue":[]}}"#)
+    assert prt_fail_code("eligible", r#"{"blocked":false,"state":{"budgetReservation":{"id":"r"},"pending":{}}}"#) == "PROVIDER_REPAIR_WORKSPACE_BUSY"
+    assert prt_fail_code("eligible", r#"{"blocked":false,"state":{"phase":"settling","pending":{}}}"#) == "PROVIDER_REPAIR_WORKSPACE_BUSY"
+    assert prt_fail_code("eligible", r#"{"blocked":false,"state":{"phase":5,"pending":{}}}"#) == "PROVIDER_REPAIR_WORKSPACE_BUSY"
+    assert prt_fail_code("eligible", r#"{"blocked":false,"state":{"queue":["x"],"pending":{}}}"#) == "PROVIDER_REPAIR_WORKSPACE_BUSY"
+    assert prt_fail_code("eligible", r#"{"blocked":false,"state":{"queue":"x","pending":{}}}"#) == "PROVIDER_REPAIR_WORKSPACE_BUSY"
+    assert prt_fail_code("eligible", r#"{"blocked":false,"state":{"pending":{"a":1}}}"#) == "PROVIDER_REPAIR_WORKSPACE_BUSY"
+    assert prt_fail_code("eligible", r#"{"blocked":false,"state":{"pending":null}}"#) == "PROVIDER_REPAIR_UNAVAILABLE"
+    assert prt_fail_code("eligible", r#"{"blocked":false,"state":{"checkpointPending":true,"pending":{}}}"#) == "PROVIDER_REPAIR_WORKSPACE_BUSY"
+    assert prt_success("eligible", r#"{"blocked":false,"allowCheckpointPending":true,"state":{"checkpointPending":true,"pending":{}}}"#)
+    assert prt_fail_code("eligible", r#"{"blocked":false,"state":{"lifecycleJobsSealed":true,"pending":{}}}"#) == "PROVIDER_REPAIR_WORKSPACE_BUSY"
+    assert prt_success("eligible", r#"{"blocked":false,"state":{"lifecycleJobsSealed":false,"checkpointPending":false,"pending":{}}}"#)
+}
+
+test "provider repair checkpoint, history and fingerprint gates preserve errors" {
+    let full = r#"{"state":{"checkpointEncrypted":true,"checkpointManifest":{"state":{"encrypted":true},"workspace":{"encrypted":true}}}}"#
+    assert prt_fail_code("capture", r#"{"captured":false}"#) == "PROVIDER_REPAIR_CHECKPOINT_PENDING"
+    assert prt_fail_status("capture", r#"{"captured":false}"#) == 503.0
+    assert prt_success("capture", r#"{"captured":true}"#)
+    assert prt_success("checkpoint", full)
+    assert prt_fail_code("checkpoint", r#"{"state":{"checkpointEncrypted":false,"checkpointManifest":{"state":{"encrypted":true},"workspace":{"encrypted":true}}}}"#) == "PROVIDER_REPAIR_CHECKPOINT_UNVERIFIED"
+    assert prt_fail_code("checkpoint", r#"{"state":{"checkpointEncrypted":true,"checkpointManifest":{"state":{"encrypted":false},"workspace":{"encrypted":true}}}}"#) == "PROVIDER_REPAIR_CHECKPOINT_UNVERIFIED"
+    assert prt_fail_code("checkpoint", r#"{"state":{"checkpointEncrypted":true,"checkpointManifest":{"state":{"encrypted":true},"workspace":{"encrypted":false}}}}"#) == "PROVIDER_REPAIR_CHECKPOINT_UNVERIFIED"
+    assert prt_fail_code("checkpoint", r#"{"state":{"checkpointEncrypted":true}}"#) == "PROVIDER_REPAIR_CHECKPOINT_UNVERIFIED"
+    assert prt_success("history", r#"{"identity":{"sessionID":"ses","repositoryBindingID":"b"},"row":{"sessionID":"ses","repositoryBindingID":"b"}}"#)
+    assert prt_success("history", r#"{"identity":{"repositoryBindingID":"b","sessionID":"ses"},"row":{"sessionID":"ses","repositoryBindingID":"b"}}"#)
+    assert prt_fail_code("history", r#"{"identity":{"sessionID":"ses","repositoryBindingID":"b"},"row":{"sessionID":"ses","repositoryBindingID":null}}"#) == "PROVIDER_REPAIR_HISTORY_CHANGED"
+    assert prt_fail_code("history", r#"{"identity":{"sessionID":null,"repositoryBindingID":null},"row":{"sessionID":null,"repositoryBindingID":null}}"#) == "OK"
+    assert prt_fail_code("history", r#"{"identity":{"sessionID":{"__aboiteauNonFiniteNumber__":true},"repositoryBindingID":null},"row":{"sessionID":null,"repositoryBindingID":null}}"#) == "PROVIDER_REPAIR_METADATA_UNAVAILABLE"
+    let bundle_ok = r#"{"credentialID":"cred_new","sourceCredentialID":"cred_new","actualFingerprint":"a","sourceFingerprint":"a"}"#
+    assert prt_success("bundle", bundle_ok)
+    assert prt_fail_code("bundle", r#"{"credentialID":"cred_new","sourceCredentialID":"cred_old","actualFingerprint":"a","sourceFingerprint":"a"}"#) == "PROVIDER_REPAIR_BUNDLE_UNAVAILABLE"
+    assert prt_fail_status("bundle", r#"{"credentialID":"cred_new","sourceCredentialID":"cred_new","actualFingerprint":"b","sourceFingerprint":"a"}"#) == 503.0
+    assert prt_success("sourceFp", r#"{"actualFingerprint":"a","expectedFingerprint":"a"}"#)
+    assert prt_fail_code("sourceFp", r#"{"actualFingerprint":"b","expectedFingerprint":"a"}"#) == "PROVIDER_REPAIR_SOURCE_CHANGED"
+    assert prt_fail_code("destFp", r#"{"actualFingerprint":"b","expectedFingerprint":"a"}"#) == "PROVIDER_REPAIR_DESTINATION_CONFLICT"
+}
+
+test "provider repair credential rotation and activation classification follows exact precedence" {
+    let row = r#"{"sourceCredentialID":"cred_new","expectedCurrentCredentialID":"cred_old","sourceFingerprint":"sf","previousFingerprint":"pf"}"#
+    assert prt_out("current", "{\"currentID\":\"cred_new\",\"currentFingerprint\":\"sf\",\"row\":${row}}") == r#"{"ok":true,"value":"active"}"#
+    assert prt_out("current", "{\"currentID\":\"cred_old\",\"currentFingerprint\":\"pf\",\"row\":${row}}") == r#"{"ok":true,"value":"rotate"}"#
+    assert prt_fail_code("current", "{\"currentID\":\"cred_old\",\"currentFingerprint\":\"wrong\",\"row\":${row}}") == "PROVIDER_REPAIR_LOCAL_CREDENTIAL_CHANGED"
+    assert prt_fail_code("current", "{\"currentID\":\"cred_other\",\"currentFingerprint\":\"pf\",\"row\":${row}}") == "PROVIDER_REPAIR_LOCAL_CREDENTIAL_CHANGED"
+    assert prt_success("activation", "{\"selectedID\":\"cred_new\",\"selectedFingerprint\":\"sf\",\"row\":${row}}")
+    assert prt_fail_code("activation", "{\"selectedID\":\"cred_new\",\"selectedFingerprint\":\"other\",\"row\":${row}}") == "PROVIDER_REPAIR_ACTIVATION_UNVERIFIED"
+    assert prt_fail_status("activation", "{\"selectedID\":\"other\",\"selectedFingerprint\":\"sf\",\"row\":${row}}") == 503.0
+    assert prt_success("restored", "{\"selectedID\":\"cred_new\",\"selectedFingerprint\":\"sf\",\"row\":${row}}")
+    assert prt_fail_code("restored", "{\"selectedID\":\"cred_old\",\"selectedFingerprint\":\"sf\",\"row\":${row}}") == "PROVIDER_REPAIR_RESTORED_CREDENTIAL_MISMATCH"
+    assert prt_fail_status("restored", "{\"selectedID\":\"cred_old\",\"selectedFingerprint\":\"sf\",\"row\":${row}}") == 409.0
+}
+
+test "provider repair lifecycle gates preserve order and boundaries" {
+    assert prt_fail_code("pendingGate", r#"{"hasPending":true}"#) == "PROVIDER_REPAIR_PENDING"
+    assert prt_success("pendingGate", r#"{"hasPending":false}"#)
+    assert prt_fail_code("warmGate", r#"{"warmPortPresent":false}"#) == "PROVIDER_REPAIR_RUNTIME_NOT_WARM"
+    assert prt_success("warmGate", r#"{"warmPortPresent":true}"#)
+    assert prt_fail_code("prepareGate", r#"{"stopStreamResolved":false,"cryptoKeyPresent":false}"#) == "PROVIDER_REPAIR_STREAM_UNRESOLVED"
+    assert prt_fail_code("prepareGate", r#"{"stopStreamResolved":true,"cryptoKeyPresent":false}"#) == "PROVIDER_REPAIR_ENCRYPTION_REQUIRED"
+    assert prt_fail_status("prepareGate", r#"{"stopStreamResolved":true,"cryptoKeyPresent":false}"#) == 503.0
+    assert prt_success("prepareGate", r#"{"stopStreamResolved":true,"cryptoKeyPresent":true}"#)
+    assert prt_success("previewMatch", r#"{"preview":{"previewID":"p","expectedCurrentCredentialID":"c"},"body":{"previewID":"p","expectedCurrentCredentialID":"c"}}"#)
+    assert prt_fail_code("previewMatch", r#"{"preview":{"previewID":"p","expectedCurrentCredentialID":"c"},"body":{"previewID":"q","expectedCurrentCredentialID":"c"}}"#) == "PROVIDER_REPAIR_PREVIEW_CHANGED"
+    assert prt_fail_code("previewMatch", r#"{"preview":{"previewID":"p","expectedCurrentCredentialID":"c"},"body":{"previewID":"p","expectedCurrentCredentialID":"d"}}"#) == "PROVIDER_REPAIR_PREVIEW_CHANGED"
+    assert prt_fail_code("pendingLimit", r#"{"pending":"id","listSize":0}"#) == "PROVIDER_REPAIR_PENDING_OR_LIMIT"
+    assert prt_fail_code("pendingLimit", r#"{"pending":null,"listSize":20}"#) == "PROVIDER_REPAIR_PENDING_OR_LIMIT"
+    assert prt_success("pendingLimit", r#"{"pending":null,"listSize":19}"#)
+    assert prt_success("pendingLimit", r#"{"pending":"","listSize":0}"#)
+    assert prt_success("pendingChanged", r#"{"pending":"req","requestID":"req"}"#)
+    assert prt_fail_code("pendingChanged", r#"{"pending":"other","requestID":"req"}"#) == "PROVIDER_REPAIR_PENDING_CHANGED"
+    assert prt_fail_code("pendingChanged", r#"{"pending":null,"requestID":"req"}"#) == "PROVIDER_REPAIR_PENDING_CHANGED"
+}
+
+test "provider repair pending lookup and restore row verification parse stored values" {
+    let pending = prt_repair_json("pending", "null", "")
+    let complete = prt_repair_json("complete", "200", "")
+    assert prt_out("hasPending", r#"{"pendingPresent":false,"rowPresent":false}"#) == r#"{"ok":true,"value":false}"#
+    assert prt_fail_code("hasPending", r#"{"pendingPresent":true,"rowPresent":false}"#) == "PROVIDER_REPAIR_STATE_UNAVAILABLE"
+    assert prt_out("hasPending", "{\"pendingPresent\":true,\"rowPresent\":true,\"row\":${pending}}") == r#"{"ok":true,"value":true}"#
+    assert prt_out("hasPending", "{\"pendingPresent\":true,\"rowPresent\":true,\"row\":${complete}}") == r#"{"ok":true,"value":false}"#
+    assert prt_fail_code("hasPending", r#"{"pendingPresent":true,"rowPresent":true,"row":{"bad":1}}"#) == "INVALID_PROVIDER_REPAIR"
+    assert prt_fail_code("verifyRow", r#"{"rowPresent":false,"row":null}"#) == "PROVIDER_REPAIR_STATE_UNAVAILABLE"
+    assert prt_fail_code("verifyRow", "{\"rowPresent\":true,\"row\":${pending}}") == "PROVIDER_REPAIR_STATE_UNAVAILABLE"
+    assert prt_success("verifyRow", "{\"rowPresent\":true,\"row\":${complete}}")
+    assert prt_fail_code("verifyRow", r#"{"rowPresent":true,"row":{"bad":1}}"#) == "INVALID_PROVIDER_REPAIR"
+}
+
+test "provider repair existing request plan conflicts before historical receipt" {
+    let uuid = "11111111-1111-4111-8111-111111111111"
+    let sha = "a".repeat(64)
+    let body = prt_request_json(uuid, sha)
+    let complete = prt_repair_json("complete", "200", "")
+    let pending = prt_repair_json("pending", "null", "")
+    let none = prt_value("existing", "{\"bodyPresent\":true,\"body\":${body},\"existing\":null}")
+    let none_value = json_get(none, "value") ?? .Null
+    assert json_get(none_value, "action") == .Some(.Str { value: "proceed" })
+    assert json_get(none_value, "allowCheckpointPending") == .Some(.Bool { value: false })
+    let proceed = prt_value("existing", "{\"bodyPresent\":true,\"body\":${body},\"existing\":${pending}}")
+    let proceed_value = json_get(proceed, "value") ?? .Null
+    assert json_get(proceed_value, "action") == .Some(.Str { value: "proceed" })
+    assert json_get(proceed_value, "allowCheckpointPending") == .Some(.Bool { value: true })
+    let historical = prt_value("existing", "{\"bodyPresent\":true,\"body\":${body},\"existing\":${complete}}")
+    let historical_value = json_get(historical, "value") ?? .Null
+    assert json_get(historical_value, "action") == .Some(.Str { value: "historical" })
+    let mismatch_body = prt_request_json("22222222-2222-4222-8222-222222222222", sha)
+    assert prt_fail_code("existing", "{\"bodyPresent\":true,\"body\":${mismatch_body},\"existing\":${complete}}") == "PROVIDER_REPAIR_REQUEST_CONFLICT"
+    let get_plan = prt_value("existing", r#"{"bodyPresent":false,"body":null,"existing":null}"#)
+    assert json_get(json_get(get_plan, "value") ?? .Null, "allowCheckpointPending") == .Some(.Bool { value: false })
+}
+
+test "provider repair source selection and route plans preserve method precedence" {
+    let body = prt_request_json("11111111-1111-4111-8111-111111111111", "a".repeat(64))
+    assert prt_out("sourceSelect", "{\"body\":${body},\"query\":\"cred_other\"}") == r#"{"ok":true,"value":"cred_new"}"#
+    assert prt_out("sourceSelect", r#"{"body":null,"query":"cred_other"}"#) == r#"{"ok":true,"value":"cred_other"}"#
+    assert prt_fail_code("sourceSelect", r#"{"body":null,"query":null}"#) == "INVALID_PROVIDER_REPAIR"
+    assert prt_fail_code("sourceSelect", r#"{"body":null,"query":""}"#) == "INVALID_PROVIDER_REPAIR"
+    assert prt_fail_code("sourceSelect", r#"{"body":null,"query":"bad id"}"#) == "INVALID_PROVIDER_REPAIR"
+    assert prt_fail_status("sourceSelect", r#"{"body":null,"query":null}"#) == 400.0
+    assert prt_out("getRequest", r#"{"requestID":"11111111-1111-4111-8111-111111111111"}"#) == r#"{"ok":true,"value":"11111111-1111-4111-8111-111111111111"}"#
+    assert prt_fail_code("getRequest", r#"{"requestID":""}"#) == "INVALID_PROVIDER_REPAIR"
+    assert prt_out("route", r#"{"enabled":false,"method":"PUT"}"#) ==
+        r#"{"action":"disabled","status":404,"body":{"error":"Provider repair is unavailable for this conversation."}}"#
+    assert prt_out("route", r#"{"enabled":true,"method":"PUT"}"#) ==
+        r#"{"action":"method","status":405,"text":"method not allowed","allow":"GET, POST"}"#
+    assert prt_out("route", r#"{"enabled":true,"method":"GET","hasRequestID":true}"#) == r#"{"action":"get"}"#
+    assert prt_out("route", r#"{"enabled":true,"method":"GET","hasRequestID":false}"#) == r#"{"action":"proceed"}"#
+    assert prt_out("route", r#"{"enabled":true,"method":"POST","hasRequestID":true}"#) == r#"{"action":"proceed"}"#
+    assert prt_out("route", r#"{"enabled":true,"method":"get","hasRequestID":true}"#) ==
+        r#"{"action":"method","status":405,"text":"method not allowed","allow":"GET, POST"}"#
+}
+
+test "provider repair row and effect projections keep field order and overrides" {
+    let body = prt_request_json("11111111-1111-4111-8111-111111111111", "a".repeat(64))
+    let preview = r#"{"previewID":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sourceCredentialID":"cred_new","expectedCurrentCredentialID":"cred_old","sourceFingerprint":"sf","previousFingerprint":"pf","sessionID":"ses","repositoryBindingID":null}"#
+    let created = prt_value("newRepair", "{\"body\":${body},\"preview\":${preview},\"createdAt\":123}")
+    let row = json_get(created, "value") ?? .Null
+    assert std.json.encode<std.json.Value>(row) ==
+        r#"{"requestID":"11111111-1111-4111-8111-111111111111","previewID":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sourceCredentialID":"cred_new","expectedCurrentCredentialID":"cred_old","sourceFingerprint":"sf","previousFingerprint":"pf","sessionID":"ses","repositoryBindingID":null,"schemaVersion":1,"status":"pending","createdAt":123,"completedAt":null}"#
+    let row_text = std.json.encode<std.json.Value>(row)
+    let completed = prt_out("completeRow", "{\"row\":${row_text},\"completedAt\":456}")
+    assert completed ==
+        r#"{"requestID":"11111111-1111-4111-8111-111111111111","previewID":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sourceCredentialID":"cred_new","expectedCurrentCredentialID":"cred_old","sourceFingerprint":"sf","previousFingerprint":"pf","sessionID":"ses","repositoryBindingID":null,"schemaVersion":1,"status":"complete","createdAt":123,"completedAt":456}"#
+    let credential = prt_key_json("cred_new", "FAKE_KEY")
+    assert prt_out("createRequest", "{\"credential\":${credential}}") ==
+        r#"{"id":"cred_new","integrationID":"opencode","label":"Synthetic","value":{"type":"key","key":"FAKE_KEY"},"activate":false}"#
+    assert prt_out("activateRequest", "{\"credential\":${credential}}") == r#"{"credentialID":"cred_new"}"#
+}
+
+test "provider repair reply projections match exact response bodies" {
+    assert prt_out("getReply", r#"{"repair":null}"#) == r#"{"repair":null}"#
+    let preview = r#"{"sourceCredentialID":"cred_new","expectedCurrentCredentialID":"cred_old","sourceFingerprint":"sf","previousFingerprint":"pf","sessionID":"ses","repositoryBindingID":null}"#
+    assert prt_out("previewReply", "{\"preview\":${preview}}") ==
+        r#"{"integrationID":"opencode","sourceCredentialID":"cred_new","expectedCurrentCredentialID":"cred_old","sourceFingerprint":"sf","previousFingerprint":"pf","sessionID":"ses","repositoryBindingID":null,"noInference":true}"#
+    let plain_complete = r#"{"requestID":"11111111-1111-4111-8111-111111111111","previewID":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sourceCredentialID":"cred_new","expectedCurrentCredentialID":"cred_old","schemaVersion":1,"status":"complete","createdAt":100,"completedAt":200,"sourceFingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","previousFingerprint":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","sessionID":null,"repositoryBindingID":"binding"}"#
+    assert prt_out("resultReply", "{\"repair\":${plain_complete},\"historical\":false}") == "{\"repair\":${plain_complete}}"
+    assert prt_out("resultReply", "{\"repair\":${plain_complete},\"historical\":true}") == "{\"repair\":${plain_complete},\"historicalReceipt\":true}"
+    assert prt_out("errorReply", r#"{"known":false}"#) ==
+        r#"{"status":503,"body":{"error":"Provider credential repair was refused or remains pending. No history was reset.","code":"PROVIDER_REPAIR_UNAVAILABLE"}}"#
+    assert prt_out("errorReply", r#"{"known":true,"code":"PROVIDER_REPAIR_PENDING","status":409}"#) ==
+        r#"{"status":409,"body":{"error":"Provider credential repair was refused or remains pending. No history was reset.","code":"PROVIDER_REPAIR_PENDING"}}"#
+}

@@ -58,6 +58,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-images.ts` | Conversation image-selection instance profiles, settings projection, canary/fresh-routing, start gate/plan, snapshot/broker/resume gates, storage-entry and state freshness validation, prepare/load plans, snapshot clear/capture decision methods |
 | `src/blood/api-readiness.ts` | Conversation readiness constants, source/restore failure plans, busy/changes/restart/fast-path/configure/start/proof/upgrade gates, provider settings/isolation/credential-sync plans and log projections |
 | `src/blood/api-startup-context.ts` | Startup queued-source selection, turn-fact observation gate/projection and metadata assembly decision methods |
+| `src/blood/api-provider-repair.ts` | Provider credential repair constants, canonical stable JSON, key/request/repair validation, selection/source/prior matching, preview plan, eligibility/checkpoint/history/capsule/rotation/activation gates and exact route/reply/error plans |
+| `src/blood/wasm-provider-repair.ts` | Wasm export signatures for provider credential repair decision methods |
 | `src/blood/wasm-workspace-checks.ts` | Wasm export signatures for workspace-check decision methods |
 | `src/blood/wasm-workspace-check-registration.ts` | Wasm export signatures for workspace-check registration decision methods |
 | `src/blood/wasm-workspace-check-stream.ts` | Wasm export signatures for workspace-check stream framing decision methods |
@@ -199,6 +201,7 @@ listed decisions are resolved inside Blood.
 | `src/workspace-sync.ts` | `workspace_sync.blood` | mode/commit/outcome guards | types |
 | `src/branch-status-document.ts` | `branch_status_document.blood` | HTTPS origin allowlist decision (template substitution stays in TS) | static HTML template and `URL.origin` extraction |
 | `src/conversation/provider-catalog-cache.ts` | `provider_catalog_cache.blood` | credential-to-provider connection attachment, missing-provider rows, cache slot/read/expiry/retention thresholds, live cache decision | Map/Durable Object storage and async cache orchestration |
+| `src/conversation/provider-repair.ts` | `provider_repair.blood` (reusing `conversation_admissions.blood` JSON/ordered-object/strict-equality helpers, `slack_forms.blood` JS number formatting/coercion, `objective_evidence.blood` UTF-16 ordering, `control_plane.blood` JS string coercion and `abi.blood` JSON/UTF-16 helpers) | canonical stable JSON and escaping, key/request/repair validation (format/UTF-16/safe-integer/depth/size bounds), selection/source/prior matching and active/type precedence, identity and preview hash-input/response projections, eligibility/checkpoint/history/capsule-metadata/bundle/source/destination/current/activation/restored/pending/warm/prepare/preview-match/pending-limit gates, row creation/completion/effect descriptors and exact route/reply/error bodies | storage/DO transactions, R2/checkpoint encryption/decryption and body cancellation, OpenCode port calls, SHA-256 hashing, clocks (`Date.now`), error classes/throws, `Response` construction and async orchestration |
 | `src/objective-evidence.ts` | `objective_evidence.blood` | graph validation (identifiers, closed values, limits), active receipt selection, contradiction/unknown propagation, deterministic shortest cause paths, report assembly | types only |
 | `src/request-body.ts` | `request_body.blood` | path canonicalisation and the 17-entry request body limit table | Request/ReadableStream bounding and 413/408/400 responses |
 | `src/settings.ts` | `settings.blood`, `settings_defaults.blood` | settings model validation, normalization, limits and default permission lists (permission counts/lengths, default poll interval, four-key env projection) | stored-settings types |
@@ -407,19 +410,19 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 13858077 bytes -> blood/backend/aboiteau_backend.wasm (sha256 3fa632ad83ea107231cd68495756b8d95fedf60c983105d3a733ed362a29e3f4)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=1068 executed=24 passed=1068 failed=0 skipped=0 refused=0 cached=1044` (exit 0)
+- `bun run build:blood` — `built 14121161 bytes -> blood/backend/aboiteau_backend.wasm (sha256 682883c3157e8f9e79c192c218a75af088ed8862cec2712a68475d8fdfdd4749)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=1090 executed=7 passed=1090 failed=0 skipped=0 refused=0 cached=1083` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- targeted workspace-preflight/control-preflight/blood-backend suites (`bun test tests/workspace-preflight.test.ts tests/workspace-preflight-cli.test.ts tests/control-preflight.test.ts tests/blood-backend.test.ts`) — 32 pass, 0 fail, 269 expect() calls, 4 files in 11.67 s (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 108.52 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- targeted provider-repair worker suite (`bunx vitest run test/provider-repair.test.ts`) — 10 pass, 0 fail, 1 file in 11.85 s (exit 0)
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 101.63 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
-- `bun run check:quality` — exit 0 (tenancy boundaries 427 files / 18 allowlisted legacy sites / 0 violations, lint ratchet 772 existing identities with no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
+- `bun run check:quality` — exit 0 (tenancy boundaries 431 files / 18 allowlisted legacy sites / 0 violations, lint ratchet tightened to 759 existing identities with no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 - full `bun run test:workers` was intentionally left to the parent integration run
 
-Blood backend totals: 154 domain modules, 277 `.blood` sources, 116 `*_tests.blood` suites,
-1566 `@export` wrappers, 1068 Blood tests and 128,883 lines of Blood.
+Blood backend totals: 160 domain modules, 281 `.blood` sources, 118 `*_tests.blood` suites,
+1619 `@export` wrappers, 1090 Blood tests and 131,919 lines of Blood.
 
 ## Performance
 ## Performance
@@ -2763,14 +2766,71 @@ single-file candidate is `src/github-review-preview.ts` (preview validation and
 reply decisions), alongside `src/conversation/session-host.ts` and the
 remaining conversation maintenance/settings-usage routes.
 
+### Wave added on 2026-12-25 (provider-repair decisions)
+
+A 43-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/provider-repair.ts` (imports rewritten to this checkout's
+modules) with the Blood-backed wrapper in the same Bun process using in-memory
+Durable Object storage/transactions, conversation store, an R2 bucket with real
+AES-GCM archive encryption/decryption, mocked checkpoints and OpenCode port
+responses, a fixed clock and ordered effect logs. HTTP status, `allow` and
+`cache-control` headers, body JSON/text, storage records, credential store
+contents, selection, port calls, effect logs, bucket metadata/decrypted
+plaintext and thrown method outcomes matched exactly (0 diffs) across disabled
+404, method 405, GET invalid/absent/preview routes, source/selection/key error
+matrices (undefined/non-array/128-cap/duplicate/no-match/non-record/invalid
+keys), busy eligibility gates (blocked, reservation, phase, queue, pending,
+checkpoint, sealed lifecycle), POST malformed/invalid/conflicting requests,
+preview mismatch and source change, stop-stream/crypto gates, pending fences,
+local/history changes, destination conflict, already-current and matching-prior
+rotation paths, full rotation with encrypted capsule read-through, replay and
+conflict, `verifyPrepared` success/mismatch/pending/missing-row cases,
+`hasPending` variants and `clear`.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 1000 iterations
+per round, median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `providerRepairStable` | 4.240 us | `providerRepairKeyCredential` | 3.207 us |
+| `providerRepairParseRequest` | 3.012 us | `providerRepairParseRepair` | 9.748 us |
+| `providerRepairSelected` | 6.528 us | `providerRepairSource` | 6.046 us |
+| `providerRepairPreviewPlan` | 13.216 us | `providerRepairEligible` (idle) | 1.826 us |
+| `providerRepairHistoryGate` (match) | 3.788 us | `providerRepairExistingPlan` (historical) | 13.141 us |
+| `providerRepairCurrentGate` (rotate) | 1.777 us | `providerRepairCompleteRow` | 5.019 us |
+| `providerRepairErrorReply` (known) | 1.664 us | | |
+
+Stable JSON canonicalization (JavaScript string escaping, sorted keys, JS
+number formatting, depth/size bounds), key/request/repair validation (field,
+format, UTF-16, safe-integer and metadata depth limits), selection/source/prior
+matching, identity/preview hash-input projection, eligibility/checkpoint/
+history/capsule-metadata/bundle/source/destination/current/activation/restored/
+pending/warm/prepare/preview-match/pending-limit gates, row creation/completion
+and credential create/activate descriptors, and exact route/reply/error bodies
+now run in `provider_repair.blood`. TypeScript retains Durable Object storage/
+transactions, R2/checkpoint encryption, decryption and body cancellation,
+OpenCode port calls, SHA-256 hashing, clocks (`Date.now`), error classes/throw
+mapping, `Response` construction and async orchestration. Reused instead of
+duplicating: `conversation_admissions.blood` JSON/ordered-object/strict-equality
+helpers (`ca_set`, `ca_opt_field`, `ca_field_string`, `ca_raw_json`,
+`ca_strict_option_eq`), `slack_forms.blood` `js_number`/`js_number_to_string`,
+`objective_evidence.blood` UTF-16 comparison for sorted keys,
+`control_plane.blood` `ctrlp_js_string` coercion and `abi.blood` JSON/UTF-16
+helpers. The module adds no top-level wasm initialization. The next single-file
+candidate remains `src/github-review-preview.ts` (preview validation and reply
+decisions), alongside `src/conversation/session-host.ts` and the remaining
+conversation maintenance/settings-usage routes; the near-term provider follow-up
+is `src/conversation/provider-onboarding.ts` once its validation seams are
+isolated.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm` — 13,858,077 bytes
-  (`sha256 3fa632ad83ea107231cd68495756b8d95fedf60c983105d3a733ed362a29e3f4`),
+- `blood/backend/aboiteau_backend.wasm` — 14,121,161 bytes
+  (`sha256 682883c3157e8f9e79c192c218a75af088ed8862cec2712a68475d8fdfdd4749`),
   zero-import self-contained cdylib; the journal/collector/automation/registration/
-  preflight-route modules add no top-level initialization and load with the single
-  instance. The committed wasm keeps `typecheck`, `test` and deploys working
-  without Blood installed.
+  preflight-route/provider-repair modules add no top-level initialization and load
+  with the single instance. The committed wasm keeps `typecheck`, `test` and
+  deploys working without Blood installed.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

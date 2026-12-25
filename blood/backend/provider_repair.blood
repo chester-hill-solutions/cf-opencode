@@ -1,0 +1,1673 @@
+namespace aboiteau.backend
+
+// Pure provider credential repair policy from src/conversation/provider-repair.ts.
+//
+// Validation and canonicalization (record/metadata, stable JSON, key credential,
+// request repair), selection/source matching, preview payload composition,
+// eligibility/checkpoint/history/capsule/capture gates, activation/fingerprint
+// checks and exact reply/plan projections live here. TypeScript retains
+// Durable Object/storage/transactions, OpenCode/R2/checkpoint I/O, encryption,
+// SHA-256 hashing, clocks (Date.now), error classes/throw mapping, Response
+// construction and async orchestration. Reuses conversation_admissions.blood
+// JSON/object helpers, slack_forms.blood JS number formatting, objective_evidence
+// UTF-16 ordering, control_plane JS string coercion and abi.blood JSON/UTF-16
+// helpers.
+//
+// Decision functions return {"ok":true,"value":...} or
+// {"ok":false,"code":str,"status":number} so TypeScript can throw
+// ProviderRepairError with the exact code/status. Direct plan/reply/constants
+// projections return plain JSON. Malformed JSON or wrapper shape returns -2;
+// an output buffer too small returns -1.
+
+pub const PR_PREFIX: str = "providerCredentialRepair:"
+pub const PR_PENDING: str = "providerCredentialRepairPending"
+pub const PR_LATEST: str = "providerCredentialRepairLatest"
+pub const PR_BUNDLE_KIND: str = "provider-credential-repair"
+pub const PR_RESPONSE_ERROR: str = "Provider credential repair was refused or remains pending. No history was reset."
+const PR_REPAIR_ERROR_METADATA: str = "PROVIDER_REPAIR_METADATA_UNAVAILABLE"
+const PR_REPAIR_ERROR_KEY: str = "PROVIDER_REPAIR_KEY_UNSUPPORTED"
+const PR_REPAIR_ERROR_INVALID: str = "INVALID_PROVIDER_REPAIR"
+const PR_REPAIR_ERROR_STATE: str = "PROVIDER_REPAIR_STATE_UNAVAILABLE"
+const PR_REPAIR_ERROR_BUSY: str = "PROVIDER_REPAIR_WORKSPACE_BUSY"
+const PR_REPAIR_ERROR_SELECTION: str = "PROVIDER_REPAIR_SELECTION_UNSUPPORTED"
+const PR_REPAIR_ERROR_SOURCE_UNAVAILABLE: str = "PROVIDER_REPAIR_SOURCE_UNAVAILABLE"
+const PR_REPAIR_ERROR_SOURCE_CHANGED: str = "PROVIDER_REPAIR_SOURCE_CHANGED"
+const PR_REPAIR_ERROR_BUNDLE: str = "PROVIDER_REPAIR_BUNDLE_UNAVAILABLE"
+const PR_REPAIR_ERROR_CHECKPOINT_PENDING: str = "PROVIDER_REPAIR_CHECKPOINT_PENDING"
+const PR_REPAIR_ERROR_CHECKPOINT_UNVERIFIED: str = "PROVIDER_REPAIR_CHECKPOINT_UNVERIFIED"
+const PR_REPAIR_ERROR_RESTORED: str = "PROVIDER_REPAIR_RESTORED_CREDENTIAL_MISMATCH"
+const PR_REPAIR_ERROR_REQUEST_CONFLICT: str = "PROVIDER_REPAIR_REQUEST_CONFLICT"
+const PR_REPAIR_ERROR_PENDING: str = "PROVIDER_REPAIR_PENDING"
+const PR_REPAIR_ERROR_RUNTIME_NOT_WARM: str = "PROVIDER_REPAIR_RUNTIME_NOT_WARM"
+const PR_REPAIR_ERROR_STREAM_UNRESOLVED: str = "PROVIDER_REPAIR_STREAM_UNRESOLVED"
+const PR_REPAIR_ERROR_ENCRYPTION_REQUIRED: str = "PROVIDER_REPAIR_ENCRYPTION_REQUIRED"
+const PR_REPAIR_ERROR_PREVIEW_CHANGED: str = "PROVIDER_REPAIR_PREVIEW_CHANGED"
+const PR_REPAIR_ERROR_PENDING_OR_LIMIT: str = "PROVIDER_REPAIR_PENDING_OR_LIMIT"
+const PR_REPAIR_ERROR_HISTORY_CHANGED: str = "PROVIDER_REPAIR_HISTORY_CHANGED"
+const PR_REPAIR_ERROR_LOCAL_CREDENTIAL_CHANGED: str = "PROVIDER_REPAIR_LOCAL_CREDENTIAL_CHANGED"
+const PR_REPAIR_ERROR_DESTINATION_CONFLICT: str = "PROVIDER_REPAIR_DESTINATION_CONFLICT"
+const PR_REPAIR_ERROR_ACTIVATION_UNVERIFIED: str = "PROVIDER_REPAIR_ACTIVATION_UNVERIFIED"
+const PR_REPAIR_ERROR_PENDING_CHANGED: str = "PROVIDER_REPAIR_PENDING_CHANGED"
+const PR_REPAIR_ERROR_UNAVAILABLE: str = "PROVIDER_REPAIR_UNAVAILABLE"
+const PR_MAX_SOURCE_ENTRIES: u64 = 128
+const PR_MAX_KEY_LABEL: u64 = 256
+const PR_MAX_KEY_BYTES: u64 = 8192
+const PR_MAX_KEY_JSON: u64 = 16384
+const PR_MAX_CAPSULE_BYTES: f64 = 32768.0
+const PR_MAX_REPAIRS: f64 = 20.0
+const PR_SAFE_INTEGER_MAX: f64 = 9_007_199_254_740_991.0
+
+// ---------------------------------------------------------------------------
+// Value / envelope helpers
+
+priv fn prr_bool(value: bool) -> std.json.Value {
+    .Bool { value }
+}
+
+priv fn prr_str(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn prr_num(value: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: js_number_to_string(value) } }
+}
+
+priv fn prr_empty_object() -> std.json.Value {
+    ca_empty_object()
+}
+
+priv fn prr_ok(value: std.json.Value) -> std.json.Value {
+    let result = prr_empty_object()
+    result = ca_set(result, "ok", prr_bool(true))
+    ca_set(result, "value", value)
+}
+
+priv fn prr_fail(code: str, status: f64) -> std.json.Value {
+    let result = prr_empty_object()
+    result = ca_set(result, "ok", prr_bool(false))
+    result = ca_set(result, "code", prr_str(code))
+    ca_set(result, "status", prr_num(status))
+}
+
+priv fn prr_envelope_ok(result: std.json.Value) -> bool {
+    match json_get(result, "ok") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn prr_envelope_value(result: std.json.Value) -> std.json.Value {
+    match json_get(result, "value") {
+        .Some(found) => found,
+        .None => .Null,
+    }
+}
+
+priv fn prr_wrapper(input: [u8]) -> Option<std.json.Value> {
+    ca_input_object(input)
+}
+
+priv fn prr_field_wrapper(document: std.json.Value, key: str) -> std.json.Value {
+    match ca_opt_field(document, key) {
+        .Some(value) => value,
+        .None => .Null,
+    }
+}
+
+priv fn prr_spread(base: std.json.Value, source: std.json.Value) -> std.json.Value {
+    let result = base.clone()
+    match source {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                result = ca_set(result, keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => {}
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Canonical stable JSON (JavaScript JSON.stringify with sorted object keys)
+
+priv fn prr_hex_digit(nibble: u32) -> u32 {
+    if nibble < 10u32 { 48u32 + nibble } else { 97u32 + (nibble - 10u32) }
+}
+
+priv fn prr_u_escape(code: u32) -> str {
+    let out: str = ""
+    out.push_scalar(92u32)
+    out.push_scalar(117u32)
+    out.push_scalar(prr_hex_digit((code >> 12u32) & 15u32))
+    out.push_scalar(prr_hex_digit((code >> 8u32) & 15u32))
+    out.push_scalar(prr_hex_digit((code >> 4u32) & 15u32))
+    out.push_scalar(prr_hex_digit(code & 15u32))
+    out
+}
+
+priv fn prr_json_quote(text: str) -> str {
+    let out: str = ""
+    out.push_scalar(34u32)
+    for c in text.chars() {
+        if c == 34u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(34u32)
+        } else if c == 92u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(92u32)
+        } else if c == 8u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(98u32)
+        } else if c == 9u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(116u32)
+        } else if c == 10u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(110u32)
+        } else if c == 12u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(102u32)
+        } else if c == 13u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(114u32)
+        } else if c < 32u32 {
+            out.push(prr_u_escape(c))
+        } else if c >= 0xD800u32 && c <= 0xDFFFu32 {
+            out.push(prr_u_escape(c))
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push_scalar(34u32)
+    out
+}
+
+priv fn prr_marker_unsupported(candidate: std.json.Value) -> bool {
+    match candidate {
+        .Object { keys, values } => {
+            if keys.len() != 1 || values.len() != 1 { return false }
+            let marker = keys[0] == "__aboiteauNonFiniteNumber__" || keys[0] == "__aboiteauUndefined__"
+            if !marker { return false }
+            match values[0] {
+                .Bool { value } => value,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn prr_object_lookup(keys: buf<str>, values: buf<std.json.Value>, key: str) -> Option<std.json.Value> {
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys[i] == key {
+            return .Some(values[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn prr_stable_value(value: std.json.Value, depth: u64) -> Option<str> {
+    if depth > 16u64 { return .None }
+    match value {
+        .Null => .Some("null"),
+        .Bool { value: flag } => .Some(if flag { "true" } else { "false" }),
+        .Number { value: number } => {
+            let parsed = match number_as_f64(number) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            if !std.f64.is_finite(parsed) { return .None }
+            .Some(js_number_to_string(parsed))
+        },
+        .Str { value: text } => .Some(prr_json_quote(text)),
+        .List { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0u64 { out.push(",") }
+                match prr_stable_value(items[i].clone(), depth + 1u64) {
+                    .Some(text) => out.push(text),
+                    .None => { return .None }
+                }
+            }
+            out.push("]")
+            .Some(out)
+        },
+        .Object { keys, values } => {
+            if prr_marker_unsupported(.Object { keys: keys.clone(), values: values.clone() }) {
+                return .None
+            }
+            let sorted: Vec<str> = []
+            for i in 0..keys.len() { sorted.push(keys[i].clone()) }
+            sorted.sort_by { left, right => objective_evidence_compare(left, right) }
+            let out: str = "{"
+            for i in 0..sorted.len() {
+                if i > 0u64 { out.push(",") }
+                let key = sorted[i].clone()
+                out.push(prr_json_quote(key))
+                out.push(":")
+                let found = match prr_object_lookup(keys, values, key) {
+                    .Some(v) => v,
+                    .None => { return .None }
+                }
+                match prr_stable_value(found, depth + 1u64) {
+                    .Some(text) => out.push(text),
+                    .None => { return .None }
+                }
+            }
+            out.push("}")
+            .Some(out)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Format validators
+
+priv fn prr_hex_lower(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
+priv fn prr_uuid(text: str) -> bool {
+    if text.len() != 36u64 { return false }
+    for i in 0..36u64 {
+        let c = text.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if c != '-' { return false }
+            continue
+        }
+        if i == 14u64 {
+            if c < '1' || c > '8' { return false }
+            continue
+        }
+        if i == 19u64 {
+            if c != '8' && c != '9' && c != 'a' && c != 'b' { return false }
+            continue
+        }
+        if !prr_hex_lower(c) { return false }
+    }
+    true
+}
+
+priv fn prr_sha(text: str) -> bool {
+    if text.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        if !prr_hex_lower(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn prr_cid(text: str) -> bool {
+    if text.len() < 1u64 || text.len() > 160u64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !allowed { return false }
+    }
+    true
+}
+
+priv fn prr_key_text(text: str) -> bool {
+    if text.len() < 1u64 || text.len() > PR_MAX_KEY_BYTES { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 0x21u8 || c > 0x7Eu8 { return false }
+    }
+    true
+}
+
+priv fn prr_safe_integer(candidate: std.json.Value) -> Option<f64> {
+    match candidate {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => {
+                if std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
+                    std.f64.abs(parsed) <= PR_SAFE_INTEGER_MAX {
+                    .Some(parsed)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation decisions
+
+pub fn provider_repair_stable_value(value: std.json.Value) -> std.json.Value {
+    match prr_stable_value(value, 0u64) {
+        .Some(text) => prr_ok(prr_str(text)),
+        .None => prr_fail(PR_REPAIR_ERROR_METADATA, 503.0),
+    }
+}
+
+pub fn provider_repair_key_credential_value(value: std.json.Value) -> std.json.Value {
+    if !value.is_object() { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    let raw = value
+    let key = match ca_opt_field(raw, "value") {
+        .Some(found) => found,
+        .None => { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    }
+    if !key.is_object() { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    let id = match ca_field_string(raw, "id") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    }
+    if !prr_cid(id) { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    match ca_field_string(raw, "integrationID") {
+        .Some(v) => if v != "opencode" { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) },
+        .None => { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    }
+    let label = match ca_field_string(raw, "label") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    }
+    if utf16_length(label) > PR_MAX_KEY_LABEL { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    match ca_opt_field(raw, "active") {
+        .Some(.Bool { value: flag }) => { let _ = flag },
+        _ => { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    }
+    match ca_field_string(key, "type") {
+        .Some(v) => if v != "key" { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) },
+        .None => { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    }
+    let key_text = match ca_field_string(key, "key") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    }
+    if !prr_key_text(key_text) { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    match key {
+        .Object { keys, values } => {
+            let _ = values
+            for i in 0..keys.len() {
+                let name = keys[i]
+                if name != "type" && name != "key" && name != "metadata" {
+                    return prr_fail(PR_REPAIR_ERROR_KEY, 409.0)
+                }
+            }
+        },
+        _ => { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    }
+    let canonical = match prr_stable_value(key, 0u64) {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    }
+    if utf16_length(canonical) > PR_MAX_KEY_JSON { return prr_fail(PR_REPAIR_ERROR_KEY, 409.0) }
+    prr_ok(raw)
+}
+
+priv fn prr_request_fields(raw: std.json.Value) -> std.json.Value {
+    let request_id = match ca_field_string(raw, "requestID") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    }
+    if !prr_uuid(request_id) { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    let preview_id = match ca_field_string(raw, "previewID") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    }
+    if !prr_sha(preview_id) { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    let source_id = match ca_field_string(raw, "sourceCredentialID") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    }
+    if !prr_cid(source_id) { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    let expected_id = match ca_field_string(raw, "expectedCurrentCredentialID") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    }
+    if !prr_cid(expected_id) { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    let out = prr_empty_object()
+    out = ca_set(out, "requestID", prr_str(request_id))
+    out = ca_set(out, "previewID", prr_str(preview_id))
+    out = ca_set(out, "sourceCredentialID", prr_str(source_id))
+    out = ca_set(out, "expectedCurrentCredentialID", prr_str(expected_id))
+    prr_ok(out)
+}
+
+pub fn provider_repair_parse_request_value(value: std.json.Value) -> std.json.Value {
+    if !value.is_object() { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    let keys = match value {
+        .Object { keys, .. } => keys,
+        _ => { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    }
+    if keys.len() != 4u64 { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    let seen_request: bool = false
+    let seen_preview: bool = false
+    let seen_source: bool = false
+    let seen_expected: bool = false
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if name == "requestID" {
+            if seen_request { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+            seen_request = true
+        } else if name == "previewID" {
+            if seen_preview { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+            seen_preview = true
+        } else if name == "sourceCredentialID" {
+            if seen_source { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+            seen_source = true
+        } else if name == "expectedCurrentCredentialID" {
+            if seen_expected { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+            seen_expected = true
+        } else {
+            return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0)
+        }
+    }
+    if !seen_request || !seen_preview || !seen_source || !seen_expected {
+        return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0)
+    }
+    prr_request_fields(value)
+}
+
+pub fn provider_repair_parse_repair_value(value: std.json.Value) -> std.json.Value {
+    if !value.is_object() { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    let request_result = prr_request_fields(value)
+    if !prr_envelope_ok(request_result) { return request_result }
+    let raw = value
+    let schema_ok = match ca_opt_field(raw, "schemaVersion") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => parsed == 1.0,
+            .None => false,
+        },
+        _ => false,
+    }
+    if !schema_ok { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    let status = match ca_field_string(raw, "status") {
+        .Some(v) => if v == "pending" || v == "complete" { v } else { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) },
+        .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    let created_at = match ca_opt_field(raw, "createdAt") {
+        .Some(field) => match prr_safe_integer(field) {
+            .Some(v) => v,
+            .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+        },
+        .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    let source_fingerprint = match ca_field_string(raw, "sourceFingerprint") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    if !prr_sha(source_fingerprint) { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    let previous_fingerprint = match ca_field_string(raw, "previousFingerprint") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    if !prr_sha(previous_fingerprint) { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    let session_field = match ca_opt_field(raw, "sessionID") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    let session_value = match session_field {
+        .Null => std.json.Value.Null,
+        .Str { value: text } => prr_str(text),
+        _ => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    let binding_field = match ca_opt_field(raw, "repositoryBindingID") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    let binding_value: std.json.Value = match binding_field {
+        .Null => std.json.Value.Null,
+        .Str { value: text } => prr_str(text),
+        _ => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    let completed_at = match ca_opt_field(raw, "completedAt") {
+        .Some(v) => {
+            if status == "pending" {
+                match v {
+                    .Null => std.json.Value.Null,
+                    _ => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+                }
+            } else {
+                match prr_safe_integer(v) {
+                    .Some(parsed) => prr_num(parsed),
+                    .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+                }
+            }
+        },
+        .None => { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    }
+    let request = prr_envelope_value(request_result)
+    let request_id = match ca_field_string(request, "requestID") { .Some(v) => v, .None => "" }
+    let preview_id = match ca_field_string(request, "previewID") { .Some(v) => v, .None => "" }
+    let source_id = match ca_field_string(request, "sourceCredentialID") { .Some(v) => v, .None => "" }
+    let expected_id = match ca_field_string(request, "expectedCurrentCredentialID") { .Some(v) => v, .None => "" }
+    let out = prr_empty_object()
+    out = ca_set(out, "requestID", prr_str(request_id))
+    out = ca_set(out, "previewID", prr_str(preview_id))
+    out = ca_set(out, "sourceCredentialID", prr_str(source_id))
+    out = ca_set(out, "expectedCurrentCredentialID", prr_str(expected_id))
+    out = ca_set(out, "schemaVersion", prr_num(1.0))
+    out = ca_set(out, "status", prr_str(status))
+    out = ca_set(out, "createdAt", prr_num(created_at))
+    out = ca_set(out, "completedAt", completed_at)
+    out = ca_set(out, "sourceFingerprint", prr_str(source_fingerprint))
+    out = ca_set(out, "previousFingerprint", prr_str(previous_fingerprint))
+    out = ca_set(out, "sessionID", session_value)
+    out = ca_set(out, "repositoryBindingID", binding_value)
+    prr_ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Selection / source / prior matching
+
+pub fn provider_repair_selected_value(document: std.json.Value) -> std.json.Value {
+    let credentials = prr_field_wrapper(document, "credentials")
+    let integration = prr_field_wrapper(document, "integration")
+    if !integration.is_object() { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    let data = match ca_opt_field(integration, "data") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    }
+    if !data.is_object() { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    let connections = match ca_opt_field(data, "connections") {
+        .Some(.List { items }) => items,
+        _ => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    }
+    if connections.len() == 0u64 { return prr_fail(PR_REPAIR_ERROR_SELECTION, 409.0) }
+    let connection = connections[0].clone()
+    if !json_truthy(connection) { return prr_fail(PR_REPAIR_ERROR_SELECTION, 409.0) }
+    if !connection.is_object() { return prr_fail(PR_REPAIR_ERROR_SELECTION, 409.0) }
+    match ca_field_string(connection, "type") {
+        .Some(v) => if v != "credential" { return prr_fail(PR_REPAIR_ERROR_SELECTION, 409.0) },
+        .None => { return prr_fail(PR_REPAIR_ERROR_SELECTION, 409.0) }
+    }
+    let entries = match credentials {
+        .List { items } => items,
+        _ => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    }
+    let matches: u64 = 0
+    let selected: Option<std.json.Value> = .None
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        match entry {
+            .Null => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) },
+            .Object { .. } => {
+                let id_matches = ca_strict_option_eq(ca_opt_field(connection, "id"), ca_opt_field(entry, "id"))
+                let integration_matches = match ca_field_string(entry, "integrationID") {
+                    .Some(v) => v == "opencode",
+                    .None => false,
+                }
+                if id_matches && integration_matches && ca_truthy_field(entry, "active") {
+                    matches += 1u64
+                    if matches == 1u64 { selected = .Some(entry) }
+                }
+            },
+            _ => {}
+        }
+    }
+    if matches != 1u64 { return prr_fail(PR_REPAIR_ERROR_SELECTION, 409.0) }
+    let matched = match selected {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_SELECTION, 409.0) }
+    }
+    provider_repair_key_credential_value(matched)
+}
+
+pub fn provider_repair_source_value(document: std.json.Value) -> std.json.Value {
+    let value = prr_field_wrapper(document, "value")
+    let target_id = match ca_field_string(document, "id") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_SOURCE_CHANGED, 409.0) }
+    }
+    let entries = match value {
+        .List { items } => items,
+        _ => { return prr_fail(PR_REPAIR_ERROR_SOURCE_UNAVAILABLE, 503.0) }
+    }
+    if entries.len() > PR_MAX_SOURCE_ENTRIES { return prr_fail(PR_REPAIR_ERROR_SOURCE_UNAVAILABLE, 503.0) }
+    let matches: u64 = 0
+    let selected: Option<std.json.Value> = .None
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        if !entry.is_object() { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+        let id_matches = match ca_field_string(entry, "id") {
+            .Some(v) => v == target_id,
+            .None => false,
+        }
+        let integration_matches = match ca_field_string(entry, "integrationID") {
+            .Some(v) => v == "opencode",
+            .None => false,
+        }
+        let active_matches = match ca_opt_field(entry, "active") {
+            .Some(.Bool { value }) => value,
+            _ => false,
+        }
+        if id_matches && integration_matches && active_matches {
+            matches += 1u64
+            if matches == 1u64 { selected = .Some(entry) }
+        }
+    }
+    if matches != 1u64 { return prr_fail(PR_REPAIR_ERROR_SOURCE_CHANGED, 409.0) }
+    let matched = match selected {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_SOURCE_CHANGED, 409.0) }
+    }
+    provider_repair_key_credential_value(matched)
+}
+
+pub fn provider_repair_prior_selection_value(document: std.json.Value) -> std.json.Value {
+    let credentials = prr_field_wrapper(document, "credentials")
+    let target_id = match ca_field_string(document, "sourceCredentialID") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    }
+    let entries = match credentials {
+        .List { items } => items,
+        _ => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        match entry {
+            .Null => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) },
+            .Object { .. } => {
+                let id_matches = match ca_field_string(entry, "id") {
+                    .Some(v) => v == target_id,
+                    .None => false,
+                }
+                if id_matches {
+                    match ca_field_string(entry, "integrationID") {
+                        .Some(v) => if v != "opencode" { return prr_fail(PR_REPAIR_ERROR_DESTINATION_CONFLICT, 409.0) },
+                        .None => { return prr_fail(PR_REPAIR_ERROR_DESTINATION_CONFLICT, 409.0) }
+                    }
+                    let validated = provider_repair_key_credential_value(entry)
+                    if !prr_envelope_ok(validated) { return validated }
+                    let out = prr_empty_object()
+                    out = ca_set(out, "present", prr_bool(true))
+                    out = ca_set(out, "credential", prr_envelope_value(validated))
+                    return prr_ok(out)
+                }
+            },
+            _ => {}
+        }
+    }
+    let out = prr_empty_object()
+    out = ca_set(out, "present", prr_bool(false))
+    out = ca_set(out, "credential", .Null)
+    prr_ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Preview / capsule / identity helpers
+
+pub fn provider_repair_identity_value(document: std.json.Value) -> std.json.Value {
+    let state = prr_field_wrapper(document, "state")
+    if !state.is_object() { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    let session: std.json.Value = match ca_opt_field(state, "sessionID") {
+        .Some(.Null) => std.json.Value.Null,
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let binding: std.json.Value = match ca_opt_field(state, "workspaceRepository") {
+        .Some(repository) => match repository {
+            .Object { .. } => match ca_opt_field(repository, "bindingID") {
+                .Some(.Null) => std.json.Value.Null,
+                .Some(v) => v,
+                .None => std.json.Value.Null,
+            },
+            _ => std.json.Value.Null,
+        },
+        .None => std.json.Value.Null,
+    }
+    let out = prr_empty_object()
+    out = ca_set(out, "sessionID", session)
+    out = ca_set(out, "repositoryBindingID", binding)
+    prr_ok(out)
+}
+
+pub fn provider_repair_preview_plan_value(document: std.json.Value) -> std.json.Value {
+    let source = prr_field_wrapper(document, "source")
+    let current = prr_field_wrapper(document, "current")
+    let identity = prr_field_wrapper(document, "identity")
+    if !source.is_object() || !current.is_object() || !identity.is_object() {
+        return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0)
+    }
+    let source_id = match ca_field_string(source, "id") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    }
+    let current_id = match ca_field_string(current, "id") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    }
+    let source_fingerprint = match ca_field_string(document, "sourceFingerprint") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    }
+    let previous_fingerprint = match ca_field_string(document, "previousFingerprint") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    }
+    let hash_input = prr_empty_object()
+    hash_input = ca_set(hash_input, "integrationID", prr_str("opencode"))
+    hash_input = ca_set(hash_input, "sourceCredentialID", prr_str(source_id))
+    hash_input = ca_set(hash_input, "expectedCurrentCredentialID", prr_str(current_id))
+    hash_input = ca_set(hash_input, "sourceFingerprint", prr_str(source_fingerprint))
+    hash_input = ca_set(hash_input, "previousFingerprint", prr_str(previous_fingerprint))
+    hash_input = prr_spread(hash_input, identity)
+    let canonical = match prr_stable_value(hash_input, 0u64) {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    }
+    let preview = prr_empty_object()
+    preview = ca_set(preview, "sourceCredentialID", prr_str(source_id))
+    preview = ca_set(preview, "expectedCurrentCredentialID", prr_str(current_id))
+    preview = ca_set(preview, "sourceFingerprint", prr_str(source_fingerprint))
+    preview = ca_set(preview, "previousFingerprint", prr_str(previous_fingerprint))
+    preview = prr_spread(preview, identity)
+    let out = prr_empty_object()
+    out = ca_set(out, "hashInput", prr_str(canonical))
+    out = ca_set(out, "preview", preview)
+    prr_ok(out)
+}
+
+pub fn provider_repair_capsule_key_text(document: std.json.Value) -> Option<str> {
+    let id = match ca_field_string(document, "id") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let request_id = match ca_field_string(document, "requestID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some("workspaces/${id}/provider-repairs/${request_id}.json")
+}
+
+pub fn provider_repair_capsule_read_gate_value(document: std.json.Value) -> std.json.Value {
+    let object_present = ca_truthy_field(document, "objectPresent")
+    if object_present {
+        let metadata = prr_field_wrapper(document, "customMetadata")
+        if !metadata.is_object() { return prr_fail(PR_REPAIR_ERROR_BUNDLE, 503.0) }
+        let encrypted = match ca_opt_field(metadata, "encrypted") {
+            .Some(.Str { value }) => value == "1",
+            _ => false,
+        }
+        if !encrypted { return prr_fail(PR_REPAIR_ERROR_BUNDLE, 503.0) }
+        let kind = match ca_opt_field(metadata, "kind") {
+            .Some(.Str { value }) => value == PR_BUNDLE_KIND,
+            _ => false,
+        }
+        if !kind { return prr_fail(PR_REPAIR_ERROR_BUNDLE, 503.0) }
+        let metadata_preview = ca_opt_field(metadata, "previewID")
+        let expected_preview = ca_opt_field(document, "previewID")
+        if !ca_strict_option_eq(metadata_preview, expected_preview) {
+            return prr_fail(PR_REPAIR_ERROR_BUNDLE, 503.0)
+        }
+        let too_large = prr_relational_gt(prr_field_wrapper(document, "size"), PR_MAX_CAPSULE_BYTES)
+        if too_large { return prr_fail(PR_REPAIR_ERROR_BUNDLE, 503.0) }
+        return prr_ok(prr_str("read"))
+    }
+    if !ca_truthy_field(document, "mayWrite") { return prr_fail(PR_REPAIR_ERROR_BUNDLE, 503.0) }
+    prr_ok(prr_str("write"))
+}
+
+priv fn prr_relational_gt(candidate: std.json.Value, limit: f64) -> bool {
+    match candidate {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(v) => v > limit,
+            .None => false,
+        },
+        .Str { value } => js_number(value) > limit,
+        .Bool { value } => if value { 1.0 > limit } else { 0.0 > limit },
+        .Null => 0.0 > limit,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gates
+
+pub fn provider_repair_eligible_value(document: std.json.Value) -> std.json.Value {
+    if ca_truthy_field(document, "blocked") { return prr_fail(PR_REPAIR_ERROR_BUSY, 409.0) }
+    let state = prr_field_wrapper(document, "state")
+    if !state.is_object() { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    if ca_truthy_field(state, "budgetReservation") { return prr_fail(PR_REPAIR_ERROR_BUSY, 409.0) }
+    match ca_opt_field(state, "phase") {
+        .Some(.Null) => {},
+        .Some(.Str { value }) => if value != "idle" { return prr_fail(PR_REPAIR_ERROR_BUSY, 409.0) },
+        .Some(_) => { return prr_fail(PR_REPAIR_ERROR_BUSY, 409.0) },
+        .None => {},
+    }
+    if prr_queue_length_truthy(prr_field_wrapper(state, "queue")) {
+        return prr_fail(PR_REPAIR_ERROR_BUSY, 409.0)
+    }
+    let pending = match ca_opt_field(state, "pending") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    }
+    if pending is .Null { return prr_fail(PR_REPAIR_ERROR_UNAVAILABLE, 503.0) }
+    if prr_object_keys_truthy(pending) { return prr_fail(PR_REPAIR_ERROR_BUSY, 409.0) }
+    let allow_checkpoint = ca_truthy_field(document, "allowCheckpointPending")
+    if ca_truthy_field(state, "checkpointPending") && !allow_checkpoint {
+        return prr_fail(PR_REPAIR_ERROR_BUSY, 409.0)
+    }
+    if ca_truthy_field(state, "lifecycleJobsSealed") {
+        return prr_fail(PR_REPAIR_ERROR_BUSY, 409.0)
+    }
+    prr_ok(.Null)
+}
+
+priv fn prr_queue_length_truthy(queue: std.json.Value) -> bool {
+    match queue {
+        .Null => false,
+        .List { items } => items.len() > 0u64,
+        .Str { value } => utf16_length(value) > 0u64,
+        .Object { .. } => ca_truthy_field(queue, "length"),
+        _ => false,
+    }
+}
+
+priv fn prr_object_keys_truthy(candidate: std.json.Value) -> bool {
+    match candidate {
+        .Object { keys, .. } => keys.len() > 0u64,
+        .List { items } => items.len() > 0u64,
+        .Str { value } => utf16_length(value) > 0u64,
+        .Bool { .. } => false,
+        .Number { .. } => false,
+        .Null => false,
+    }
+}
+
+pub fn provider_repair_capture_gate_value(document: std.json.Value) -> std.json.Value {
+    if !ca_truthy_field(document, "captured") { return prr_fail(PR_REPAIR_ERROR_CHECKPOINT_PENDING, 503.0) }
+    prr_ok(.Null)
+}
+
+pub fn provider_repair_checkpoint_verified_value(document: std.json.Value) -> std.json.Value {
+    let state = prr_field_wrapper(document, "state")
+    if !state.is_object() { return prr_fail(PR_REPAIR_ERROR_CHECKPOINT_UNVERIFIED, 503.0) }
+    match ca_opt_field(state, "checkpointEncrypted") {
+        .Some(.Bool { value }) => if !value { return prr_fail(PR_REPAIR_ERROR_CHECKPOINT_UNVERIFIED, 503.0) },
+        _ => { return prr_fail(PR_REPAIR_ERROR_CHECKPOINT_UNVERIFIED, 503.0) }
+    }
+    let manifest = match ca_opt_field(state, "checkpointManifest") {
+        .Some(.Object { .. }) => prr_field_wrapper(state, "checkpointManifest"),
+        _ => { return prr_fail(PR_REPAIR_ERROR_CHECKPOINT_UNVERIFIED, 503.0) }
+    }
+    let manifest_state = match ca_opt_field(manifest, "state") {
+        .Some(.Object { .. }) => prr_field_wrapper(manifest, "state"),
+        _ => { return prr_fail(PR_REPAIR_ERROR_CHECKPOINT_UNVERIFIED, 503.0) }
+    }
+    match ca_opt_field(manifest_state, "encrypted") {
+        .Some(.Bool { value }) => if !value { return prr_fail(PR_REPAIR_ERROR_CHECKPOINT_UNVERIFIED, 503.0) },
+        _ => { return prr_fail(PR_REPAIR_ERROR_CHECKPOINT_UNVERIFIED, 503.0) }
+    }
+    let workspace = match ca_opt_field(manifest, "workspace") {
+        .Some(.Object { .. }) => prr_field_wrapper(manifest, "workspace"),
+        _ => { return prr_fail(PR_REPAIR_ERROR_CHECKPOINT_UNVERIFIED, 503.0) }
+    }
+    match ca_opt_field(workspace, "encrypted") {
+        .Some(.Bool { value }) => if !value { return prr_fail(PR_REPAIR_ERROR_CHECKPOINT_UNVERIFIED, 503.0) },
+        _ => { return prr_fail(PR_REPAIR_ERROR_CHECKPOINT_UNVERIFIED, 503.0) }
+    }
+    prr_ok(.Null)
+}
+
+pub fn provider_repair_history_gate_value(document: std.json.Value) -> std.json.Value {
+    let identity = prr_field_wrapper(document, "identity")
+    let row = prr_field_wrapper(document, "row")
+    let row_identity = prr_empty_object()
+    row_identity = ca_set(row_identity, "sessionID", prr_field_wrapper(row, "sessionID"))
+    row_identity = ca_set(row_identity, "repositoryBindingID", prr_field_wrapper(row, "repositoryBindingID"))
+    let left = match prr_stable_value(identity, 0u64) {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    }
+    let right = match prr_stable_value(row_identity, 0u64) {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+    }
+    if left != right { return prr_fail(PR_REPAIR_ERROR_HISTORY_CHANGED, 409.0) }
+    prr_ok(.Null)
+}
+
+pub fn provider_repair_capsule_bundle_gate_value(document: std.json.Value) -> std.json.Value {
+    let credential_id = prr_field_wrapper(document, "credentialID")
+    let source_id = prr_field_wrapper(document, "sourceCredentialID")
+    let actual = prr_field_wrapper(document, "actualFingerprint")
+    let expected = prr_field_wrapper(document, "sourceFingerprint")
+    if !ca_strict_json_eq(credential_id, source_id) || !ca_strict_json_eq(actual, expected) {
+        return prr_fail(PR_REPAIR_ERROR_BUNDLE, 503.0)
+    }
+    prr_ok(.Null)
+}
+
+pub fn provider_repair_source_fingerprint_gate_value(document: std.json.Value) -> std.json.Value {
+    let actual = prr_field_wrapper(document, "actualFingerprint")
+    let expected = prr_field_wrapper(document, "expectedFingerprint")
+    if !ca_strict_json_eq(actual, expected) { return prr_fail(PR_REPAIR_ERROR_SOURCE_CHANGED, 409.0) }
+    prr_ok(.Null)
+}
+
+pub fn provider_repair_destination_fingerprint_gate_value(document: std.json.Value) -> std.json.Value {
+    let actual = prr_field_wrapper(document, "actualFingerprint")
+    let expected = prr_field_wrapper(document, "expectedFingerprint")
+    if !ca_strict_json_eq(actual, expected) { return prr_fail(PR_REPAIR_ERROR_DESTINATION_CONFLICT, 409.0) }
+    prr_ok(.Null)
+}
+
+pub fn provider_repair_current_gate_value(document: std.json.Value) -> std.json.Value {
+    let current_id = prr_field_wrapper(document, "currentID")
+    let current_fp = prr_field_wrapper(document, "currentFingerprint")
+    let row = prr_field_wrapper(document, "row")
+    let source_id = prr_field_wrapper(row, "sourceCredentialID")
+    let source_fp = prr_field_wrapper(row, "sourceFingerprint")
+    if ca_strict_json_eq(current_id, source_id) && ca_strict_json_eq(current_fp, source_fp) {
+        return prr_ok(prr_str("active"))
+    }
+    let expected_id = prr_field_wrapper(row, "expectedCurrentCredentialID")
+    let previous_fp = prr_field_wrapper(row, "previousFingerprint")
+    if ca_strict_json_eq(current_id, expected_id) && ca_strict_json_eq(current_fp, previous_fp) {
+        return prr_ok(prr_str("rotate"))
+    }
+    prr_fail(PR_REPAIR_ERROR_LOCAL_CREDENTIAL_CHANGED, 409.0)
+}
+
+pub fn provider_repair_activation_gate_value(document: std.json.Value) -> std.json.Value {
+    let selected_id = prr_field_wrapper(document, "selectedID")
+    let selected_fp = prr_field_wrapper(document, "selectedFingerprint")
+    let row = prr_field_wrapper(document, "row")
+    let source_id = prr_field_wrapper(row, "sourceCredentialID")
+    let source_fp = prr_field_wrapper(row, "sourceFingerprint")
+    if !ca_strict_json_eq(selected_id, source_id) || !ca_strict_json_eq(selected_fp, source_fp) {
+        return prr_fail(PR_REPAIR_ERROR_ACTIVATION_UNVERIFIED, 503.0)
+    }
+    prr_ok(.Null)
+}
+
+pub fn provider_repair_restored_gate_value(document: std.json.Value) -> std.json.Value {
+    let selected_id = prr_field_wrapper(document, "selectedID")
+    let selected_fp = prr_field_wrapper(document, "selectedFingerprint")
+    let row = prr_field_wrapper(document, "row")
+    let source_id = prr_field_wrapper(row, "sourceCredentialID")
+    let source_fp = prr_field_wrapper(row, "sourceFingerprint")
+    if !ca_strict_json_eq(selected_id, source_id) || !ca_strict_json_eq(selected_fp, source_fp) {
+        return prr_fail(PR_REPAIR_ERROR_RESTORED, 409.0)
+    }
+    prr_ok(.Null)
+}
+
+pub fn provider_repair_pending_gate_value(document: std.json.Value) -> std.json.Value {
+    if ca_truthy_field(document, "hasPending") { return prr_fail(PR_REPAIR_ERROR_PENDING, 409.0) }
+    prr_ok(.Null)
+}
+
+pub fn provider_repair_warm_gate_value(document: std.json.Value) -> std.json.Value {
+    if !ca_truthy_field(document, "warmPortPresent") { return prr_fail(PR_REPAIR_ERROR_RUNTIME_NOT_WARM, 409.0) }
+    prr_ok(.Null)
+}
+
+pub fn provider_repair_prepare_gate_value(document: std.json.Value) -> std.json.Value {
+    if !ca_truthy_field(document, "stopStreamResolved") {
+        return prr_fail(PR_REPAIR_ERROR_STREAM_UNRESOLVED, 409.0)
+    }
+    if !ca_truthy_field(document, "cryptoKeyPresent") {
+        return prr_fail(PR_REPAIR_ERROR_ENCRYPTION_REQUIRED, 503.0)
+    }
+    prr_ok(.Null)
+}
+
+pub fn provider_repair_preview_match_gate_value(document: std.json.Value) -> std.json.Value {
+    let preview = prr_field_wrapper(document, "preview")
+    let body = prr_field_wrapper(document, "body")
+    let preview_id_ok = ca_strict_option_eq(ca_opt_field(preview, "previewID"), ca_opt_field(body, "previewID"))
+    let expected_ok = ca_strict_option_eq(ca_opt_field(preview, "expectedCurrentCredentialID"),
+        ca_opt_field(body, "expectedCurrentCredentialID"))
+    if !preview_id_ok || !expected_ok { return prr_fail(PR_REPAIR_ERROR_PREVIEW_CHANGED, 409.0) }
+    prr_ok(.Null)
+}
+
+pub fn provider_repair_pending_limit_gate_value(document: std.json.Value) -> std.json.Value {
+    let pending = prr_field_wrapper(document, "pending")
+    if json_truthy(pending) { return prr_fail(PR_REPAIR_ERROR_PENDING_OR_LIMIT, 409.0) }
+    let count = match ca_opt_field(document, "listSize") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(v) => v,
+            .None => 0.0,
+        },
+        _ => 0.0,
+    }
+    if count >= PR_MAX_REPAIRS { return prr_fail(PR_REPAIR_ERROR_PENDING_OR_LIMIT, 409.0) }
+    prr_ok(.Null)
+}
+
+pub fn provider_repair_pending_changed_gate_value(document: std.json.Value) -> std.json.Value {
+    let pending = prr_field_wrapper(document, "pending")
+    let request_id = prr_field_wrapper(document, "requestID")
+    if !ca_strict_json_eq(pending, request_id) { return prr_fail(PR_REPAIR_ERROR_PENDING_CHANGED, 409.0) }
+    prr_ok(.Null)
+}
+
+pub fn provider_repair_has_pending_value(document: std.json.Value) -> std.json.Value {
+    if !ca_truthy_field(document, "pendingPresent") { return prr_ok(prr_bool(false)) }
+    if !ca_truthy_field(document, "rowPresent") { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    let parsed = provider_repair_parse_repair_value(prr_field_wrapper(document, "row"))
+    if !prr_envelope_ok(parsed) { return parsed }
+    let repair = prr_envelope_value(parsed)
+    let status = match ca_field_string(repair, "status") { .Some(v) => v, .None => "" }
+    prr_ok(prr_bool(status == "pending"))
+}
+
+pub fn provider_repair_verify_row_value(document: std.json.Value) -> std.json.Value {
+    if !ca_truthy_field(document, "rowPresent") { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    let parsed = provider_repair_parse_repair_value(prr_field_wrapper(document, "row"))
+    if !prr_envelope_ok(parsed) { return parsed }
+    let repair = prr_envelope_value(parsed)
+    let status = match ca_field_string(repair, "status") { .Some(v) => v, .None => "" }
+    if status != "complete" { return prr_fail(PR_REPAIR_ERROR_STATE, 503.0) }
+    prr_ok(repair)
+}
+
+// ---------------------------------------------------------------------------
+// Request / route / effect plans
+
+pub fn provider_repair_existing_plan_value(document: std.json.Value) -> std.json.Value {
+    let body_present = ca_truthy_field(document, "bodyPresent")
+    let body = prr_field_wrapper(document, "body")
+    let existing = prr_field_wrapper(document, "existing")
+    if existing.is_object() {
+        if body_present {
+            let left = match prr_stable_value(body, 0u64) {
+                .Some(v) => v,
+                .None => { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+            }
+            let subset = prr_empty_object()
+            subset = ca_set(subset, "requestID", prr_field_wrapper(existing, "requestID"))
+            subset = ca_set(subset, "previewID", prr_field_wrapper(existing, "previewID"))
+            subset = ca_set(subset, "sourceCredentialID", prr_field_wrapper(existing, "sourceCredentialID"))
+            subset = ca_set(subset, "expectedCurrentCredentialID", prr_field_wrapper(existing, "expectedCurrentCredentialID"))
+            let right = match prr_stable_value(subset, 0u64) {
+                .Some(v) => v,
+                .None => { return prr_fail(PR_REPAIR_ERROR_METADATA, 503.0) }
+            }
+            if left != right { return prr_fail(PR_REPAIR_ERROR_REQUEST_CONFLICT, 409.0) }
+        }
+        let status = match ca_field_string(existing, "status") {
+            .Some(v) => v,
+            .None => ""
+        }
+        if status == "complete" {
+            let out = prr_empty_object()
+            out = ca_set(out, "action", prr_str("historical"))
+            out = ca_set(out, "repair", existing)
+            return prr_ok(out)
+        }
+        let out = prr_empty_object()
+        out = ca_set(out, "action", prr_str("proceed"))
+        out = ca_set(out, "allowCheckpointPending", prr_bool(status == "pending"))
+        return prr_ok(out)
+    }
+    let out = prr_empty_object()
+    out = ca_set(out, "action", prr_str("proceed"))
+    out = ca_set(out, "allowCheckpointPending", prr_bool(false))
+    prr_ok(out)
+}
+
+pub fn provider_repair_source_select_value(document: std.json.Value) -> std.json.Value {
+    let body = prr_field_wrapper(document, "body")
+    let chosen: std.json.Value = .Null
+    let found: bool = false
+    if body.is_object() {
+        match ca_opt_field(body, "sourceCredentialID") {
+            .Some(.Null) => {},
+            .Some(v) => {
+                chosen = v
+                found = true
+            },
+            .None => {},
+        }
+    }
+    if !found {
+        chosen = prr_field_wrapper(document, "query")
+    }
+    if !json_truthy(chosen) { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    let text = match chosen {
+        .Str { value } => value,
+        _ => ctrlp_js_string(chosen),
+    }
+    if !prr_cid(text) { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    prr_ok(prr_str(text))
+}
+
+pub fn provider_repair_get_request_gate_value(document: std.json.Value) -> std.json.Value {
+    let request_id = match ca_field_string(document, "requestID") {
+        .Some(v) => v,
+        .None => { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    }
+    if !prr_uuid(request_id) { return prr_fail(PR_REPAIR_ERROR_INVALID, 400.0) }
+    prr_ok(prr_str(request_id))
+}
+
+pub fn provider_repair_route_value(document: std.json.Value) -> std.json.Value {
+    let enabled = ca_truthy_field(document, "enabled")
+    if !enabled {
+        let body = prr_empty_object()
+        body = ca_set(body, "error", prr_str("Provider repair is unavailable for this conversation."))
+        let out = prr_empty_object()
+        out = ca_set(out, "action", prr_str("disabled"))
+        out = ca_set(out, "status", prr_num(404.0))
+        out = ca_set(out, "body", body)
+        return out
+    }
+    let method = match ca_field_string(document, "method") {
+        .Some(v) => v,
+        .None => ""
+    }
+    if method != "GET" && method != "POST" {
+        let out = prr_empty_object()
+        out = ca_set(out, "action", prr_str("method"))
+        out = ca_set(out, "status", prr_num(405.0))
+        out = ca_set(out, "text", prr_str("method not allowed"))
+        out = ca_set(out, "allow", prr_str("GET, POST"))
+        return out
+    }
+    let out = prr_empty_object()
+    if method == "GET" && ca_truthy_field(document, "hasRequestID") {
+        out = ca_set(out, "action", prr_str("get"))
+    } else {
+        out = ca_set(out, "action", prr_str("proceed"))
+    }
+    out
+}
+
+pub fn provider_repair_new_repair_value(document: std.json.Value) -> std.json.Value {
+    let body = prr_field_wrapper(document, "body")
+    let preview = prr_field_wrapper(document, "preview")
+    let created = match ca_opt_field(document, "createdAt") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(v) => v,
+            .None => 0.0,
+        },
+        _ => 0.0,
+    }
+    let row = prr_empty_object()
+    row = prr_spread(row, body)
+    row = prr_spread(row, preview)
+    row = ca_set(row, "schemaVersion", prr_num(1.0))
+    row = ca_set(row, "status", prr_str("pending"))
+    row = ca_set(row, "createdAt", prr_num(created))
+    row = ca_set(row, "completedAt", .Null)
+    prr_ok(row)
+}
+
+pub fn provider_repair_complete_row_value(document: std.json.Value) -> std.json.Value {
+    let row = prr_field_wrapper(document, "row")
+    let completed = match ca_opt_field(document, "completedAt") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(v) => v,
+            .None => 0.0,
+        },
+        _ => 0.0,
+    }
+    let out = ca_set(row, "status", prr_str("complete"))
+    ca_set(out, "completedAt", prr_num(completed))
+}
+
+pub fn provider_repair_create_request_value(document: std.json.Value) -> std.json.Value {
+    let credential = prr_field_wrapper(document, "credential")
+    let id = match ca_field_string(credential, "id") { .Some(v) => v, .None => "" }
+    let label = match ca_field_string(credential, "label") { .Some(v) => v, .None => "" }
+    let value = prr_field_wrapper(credential, "value")
+    let out = prr_empty_object()
+    out = ca_set(out, "id", prr_str(id))
+    out = ca_set(out, "integrationID", prr_str("opencode"))
+    out = ca_set(out, "label", prr_str(label))
+    out = ca_set(out, "value", value)
+    ca_set(out, "activate", prr_bool(false))
+}
+
+pub fn provider_repair_activate_request_value(document: std.json.Value) -> std.json.Value {
+    let credential = prr_field_wrapper(document, "credential")
+    let id = match ca_field_string(credential, "id") { .Some(v) => v, .None => "" }
+    let out = prr_empty_object()
+    ca_set(out, "credentialID", prr_str(id))
+}
+
+// ---------------------------------------------------------------------------
+// Exact response projections
+
+pub fn provider_repair_get_reply_value(document: std.json.Value) -> std.json.Value {
+    let repair = prr_field_wrapper(document, "repair")
+    let out = prr_empty_object()
+    ca_set(out, "repair", repair)
+}
+
+pub fn provider_repair_preview_reply_value(document: std.json.Value) -> std.json.Value {
+    let preview = prr_field_wrapper(document, "preview")
+    let out = prr_empty_object()
+    out = ca_set(out, "integrationID", prr_str("opencode"))
+    out = prr_spread(out, preview)
+    ca_set(out, "noInference", prr_bool(true))
+}
+
+pub fn provider_repair_result_reply_value(document: std.json.Value) -> std.json.Value {
+    let repair = prr_field_wrapper(document, "repair")
+    let historical = ca_truthy_field(document, "historical")
+    let out = prr_empty_object()
+    out = ca_set(out, "repair", repair)
+    if historical {
+        out = ca_set(out, "historicalReceipt", prr_bool(true))
+    }
+    out
+}
+
+pub fn provider_repair_error_reply_value(document: std.json.Value) -> std.json.Value {
+    let known = ca_truthy_field(document, "known")
+    let code = if known {
+        match ca_field_string(document, "code") { .Some(v) => v, .None => PR_REPAIR_ERROR_UNAVAILABLE }
+    } else {
+        PR_REPAIR_ERROR_UNAVAILABLE
+    }
+    let status = if known {
+        match ca_opt_field(document, "status") {
+            .Some(.Number { value: number }) => match number_as_f64(number) {
+                .Some(v) => v,
+                .None => 503.0,
+            },
+            _ => 503.0,
+        }
+    } else {
+        503.0
+    }
+    let body = prr_empty_object()
+    body = ca_set(body, "error", prr_str(PR_RESPONSE_ERROR))
+    body = ca_set(body, "code", prr_str(code))
+    let out = prr_empty_object()
+    out = ca_set(out, "status", prr_num(status))
+    ca_set(out, "body", body)
+}
+
+pub fn provider_repair_constants_value() -> std.json.Value {
+    let out = prr_empty_object()
+    out = ca_set(out, "prefix", prr_str(PR_PREFIX))
+    out = ca_set(out, "pending", prr_str(PR_PENDING))
+    out = ca_set(out, "latest", prr_str(PR_LATEST))
+    out = ca_set(out, "bundleKind", prr_str(PR_BUNDLE_KIND))
+    out = ca_set(out, "responseError", prr_str(PR_RESPONSE_ERROR))
+    out = ca_set(out, "maxSourceEntries", prr_num(PR_MAX_SOURCE_ENTRIES.to_f64()))
+    out = ca_set(out, "maxKeyLabel", prr_num(PR_MAX_KEY_LABEL.to_f64()))
+    out = ca_set(out, "maxKeyBytes", prr_num(PR_MAX_KEY_BYTES.to_f64()))
+    out = ca_set(out, "maxKeyJson", prr_num(PR_MAX_KEY_JSON.to_f64()))
+    out = ca_set(out, "maxCapsuleBytes", prr_num(PR_MAX_CAPSULE_BYTES))
+    out = ca_set(out, "maxRepairs", prr_num(PR_MAX_REPAIRS))
+    out = ca_set(out, "maxRequestBytes", prr_num(16384.0))
+    out = ca_set(out, "maxCredentialBytes", prr_num(24000.0))
+    ca_set(out, "maxListLimit", prr_num(21.0))
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+priv fn prr_write_envelope(result: std.json.Value, mut out: [u8]) -> i32 {
+    write_text(ca_raw_json(result), mut out)
+}
+
+pub fn provider_repair_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(ca_raw_json(provider_repair_constants_value()), mut out)
+}
+
+pub fn provider_repair_stable_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_stable_value(value), mut out)
+}
+
+pub fn provider_repair_key_credential_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_key_credential_value(value), mut out)
+}
+
+pub fn provider_repair_parse_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_parse_request_value(value), mut out)
+}
+
+pub fn provider_repair_parse_repair_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_parse_repair_value(value), mut out)
+}
+
+pub fn provider_repair_selected_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "credentials").is_none() || ca_opt_field(document, "integration").is_none() { return -2 }
+    prr_write_envelope(provider_repair_selected_value(document), mut out)
+}
+
+pub fn provider_repair_source_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "value").is_none() || ca_opt_field(document, "id").is_none() { return -2 }
+    prr_write_envelope(provider_repair_source_value(document), mut out)
+}
+
+pub fn provider_repair_prior_selection_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "credentials").is_none() || ca_opt_field(document, "sourceCredentialID").is_none() { return -2 }
+    prr_write_envelope(provider_repair_prior_selection_value(document), mut out)
+}
+
+pub fn provider_repair_identity_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "state").is_none() { return -2 }
+    prr_write_envelope(provider_repair_identity_value(document), mut out)
+}
+
+pub fn provider_repair_preview_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_preview_plan_value(document), mut out)
+}
+
+pub fn provider_repair_capsule_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    let text = match provider_repair_capsule_key_text(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(prr_str(text)), mut out)
+}
+
+pub fn provider_repair_capsule_read_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "objectPresent").is_none() { return -2 }
+    prr_write_envelope(provider_repair_capsule_read_gate_value(document), mut out)
+}
+
+pub fn provider_repair_eligible_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "state").is_none() { return -2 }
+    prr_write_envelope(provider_repair_eligible_value(document), mut out)
+}
+
+pub fn provider_repair_capture_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_capture_gate_value(document), mut out)
+}
+
+pub fn provider_repair_checkpoint_verified_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "state").is_none() { return -2 }
+    prr_write_envelope(provider_repair_checkpoint_verified_value(document), mut out)
+}
+
+pub fn provider_repair_history_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_history_gate_value(document), mut out)
+}
+
+pub fn provider_repair_capsule_bundle_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_capsule_bundle_gate_value(document), mut out)
+}
+
+pub fn provider_repair_source_fingerprint_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_source_fingerprint_gate_value(document), mut out)
+}
+
+pub fn provider_repair_destination_fingerprint_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_destination_fingerprint_gate_value(document), mut out)
+}
+
+pub fn provider_repair_current_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_current_gate_value(document), mut out)
+}
+
+pub fn provider_repair_activation_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_activation_gate_value(document), mut out)
+}
+
+pub fn provider_repair_restored_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_restored_gate_value(document), mut out)
+}
+
+pub fn provider_repair_pending_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_pending_gate_value(document), mut out)
+}
+
+pub fn provider_repair_warm_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_warm_gate_value(document), mut out)
+}
+
+pub fn provider_repair_prepare_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_prepare_gate_value(document), mut out)
+}
+
+pub fn provider_repair_preview_match_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_preview_match_gate_value(document), mut out)
+}
+
+pub fn provider_repair_pending_limit_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_pending_limit_gate_value(document), mut out)
+}
+
+pub fn provider_repair_pending_changed_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_pending_changed_gate_value(document), mut out)
+}
+
+pub fn provider_repair_has_pending_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "pendingPresent").is_none() { return -2 }
+    prr_write_envelope(provider_repair_has_pending_value(document), mut out)
+}
+
+pub fn provider_repair_verify_row_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "rowPresent").is_none() { return -2 }
+    prr_write_envelope(provider_repair_verify_row_value(document), mut out)
+}
+
+pub fn provider_repair_existing_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_existing_plan_value(document), mut out)
+}
+
+pub fn provider_repair_source_select_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_source_select_value(document), mut out)
+}
+
+pub fn provider_repair_get_request_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "requestID").is_none() { return -2 }
+    prr_write_envelope(provider_repair_get_request_gate_value(document), mut out)
+}
+
+pub fn provider_repair_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(provider_repair_route_value(document)), mut out)
+}
+
+pub fn provider_repair_new_repair_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "body").is_none() || ca_opt_field(document, "preview").is_none() { return -2 }
+    prr_write_envelope(provider_repair_new_repair_value(document), mut out)
+}
+
+pub fn provider_repair_complete_row_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "row").is_none() { return -2 }
+    write_text(ca_raw_json(provider_repair_complete_row_value(document)), mut out)
+}
+
+pub fn provider_repair_create_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(provider_repair_create_request_value(document)), mut out)
+}
+
+pub fn provider_repair_activate_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(provider_repair_activate_request_value(document)), mut out)
+}
+
+pub fn provider_repair_get_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(provider_repair_get_reply_value(document)), mut out)
+}
+
+pub fn provider_repair_preview_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(provider_repair_preview_reply_value(document)), mut out)
+}
+
+pub fn provider_repair_result_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(provider_repair_result_reply_value(document)), mut out)
+}
+
+pub fn provider_repair_error_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(provider_repair_error_reply_value(document)), mut out)
+}
+
+pub fn provider_repair_latest_truthy_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    let latest = prr_field_wrapper(document, "latest")
+    if json_truthy(latest) { 1 } else { 0 }
+}
+
+@export("provider_repair_constants")
+pub fn wasm_provider_repair_constants(input: [u8], mut out: [u8]) -> i32 { provider_repair_constants_abi(input, mut out) }
+
+@export("provider_repair_stable")
+pub fn wasm_provider_repair_stable(input: [u8], mut out: [u8]) -> i32 { provider_repair_stable_abi(input, mut out) }
+
+@export("provider_repair_key_credential")
+pub fn wasm_provider_repair_key_credential(input: [u8], mut out: [u8]) -> i32 { provider_repair_key_credential_abi(input, mut out) }
+
+@export("provider_repair_parse_request")
+pub fn wasm_provider_repair_parse_request(input: [u8], mut out: [u8]) -> i32 { provider_repair_parse_request_abi(input, mut out) }
+
+@export("provider_repair_parse_repair")
+pub fn wasm_provider_repair_parse_repair(input: [u8], mut out: [u8]) -> i32 { provider_repair_parse_repair_abi(input, mut out) }
+
+@export("provider_repair_selected")
+pub fn wasm_provider_repair_selected(input: [u8], mut out: [u8]) -> i32 { provider_repair_selected_abi(input, mut out) }
+
+@export("provider_repair_source")
+pub fn wasm_provider_repair_source(input: [u8], mut out: [u8]) -> i32 { provider_repair_source_abi(input, mut out) }
+
+@export("provider_repair_prior_selection")
+pub fn wasm_provider_repair_prior_selection(input: [u8], mut out: [u8]) -> i32 { provider_repair_prior_selection_abi(input, mut out) }
+
+@export("provider_repair_identity")
+pub fn wasm_provider_repair_identity(input: [u8], mut out: [u8]) -> i32 { provider_repair_identity_abi(input, mut out) }
+
+@export("provider_repair_preview_plan")
+pub fn wasm_provider_repair_preview_plan(input: [u8], mut out: [u8]) -> i32 { provider_repair_preview_plan_abi(input, mut out) }
+
+@export("provider_repair_capsule_key")
+pub fn wasm_provider_repair_capsule_key(input: [u8], mut out: [u8]) -> i32 { provider_repair_capsule_key_abi(input, mut out) }
+
+@export("provider_repair_capsule_read_gate")
+pub fn wasm_provider_repair_capsule_read_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_capsule_read_gate_abi(input, mut out) }
+
+@export("provider_repair_eligible")
+pub fn wasm_provider_repair_eligible(input: [u8], mut out: [u8]) -> i32 { provider_repair_eligible_abi(input, mut out) }
+
+@export("provider_repair_capture_gate")
+pub fn wasm_provider_repair_capture_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_capture_gate_abi(input, mut out) }
+
+@export("provider_repair_checkpoint_verified")
+pub fn wasm_provider_repair_checkpoint_verified(input: [u8], mut out: [u8]) -> i32 { provider_repair_checkpoint_verified_abi(input, mut out) }
+
+@export("provider_repair_history_gate")
+pub fn wasm_provider_repair_history_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_history_gate_abi(input, mut out) }
+
+@export("provider_repair_capsule_bundle_gate")
+pub fn wasm_provider_repair_capsule_bundle_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_capsule_bundle_gate_abi(input, mut out) }
+
+@export("provider_repair_source_fingerprint_gate")
+pub fn wasm_provider_repair_source_fingerprint_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_source_fingerprint_gate_abi(input, mut out) }
+
+@export("provider_repair_destination_fingerprint_gate")
+pub fn wasm_provider_repair_destination_fingerprint_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_destination_fingerprint_gate_abi(input, mut out) }
+
+@export("provider_repair_current_gate")
+pub fn wasm_provider_repair_current_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_current_gate_abi(input, mut out) }
+
+@export("provider_repair_activation_gate")
+pub fn wasm_provider_repair_activation_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_activation_gate_abi(input, mut out) }
+
+@export("provider_repair_restored_gate")
+pub fn wasm_provider_repair_restored_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_restored_gate_abi(input, mut out) }
+
+@export("provider_repair_pending_gate")
+pub fn wasm_provider_repair_pending_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_pending_gate_abi(input, mut out) }
+
+@export("provider_repair_warm_gate")
+pub fn wasm_provider_repair_warm_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_warm_gate_abi(input, mut out) }
+
+@export("provider_repair_prepare_gate")
+pub fn wasm_provider_repair_prepare_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_prepare_gate_abi(input, mut out) }
+
+@export("provider_repair_preview_match_gate")
+pub fn wasm_provider_repair_preview_match_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_preview_match_gate_abi(input, mut out) }
+
+@export("provider_repair_pending_limit_gate")
+pub fn wasm_provider_repair_pending_limit_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_pending_limit_gate_abi(input, mut out) }
+
+@export("provider_repair_pending_changed_gate")
+pub fn wasm_provider_repair_pending_changed_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_pending_changed_gate_abi(input, mut out) }
+
+@export("provider_repair_has_pending")
+pub fn wasm_provider_repair_has_pending(input: [u8], mut out: [u8]) -> i32 { provider_repair_has_pending_abi(input, mut out) }
+
+@export("provider_repair_verify_row")
+pub fn wasm_provider_repair_verify_row(input: [u8], mut out: [u8]) -> i32 { provider_repair_verify_row_abi(input, mut out) }
+
+@export("provider_repair_existing_plan")
+pub fn wasm_provider_repair_existing_plan(input: [u8], mut out: [u8]) -> i32 { provider_repair_existing_plan_abi(input, mut out) }
+
+@export("provider_repair_source_select")
+pub fn wasm_provider_repair_source_select(input: [u8], mut out: [u8]) -> i32 { provider_repair_source_select_abi(input, mut out) }
+
+@export("provider_repair_get_request_gate")
+pub fn wasm_provider_repair_get_request_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_get_request_gate_abi(input, mut out) }
+
+@export("provider_repair_route")
+pub fn wasm_provider_repair_route(input: [u8], mut out: [u8]) -> i32 { provider_repair_route_abi(input, mut out) }
+
+@export("provider_repair_new_repair")
+pub fn wasm_provider_repair_new_repair(input: [u8], mut out: [u8]) -> i32 { provider_repair_new_repair_abi(input, mut out) }
+
+@export("provider_repair_complete_row")
+pub fn wasm_provider_repair_complete_row(input: [u8], mut out: [u8]) -> i32 { provider_repair_complete_row_abi(input, mut out) }
+
+@export("provider_repair_create_request")
+pub fn wasm_provider_repair_create_request(input: [u8], mut out: [u8]) -> i32 { provider_repair_create_request_abi(input, mut out) }
+
+@export("provider_repair_activate_request")
+pub fn wasm_provider_repair_activate_request(input: [u8], mut out: [u8]) -> i32 { provider_repair_activate_request_abi(input, mut out) }
+
+@export("provider_repair_get_reply")
+pub fn wasm_provider_repair_get_reply(input: [u8], mut out: [u8]) -> i32 { provider_repair_get_reply_abi(input, mut out) }
+
+@export("provider_repair_preview_reply")
+pub fn wasm_provider_repair_preview_reply(input: [u8], mut out: [u8]) -> i32 { provider_repair_preview_reply_abi(input, mut out) }
+
+@export("provider_repair_result_reply")
+pub fn wasm_provider_repair_result_reply(input: [u8], mut out: [u8]) -> i32 { provider_repair_result_reply_abi(input, mut out) }
+
+@export("provider_repair_error_reply")
+pub fn wasm_provider_repair_error_reply(input: [u8], mut out: [u8]) -> i32 { provider_repair_error_reply_abi(input, mut out) }
+
+@export("provider_repair_latest_truthy")
+pub fn wasm_provider_repair_latest_truthy(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    provider_repair_latest_truthy_abi(input, mut out) == 1
+}
