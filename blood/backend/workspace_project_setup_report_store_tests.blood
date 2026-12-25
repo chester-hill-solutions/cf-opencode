@@ -1,0 +1,320 @@
+namespace aboiteau.backend
+
+priv fn wpsrs_test_doc(text: str) -> std.json.Value {
+    try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn wpsrs_test_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let bytes = std.bytes.of_str(input)
+    let n = if kind == "constants" { workspace_project_setup_report_store_constants_abi(bytes, mut out) }
+    else if kind == "key" { workspace_project_setup_report_store_key_abi(bytes, mut out) }
+    else if kind == "keyGate" { workspace_project_setup_report_store_key_gate_abi(bytes, mut out) }
+    else if kind == "ack" { workspace_project_setup_report_store_ack_abi(bytes, mut out) }
+    else if kind == "record" { workspace_project_setup_report_store_record_abi(bytes, mut out) }
+    else if kind == "probe" { workspace_project_setup_report_store_record_probe_abi(bytes, mut out) }
+    else if kind == "finalize" { workspace_project_setup_report_store_record_finalize_abi(bytes, mut out) }
+    else if kind == "intent" { workspace_project_setup_report_store_intent_matches_abi(bytes, mut out) }
+    else if kind == "binding" { workspace_project_setup_report_store_binding_matches_abi(bytes, mut out) }
+    else if kind == "retain" { workspace_project_setup_report_store_retain_gate_abi(bytes, mut out) }
+    else if kind == "replay" { workspace_project_setup_report_store_replay_gate_abi(bytes, mut out) }
+    else if kind == "retainCap" { workspace_project_setup_report_store_retain_capacity_abi(bytes, mut out) }
+    else if kind == "listCap" { workspace_project_setup_report_store_list_capacity_abi(bytes, mut out) }
+    else if kind == "clear" { workspace_project_setup_report_store_clear_plan_abi(bytes, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wpsrs_test_approved() -> str {
+    let commit = "a".repeat(40)
+    let tree = "b".repeat(40)
+    let manifest_oid = "c".repeat(40)
+    let lockfile_oid = "d".repeat(40)
+    let manifest_sha = "e".repeat(64)
+    let lockfile_sha = "f".repeat(64)
+    let cache_sha = "9".repeat(64)
+    let image = "sha256:${"c".repeat(64)}"
+    let approval: str = "{\"schemaVersion\":1,\"profile\":{\"schemaVersion\":1,\"source\":{\"repository\":\"https://github.com/example/fixture\",\"commit\":\"${commit}\",\"tree\":\"${tree}\",\"manifestSHA256\":\"${manifest_sha}\",\"lockfileSHA256\":\"${lockfile_sha}\"},\"checker\":{\"imageID\":\"${image}\",\"platform\":\"linux/amd64\",\"bunVersion\":\"1.4.5\"},\"registry\":\"https://registry.npmjs.org\",\"cache\":{\"sha256\":\"${cache_sha}\",\"bytes\":5000}},\"inputs\":{\"manifestOID\":\"${manifest_oid}\",\"lockfileOID\":\"${lockfile_oid}\"},\"inventory\":{\"count\":1,\"sha256\":\"${"8".repeat(64)}\"}}"
+    approval
+}
+
+priv fn wpsrs_test_binding() -> str {
+    r#"{"repository":"https://github.com/example/fixture","baseBranch":"main","workingBranch":"aboiteau/check","schemaVersion":1,"bindingID":"11111111-1111-4111-8111-111111111111","status":"bound","baseCommit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+}
+
+priv fn wpsrs_test_report() -> str {
+    let approval = wpsrs_test_approved()
+    let binding = wpsrs_test_binding()
+    let commit = "a".repeat(40)
+    let tree = "b".repeat(40)
+    let request_id = "22222222-2222-4222-8222-222222222222"
+    let collector_id = "33333333-3333-4333-8333-333333333333"
+    let approval_sha = "1".repeat(64)
+    let source_sha = "7".repeat(64)
+    let inventory = "{\"count\":1,\"sha256\":\"${"8".repeat(64)}\"}"
+    "{\"schemaVersion\":2,\"collectorID\":\"${collector_id}\",\"approval\":${approval},\"receipt\":{\"requestID\":\"${request_id}\",\"approvalSHA256\":\"${approval_sha}\",\"binding\":${binding},\"commitOID\":\"${commit}\",\"treeOID\":\"${tree}\",\"sourceSHA256\":\"${source_sha}\",\"startedAt\":1000,\"finishedAt\":1100,\"outcome\":\"passed\",\"exitCode\":0,\"cleanupConfirmed\":true,\"freshness\":{\"before\":\"matched\",\"after\":\"matched\"},\"inventory\":${inventory}}}"
+}
+
+priv fn wpsrs_test_ack_json(reported_at: str) -> str {
+    let request_id = "22222222-2222-4222-8222-222222222222"
+    "{\"requestID\":\"${request_id}\",\"reportSHA256\":\"${"2".repeat(64)}\",\"reportedAt\":${reported_at}}"
+}
+
+priv fn wpsrs_test_record() -> str {
+    "{\"schemaVersion\":2,\"report\":${wpsrs_test_report()},\"ack\":${wpsrs_test_ack_json("5000")}}"
+}
+
+priv fn wpsrs_test_intent(status: str, source: str, extra: str) -> str {
+    let approval_sha = "1".repeat(64)
+    let binding = wpsrs_test_binding()
+    let commit = "a".repeat(40)
+    "{\"requestID\":\"22222222-2222-4222-8222-222222222222\",\"expectedBindingID\":\"11111111-1111-4111-8111-111111111111\",\"commitOID\":\"${commit}\",\"argv\":[\"aboiteau-project-setup-v1\",\"${approval_sha}\"] ,\"imageID\":\"sha256:${"c".repeat(64)}\",\"timeoutMs\":120000,\"schemaVersion\":1,\"mode\":\"committed_only\",\"binding\":${binding},\"status\":\"${status}\",\"checksNotRun\":true,\"createdAt\":1000,\"source\":${source},\"worktreeChanges\":\"unverified\"${extra}}"
+}
+
+priv fn wpsrs_test_valid_intent() -> str {
+    wpsrs_test_intent("exported", "{\"treeOID\":\"${"b".repeat(40)}\",\"sourceSHA256\":\"${"7".repeat(64)}\"}", "")
+}
+
+priv fn wpsrs_test_field(text: str, key: str) -> str {
+    let doc = wpsrs_test_doc(text)
+    match ca_opt_field(doc, key) {
+        .Some(value) => std.json.encode<std.json.Value>(value),
+        .None => "NONE",
+    }
+}
+
+test "workspace project setup report store constants, keys, acks and record projection" {
+    assert wpsrs_test_out("constants", "") == "{\"prefix\":\"workspaceProjectSetupReport:\",\"limit\":10}"
+    assert wpsrs_test_out("key", "{\"requestID\":\"abc\"}") == "{\"key\":\"workspaceProjectSetupReport:abc\"}"
+    assert wpsrs_test_out("key", "{\"requestID\":\"\"}") == "{\"key\":\"workspaceProjectSetupReport:\"}"
+    let ok = "{\"ok\":true,\"status\":0,\"code\":\"\",\"throwMessage\":\"\"}"
+    assert wpsrs_test_out("keyGate", "{\"key\":\"workspaceProjectSetupReport:abc\",\"requestID\":\"abc\"}") == ok
+    assert wpsrs_test_out("keyGate", "{\"key\":\"workspaceProjectSetupReport:abc\",\"requestID\":\"abc\",\"extra\":1}") == ok
+    assert wpsrs_test_out("keyGate", "{\"key\":\"workspaceProjectSetupReport:abd\",\"requestID\":\"abc\"}") ==
+        "{\"ok\":false,\"status\":503,\"code\":\"PROJECT_SETUP_REPORT_STATE_UNAVAILABLE\",\"throwMessage\":\"\"}"
+    assert wpsrs_test_out("keyGate", "{}") ==
+        "{\"ok\":false,\"status\":503,\"code\":\"PROJECT_SETUP_REPORT_STATE_UNAVAILABLE\",\"throwMessage\":\"\"}"
+    let ack_out = wpsrs_test_out("ack", "{\"requestID\":\"abc\",\"reportSHA256\":\"${"2".repeat(64)}\",\"reportedAt\":123}")
+    assert ack_out == "{\"key\":\"workspaceProjectSetupReport:abc\",\"ack\":{\"requestID\":\"abc\",\"reportSHA256\":\"${"2".repeat(64)}\",\"reportedAt\":123}}"
+    // Builder preserves input object key order and emits fixed top-level order.
+    let record_out = wpsrs_test_out("record", "{\"report\":{\"b\":1,\"a\":2},\"ack\":{\"reportedAt\":5,\"requestID\":\"x\"}}")
+    assert record_out == "{\"schemaVersion\":2,\"report\":{\"b\":1,\"a\":2},\"ack\":{\"reportedAt\":5,\"requestID\":\"x\"}}"
+    assert wpsrs_test_out("record", "{}") == "{\"schemaVersion\":2,\"report\":null,\"ack\":null}"
+    // Malformed JSON is refused with -2.
+    assert wpsrs_test_out("key", "not json") == "REFUSED:-2"
+    assert wpsrs_test_out("probe", "[]") == "REFUSED:-2"
+}
+
+test "workspace project setup report store record probe validates report shape and canonicalizes hashes" {
+    let unavailable = "{\"kind\":\"unavailable\",\"status\":503,\"code\":\"PROJECT_SETUP_REPORT_STATE_UNAVAILABLE\"}"
+    assert wpsrs_test_out("probe", "{\"value\":null}") == unavailable
+    assert wpsrs_test_out("probe", "{\"value\":[]}") == unavailable
+    assert wpsrs_test_out("probe", "{\"value\":\"x\"}") == unavailable
+    assert wpsrs_test_out("probe", "{\"value\":17}") == unavailable
+    assert wpsrs_test_out("probe", "{}") == unavailable
+    assert wpsrs_test_out("probe", "{\"value\":{\"report\":null,\"ack\":null}}") ==
+        "{\"kind\":\"error\",\"message\":\"Workspace check metadata is invalid or unsupported.\"}"
+    assert wpsrs_test_out("probe", "{\"value\":{\"report\":{\"schemaVersion\":2},\"ack\":null}}") ==
+        "{\"kind\":\"error\",\"message\":\"Workspace check metadata is invalid or unsupported.\"}"
+    let bad_binding = wpsrs_test_report().replace("\"bindingID\":\"11111111-1111-4111-8111-111111111111\"", "\"bindingID\":\"bad\"")
+    assert wpsrs_test_out("probe", "{\"value\":{\"report\":${bad_binding},\"ack\":null}}") ==
+        "{\"kind\":\"error\",\"message\":\"Workspace repository metadata is invalid or unsupported.\"}"
+    let report = wpsrs_test_report()
+    let out = wpsrs_test_out("probe", "{\"value\":{\"report\":${report},\"ack\":null}}")
+    assert wpsrs_test_field(out, "kind") == "\"ok\""
+    let approval_canonical = wpsrs_test_field(out, "approvalCanonical")
+    let report_canonical = wpsrs_test_field(out, "reportCanonical")
+    let parsed = workspace_project_setup_parse_report_cursor(std.json.Cursor.new(std.bytes.of_str(report)), .None)
+    let expected_approval = match parsed.value { .Some(v) => workspace_project_setup_approval_json(v.approval), .None => "" }
+    let expected_report = match parsed.value { .Some(v) => workspace_project_setup_report_json(v), .None => "" }
+    assert approval_canonical == std.json.encode<str>(expected_approval)
+    assert report_canonical == std.json.encode<str>(expected_report)
+    assert expected_approval.starts_with("{\"schemaVersion\":1,\"profile\":{\"schemaVersion\":1,\"source\":{")
+    assert expected_report.starts_with("{\"schemaVersion\":2,\"collectorID\":\"33333333-3333-4333-8333-333333333333\",\"approval\":")
+}
+
+test "workspace project setup report store record finalize enforces digest and field precedence" {
+    let approval_sha = "1".repeat(64)
+    let report_sha = "2".repeat(64)
+    let valid = wpsrs_test_record()
+    let input = "{\"value\":${valid},\"approvalSHA256\":\"${approval_sha}\",\"reportSHA256\":\"${report_sha}\"}"
+    let out = wpsrs_test_out("finalize", input)
+    assert out.starts_with("{\"kind\":\"ok\",\"record\":{\"schemaVersion\":2,\"report\":{\"schemaVersion\":2,")
+    let record = wpsrs_test_field(out, "record")
+    assert wpsrs_test_field(record, "schemaVersion") == "2"
+    assert wpsrs_test_field(record, "requestID") == "NONE"
+    let ack = wpsrs_test_field(record, "ack")
+    assert wpsrs_test_field(ack, "requestID") == "\"22222222-2222-4222-8222-222222222222\""
+    assert wpsrs_test_field(ack, "reportSHA256") == "\"${report_sha}\""
+    assert wpsrs_test_field(ack, "reportedAt") == "5000"
+
+    let unavailable = "{\"kind\":\"unavailable\",\"status\":503,\"code\":\"PROJECT_SETUP_REPORT_STATE_UNAVAILABLE\"}"
+    assert wpsrs_test_out("finalize", "{\"value\":null,\"approvalSHA256\":\"${approval_sha}\",\"reportSHA256\":\"${report_sha}\"}") == unavailable
+    assert wpsrs_test_out("finalize", "{\"value\":[],\"approvalSHA256\":\"${approval_sha}\",\"reportSHA256\":\"${report_sha}\"}") == unavailable
+
+    // Report structural failure beats approval digest and ack failures.
+    let bad_report = wpsrs_test_record().replace("\"collectorID\":\"33333333-3333-4333-8333-333333333333\"", "\"collectorID\":\"bad\"")
+    let bad_ack_field = bad_report.replace("\"report\":${wpsrs_test_report()},\"ack\":${wpsrs_test_ack_json("5000")}", "\"report\":${wpsrs_test_report()},\"ack\":null")
+    assert wpsrs_test_out("finalize", "{\"value\":${bad_ack_field},\"approvalSHA256\":\"${approval_sha}\",\"reportSHA256\":\"${report_sha}\"}") ==
+        "{\"kind\":\"error\",\"message\":\"Workspace check metadata is invalid or unsupported.\"}"
+
+    // Approval digest mismatch beats malformed ack and schema problems.
+    let wrong_approval = "{\"value\":${valid},\"approvalSHA256\":\"${"f".repeat(64)}\",\"reportSHA256\":\"${report_sha}\"}"
+    assert wpsrs_test_out("finalize", wrong_approval) ==
+        "{\"kind\":\"error\",\"message\":\"Invalid Work project setup evidence.\"}"
+    let ack_null = valid.replace("\"ack\":${wpsrs_test_ack_json("5000")}", "\"ack\":null")
+    assert wpsrs_test_out("finalize", "{\"value\":${ack_null},\"approvalSHA256\":\"${"f".repeat(64)}\",\"reportSHA256\":\"${report_sha}\"}") ==
+        "{\"kind\":\"error\",\"message\":\"Invalid Work project setup evidence.\"}"
+
+    // Ack structural failure beats schema/key/digest checks.
+    assert wpsrs_test_out("finalize", "{\"value\":${ack_null},\"approvalSHA256\":\"${approval_sha}\",\"reportSHA256\":\"${report_sha}\"}") ==
+        "{\"kind\":\"error\",\"message\":\"Invalid offline setup report.\"}"
+    let bad_ack_digest = valid.replace("\"reportedAt\":5000", "\"reportedAt\":-1")
+    assert wpsrs_test_out("finalize", "{\"value\":${bad_ack_digest},\"approvalSHA256\":\"${approval_sha}\",\"reportSHA256\":\"${report_sha}\"}") ==
+        "{\"kind\":\"error\",\"message\":\"Invalid offline setup report.\"}"
+
+    // Schema/key/request/digest failures are all unavailable.
+    let bad_schema = valid.replace("\"schemaVersion\":2,\"report\"", "\"schemaVersion\":3,\"report\"")
+    assert wpsrs_test_out("finalize", "{\"value\":${bad_schema},\"approvalSHA256\":\"${approval_sha}\",\"reportSHA256\":\"${report_sha}\"}") == unavailable
+    let missing_schema = valid.replace("\"schemaVersion\":2,\"report\"", "\"report\"")
+    assert wpsrs_test_out("finalize", "{\"value\":${missing_schema},\"approvalSHA256\":\"${approval_sha}\",\"reportSHA256\":\"${report_sha}\"}") == unavailable
+    let extra_key = valid.replace("\"ack\":${wpsrs_test_ack_json("5000")}}", "\"ack\":${wpsrs_test_ack_json("5000")},\"extra\":1}")
+    assert wpsrs_test_out("finalize", "{\"value\":${extra_key},\"approvalSHA256\":\"${approval_sha}\",\"reportSHA256\":\"${report_sha}\"}") == unavailable
+    let wrong_report_digest = "{\"value\":${valid},\"approvalSHA256\":\"${approval_sha}\",\"reportSHA256\":\"${"3".repeat(64)}\"}"
+    assert wpsrs_test_out("finalize", wrong_report_digest) == unavailable
+    let wrong_request = valid.replace("\"requestID\":\"22222222-2222-4222-8222-222222222222\",\"reportSHA256\"", "\"requestID\":\"44444444-4444-4444-8444-444444444444\",\"reportSHA256\"")
+    // The ack request id must match the report request id.
+    assert wpsrs_test_out("finalize", "{\"value\":${wrong_request},\"approvalSHA256\":\"${approval_sha}\",\"reportSHA256\":\"${report_sha}\"}") == unavailable
+}
+
+test "workspace project setup report store matches intents and bindings with JSON stringify semantics" {
+    let report = wpsrs_test_report()
+    let intent = wpsrs_test_valid_intent()
+    let matched = wpsrs_test_out("intent", "{\"intent\":${intent},\"report\":${report}}")
+    assert matched == "{\"match\":true,\"throwMessage\":\"\"}"
+    assert wpsrs_test_out("intent", "{\"intent\":null,\"report\":${report}}") == "{\"match\":false,\"throwMessage\":\"\"}"
+    assert wpsrs_test_out("intent", "{\"intent\":${wpsrs_test_intent("requested", "{\"treeOID\":\"${"b".repeat(40)}\",\"sourceSHA256\":\"${"7".repeat(64)}\"}", "")},\"report\":${report}}") ==
+        "{\"match\":false,\"throwMessage\":\"\"}"
+    assert wpsrs_test_out("intent", "{\"intent\":${wpsrs_test_intent("exported", "null", "")},\"report\":${report}}") ==
+        "{\"match\":false,\"throwMessage\":\"\"}"
+    assert wpsrs_test_out("intent", "{\"intent\":${wpsrs_test_intent("exported", "false", "")},\"report\":${report}}") ==
+        "{\"match\":false,\"throwMessage\":\"\"}"
+    let target_intent = wpsrs_test_valid_intent().replace("\"worktreeChanges\":\"unverified\"", "\"worktreeChanges\":\"unverified\",\"target\":null")
+    assert wpsrs_test_out("intent", "{\"intent\":${target_intent},\"report\":${report}}") ==
+        "{\"match\":false,\"throwMessage\":\"\"}"
+    let bad_argv = wpsrs_test_valid_intent().replace("\"aboiteau-project-setup-v1\"", "\"aboiteau-setup-fixture-v1\"")
+    assert wpsrs_test_out("intent", "{\"intent\":${bad_argv},\"report\":${report}}") ==
+        "{\"match\":false,\"throwMessage\":\"\"}"
+    let bad_image = wpsrs_test_valid_intent().replace("\"imageID\":\"sha256:${"c".repeat(64)}\"", "\"imageID\":\"sha256:${"d".repeat(64)}\"")
+    assert wpsrs_test_out("intent", "{\"intent\":${bad_image},\"report\":${report}}") ==
+        "{\"match\":false,\"throwMessage\":\"\"}"
+    let bad_timeout = wpsrs_test_valid_intent().replace("\"timeoutMs\":120000", "\"timeoutMs\":119999")
+    assert wpsrs_test_out("intent", "{\"intent\":${bad_timeout},\"report\":${report}}") ==
+        "{\"match\":false,\"throwMessage\":\"\"}"
+    let bad_source_tree = wpsrs_test_intent("exported", "{\"treeOID\":\"${"f".repeat(40)}\",\"sourceSHA256\":\"${"7".repeat(64)}\"}", "")
+    assert wpsrs_test_out("intent", "{\"intent\":${bad_source_tree},\"report\":${report}}") ==
+        "{\"match\":false,\"throwMessage\":\"\"}"
+    let bad_source_sha = wpsrs_test_intent("exported", "{\"treeOID\":\"${"b".repeat(40)}\",\"sourceSHA256\":\"${"f".repeat(64)}\"}", "")
+    assert wpsrs_test_out("intent", "{\"intent\":${bad_source_sha},\"report\":${report}}") ==
+        "{\"match\":false,\"throwMessage\":\"\"}"
+    let bad_binding_order = wpsrs_test_valid_intent().replace(wpsrs_test_binding(),
+        r#"{"baseBranch":"main","repository":"https://github.com/example/fixture","workingBranch":"aboiteau/check","schemaVersion":1,"bindingID":"11111111-1111-4111-8111-111111111111","status":"bound","baseCommit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#)
+    assert wpsrs_test_out("intent", "{\"intent\":${bad_binding_order},\"report\":${report}}") ==
+        "{\"match\":false,\"throwMessage\":\"\"}"
+    let bad_binding_value = wpsrs_test_valid_intent().replace("\"workingBranch\":\"aboiteau/check\"", "\"workingBranch\":\"aboiteau/other\"")
+    assert wpsrs_test_out("intent", "{\"intent\":${bad_binding_value},\"report\":${report}}") ==
+        "{\"match\":false,\"throwMessage\":\"\"}"
+    // Malformed approval digest in the report request throws workspace-check validation.
+    let bad_report_digest = wpsrs_test_report().replace("\"approvalSHA256\":\"${"1".repeat(64)}\"", "\"approvalSHA256\":\"bad\"")
+    let bad_report_intent = wpsrs_test_valid_intent()
+    assert wpsrs_test_out("intent", "{\"intent\":${bad_report_intent},\"report\":${bad_report_digest}}") ==
+        "{\"match\":false,\"throwMessage\":\"Workspace check metadata is invalid or unsupported.\"}"
+
+    let binding = wpsrs_test_binding()
+    assert wpsrs_test_out("binding", "{\"state\":${binding},\"binding\":${binding}}") == "{\"match\":true}"
+    let reordered = r#"{"baseBranch":"main","repository":"https://github.com/example/fixture","workingBranch":"aboiteau/check","schemaVersion":1,"bindingID":"11111111-1111-4111-8111-111111111111","status":"bound","baseCommit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+    assert wpsrs_test_out("binding", "{\"state\":${reordered},\"binding\":${binding}}") == "{\"match\":false}"
+    let extra = wpsrs_test_binding().replace("\"status\":\"bound\"", "\"status\":\"bound\",\"extra\":true")
+    assert wpsrs_test_out("binding", "{\"state\":${extra},\"binding\":${binding}}") == "{\"match\":false}"
+    assert wpsrs_test_out("binding", "{\"state\":null,\"binding\":null}") == "{\"match\":true}"
+    assert wpsrs_test_out("binding", "{\"state\":\"x\",\"binding\":\"x\"}") == "{\"match\":true}"
+}
+
+test "workspace project setup report store retention gate precedence and replay" {
+    let report = wpsrs_test_report()
+    let intent = wpsrs_test_valid_intent()
+    let binding = wpsrs_test_binding()
+    let ok = "{\"ok\":true,\"status\":0,\"code\":\"\",\"throwMessage\":\"\"}"
+    let stale = "{\"ok\":false,\"status\":409,\"code\":\"PROJECT_SETUP_INTENT_STALE\",\"throwMessage\":\"\"}"
+    let gate_input = "{\"intent\":${intent},\"expected\":${intent},\"report\":${report},\"stateRepository\":${binding}}"
+    assert wpsrs_test_out("retain", gate_input) == ok
+    assert wpsrs_test_out("retain", "{\"intent\":null,\"expected\":${intent},\"report\":${report},\"stateRepository\":${binding}}") == stale
+    assert wpsrs_test_out("retain", "{\"intent\":false,\"expected\":${intent},\"report\":${report},\"stateRepository\":${binding}}") == stale
+    let expected_changed = intent.replace("\"createdAt\":1000", "\"createdAt\":1001")
+    assert wpsrs_test_out("retain", "{\"intent\":${intent},\"expected\":${expected_changed},\"report\":${report},\"stateRepository\":${binding}}") == stale
+    // Intent mismatch wins over report validation and state binding.
+    let bad_intent = wpsrs_test_intent("requested", "null", "")
+    let bad_report = report.replace("\"approvalSHA256\":\"${"1".repeat(64)}\"", "\"approvalSHA256\":\"bad\"")
+    assert wpsrs_test_out("retain", "{\"intent\":${bad_intent},\"expected\":${bad_intent},\"report\":${bad_report},\"stateRepository\":null}") == stale
+    let wrong_binding_intent = wpsrs_test_intent("exported", "{\"treeOID\":\"${"b".repeat(40)}\",\"sourceSHA256\":\"${"7".repeat(64)}\"}", "")
+    assert wpsrs_test_out("retain", "{\"intent\":${wrong_binding_intent},\"expected\":${wrong_binding_intent},\"report\":${report},\"stateRepository\":null}") == stale
+    let reordered = r#"{"baseBranch":"main","repository":"https://github.com/example/fixture","workingBranch":"aboiteau/check","schemaVersion":1,"bindingID":"11111111-1111-4111-8111-111111111111","status":"bound","baseCommit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+    assert wpsrs_test_out("retain", "{\"intent\":${intent},\"expected\":${intent},\"report\":${report},\"stateRepository\":${reordered}}") == stale
+    assert wpsrs_test_out("retain", "{\"intent\":${intent},\"expected\":${intent},\"report\":${report},\"stateRepository\":null}") == stale
+    // A valid intent paired with an invalid approval digest in the report throws check validation.
+    assert wpsrs_test_out("retain", "{\"intent\":${intent},\"expected\":${intent},\"report\":${bad_report},\"stateRepository\":${binding}}") ==
+        "{\"ok\":false,\"status\":0,\"code\":\"\",\"throwMessage\":\"Workspace check metadata is invalid or unsupported.\"}"
+    // Malformed JSON input is refused.
+    assert wpsrs_test_out("retain", "nope") == "REFUSED:-2"
+
+    let record = wpsrs_test_record()
+    let ack = wpsrs_test_ack_json("5000")
+    let replay_ok = "{\"ok\":true,\"status\":0,\"code\":\"\",\"throwMessage\":\"\"}"
+    let conflict = "{\"ok\":false,\"status\":409,\"code\":\"PROJECT_SETUP_REPORT_CONFLICT\",\"throwMessage\":\"\"}"
+    assert wpsrs_test_out("replay", "{\"stored\":${record},\"attempt\":${ack}}") == replay_ok
+    let other_time = wpsrs_test_ack_json("9999")
+    assert wpsrs_test_out("replay", "{\"stored\":${record},\"attempt\":${other_time}}") == replay_ok
+    let other_request = ack.replace("\"22222222-2222-4222-8222-222222222222\"", "\"44444444-4444-4444-8444-444444444444\"")
+    assert wpsrs_test_out("replay", "{\"stored\":${record},\"attempt\":${other_request}}") == conflict
+    let other_digest = ack.replace("\"${"2".repeat(64)}\"", "\"${"3".repeat(64)}\"")
+    assert wpsrs_test_out("replay", "{\"stored\":${record},\"attempt\":${other_digest}}") == conflict
+}
+
+test "workspace project setup report store capacity and clear plans enforce exact caps and order" {
+    let ok = "{\"ok\":true,\"status\":0,\"code\":\"\",\"throwMessage\":\"\"}"
+    let sizes: [f64; 3] = [0.0, 1.0, 9.0]
+    for size in sizes {
+        let text = format_number(size)
+        assert wpsrs_test_out("retainCap", "{\"size\":${text}}") == ok
+        assert wpsrs_test_out("listCap", "{\"size\":${text}}") == ok
+        let fraction = format_number(size + 0.5)
+        assert wpsrs_test_out("retainCap", "{\"size\":${fraction}}") == ok
+        assert wpsrs_test_out("listCap", "{\"size\":${fraction}}") == ok
+    }
+    let limit = "{\"ok\":false,\"status\":429,\"code\":\"PROJECT_SETUP_REPORT_LIMIT\",\"throwMessage\":\"\"}"
+    assert wpsrs_test_out("retainCap", "{\"size\":10}") == limit
+    assert wpsrs_test_out("retainCap", "{\"size\":11}") == limit
+    assert wpsrs_test_out("retainCap", "{}") == ok
+    let unavailable = "{\"ok\":false,\"status\":503,\"code\":\"PROJECT_SETUP_REPORT_STATE_UNAVAILABLE\",\"throwMessage\":\"\"}"
+    assert wpsrs_test_out("listCap", "{\"size\":10}") == ok
+    assert wpsrs_test_out("listCap", "{\"size\":10.5}") == unavailable
+    assert wpsrs_test_out("listCap", "{\"size\":11}") == unavailable
+    assert wpsrs_test_out("listCap", "{}") == ok
+
+    assert wpsrs_test_out("clear", "{\"keys\":[]}") == "{\"keys\":[]}"
+    assert wpsrs_test_out("clear", "{\"keys\":[\"workspaceProjectSetupReport:b\",\"workspaceProjectSetupReport:a\",\"workspaceProjectSetupReport:b\"]}") ==
+        "{\"keys\":[\"workspaceProjectSetupReport:b\",\"workspaceProjectSetupReport:a\",\"workspaceProjectSetupReport:b\"]}"
+    assert wpsrs_test_out("clear", "{\"keys\":null}") == "REFUSED:-2"
+    assert wpsrs_test_out("clear", "{\"keys\":[1]}") == "REFUSED:-2"
+}
+
+test "workspace project setup report store ABI honors output bounds" {
+    let out: [u8; 1] = [0; 1]
+    let bytes = std.bytes.of_str("")
+    assert workspace_project_setup_report_store_constants_abi(bytes, mut out) == -1
+    let malformed = std.bytes.of_str("{")
+    let big: [u8; 65536] = [0; 65536]
+    assert workspace_project_setup_report_store_key_abi(malformed, mut big) == -2
+    assert workspace_project_setup_report_store_clear_plan_abi(std.bytes.of_str("{}"), mut big) == -2
+}

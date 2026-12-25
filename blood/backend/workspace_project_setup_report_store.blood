@@ -1,0 +1,481 @@
+namespace aboiteau.backend
+
+// Pure decisions of src/conversation/workspace-project-setup-report-store.ts.
+//
+// Storage/DO reads and writes, Request/Response I/O, admission locking,
+// clocks (Date.now), the stillApproved callback, SHA-256 hashing and the
+// WorkspaceProjectSetupIntakeError class/throw mapping stay in TypeScript.
+// Report/ack parsing reuses workspace_project_setup_report.blood,
+// workspace_offline_setup_report.blood, workspace_check.blood and
+// workspace_repository.blood instead of duplicating their validation rules.
+//
+// Record parsing crosses twice so TypeScript can compute the approval and
+// report digests without moving hashing into Blood:
+//   record_probe    validates the record shape and report structure and
+//                   returns the canonical approval/report JSON texts;
+//   record_finalize verifies the supplied digests in the original error
+//                   precedence (report parse, approval digest, ack parse,
+//                   schema/keys/request+report digest) and projects the record.
+
+pub const WPSRS_PREFIX: str = "workspaceProjectSetupReport:"
+pub const WPSRS_LIMIT: f64 = 10.0
+pub const WPSRS_SCHEMA_VERSION: f64 = 2.0
+
+pub const WPSRS_STATE_UNAVAILABLE_CODE: str = "PROJECT_SETUP_REPORT_STATE_UNAVAILABLE"
+pub const WPSRS_INTENT_STALE_CODE: str = "PROJECT_SETUP_INTENT_STALE"
+pub const WPSRS_APPROVAL_CHANGED_CODE: str = "PROJECT_SETUP_APPROVAL_CHANGED"
+pub const WPSRS_CONFLICT_CODE: str = "PROJECT_SETUP_REPORT_CONFLICT"
+pub const WPSRS_LIMIT_CODE: str = "PROJECT_SETUP_REPORT_LIMIT"
+
+// ---------------------------------------------------------------------------
+// Small JSON helpers
+
+priv fn wpsrs_gate_ok() -> str {
+    "{\"ok\":true,\"status\":0,\"code\":\"\",\"throwMessage\":\"\"}"
+}
+
+priv fn wpsrs_gate_fail(status: f64, code: str) -> str {
+    let out: str = "{\"ok\":false,\"status\":"
+    out.push(format_number(status))
+    out.push(",\"code\":")
+    out.push(std.json.encode<str>(code))
+    out.push(",\"throwMessage\":\"\"}")
+    out
+}
+
+priv fn wpsrs_gate_throw(message: str) -> str {
+    let out: str = "{\"ok\":false,\"status\":0,\"code\":\"\",\"throwMessage\":"
+    out.push(std.json.encode<str>(message))
+    out.push("}")
+    out
+}
+
+priv fn wpsrs_unavailable_json() -> str {
+    "{\"kind\":\"unavailable\",\"status\":503,\"code\":\"${WPSRS_STATE_UNAVAILABLE_CODE}\"}"
+}
+
+priv fn wpsrs_error_json(message: str) -> str {
+    "{\"kind\":\"error\",\"message\":${std.json.encode<str>(message)}}"
+}
+
+priv fn wpsrs_json_equal(left: std.json.Value, right: std.json.Value) -> bool {
+    std.json.encode<std.json.Value>(left) == std.json.encode<std.json.Value>(right)
+}
+
+priv fn wpsrs_opt_str_equal(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .None => match right { .None => true, .Some(_) => false },
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constants, key and acknowledgement/record projections
+
+pub fn workspace_project_setup_report_store_constants_json() -> str {
+    "{\"prefix\":${std.json.encode<str>(WPSRS_PREFIX)},\"limit\":${format_number(WPSRS_LIMIT)}}"
+}
+
+pub fn workspace_project_setup_report_store_key_value(document: std.json.Value) -> str {
+    let request_id = ca_field_string(document, "requestID") ?? ""
+    let key = "${WPSRS_PREFIX}${request_id}"
+    "{\"key\":${std.json.encode<str>(key)}}"
+}
+
+pub fn workspace_project_setup_report_store_key_gate_value(document: std.json.Value) -> str {
+    let key = ca_field_string(document, "key") ?? ""
+    let request_id = ca_field_string(document, "requestID") ?? ""
+    let expected = "${WPSRS_PREFIX}${request_id}"
+    if key != expected {
+        return wpsrs_gate_fail(503.0, WPSRS_STATE_UNAVAILABLE_CODE)
+    }
+    wpsrs_gate_ok()
+}
+
+pub fn workspace_project_setup_report_store_ack_value(document: std.json.Value) -> str {
+    let request_id = ca_field_string(document, "requestID") ?? ""
+    let report_sha = ca_field_string(document, "reportSHA256") ?? ""
+    let reported_at = ca_field_number(document, "reportedAt") ?? 0.0
+    let key = "${WPSRS_PREFIX}${request_id}"
+    let out: str = "{\"key\":"
+    out.push(std.json.encode<str>(key))
+    out.push(",\"ack\":{\"requestID\":")
+    out.push(std.json.encode<str>(request_id))
+    out.push(",\"reportSHA256\":")
+    out.push(std.json.encode<str>(report_sha))
+    out.push(",\"reportedAt\":")
+    out.push(format_number(reported_at))
+    out.push("}}")
+    out
+}
+
+pub fn workspace_project_setup_report_store_record_value(document: std.json.Value) -> str {
+    let report = ca_opt_field(document, "report") ?? .Null
+    let ack = ca_opt_field(document, "ack") ?? .Null
+    let out: str = "{\"schemaVersion\":2,\"report\":"
+    out.push(std.json.encode<std.json.Value>(report))
+    out.push(",\"ack\":")
+    out.push(std.json.encode<std.json.Value>(ack))
+    out.push("}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Record parsing (probe computes hash inputs, finalize verifies digests)
+
+pub fn workspace_project_setup_report_store_record_probe_value(document: std.json.Value) -> str {
+    let value = ca_opt_field(document, "value") ?? .Null
+    if !value.is_object() { return wpsrs_unavailable_json() }
+    let report_value = ca_opt_field(value, "report") ?? .Null
+    let report_text = std.json.encode<std.json.Value>(report_value)
+    let parsed = workspace_project_setup_parse_report_cursor(
+        std.json.Cursor.new(std.bytes.of_str(report_text)), .None)
+    if !parsed.ok { return wpsrs_error_json(parsed.error) }
+    let report = match parsed.value {
+        .Some(v) => v,
+        .None => { return wpsrs_error_json(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR) }
+    }
+    let approval = workspace_project_setup_approval_json(report.approval)
+    let canonical = workspace_project_setup_report_json(report)
+    let out: str = "{\"kind\":\"ok\",\"approvalCanonical\":"
+    out.push(std.json.encode<str>(approval))
+    out.push(",\"reportCanonical\":")
+    out.push(std.json.encode<str>(canonical))
+    out.push("}")
+    out
+}
+
+pub fn workspace_project_setup_report_store_record_finalize_value(document: std.json.Value) -> str {
+    let value = ca_opt_field(document, "value") ?? .Null
+    if !value.is_object() { return wpsrs_unavailable_json() }
+    let approval_sha = ca_field_string(document, "approvalSHA256") ?? ""
+    let report_sha = ca_field_string(document, "reportSHA256") ?? ""
+    let report_value = ca_opt_field(value, "report") ?? .Null
+    let report_text = std.json.encode<std.json.Value>(report_value)
+    let parsed = workspace_project_setup_parse_report_cursor(
+        std.json.Cursor.new(std.bytes.of_str(report_text)), .None)
+    if !parsed.ok { return wpsrs_error_json(parsed.error) }
+    let report = match parsed.value {
+        .Some(v) => v,
+        .None => { return wpsrs_error_json(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR) }
+    }
+    if report.receipt.approvalSHA256 != approval_sha {
+        return wpsrs_error_json(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR)
+    }
+    let ack_value = ca_opt_field(value, "ack") ?? .Null
+    let ack_text = std.json.encode<std.json.Value>(ack_value)
+    let ack = workspace_offline_setup_parse_ack_cursor(
+        std.json.Cursor.new(std.bytes.of_str(ack_text)))
+    if !ack.ok { return wpsrs_error_json(ack.error) }
+    let entry_text = std.json.encode<std.json.Value>(value)
+    let entry_cursor = std.json.Cursor.new(std.bytes.of_str(entry_text))
+    let schema_cursor = match cursor_field(entry_cursor, "schemaVersion") {
+        .Some(v) => v,
+        .None => { return wpsrs_unavailable_json() }
+    }
+    let schema_valid = match cursor_as_number(schema_cursor) {
+        .Some(v) => v == WPSRS_SCHEMA_VERSION,
+        .None => false,
+    }
+    let fields: [str; 3] = ["schemaVersion", "report", "ack"]
+    let ack_report_sha = ca_field_string(ack_value, "reportSHA256") ?? ""
+    if !schema_valid || !workspace_check_has_exact_fields(entry_cursor, fields, []) ||
+        ack.requestID != report.receipt.requestID || ack_report_sha != report_sha {
+        return wpsrs_unavailable_json()
+    }
+    let record: str = "{\"schemaVersion\":2,\"report\":"
+    record.push(workspace_project_setup_report_json(report))
+    record.push(",\"ack\":")
+    record.push(ack.json)
+    record.push("}")
+    "{\"kind\":\"ok\",\"record\":${record}}"
+}
+
+// ---------------------------------------------------------------------------
+// Intent/binding matching and retention gates
+
+priv fn wpsrs_intent_decision(intent: std.json.Value, report: std.json.Value) -> i32 {
+    if !intent.is_object() { return 0 }
+    match ca_field_string(intent, "status") {
+        .Some(status) => if status != "exported" { return 0 },
+        .None => { return 0 }
+    }
+    let source = match ca_opt_field(intent, "source") {
+        .Some(v) => if json_truthy(v) { v } else { return 0 },
+        .None => { return 0 }
+    }
+    match ca_opt_field(intent, "target") {
+        .Some(_) => { return 0 },
+        .None => {}
+    }
+    let receipt = ca_opt_field(report, "receipt") ?? .Null
+    let approval = ca_opt_field(report, "approval") ?? .Null
+    let profile = ca_opt_field(approval, "profile") ?? .Null
+    let checker = ca_opt_field(profile, "checker") ?? .Null
+    let binding = ca_opt_field(receipt, "binding") ?? .Null
+    let request_id = ca_field_string(receipt, "requestID") ?? ""
+    let expected_binding_id = ca_field_string(binding, "bindingID") ?? ""
+    let commit_oid = ca_field_string(receipt, "commitOID") ?? ""
+    let approval_sha = ca_field_string(receipt, "approvalSHA256") ?? ""
+    let image_id = ca_field_string(checker, "imageID") ?? ""
+    if !workspace_check_digest_text(approval_sha) { return -1 }
+    let argv: Vec<str> = [WORKSPACE_PROJECT_SETUP_SOURCE_MARKER.clone(), approval_sha.clone()]
+    let expected_request = CheckRequestOut {
+        requestID: request_id,
+        expectedBindingID: expected_binding_id,
+        commitOID: commit_oid,
+        argv,
+        imageID: image_id,
+        timeoutMs: WORKSPACE_PROJECT_SETUP_TIMEOUT_MS,
+        target: .None,
+    }
+    let expected_json = workspace_check_request_json(expected_request)
+    let expected_cursor = std.json.Cursor.new(std.bytes.of_str(expected_json))
+    let expected = match workspace_check_request_from_cursor(expected_cursor) {
+        .Some(v) => v,
+        .None => { return -1 }
+    }
+    let intent_text = std.json.encode<std.json.Value>(intent)
+    let intent_cursor = std.json.Cursor.new(std.bytes.of_str(intent_text))
+    let actual = match workspace_check_request_from_cursor(intent_cursor) {
+        .Some(v) => v,
+        .None => { return -1 }
+    }
+    if !workspace_check_same_requests(actual, expected) { return 0 }
+    let intent_binding = ca_opt_field(intent, "binding") ?? .Null
+    if !wpsrs_json_equal(intent_binding, binding) { return 0 }
+    let receipt_tree = ca_field_string(receipt, "treeOID")
+    let receipt_source = ca_field_string(receipt, "sourceSHA256")
+    let source_tree = ca_field_string(source, "treeOID")
+    let source_sha = ca_field_string(source, "sourceSHA256")
+    if !wpsrs_opt_str_equal(source_tree, receipt_tree) ||
+        !wpsrs_opt_str_equal(source_sha, receipt_source) {
+        return 0
+    }
+    1
+}
+
+pub fn workspace_project_setup_report_store_intent_matches_value(document: std.json.Value) -> str {
+    let intent = ca_opt_field(document, "intent") ?? .Null
+    let report = ca_opt_field(document, "report") ?? .Null
+    let decision = wpsrs_intent_decision(intent, report)
+    if decision < 0 {
+        return "{\"match\":false,\"throwMessage\":${std.json.encode<str>(WORKSPACE_CHECK_MESSAGE.clone())}}"
+    }
+    if decision == 1 { "{\"match\":true,\"throwMessage\":\"\"}" }
+    else { "{\"match\":false,\"throwMessage\":\"\"}" }
+}
+
+pub fn workspace_project_setup_report_store_binding_matches_value(document: std.json.Value) -> str {
+    let state = ca_opt_field(document, "state") ?? .Null
+    let binding = ca_opt_field(document, "binding") ?? .Null
+    if wpsrs_json_equal(state, binding) { "{\"match\":true}" } else { "{\"match\":false}" }
+}
+
+pub fn workspace_project_setup_report_store_retain_gate_value(document: std.json.Value) -> str {
+    let intent = ca_opt_field(document, "intent") ?? .Null
+    let expected = ca_opt_field(document, "expected") ?? .Null
+    let report = ca_opt_field(document, "report") ?? .Null
+    let state_repository = ca_opt_field(document, "stateRepository") ?? .Null
+    if !json_truthy(intent) { return wpsrs_gate_fail(409.0, WPSRS_INTENT_STALE_CODE) }
+    if !wpsrs_json_equal(intent, expected) { return wpsrs_gate_fail(409.0, WPSRS_INTENT_STALE_CODE) }
+    let decision = wpsrs_intent_decision(intent, report)
+    if decision < 0 { return wpsrs_gate_throw(WORKSPACE_CHECK_MESSAGE.clone()) }
+    if decision != 1 { return wpsrs_gate_fail(409.0, WPSRS_INTENT_STALE_CODE) }
+    let intent_binding = ca_opt_field(intent, "binding") ?? .Null
+    if !wpsrs_json_equal(state_repository, intent_binding) {
+        return wpsrs_gate_fail(409.0, WPSRS_INTENT_STALE_CODE)
+    }
+    wpsrs_gate_ok()
+}
+
+pub fn workspace_project_setup_report_store_replay_gate_value(document: std.json.Value) -> str {
+    let stored = ca_opt_field(document, "stored") ?? .Null
+    let attempt = ca_opt_field(document, "attempt") ?? .Null
+    let stored_ack = ca_opt_field(stored, "ack") ?? .Null
+    if ca_field_string(stored_ack, "requestID") != ca_field_string(attempt, "requestID") ||
+        ca_field_string(stored_ack, "reportSHA256") != ca_field_string(attempt, "reportSHA256") {
+        return wpsrs_gate_fail(409.0, WPSRS_CONFLICT_CODE)
+    }
+    wpsrs_gate_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Capacity and clear plans
+
+pub fn workspace_project_setup_report_store_retain_capacity_value(document: std.json.Value) -> str {
+    let size = ca_field_number(document, "size") ?? 0.0
+    if size >= WPSRS_LIMIT { return wpsrs_gate_fail(429.0, WPSRS_LIMIT_CODE) }
+    wpsrs_gate_ok()
+}
+
+pub fn workspace_project_setup_report_store_list_capacity_value(document: std.json.Value) -> str {
+    let size = ca_field_number(document, "size") ?? 0.0
+    if size > WPSRS_LIMIT { return wpsrs_gate_fail(503.0, WPSRS_STATE_UNAVAILABLE_CODE) }
+    wpsrs_gate_ok()
+}
+
+pub fn workspace_project_setup_report_store_clear_plan_value(document: std.json.Value) -> str {
+    let keys = match ca_opt_field(document, "keys") {
+        .Some(.List { items }) => items,
+        _ => { return "-2" }
+    }
+    let out: str = "{\"keys\":["
+    for i in 0..keys.len() {
+        if i > 0u64 { out.push(",") }
+        match keys[i].clone() {
+            .Str { value } => out.push(std.json.encode<str>(value)),
+            _ => { return "-2" }
+        }
+    }
+    out.push("]}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// ABI exports (UTF-8 JSON in/out; malformed input -2, small output -1)
+
+pub fn workspace_project_setup_report_store_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(workspace_project_setup_report_store_constants_json(), mut out)
+}
+
+pub fn workspace_project_setup_report_store_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_project_setup_report_store_key_value(document), mut out)
+}
+
+pub fn workspace_project_setup_report_store_key_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_project_setup_report_store_key_gate_value(document), mut out)
+}
+
+pub fn workspace_project_setup_report_store_ack_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_project_setup_report_store_ack_value(document), mut out)
+}
+
+pub fn workspace_project_setup_report_store_record_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_project_setup_report_store_record_value(document), mut out)
+}
+
+pub fn workspace_project_setup_report_store_record_probe_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_project_setup_report_store_record_probe_value(document), mut out)
+}
+
+pub fn workspace_project_setup_report_store_record_finalize_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_project_setup_report_store_record_finalize_value(document), mut out)
+}
+
+pub fn workspace_project_setup_report_store_intent_matches_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_project_setup_report_store_intent_matches_value(document), mut out)
+}
+
+pub fn workspace_project_setup_report_store_binding_matches_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_project_setup_report_store_binding_matches_value(document), mut out)
+}
+
+pub fn workspace_project_setup_report_store_retain_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_project_setup_report_store_retain_gate_value(document), mut out)
+}
+
+pub fn workspace_project_setup_report_store_replay_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_project_setup_report_store_replay_gate_value(document), mut out)
+}
+
+pub fn workspace_project_setup_report_store_retain_capacity_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_project_setup_report_store_retain_capacity_value(document), mut out)
+}
+
+pub fn workspace_project_setup_report_store_list_capacity_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_project_setup_report_store_list_capacity_value(document), mut out)
+}
+
+pub fn workspace_project_setup_report_store_clear_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = workspace_project_setup_report_store_clear_plan_value(document)
+    if result == "-2" { return -2 }
+    write_text(result, mut out)
+}
+
+@export("workspace_project_setup_report_store_constants")
+pub fn wasm_workspace_project_setup_report_store_constants(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_store_constants_abi(input, mut out)
+}
+
+@export("workspace_project_setup_report_store_key")
+pub fn wasm_workspace_project_setup_report_store_key(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_store_key_abi(input, mut out)
+}
+
+@export("workspace_project_setup_report_store_key_gate")
+pub fn wasm_workspace_project_setup_report_store_key_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_store_key_gate_abi(input, mut out)
+}
+
+@export("workspace_project_setup_report_store_ack")
+pub fn wasm_workspace_project_setup_report_store_ack(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_store_ack_abi(input, mut out)
+}
+
+@export("workspace_project_setup_report_store_record")
+pub fn wasm_workspace_project_setup_report_store_record(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_store_record_abi(input, mut out)
+}
+
+@export("workspace_project_setup_report_store_record_probe")
+pub fn wasm_workspace_project_setup_report_store_record_probe(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_store_record_probe_abi(input, mut out)
+}
+
+@export("workspace_project_setup_report_store_record_finalize")
+pub fn wasm_workspace_project_setup_report_store_record_finalize(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_store_record_finalize_abi(input, mut out)
+}
+
+@export("workspace_project_setup_report_store_intent_matches")
+pub fn wasm_workspace_project_setup_report_store_intent_matches(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_store_intent_matches_abi(input, mut out)
+}
+
+@export("workspace_project_setup_report_store_binding_matches")
+pub fn wasm_workspace_project_setup_report_store_binding_matches(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_store_binding_matches_abi(input, mut out)
+}
+
+@export("workspace_project_setup_report_store_retain_gate")
+pub fn wasm_workspace_project_setup_report_store_retain_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_store_retain_gate_abi(input, mut out)
+}
+
+@export("workspace_project_setup_report_store_replay_gate")
+pub fn wasm_workspace_project_setup_report_store_replay_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_store_replay_gate_abi(input, mut out)
+}
+
+@export("workspace_project_setup_report_store_retain_capacity")
+pub fn wasm_workspace_project_setup_report_store_retain_capacity(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_store_retain_capacity_abi(input, mut out)
+}
+
+@export("workspace_project_setup_report_store_list_capacity")
+pub fn wasm_workspace_project_setup_report_store_list_capacity(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_store_list_capacity_abi(input, mut out)
+}
+
+@export("workspace_project_setup_report_store_clear_plan")
+pub fn wasm_workspace_project_setup_report_store_clear_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_store_clear_plan_abi(input, mut out)
+}

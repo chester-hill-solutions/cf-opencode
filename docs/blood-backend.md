@@ -220,6 +220,7 @@ listed decisions are resolved inside Blood.
 | `src/agent-policy.ts` | `agent_policy.blood` | agent bound defaults, operator ceiling merge, owner policy validation (patterns, limits, budget/count) and changed-field projection | TypeScript settings/types and error-result projection |
 | `src/workspace-project-setup-report.ts` | `workspace_project_setup_report.blood` | inventory rows/sort/dedupe, approval/profile/receipt/report validation, digest input, argv predicate and review projection | SHA-256 hashing, thrown error classes, package list projection |
 | `src/workspace-offline-setup.ts`, `src/workspace-offline-setup-report.ts` | `workspace_offline_setup_report.blood` | offline fixture argv predicate, evidence, report/ack/record validation and review projection | SHA-256 hashing, fixture file/input extraction, thrown error classes |
+| `src/conversation/workspace-project-setup-report-store.ts` | `workspace_project_setup_report_store.blood` (reusing `workspace_project_setup_report.blood`, `workspace_offline_setup_report.blood`, `workspace_check.blood`, `workspace_repository.blood`, `conversation_admissions.blood` and `abi.blood`) | key/prefix/storage formatting, acknowledgement/record projection with exact field order, record probe/finalize precedence (shape, report parse, approval digest, ack parse, schema/keys/request+report digest), JSON.stringify binding/identity matching, stale/approval/conflict/capacity gates, ordered clear/delete plans and exact status/code strings | Durable Object storage/admission/clock callbacks, SHA-256 hashing, error-class/throw mapping and orchestration |
 | `src/turn-observation.ts` | `turn_observation.blood` | observational turn projection (threshold, overdue, timeout evidence, settlement state) | persisted state types |
 | `src/accounting-policy.ts` | `accounting_policy.blood` | OpenCode version guard, ordered config precedence, malformed-entry diagnostics and message text | runtime package pin, async client/server info gate |
 | `src/conversation/github-review-accounting.ts` | `github_review_accounting.blood` | provider config parsing, reserve/usage pricing, date and amount checks, acknowledgement matching and reserve outcome | fetch/Response orchestration and adapter class |
@@ -389,18 +390,19 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 13274269 bytes -> blood/backend/aboiteau_backend.wasm (sha256 c22d09d1b9d5f8f6beeb19a8731a90718abe3b259aa9e303595048cfb850d9a0)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=1004 executed=7 passed=1004 failed=0 skipped=0 refused=0 cached=997` (exit 0)
+- `bun run build:blood` — `built 13416932 bytes -> blood/backend/aboiteau_backend.wasm (sha256 8b5e423702d1b75bd30e8dbe50acaf48edec5f388e94799927afd1c1e84462cb)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=1025 executed=9 passed=1025 failed=0 skipped=0 refused=0 cached=1016` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 108.38 s (exit 0)
-- targeted worker suite (`bunx vitest run test/github-review-automation.test.ts test/github-review-preview.test.ts`) — 2 files / 10 tests passed in 12.98 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 96.71 s (exit 0)
+- targeted project setup unit suites (`bun test tests/workspace-project-setup-guest.test.ts tests/workspace-project-setup-host.test.ts tests/workspace-project-setup-profile.test.ts tests/workspace-project-setup-work.test.ts`) — 4 files / 19 tests passed (exit 0)
+- targeted worker suite (`bunx vitest run test/workspace-project-setup-collector.test.ts`) — 1 file / 3 tests passed in 9.93 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
 - `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet 772 existing identities with no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 152 domain modules, 259 `.blood` sources, 107 `*_tests.blood` suites,
-1490 `@export` wrappers, 1004 Blood tests and 122,090 lines of Blood.
+Blood backend totals: 155 domain modules, 265 `.blood` sources, 110 `*_tests.blood` suites,
+1516 `@export` wrappers, 1025 Blood tests and 124,307 lines of Blood.
 
 ## Performance
 ## Performance
@@ -2581,13 +2583,66 @@ initialization. The next single-file candidate is `src/github-review-preview.ts`
 method/binding gates and replies), alongside `src/conversation/startup-context.ts`
 and the remaining conversation maintenance/settings-usage routes.
 
+### Wave added on 2026-12-25 (workspace project setup report store decisions)
+
+A 45-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/workspace-project-setup-report-store.ts` (imports rewritten to
+this checkout's modules) with the Blood-backed wrapper in the same Bun process
+using mocked storage, store, `getIntent`, admission and fixed clock seams.
+Returned acknowledgements/records, thrown error names/messages/status/codes,
+storage reads/writes/deletes (including key order and persisted record shape),
+and getIntent calls matched exactly (0 diffs) across successful retention;
+missing/requested/different expected/target/source/state-binding stale gates;
+JSON.stringify key-order and extra-field sensitivity; approval rotation and
+changed report signature; invalid report approval digest; prior replay, digest
+conflict and corrupt prior records; capacity boundaries 0/9/10/11; list
+empty/single/multi-order/key-mismatch/over-limit/ignored-nonprefix rows and
+null/array/string/schema/extra-key/missing-schema/ack-request/ack-digest/report/
+ack corruption; clear ordering with unrelated keys; and report/ack validation
+error propagation.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 2000 iterations,
+median of 5 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `constants` | 0.260 us | `key` | 0.913 us |
+| `keyGate` | 1.875 us | `ack` | 1.505 us |
+| `record` | 13.324 us | `recordProbe` | 51.258 us |
+| `recordFinalize` | 43.902 us | `intentMatches` | 24.691 us |
+| `bindingMatches` | 3.373 us | `retainGate` | 31.965 us |
+| `replayGate` | 12.224 us | `retainCapacity` | 0.635 us |
+| `listCapacity` | 0.630 us | `clearPlan` (10 keys) | 3.621 us |
+
+Every store decision stays below 0.052 ms per call on this low-frequency host
+intake path; record parsing crosses twice (probe computes the approval/report
+canonical hash inputs, finalize verifies the TypeScript-computed digests) to
+preserve the original report-parse, approval-digest, ack-parse, schema/keys/
+request+report-digest error precedence without moving hashing into Blood. Key/
+prefix/storage formatting, acknowledgement/record projection, identity/binding
+matching, stale/approval/conflict/capacity gates, ordered clear/delete plans and
+exact strings/status codes now live in
+`workspace_project_setup_report_store.blood`. TypeScript retains Durable Object
+storage reads/writes/deletes, admission locking, `store.get`/`getIntent`/
+`stillApproved` callbacks, `Date.now`, SHA-256 hashing, error-class/throw
+mapping and orchestration. Reused instead of duplicating:
+`workspace_project_setup_report.blood` report/approval parsing and canonical
+JSON, `workspace_offline_setup_report.blood` ack parsing, `workspace_check.blood`
+request parsing/equality/validation, `workspace_repository.blood` receipt
+validation and `conversation_admissions.blood`/`abi.blood` JSON helpers. The
+module adds no top-level wasm initialization. The next single-file candidate is
+`src/conversation/workspace-offline-setup-report-store.ts` (sibling
+retention/replay/list/clear policy reusing its Blood parser and these store
+gates), alongside the remaining conversation maintenance/settings-usage routes.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm` — 13,274,269 bytes
-  (`sha256 c22d09d1b9d5f8f6beeb19a8731a90718abe3b259aa9e303595048cfb850d9a0`),
-  zero-import self-contained cdylib; the journal/collector/automation modules add
-  no top-level initialization and load with the single instance. The committed
-  wasm keeps `typecheck`, `test` and deploys working without Blood installed.
+- `blood/backend/aboiteau_backend.wasm` — 13,416,932 bytes
+  (`sha256 8b5e423702d1b75bd30e8dbe50acaf48edec5f388e94799927afd1c1e84462cb`),
+  zero-import self-contained cdylib; the journal/collector/automation/project-setup
+  modules add no top-level initialization and load with the single instance. The
+  committed wasm keeps `typecheck`, `test` and deploys working without Blood
+  installed.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
