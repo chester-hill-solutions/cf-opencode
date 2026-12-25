@@ -5413,3 +5413,25 @@ Against `91a53c49`, 642 Bun comparisons matched, including split emoji, command
 errors, invalid links and the 3,799/3,800/3,801-unit boundary. With pending, stale
 and retained publications, warmed median time over five rounds of 200 calls rose
 from 11.19 to 41.33 µs for one check and from 319.08 to 747.76 µs for 80 checks.
+
+### Slack message receipts
+
+`acknowledgeSlackReceipt` uses five scalar Slack ingress exports for target
+eligibility, message presence, direct versus threaded routing, engagement (204)
+and reaction success. Only flags and the engagement status cross into Wasm.
+The host trims text after the target check, cancels the probe body before
+reacting, posts `eyes` on the original timestamp, and logs failures. A parsed
+Slack error includes HTTP status in the log; fetch and decode failures omit it.
+`already_reacted` counts as success only on an HTTP success.
+
+Against `git show a7f01101:src/slack-receipt.ts`, 2,304 stubbed cases matched
+for requests, cancellation, logs and rejections. Bun 1.4.4 median µs/call
+(before → after, two warm-ups and seven alternating batches): blank message
+0.088 → 0.089 (50,000), unengaged thread 0.606 → 0.621 (2,000), successful
+DM 5.51 → 4.62 (500). These small timings exclude network latency and vary
+with local load.
+
+Wasm: 18,057,715 bytes (+782), zero imports, SHA-256
+`d76e6debfca509bef29a93eda482e5ec03a4180d1e50da5c5338c0ab0a5f189b`.
+Blood check and lint passed, as did 1,427 Blood tests, 38 targeted Bun tests,
+typecheck and quality checks with unchanged baselines.
