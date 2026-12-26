@@ -781,28 +781,28 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 ## Verification record
 
-Integrated commit `f8740690` on macOS arm64. The individual measurements below
+Integrated commit `c0fcdaf8` on macOS arm64. The individual measurements below
 were taken on their respective branches and can differ from this build.
 
 | Check | Result |
 | --- | --- |
 | Blood build, check and lint | Passed, zero lint findings |
-| Blood tests | 1,687 passed |
-| Bun tests | 1,595 passed in 217 files |
-| Workers integration | 1,185 passed in 164 files |
+| Blood tests | 1,700 passed |
+| Bun tests | 1,608 passed in 219 files |
+| Workers integration | 1,188 passed in 164 files |
 | Typecheck, quality and configuration | Passed |
 | UI build and client bundle | Passed |
 
-The container image batch reported a pending console RPC during teardown.
-A retry under load timed out in three tests. Running the image suite alone
-(35 tests) and the other eleven files together (52 tests) passed without
-teardown errors. All runs kept the original timeouts.
+The container-image and workspace-check suites ran separately with a single
+worker. The other 162 files ran in batches of up to twelve with two workers.
+All tests kept their original timeouts. The quality scan excluded the three
+unrelated `.eval.*` scratch snapshots.
 
-The package has 527 Blood files, including 243 test suites, and
-183,467 lines. There are 2,454 `@export` declarations and 2,459
+The package has 533 Blood files, including 246 test suites, and
+183,908 lines. There are 2,465 `@export` declarations and 2,470
 Wasm exports, including memory and runtime symbols. The artifact has zero imports.
 
-The remaining inventory includes 24 TypeScript files (945 lines)
+The remaining inventory includes 22 TypeScript files (812 lines)
 under `src/` outside the Blood directory without a direct Blood import. This is
 a search aid: type declarations, runtime adapters and modules that delegate
 indirectly are included. Some files with an import still contain decisions.
@@ -3565,10 +3565,10 @@ exited 0; `bun run test:workers` was left to parent integration.
 
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 19,422,164 bytes raw, 5,186,547 bytes gzip (`gzip -n -c`).
-- SHA-256: `7e263cde170414e528449a98cb76f9cad4393d6d85e62c72a21cc7488a0735d5`.
+- `blood/backend/aboiteau_backend.wasm`: 19,439,112 bytes raw, 5,194,787 bytes gzip (`gzip -n -c`).
+- SHA-256: `b7061202f24fe839816f38af58e83d41882b8c0316a7e289c9f4fe4c60785695`.
 - Fresh Bun process import and instantiation of `src/blood/backend.ts`:
-  176.6 ms median over seven runs (170.1–233.6 ms).
+  207.4 ms median over seven runs (167.5–380.5 ms).
   This measures the module import inside Bun, excluding process launch.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
