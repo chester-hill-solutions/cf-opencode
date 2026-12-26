@@ -1,0 +1,98 @@
+namespace aboiteau.backend
+
+priv fn destination_id(text: str, prefix: str) -> bool {
+    if text.len() < 3 || text.len() > 32 || !text.starts_with(prefix) { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+priv fn destination_host(host: str) -> bool {
+    let suffix = ".slack.com"
+    if !host.ends_with(suffix) || host.len() <= suffix.len() { return false }
+    let n = host.len() - suffix.len()
+    if n > 63 { return false }
+    for i in 0..n {
+        let c = host.byte(i)
+        if c == '-' && i > 0 && i + 1 < n { continue }
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+priv fn destination_timestamp(ts: str) -> bool {
+    if ts.len() != 17 || ts.byte(10) != '.' { return false }
+    for i in 0..17 {
+        if i != 10 && (ts.byte(i) < '0' || ts.byte(i) > '9') { return false }
+    }
+    true
+}
+
+priv fn destination_scope_length(n: f64) -> bool {
+    n >= 1.0 && n <= 256.0
+}
+
+// Opaque IDs cross as JSON-escaped strings with their original JS lengths.
+priv fn destination_config(doc: std.json.Value) -> bool {
+    if (ca_field_number(doc, "fields") ?? 0.0) != 7.0 { return false }
+    let key = ca_field_string(doc, "conversationKey") ?? ""
+    if !is_conversation_key(key) || key != (ca_field_string(doc, "key") ?? "") { return false }
+    if !destination_scope_length(ca_field_number(doc, "profileLength") ?? 0.0) { return false }
+    match ca_opt_field(doc, "bindingID") {
+        .Some(.Null) => {},
+        .Some(.Str { .. }) => {
+            if !destination_scope_length(ca_field_number(doc, "bindingLength") ?? 0.0) { return false }
+        },
+        _ => { return false }
+    }
+    destination_id(ca_field_string(doc, "teamID") ?? "", "T") &&
+        destination_host(ca_field_string(doc, "workspaceHost") ?? "") &&
+        destination_id(ca_field_string(doc, "channelID") ?? "", "C") &&
+        destination_timestamp(ca_field_string(doc, "rootTs") ?? "") &&
+        automations_same_scope_values(doc, ca_opt_field(doc, "scope") ?? .Null)
+}
+
+priv fn destination_url(doc: std.json.Value) -> str {
+    let host = ca_field_string(doc, "workspaceHost") ?? ""
+    let channel = ca_field_string(doc, "channelID") ?? ""
+    let ts = ca_field_string(doc, "rootTs") ?? ""
+    let at = ts.find(".") ?? ts.len()
+    let stamp = if at == ts.len() { ts.clone() } else { "${ts[0..at]}${ts[at + 1..ts.len()]}" }
+    "https://${host}/archives/${channel}/p${stamp}"
+}
+
+priv fn destination_identity(doc: std.json.Value) -> bool {
+    if ca_field_bool(doc, "ok") != .Some(true) { return false }
+    let .Some(user) = ca_field_string(doc, "user") else { return false }
+    let .Some(team) = ca_field_string(doc, "team") else { return false }
+    let host = ca_field_string(doc, "workspaceHost") ?? ""
+    !user.is_empty() && destination_id(ca_field_string(doc, "bot") ?? "", "B") &&
+        ca_field_string(doc, "teamID") == .Some(team) &&
+        ca_field_string(doc, "url") == .Some("https://${host}/") &&
+        (ca_field_string(doc, "expectedUser") ?? user) == user
+}
+
+priv fn destination_permalink(doc: std.json.Value) -> bool {
+    let .Some(channel) = ca_field_string(doc, "channel") else { return false }
+    ca_field_bool(doc, "ok") == .Some(true) && ca_field_string(doc, "channelID") == .Some(channel) &&
+        ca_field_string(doc, "permalink") == .Some(destination_url(doc))
+}
+
+priv fn slack_destination(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = ca_input_object(input) else { return write_text("false", mut out) }
+    let result = match ca_field_string(doc, "step") ?? "" {
+        "config" => std.json.encode(destination_config(doc)),
+        "url" => std.json.encode(destination_url(doc)),
+        "identity" => std.json.encode(destination_identity(doc)),
+        "permalink" => std.json.encode(destination_permalink(doc)),
+        _ => { return -2 }
+    }
+    write_text(result, mut out)
+}
+
+@export("slack_destination")
+pub fn wasm_slack_destination(input: [u8], mut out: [u8]) -> i32 {
+    slack_destination(input, mut out)
+}
