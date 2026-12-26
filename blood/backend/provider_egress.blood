@@ -4,7 +4,7 @@ namespace aboiteau.backend
 // property. Zero continues; a positive result identifies the terminal reply.
 @export("provider_egress_config")
 pub fn provider_egress_config(mut out: [u8]) -> i32 {
-    write_text(r#"{"host":"provider.aboiteau","path":"/v1/chat/completions","id":"aboiteau-proxy","ttl":900000,"url":"https://api.openai.com/v1/chat/completions","grantError":"invalid provider proxy grant scope","json":"application/json","events":"text/event-stream","method":"POST","cache":"no-store","redirect":"manual","prefix":"prx_"}"#, mut out)
+    write_text(r#"{"host":"provider.aboiteau","path":"/v1/chat/completions","id":"aboiteau-proxy","ttl":900000,"url":"https://api.openai.com/v1/chat/completions","grantError":"invalid provider proxy grant scope","json":"application/json","events":"text/event-stream","method":"POST","cache":"no-store","redirect":"manual","prefix":"prx_","modelError":"invalid provider proxy model name","tokenError":"invalid provider proxy token","aliasError":"unexpected provider proxy model","providerName":"Scoped provider proxy","providerPackage":"@opencode/ai/providers/openai-compatible","modelName":"Scoped provider model","context":32768,"output":1024}"#, mut out)
 }
 
 @export("provider_egress_guard")
@@ -71,4 +71,18 @@ pub fn provider_egress_grant(conversation: i32, model: i32, finite: i32) -> bool
 @export("provider_egress_active")
 pub fn provider_egress_active(now: f64, expires: f64) -> bool {
     now < expires
+}
+
+// Same alphabet and initial character as a workspace name, with a shorter cap.
+@export("provider_proxy_model")
+pub fn provider_proxy_model(input: [u8]) -> bool {
+    if input.len() > 64 { return false }
+    let .Some(name) = read_text(input) else { return false }
+    workspace_reference(name)
+}
+
+// The secret remains in the host. Only the shape of its suffix crosses the ABI.
+@export("provider_proxy_token")
+pub fn provider_proxy_token(prefix: i32, hex: i32, length: f64) -> bool {
+    prefix == 1 && hex == 1 && length == 64.0
 }

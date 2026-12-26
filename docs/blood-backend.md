@@ -294,6 +294,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-credential-broker.ts` | Operation matching, request limits, target and response checks (typed portal) |
 | `src/blood/api-runtime-quiescence.ts` | Evidence checks, proof fields and deadline bounds (typed portal) |
 | `src/blood/api-provider-egress.ts` | Proxy grant, request limits, authorization and response policy (typed portal) |
+| `src/blood/api-onboarding.ts` | GitHub verification gates and refusal policy (typed portal) |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -627,6 +628,8 @@ listed decisions are resolved inside Blood.
 | `src/runtime-quiescence.ts` | `runtime_quiescence.blood` | Evidence checks, proof fields and deadline bounds | SDK calls, session data, cancellation and hashing |
 | `src/ticket-intake-webhook.ts` | `ticket_intake.blood` | Delivery policy with shared review MIME, signature and forwarding checks | HMAC, bounded reads, decoding and forwarding |
 | `src/provider-egress.ts` | `provider_egress.blood` | Proxy grant, request limits, authorization and response policy | Credentials, digest comparison, streams, parsing and upstream IO |
+| `src/provider-proxy-config.ts` | `provider_egress.blood` | Model and token guards, configuration constants | Secret shape, SDK object assembly |
+| `src/onboarding-github-token.ts` | `onboarding.blood` | GitHub verification gates and refusal policy | Credential, network and Settings writes |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -7272,3 +7275,20 @@ GitHub reviews measured 4.42 → 4.94 µs (11 batches of 1,000). The initial
 approach copied the entire response and increased 1 MB parsing from
 0.81 to 1.51 ms. Lazy projection measured 0.85 → 0.95 ms in a separate
 19-call comparison.
+
+### Provider configuration and operator GitHub onboarding
+
+The controller reads its provider metadata, limits and errors directly from
+the egress portal. The model reuses the workspace name alphabet with a
+64-byte cap. The host supplies prefix, hexadecimal and length facts for the
+scoped key. GitHub onboarding uses scalar stages for the method, token
+alphabet and length, verification and vault acknowledgement. The host
+trims the credential, supplies request headers, cancels the verification
+response and writes token, login and timestamp in order. The CHS credential
+catalog describes GitHub credentials; the operator route has its own
+acceptance rules and Settings writes.
+
+All 2,391 proxy comparisons and 1,536 mocked onboarding traces matched.
+Proxy configuration measured 0.14 → 0.28 µs (13 batches of 10,000);
+successful mocked onboarding measured 2.56 → 2.54 µs (11 batches of 500).
+Both synthetic token probes found no matching credential in Wasm memory.

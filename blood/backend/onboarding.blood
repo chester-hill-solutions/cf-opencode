@@ -85,3 +85,20 @@ pub fn wasm_is_onboarding_proxy_path(path: [u8], method: [u8]) -> bool {
 pub fn wasm_has_connected_provider(input: [u8]) -> bool {
     has_connected_provider_value(input)
 }
+
+// A failed stage selects a terminal reply before the next effect is allowed.
+@export("github_onboarding_step")
+pub fn github_onboarding_step(stage: i32, fact: i32, length: f64) -> i32 {
+    match stage {
+        1 => if fact == 1 { 0 } else { 1 },
+        2 => if fact == 1 && length >= 20.0 && length <= 255.0 { 0 } else { 2 },
+        3 => if fact == 1 { 0 } else { 3 },
+        4 => if fact == 1 { 0 } else { 4 },
+        _ => -2,
+    }
+}
+
+@export("github_onboarding_layout")
+pub fn github_onboarding_layout(mut out: [u8]) -> i32 {
+    write_text(r#"{"provider":"github","operation":"token","method":"POST","url":"https://api.github.com/user","accept":"application/vnd.github+json","agent":"aboiteau","timeout":15000,"redirect":"manual","vault":"https://settings/secrets/put","onboarding":"https://settings/onboarding","failures":[null,{"status":405,"headers":{"allow":"POST"},"body":{"error":"method not allowed"}},{"status":400,"body":{"error":"a GitHub token is required","code":"INVALID_GITHUB_TOKEN"}},{"status":400,"body":{"error":"GitHub rejected the token","code":"GITHUB_TOKEN_REJECTED"}},{"status":503,"body":{"error":"the credential could not be stored","code":"VAULT_UNAVAILABLE"}}]}"#, mut out)
+}

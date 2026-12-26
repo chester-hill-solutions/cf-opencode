@@ -1,0 +1,15 @@
+namespace aboiteau.backend
+
+test "GitHub onboarding refuses malformed tokens before verification and vault writes" {
+    assert github_onboarding_step(1, 0, 0.0) == 1
+    assert github_onboarding_step(2, 1, 19.0) == 2
+    assert github_onboarding_step(2, 1, 20.0) == 0
+    assert github_onboarding_step(2, 1, 255.0) == 0
+    assert github_onboarding_step(2, 1, 256.0) == 2
+    assert github_onboarding_step(2, 0, 32.0) == 2
+    assert github_onboarding_step(3, 0, 0.0) == 3
+    assert github_onboarding_step(4, 0, 0.0) == 4
+    for stage in 1..5 {
+        assert github_onboarding_step(stage.to_i32(), 1, 32.0) == 0
+    }
+}

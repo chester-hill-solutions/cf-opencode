@@ -1,8 +1,5 @@
 import { channelModel } from "./provider-channel/types"
-import { config as proxy } from "./blood/api-provider-egress"
-
-const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
-const PROXY_TOKEN = /^prx_[0-9a-f]{64}$/
+import { config as proxy, providerEgressBackend } from "./blood/api-provider-egress"
 
 export interface ProviderProxyConfig {
   model: string
@@ -19,24 +16,23 @@ export interface ProviderProxyConfig {
 
 /** Build the single-provider OpenCode config for the scoped egress credential. */
 export function providerProxyConfig(model: string, token: string): ProviderProxyConfig {
-  if (!MODEL_NAME.test(model)) throw new TypeError("invalid provider proxy model name")
-  if (!PROXY_TOKEN.test(token)) throw new TypeError("invalid provider proxy token")
+  providerEgressBackend.validateConfig(model, token)
 
   return {
     model: `${proxy.id}/${model}`,
     providers: {
       [proxy.id]: {
-        name: "Scoped provider proxy",
-        package: "@opencode/ai/providers/openai-compatible",
+        name: proxy.providerName,
+        package: proxy.providerPackage,
         settings: {
           baseURL: `http://${proxy.host}/v1`,
           apiKey: token,
         },
         models: {
           [model]: {
-            name: "Scoped provider model",
+            name: proxy.modelName,
             // Leave room for OpenCode's installed system and tool definitions.
-            limit: { context: 32768, output: 1024 },
+            limit: { context: proxy.context, output: proxy.output },
           },
         },
       },
@@ -49,6 +45,6 @@ export function providerProxyConfig(model: string, token: string): ProviderProxy
 export function brokerConfig(model?: string, token?: string) {
   if (token === undefined) return
   const config = providerProxyConfig(channelModel, token)
-  if (config.model !== model) throw new TypeError("unexpected provider proxy model")
+  if (config.model !== model) throw new TypeError(proxy.aliasError)
   return config
 }

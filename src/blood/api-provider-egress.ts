@@ -1,6 +1,8 @@
-import { bool, callOut, wasm } from "./runtime.js"
+import { bool, callOut, wasm, writeText } from "./runtime.js"
 
 export interface ProviderEgressWasmExports {
+  provider_proxy_model(pointer: number, length: number): number
+  provider_proxy_token(prefix: number, hex: number, length: number): number
   provider_egress_config(out: number, length: number): number
   provider_egress_guard(stage: number, fact: number): number
   provider_egress_reply(code: number, out: number, length: number): number
@@ -21,6 +23,14 @@ export const config: {
   method: string
   cache: string
   redirect: "manual"
+  modelError: string
+  tokenError: string
+  aliasError: string
+  providerName: string
+  providerPackage: string
+  modelName: string
+  context: number
+  output: number
   prefix: string
 } = Object.freeze(JSON.parse(callOut(wasm.provider_egress_config)))
 
@@ -31,6 +41,15 @@ export const Guard = {
 } as const
 
 export const providerEgressBackend = {
+  validateConfig(model: string, token: string) {
+    const name = writeText(`${model}`)
+    if (!wasm.provider_proxy_model(name.pointer, name.length)) throw new TypeError(config.modelError)
+    const key = `${token}`
+    const suffix = key.slice(config.prefix.length)
+    if (!wasm.provider_proxy_token(Number(key.startsWith(config.prefix)), Number(/^[0-9a-f]*$/.test(suffix)), suffix.length)) {
+      throw new TypeError(config.tokenError)
+    }
+  },
   grant(conversation: boolean, model: boolean, finite: boolean) {
     return bool(wasm.provider_egress_grant(Number(conversation), Number(model), Number(finite)))
   },
