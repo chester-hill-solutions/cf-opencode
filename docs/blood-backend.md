@@ -5867,3 +5867,25 @@ cancellation. Bun 1.4.4, median of five 500-request batches after 100 warmups,
 with synthetic streams and stubbed fetch: GET rejection 2.53 → 3.06 µs;
 successful POST 31.71 → 11.45 µs. These timings include the host hashing change
 and exclude network latency.
+
+### Objective plan
+
+`blood/backend/objective_plan.blood` validates the strict manifest, projects
+fields in `objective-plan-v1` order and calls `branch_targets_value` for
+contract then consumer. Invalid plans precede repository errors, canonical
+repository comparison and missing-target errors. Goal and detail limits come
+from `work_order.blood`. After JavaScript whitespace trimming, Zod 4.6.7
+counts Unicode code points for `.max()` (including one per lone surrogate).
+
+`src/blood/api-objective-plan.ts` snapshots properties without calling
+`toJSON`. The zero-import `objective_plan` export receives JSON with `true`
+reserved for explicit `undefined`; actual booleans become invalid `null`
+inputs. It returns an error string or the ordered input and two targets.
+The portal restores explicit undefined properties and original UTF-16 units
+before `src/objective-plan.ts` uses `JSON.stringify`, CHS `hashOpaqueToken`
+and the existing queued `turnDigest`. Absent fields remain absent.
+
+Against f4539d3c, 671 local comparisons matched on errors, deep equality
+and serialized order. Bun 1.4.4, median of five 500-call batches after
+100 warmups: fixture preparation 80.09 → 62.15 µs; blank goal rejection
+3.99 → 6.61 µs. These timings include hashing and the Wasm boundary.
