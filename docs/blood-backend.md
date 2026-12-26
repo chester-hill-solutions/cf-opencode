@@ -5598,3 +5598,27 @@ exceptions. Median µs/call (11 alternating warm batches of 3,000, original
 0.78 → 1.21, unknown route 0.88 → 1.26, ten-row registry 19.71 → 8.54.
 These timings exclude real I/O. Zero-import Wasm: 18,281,420 bytes, SHA-256
 `f0cd78ff58899bc56b7c6fd8bc705c100f05f054e5b89739e945a1456b4d63f1`.
+
+### Browser sessions and tenant bindings
+
+`auth_session.blood` and `src/blood/api-auth-session.ts` validate identities
+and binding fields, plan Settings routes and PUT inheritance, select the
+first binding in tenant order, and enforce expiry, absolute and idle limits.
+Bearer checks stop at the first match. Cookie requests resolve revocation,
+user and tenant before checking the method, origin, secret and CSRF match.
+A binding lookup exception closes access with 503. Blood names the next
+effect and supplies the denial statuses, messages and Allow headers.
+
+`src/auth-session.ts` keeps session IDs and their format check, raw headers,
+credentials, HMAC inputs and outputs, timing-safe comparisons, Better Auth,
+SQL, Settings I/O and HTTP responses on the host. The ABI passes presence
+and match flags, public identity fields, method and numeric dates. Missing
+dates use NaN. PUT distinguishes omission (inherit) from null (clear).
+
+Against `e5c56e50`, 19,360 mocked Bun comparisons matched, including response
+bytes, header and environment reads, storage effects and native errors.
+Median µs/call over 11 alternating warm batches of 5,000 (original → port):
+session window 0.020 → 0.048, stored binding 0.484 → 0.380, API bearer
+0.278 → 0.560. These measurements exclude network and storage latency.
+Zero-import Wasm: 18,289,934 bytes, SHA-256
+`d288c8c389b5174045425f7c3e8102139ef22cb5d56ffa43681770cbb8d584db`.
