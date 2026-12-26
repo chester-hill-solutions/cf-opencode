@@ -1,0 +1,69 @@
+namespace aboiteau.backend
+
+// Only SDK-validated discriminants and scalar facts cross the boundary.
+priv fn mcp_tool(doc: std.json.Value) -> str {
+    let tool = ca_field_string(doc, "tool") ?? ""
+    if tool == "preview_github_review" {
+        return "{\"method\":\"POST\",\"path\":\"${AM_REVIEW_PREVIEW_PATH}\",\"body\":\"input\"}"
+    }
+    if tool == "submit" { return r#"{"method":"POST","path":"/message","body":"input"}"# }
+    if tool == "questions" { return r#"{"method":"GET","path":"/questions","body":"none"}"# }
+    if tool == "answer" {
+        let decision = ca_field_string(doc, "decision") ?? ""
+        let fields = if decision == "" { r#"["answer","turnID"]"# }
+        else if decision == "reject" && ca_truthy_field(doc, "hasMessage") { r#"["decision","message","turnID"]"# }
+        else { r#"["decision","turnID"]"# }
+        return "{\"method\":\"POST\",\"path\":\"/questions/\",\"body\":\"fields\",\"fields\":${fields}}"
+    }
+    if tool == "cancel" { return r#"{"method":"POST","path":"/turns/","suffix":"/cancel","body":"empty"}"# }
+    if tool == "read" { return r#"{"method":"GET","path":"/turns/","suffix":"/reply","body":"none"}"# }
+    if tool == "status" { return r#"{"method":"GET","path":"/turns/","body":"none"}"# }
+    if tool == "wait" {
+        let timeout = (ca_field_number(doc, "timeoutSeconds") ?? 45.0) * 1000.0
+        return "{\"method\":\"GET\",\"path\":\"/turns/\",\"body\":\"none\",\"timeoutMs\":${ca_num_json(timeout)}}"
+    }
+    ""
+}
+
+priv fn mcp_gate(doc: std.json.Value) -> str {
+    if !ca_truthy_field(doc, "enabled") { return r#"{"action":"disabled"}"# }
+    if ca_field_bool(doc, "configured").is_none() && ca_field_bool(doc, "dedicated").is_some() {
+        if ca_truthy_field(doc, "dedicated") { return r#"{"action":"token","source":"MCP_TOKEN"}"# }
+        return r#"{"action":"token","source":"API_TOKEN"}"#
+    }
+    if !ca_truthy_field(doc, "configured") {
+        return r#"{"action":"reply","status":503,"error":"MCP_TOKEN is not configured"}"#
+    }
+    if ca_field_bool(doc, "matches").is_none() { return r#"{"action":"compare"}"# }
+    if !ca_truthy_field(doc, "matches") {
+        return r#"{"action":"reply","status":401,"error":"unauthorized"}"#
+    }
+    r#"{"action":"serve","route":"/mcp"}"#
+}
+
+pub fn mcp_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = ca_input_object(input) else { return -2 }
+    let stage = ca_field_string(doc, "stage") ?? ""
+    let plan = if stage == "gate" { mcp_gate(doc) }
+    else if stage == "tool" { mcp_tool(doc) }
+    else if stage == "poll" {
+        if wait_can_return_value(doc) { r#"{"timedOut":false}"# }
+        else if ca_field_bool(doc, "expired").is_none() { r#"{"clock":true}"# }
+        else if ca_truthy_field(doc, "expired") { r#"{"timedOut":true}"# }
+        else { r#"{"delayMs":1000}"# }
+    }
+    else if stage == "result" {
+        if !ca_truthy_field(doc, "ok") { r#"{"action":"error","fallback":"request_failed"}"# }
+        else if ca_truthy_field(doc, "poll") { r#"{"action":"raw"}"# }
+        else if !ca_truthy_field(doc, "defined") { r#"{"action":"default","value":{"ok":true}}"# }
+        else if ca_truthy_field(doc, "submitURL") { r#"{"action":"receipt"}"# }
+        else { r#"{"action":"raw"}"# }
+    }
+    else { "" }
+    if plan == "" { return -2 }
+    write_text(plan, mut out)
+}
+@export("mcp_plan")
+pub fn wasm_mcp_plan(input: [u8], mut out: [u8]) -> i32 {
+    mcp_plan_abi(input, mut out)
+}
