@@ -132,7 +132,7 @@ jobs:
           fi
           git cat-file -e "$BASE_REVISION^{commit}"
           if git diff --quiet "$BASE_REVISION" HEAD -- Dockerfile .dockerignore entrypoint.sh \
-            'control-*.ts' 'workspace-*.ts' stow-workspace.ts src runtime/opencode vendor/crab-mcp \
+            'control-*.ts' 'workspace-*.ts' stow-workspace.ts blood/backend/aboiteau_backend.wasm src runtime/opencode vendor/crab-mcp \
             scripts/smoke-evented-runtime.sh; then
             echo "No conversation image or replay changes"
             exit 0

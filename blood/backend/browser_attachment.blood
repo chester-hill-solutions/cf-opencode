@@ -1,0 +1,60 @@
+namespace aboiteau.backend
+
+// Each plan stops on its first failure. The host retains paths and native errors.
+@export("browser_attachment_plans")
+pub fn browser_attachment_plans(mut out: [u8]) -> i32 {
+    write_text(r#"{"mcp":["absolute","stat","file","execute"],"support":["absolute","stat","directory"],"token":["absolute","stat","file","private"],"discovery":["version","scope","pid","absolute","mount","inside","stat","socket","canonical"],"supportFlag":"--support-dir","tcpFlag":"--tcp","tokenFlag":"--token-file"}"#, mut out)
+}
+
+// 0 disabled, 1 inspect executable, 2 missing optional, 3 missing required.
+@export("browser_attachment_start")
+pub fn browser_attachment_start(enabled: i32, present: i32, required: i32) -> i32 {
+    if enabled == 0 { return 0 }
+    if present != 0 { return 1 }
+    if required != 0 { 3 } else { 2 }
+}
+
+@export("browser_attachment_mode")
+pub fn browser_attachment_mode(empty: i32, headless: i32, headed: i32) -> i32 {
+    if empty != 0 || headless != 0 { return 1 }
+    if headed != 0 { 2 } else { 0 }
+}
+
+@export("browser_attachment_transport")
+pub fn browser_attachment_transport(directory: i32, tcp: i32) -> i32 {
+    if directory == tcp { return 0 }
+    if directory != 0 { 1 } else { 2 }
+}
+
+@export("browser_attachment_tcp")
+pub fn browser_attachment_tcp(separator: f64, port: f64, whitespace: i32) -> bool {
+    separator > 0.0 && port >= 1.0 && port <= 65535.0 && accounting_count(port) && whitespace == 0
+}
+
+@export("browser_attachment_private")
+pub fn browser_attachment_private(mode: i32) -> bool { (mode & 63) == 0 }
+
+@export("browser_attachment_pid")
+pub fn browser_attachment_pid(pid: f64) -> bool {
+    pid > 0.0 && std.f64.is_finite(pid) && std.f64.floor(pid) == pid
+}
+
+@export("browser_attachment_inside")
+pub fn browser_attachment_inside(empty: i32, dots: i32, absolute: i32) -> bool {
+    empty == 0 && dots == 0 && absolute == 0
+}
+
+// Preserve NaN (including the unordered deadline comparison).
+@export("browser_attachment_timeout")
+pub fn browser_attachment_timeout(ms: f64) -> f64 { if ms <= 0.0 { 0.0 } else { ms } }
+
+@export("browser_attachment_delay")
+pub fn browser_attachment_delay(ms: f64) -> f64 { if ms < 10.0 { 10.0 } else { ms } }
+
+@export("browser_attachment_retry")
+pub fn browser_attachment_retry(now: f64, deadline: f64) -> bool { !(now >= deadline) }
+
+@export("browser_attachment_mount")
+pub fn browser_attachment_mount(matches: i32, exists: i32) -> bool {
+    matches != 0 && exists == 0
+}

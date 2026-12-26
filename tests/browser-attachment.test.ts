@@ -7,6 +7,7 @@ import {
   BROWSER_DISCOVERY_FILE,
   browserAttachmentConfig,
   browserAttachmentEnv,
+  browserMcpCommand,
   readBrowserDiscovery,
   waitForBrowserDiscovery,
 } from "../src/browser-attachment"
@@ -207,4 +208,40 @@ describe("browser discovery", () => {
     const root = directory()
     await expect(waitForBrowserDiscovery(root, 50, 10)).rejects.toThrow("missing")
   })
+})
+
+test("command skips startup flags and keeps JavaScript port spellings", () => {
+  const root = directory()
+  const mcp = executable(root)
+  const token = join(root, "token")
+  writeFileSync(token, "", { mode: 0o600 })
+  const env = {
+    CRAB_BROWSER_MCP: mcp,
+    CRAB_BROWSER_ENABLED: "0",
+    CRAB_BROWSER_MODE: "invalid",
+    CRAB_BROWSER_TOKEN_FILE: token,
+  }
+  for (const tcp of ["[::1]:65535", "x:+1", "x:0x10", "x:1e2", "::42"]) {
+    expect(browserMcpCommand({ ...env, CRAB_BROWSER_TCP: tcp })).toEqual([mcp, "--tcp", tcp, "--token-file", token])
+  }
+  for (const tcp of ["x:0", "x:65536", ":1", "x:1.5", "x:\u00a01"]) {
+    expect(() => browserMcpCommand({
+      ...env, CRAB_BROWSER_TCP: tcp,
+      get CRAB_BROWSER_TOKEN_FILE(): string { throw new Error("premature token lookup") },
+    })).toThrow("CRAB_BROWSER_TCP must be host:port")
+  }
+})
+
+test("discovery checks version, scope, pid and path before socket lookup", () => {
+  const root = directory()
+  discovery(root, "relative", { protocol_version: 0, scope: null, pid: -1 })
+  expect(() => readBrowserDiscovery(root)).toThrow("protocol version")
+  discovery(root, "relative", { scope: null, pid: -1 })
+  expect(() => readBrowserDiscovery(root)).toThrow("scope")
+  discovery(root, "relative", { pid: 1.5 })
+  expect(() => readBrowserDiscovery(root)).toThrow("pid")
+  discovery(root, "relative", { pid: 2 ** 53 })
+  expect(() => readBrowserDiscovery(root)).toThrow("absolute path")
+  discovery(root, join(root, "..prefix"))
+  expect(() => readBrowserDiscovery(root)).toThrow("outside")
 })

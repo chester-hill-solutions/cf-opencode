@@ -1,0 +1,33 @@
+namespace aboiteau.backend
+
+// Validate each public field separately. The host reads the next property only
+// after success; neither a readiness object nor its credentials enter Wasm.
+@export("stow_workspace_id")
+pub fn stow_workspace_id(input: [u8]) -> bool {
+    if input.len() == 0 || input.len() > 128 || input[0] == '_' { return false }
+    for i in 0..input.len() {
+        let c = input[i]
+        if !is_ascii_word_char(c) && (i == 0 || (c != '.' && c != '-')) { return false }
+    }
+    true
+}
+
+// Match the literal authority. URL parsing loses explicit default ports.
+@export("stow_workspace_endpoint")
+pub fn stow_workspace_endpoint(input: [u8]) -> bool {
+    let .Some(text) = read_text(input) else { return false }
+    let ipv4 = "http://127.0.0.1:"
+    let ipv6 = "http://[::1]:"
+    let start = if text.starts_with(ipv4) { ipv4.len() }
+        else if text.starts_with(ipv6) { ipv6.len() }
+        else { return false }
+    let end = if text.ends_with("/") { text.len() - 1 } else { text.len() }
+    if end <= start || end > start + 5 { return false }
+    let port: u64 = 0
+    for i in start..end {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return false }
+        port = port * 10 + (c - '0').to_u64()
+    }
+    port >= 1 && port <= 65535
+}

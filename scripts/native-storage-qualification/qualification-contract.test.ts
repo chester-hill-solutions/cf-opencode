@@ -1,3 +1,5 @@
+import { backend } from "../../src/blood/backend"
+import { backend as frozen } from "./frozen-stow"
 import { describe, expect, test } from "bun:test"
 import { onlyWhenQualificationBucketEmpty, projectSafeProbe } from "./qualification-contract"
 import { QUALIFICATION_ARTIFACT, matchesQualificationRuntime, matchesQualificationReceipt } from "./artifact"
@@ -38,6 +40,18 @@ describe("staging qualification safety contract", () => {
     expect(matchesQualificationReceipt({ ...receipt, controllerSHA256: "0".repeat(64) })).toBe(false)
     expect(matchesQualificationReceipt({ ...receipt, binarySHA256: "0".repeat(64) })).toBe(false)
     expect(matchesQualificationReceipt({ ...receipt, runtime: { ...receipt.runtime, requested: "standard-1" } })).toBe(false)
+  })
+
+  test("frozen probe checks agree with the live Stow validators", () => {
+    for (const id of ["", ".", "_x", "A", "v1.0_x-y", "z".repeat(128), "z".repeat(129), "😀", "abc\n"]) {
+      expect(frozen.stowWorkspaceId(id)).toBe(backend.stowWorkspaceId(id))
+    }
+    for (const host of ["127.0.0.1", "[::1]", "localhost", "127.1", "user@127.0.0.1"]) {
+      for (const port of ["", "0", "00001", "80/", "65535", "65536", "123456", "1/path"]) {
+        const endpoint = `http://${host}:${port}`
+        expect(frozen.stowWorkspaceEndpoint(endpoint)).toBe(backend.stowWorkspaceEndpoint(endpoint))
+      }
+    }
   })
 
   test("the generated probe parses and retains frozen provenance pins", () => {

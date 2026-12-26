@@ -660,7 +660,7 @@ async function sourceManifest() {
     "scripts/managed-stow.ts",
     "scripts/standalone-workspace-ledger.ts",
     "scripts/importer-scope.ts",
-    "stow-workspace.ts",
+    "blood/backend/aboiteau_backend.wasm", "stow-workspace.ts",
     "workspace-repository-import-stow.ts",
     "runtime/stow/s3-signing.ts",
     "runtime/stow/workspace.mjs",

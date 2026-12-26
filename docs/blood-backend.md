@@ -6584,3 +6584,82 @@ return. The regression test now checks both portal methods. Against
 `f9768ce2`, 18,522 synthetic comparisons matched, including unpaired
 surrogates, commas, empty entries and Unicode whitespace. Seven rounds of
 10,000 two-key plans measured a median 5.48 → 4.95 µs per call under load.
+
+### Stow workspace identity and readiness
+
+`blood/backend/stow_workspace.blood` exposes `stow_workspace_id` and
+`stow_workspace_endpoint` as UTF-8 byte slices returning booleans through
+`src/blood/api-base.ts`. IDs use the shared ASCII word check with an
+alphanumeric first byte and a 128-byte limit. Readiness accepts literal
+HTTP loopback authorities, including bracketed IPv6, with one to five decimal
+port digits (1–65535) and at most one trailing slash. Explicit default ports
+and leading zeroes retain their spelling.
+
+`stow-workspace.ts` bounds strings before encoding. It keeps path resolution,
+strict equality against the expected identity, ordered property reads,
+credential checks, `WorkspaceContractError` and frozen field projection.
+Only the ID and endpoint cross the ABI. The host never serializes the input
+object or copies region, access key or secret fields into Wasm scratch memory.
+The controller image and isolated Stow verifiers load the committed binary
+at `/app/blood/backend/aboiteau_backend.wasm` or the equivalent repo-relative
+path. `tests/control-preflight.test.ts` stages the controller from Dockerfile
+COPY instructions and boots it under Bun with automatic installation disabled.
+
+Against `cc6ec51d`, 2,480 synthetic Bun comparisons matched for results,
+field order, frozen state, errors and property access traces. Cases included
+all byte values in ID and endpoint positions, length limits, malformed field
+types and loopback variants. Median warm time per valid identity/readiness
+pair across 11 alternating batches of 10,000: 0.54 µs original, 0.82 µs
+with Blood (local microbenchmark, no I/O). Wasm: 18,344,893 bytes, zero
+imports, SHA-256 `9a0f5f78b04e1fc8e2839fda83b99b1ecaa33bbd0a7448cdbc61be12b6644978`.
+
+### Browser attachment supervision
+
+`blood/backend/browser_attachment.blood` returns ordered executable,
+support-directory, token-file and discovery checks plus MCP command flags.
+`src/blood/api-browser-attachment.ts` reads and freezes these plans once.
+The controller and plugin use the existing packaged Wasm. The host executes
+checks in order, stopping at the first error. Lexical containment precedes
+`lstat`; canonical containment follows socket and symlink checks. A remap
+requires the exact advertised PID mount and an absent original socket.
+
+Scalar exports select startup, mode and transport, validate ports, permission
+bits, PIDs and containment, and decide retry timing. The host retains strict
+environment comparisons, JS trimming, last-colon splitting, `Number` coercion,
+whitespace detection, JSON parsing, native errors, filesystem and clock calls.
+Only numbers and booleans go into Wasm. Paths, addresses, profiles, credential
+values, discovery documents and environment objects stay on the host. The
+plugin command skips enablement and mode checks as before.
+
+Against `b8669f58`, 9,579 synthetic Bun comparisons matched results, frozen
+state, errors and property/filesystem traces. Eight mocked retry scenarios
+also matched, including NaN and infinite deadlines. Median warm time per
+mocked TCP configuration and discovery pair across 11 alternating batches
+of 10,000: 4.14 µs original, 7.09 µs with Blood. No live browser connections.
+Zero-import Wasm: 18,346,838 bytes, SHA-256
+`503ab10236db7032d78f1289953a71ea8f8e2b887c8c1546de6e36490ddac849`.
+
+### Stow Blood compatibility on macOS arm64
+
+The local `stow-blood` executable (SHA-256
+`a1095b3c259599c622862c976781166c0f7f66d8afeeeda37211ab67beebdcf2`)
+passed Aboiteau's workspace and signed import checks at `b8669f58`.
+The Stow checkout was at `5738bfb9` ([PR #208](https://github.com/chester-hill-solutions/stow-s3/pull/208)).
+The executable was already present; the digest identifies the binary tested.
+
+One empty-directory prepare and two `workspace serve --ready-fd 3`
+starts used the same workspace and registry. The Aboiteau parsers accepted
+both readiness records. The second start issued a different secret. The
+signed import adapter read the same revision, executable mode and four
+binary bytes after restart. Retrying the same candidate returned `committed`;
+creating a competing root returned `conflict` and left the head unchanged.
+Both servers exited with status 0 after SIGTERM.
+
+This local process test covers neither Linux image architecture nor cold
+restore from R2. The Dockerfile retains the published Stow 0.4.4 pins.
+
+The frozen native-storage matrix uses a different, older image and runs a
+single JS argument. Its build substitutes only the two v1 field validators
+inside the Stow parser. The build rejects extra assets; qualification tests
+compare the frozen predicates with the live Blood exports. This preserves
+the historical image and avoids embedding a full Wasm binary in argv.

@@ -123,6 +123,7 @@ COPY runtime/opencode/crab-browser/server.ts ./runtime/opencode/crab-browser/ser
 # The whole tree: the control server's imports are transitive, and a fixed file
 # list ships an image that cannot resolve a newly imported module.
 COPY src ./src
+COPY blood/backend/aboiteau_backend.wasm ./blood/backend/aboiteau_backend.wasm
 COPY stow-workspace.ts ./stow-workspace.ts
 COPY control-lifecycle.ts ./control-lifecycle.ts
 RUN chmod +x entrypoint.sh

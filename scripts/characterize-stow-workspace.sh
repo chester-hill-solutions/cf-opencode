@@ -117,6 +117,11 @@ overlay_control_server() {
     chmod 600 "$LOG_DIR/control-server-overlay.ts"
   fi
   expected_hash="$(shasum -a 256 "$LOG_DIR/control-server-overlay.ts" | awk '{print $1}')"
+  # Old images lack /app/blood. Stage only the matching binary, never the compiler store.
+  mkdir -p "$LOG_DIR/blood/backend"
+  cp "$ROOT/blood/backend/aboiteau_backend.wasm" "$LOG_DIR/blood/backend/"
+  bounded docker cp "$LOG_DIR/blood" "$CONTAINER_ID:/app/" \
+    || fail "could not copy controller Wasm to the stopped test container"
   # Every root-level module in control-server.ts's transitive import closure.
   for dependency in \
     control-lifecycle.ts \
@@ -127,11 +132,12 @@ overlay_control_server() {
     workspace-repository.ts \
     workspace-source-checkpoint.ts \
     workspace-sync.ts \
-    src/workspace-patch.ts \
-    src/workspace-review-changes.ts; do
+    workspace-preflight.ts; do
     bounded docker cp "$ROOT/$dependency" "$CONTAINER_ID:/app/$dependency" \
       || fail "could not copy controller dependency $dependency to the stopped test container"
   done
+  bounded docker cp "$ROOT/src" "$CONTAINER_ID:/app/" \
+    || fail "could not copy controller sources to the stopped test container"
   bounded docker cp "$LOG_DIR/control-server-overlay.ts" "$CONTAINER_ID:/app/control-server.ts" \
     || fail "could not apply the candidate control-server overlay to the stopped test container"
   bounded docker cp "$CONTAINER_ID:/app/control-server.ts" "$LOG_DIR/control-server-overlay-copied.ts" \
