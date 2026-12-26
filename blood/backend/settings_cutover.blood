@@ -1,0 +1,40 @@
+namespace aboiteau.backend
+
+// Guards run lazily against original JS values inside one transaction.
+priv const CUTOVER_POLICY: str = r#"{
+  "status":409,
+  "cancel":[["changed","reservation snapshot changed after preview"],["foreign","legacy or unrelated holds prevent cancellation"]],
+  "kind":"reservation",
+  "owner":["conversationID","reservationID"],
+  "reason":"cancelled_before_dispatch",
+  "replay":["cutoverID","sessionID","throughSeq","expectedSnapshotID"],
+  "different":"a different usage cutover receipt already exists",
+  "apply":[["changed","usage ledger changed after cutover preview"],["blockers","malformed legacy usage rows prevent cutover"],["holds","unresolved reservations prevent usage cutover"]],
+  "amounts":["costUSD","input","output"],
+  "sourced":true,
+  "historicalUsageUnreconciled":true
+}"#
+
+@export("settings_cutover_policy")
+pub fn wasm_settings_cutover_policy(mut out: [u8]) -> i32 {
+    write_text(CUTOVER_POLICY, mut out)
+}
+
+@export("settings_cancel_cost")
+pub fn wasm_settings_cancel_cost(value: f64) -> bool {
+    sul_valid_amount_number(value)
+}
+
+// Ignore count on mismatch: even reading snapshot.holds again is observable.
+priv fn cancellation_effect(present: bool, valid: bool, count: f64) -> str {
+    if present && !valid { return r#"{"conflict":"reservation ownership or fields do not match"}"# }
+    let limit: f64 = if present { 1.0 } else { 0.0 }
+    if count > limit { return r#"{"conflict":"legacy or unrelated holds prevent cancellation"}"# }
+    if present { return r#"{"released":true,"effects":["delete","put"]}"# }
+    r#"{"released":false,"effects":["put"]}"#
+}
+
+@export("settings_cancel_effect")
+pub fn wasm_settings_cancel_effect(present: bool, valid: bool, count: f64, mut out: [u8]) -> i32 {
+    write_text(cancellation_effect(present, valid, count), mut out)
+}

@@ -7767,3 +7767,23 @@ limit, it took 1.947 seconds. Typecheck, Blood lint and quality checks passed.
 The lint ratchet also captured earlier improvements in Slack interaction
 handling and the preflight test fixture. The 40-token duplication limit fell
 from 37 to 32 clones and from 309 to 272 duplicated lines.
+
+### Settings reservation cancellation and usage cutover
+
+Blood supplies ordered preview guards, replay fields, opening amounts, conflict
+messages and cancellation effects. Settings reads the original records lazily
+inside the storage transaction. A prior retirement bypasses preview, and a
+matching receipt returns unchanged. Cancellation validates ownership before
+counting holds and deletes a released hold before writing its retirement.
+Cutover copies each unsourced opening in row order, preserves stored metadata
+and writes the receipt last. IDs and amounts stay in JavaScript so lone UTF-16
+surrogates, signed zero and full-precision sequence numbers survive comparisons
+and projection.
+
+Against `f8740690`, 4,971 mocked transaction traces matched across both methods,
+including getter reads, injected failures, clock calls, storage operations and
+response bodies. In 21 alternating batches of 5,000 successful calls, median
+cancellation time went from 6.75 to 6.90 µs and four-row cutover from 18.86 to
+8.33 µs. These local timings include fixture creation and response consumption;
+concurrent load varied, so they do not establish a production speedup.
+The zero-import Wasm build grew by 2,973 bytes to 19,425,137 bytes.

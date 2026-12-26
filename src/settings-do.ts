@@ -1,3 +1,7 @@
+import {
+  cancellation, conflictResponse, cutoverReceipt, openingBalance, previewConflict, replayCutover, sourced,
+  type Cancellation, type Cutover,
+} from "./blood/api-settings-cutover.js"
 import { dayScans, oauthDeadline, retention, validOAuthExpiry } from "./blood/api-settings-retention.js"
 import { activeLease, currentBudget, leaseLimits } from "./blood/api-settings-budget.js"
 import { operatorInventory } from "./blood/api-settings-sources.js"
@@ -715,11 +719,7 @@ export class Settings extends DurableObject<Env> {
   }
 
   /** Retire an undispatched ID using the exact hold state captured by preview. */
-  private async cancelUsageReservation(input: {
-    conversationID: string
-    reservationID: string
-    expectedSnapshotID: string
-  }): Promise<Response> {
+  private async cancelUsageReservation(input: Cancellation): Promise<Response> {
     const result = await this.ctx.storage.transaction(async () => {
       const transaction = settingsReservationTransaction(this.ctx.storage)
       const retiredKey = retiredReservationKey(input.conversationID, input.reservationID)
@@ -728,111 +728,51 @@ export class Settings extends DurableObject<Env> {
       if (priorRetirement) return { retirement: priorRetirement, released: priorRetirement.released }
 
       const snapshot = await readUsageCutoverSnapshot(transaction, input.conversationID, input.reservationID)
-      if (snapshot.snapshotID !== input.expectedSnapshotID) return { conflict: "changed" as const }
-      if (snapshot.holds.some((hold) => hold.kind !== "reservation")) {
-        return { conflict: "unsupported-hold" as const }
-      }
-
+      const conflict = previewConflict("cancel", snapshot, input)
+      if (conflict) return conflict
       const holdKey = `reservation:${input.conversationID}`
       const hold = await transaction.get<ReservationHold>(holdKey)
-      if (hold) {
-        if (
-          hold.conversationID !== input.conversationID || hold.reservationID !== input.reservationID ||
-          !validStoredDate(hold.date) || !validAmount(hold.costUSD)
-        ) return { conflict: "mismatch" as const }
-      }
-      if (snapshot.holds.length > (hold ? 1 : 0)) return { conflict: "unsupported-hold" as const }
-
-      const retirement: ReservationRetirement = {
-        conversationID: input.conversationID,
-        reservationID: input.reservationID,
-        ...(hold ? { date: hold.date as string } : {}),
-        reason: "cancelled_before_dispatch",
-        retiredAt: Date.now(),
-        released: Boolean(hold),
-      }
-      if (hold) await transaction.delete(holdKey)
-      await transaction.put(retiredKey, retirement)
-      return { retirement, released: Boolean(hold) }
+      const plan = cancellation(input, snapshot, hold)
+      if ("conflict" in plan) return plan
+      if (plan.effects[0] === "delete") await transaction.delete(holdKey)
+      await transaction.put(retiredKey, plan.retirement)
+      return { retirement: plan.retirement, released: plan.released }
     })
-    if ("conflict" in result) {
-      const error = result.conflict === "changed"
-        ? "reservation snapshot changed after preview"
-        : result.conflict === "unsupported-hold"
-          ? "legacy or unrelated holds prevent cancellation"
-          : "reservation ownership or fields do not match"
-      return Response.json({ error }, { status: 409 })
-    }
+    if ("conflict" in result) return conflictResponse(result.conflict)
     return Response.json({ ok: true, retirement: result.retirement, released: result.released })
   }
 
   /** Apply one reviewed opening-balance cutover without releasing holds. */
-  private async applyUsageCutover(input: {
-    conversationID: string
-    cutoverID: string
-    expectedSnapshotID: string
-    sessionID: string
-    throughSeq: number
-  }): Promise<Response> {
+  private async applyUsageCutover(input: Cutover): Promise<Response> {
     const result = await this.ctx.storage.transaction(async () => {
       const transaction = settingsReservationTransaction(this.ctx.storage)
       const key = usageCutoverKey(input.conversationID)
       const existing = await transaction.get<UsageCutoverReceipt>(key)
-      if (existing) {
-        if (
-          existing.cutoverID === input.cutoverID && existing.sessionID === input.sessionID &&
-          existing.throughSeq === input.throughSeq &&
-          existing.expectedSnapshotID === input.expectedSnapshotID
-        ) return { receipt: existing }
-        return { conflict: "existing" as const }
-      }
-
+      if (existing) return replayCutover(existing, input)
       const snapshot = await readUsageCutoverSnapshot(transaction, input.conversationID)
-      if (snapshot.snapshotID !== input.expectedSnapshotID) return { conflict: "changed" as const }
-      if (snapshot.blockers.length > 0) return { conflict: "blockers" as const }
-      if (snapshot.holds.length > 0) return { conflict: "holds" as const }
+      const conflict = previewConflict("apply", snapshot, input)
+      if (conflict) return conflict
 
       const openingBalances: UsageOpeningBalance[] = []
       for (const row of snapshot.rows) {
-        if (row.sourced === true) continue
-        const opening = {
-          costUSD: row.costUSD as number,
-          input: row.input as number,
-          output: row.output as number,
-        }
+        const opening = openingBalance(row)
+        if (!opening) continue
         openingBalances.push({ date: row.date, ...opening })
         const stored = await transaction.get<UsageRow>(`usage:${row.date}:${input.conversationID}`)
         await transaction.put(`usage:${row.date}:${input.conversationID}`, {
           ...stored,
           ...opening,
-          sourced: true,
+          sourced,
           legacyOpening: opening,
           cutoverID: input.cutoverID,
           updatedAt: Date.now(),
         })
       }
-      const receipt: UsageCutoverReceipt = {
-        cutoverID: input.cutoverID,
-        sessionID: input.sessionID,
-        throughSeq: input.throughSeq,
-        expectedSnapshotID: input.expectedSnapshotID,
-        openingBalances,
-        createdAt: Date.now(),
-        historicalUsageUnreconciled: true,
-      }
+      const receipt = cutoverReceipt(input, openingBalances)
       await transaction.put(key, receipt)
       return { receipt }
     })
-    if ("conflict" in result) {
-      const error = result.conflict === "changed"
-        ? "usage ledger changed after cutover preview"
-        : result.conflict === "blockers"
-          ? "malformed legacy usage rows prevent cutover"
-        : result.conflict === "holds"
-          ? "unresolved reservations prevent usage cutover"
-          : "a different usage cutover receipt already exists"
-      return Response.json({ error }, { status: 409 })
-    }
+    if ("conflict" in result) return conflictResponse(result.conflict)
     return Response.json({ ok: true, ...result.receipt })
   }
 

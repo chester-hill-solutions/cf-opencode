@@ -1,0 +1,16 @@
+namespace aboiteau.backend
+
+test "settings_cutover cancellation precedence and ordered effects" {
+    assert cancellation_effect(true, false, 2.0).contains("ownership")
+    assert cancellation_effect(true, true, 2.0).contains("unrelated")
+    assert cancellation_effect(false, true, 1.0).contains("unrelated")
+    assert cancellation_effect(false, true, 0.0) == r#"{"released":false,"effects":["put"]}"#
+    assert cancellation_effect(true, true, 0.0) == r#"{"released":true,"effects":["delete","put"]}"#
+    assert wasm_settings_cancel_cost(0.0)
+    assert !wasm_settings_cancel_cost(-0.1)
+}
+
+test "settings_cutover replay and preview guard order" {
+    assert CUTOVER_POLICY.contains(r#"["cutoverID","sessionID","throughSeq","expectedSnapshotID"]"#)
+    assert CUTOVER_POLICY.contains(r#"["changed","usage ledger changed after cutover preview"],["blockers","malformed legacy usage rows prevent cutover"],["holds","#)
+}
