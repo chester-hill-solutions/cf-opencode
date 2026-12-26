@@ -1,0 +1,123 @@
+namespace aboiteau.backend
+
+// Only public constants, indexes, clocks and predicates cross this boundary.
+@export("provider_store_config")
+pub fn wasm_provider_store_config(mut out: [u8]) -> i32 {
+    write_text("{\"path\":\"https://settings${AP_PROVIDER_PATH}\",\"record\":\"agent-provider-snapshot\",\"account\":\"/provider-account\",\"margin\":300000,\"unavailable\":\"provider storage unavailable\",\"mismatch\":\"provider revision mismatch\",\"refused\":\"provider storage write refused\",\"empty\":{\"revision\":0,\"credentials\":[],\"managed\":[]}}", mut out)
+}
+
+@export("provider_store_next")
+pub fn wasm_provider_store_next(revision: f64) -> f64 { revision + 1.0 }
+
+// NaN for a non-number, -1 for a non-string.
+@export("provider_store_accept")
+pub fn wasm_provider_store_accept(saved: f64, next: f64, length: f64) -> bool {
+    next == wasm_provider_store_next(saved) && length >= 0.0 && length <= 100_000.0
+}
+
+@derive(std.Json)
+pub struct ProviderEdit {
+    replacing: Vec<bool>
+    append: bool
+    // Equal integration IDs share a host-local integer. Last slot is the edit.
+    managed: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct ProviderSlots {
+    credentials: Vec<u64>
+    managed: Vec<u64>
+}
+
+pub fn provider_slots(edit: ProviderEdit) -> ProviderSlots {
+    let slots = ProviderSlots { credentials: [], managed: [] }
+    for i in 0..edit.replacing.len() {
+        if !edit.replacing[i] { slots.credentials.push(i) }
+    }
+    if edit.append { slots.credentials.push(edit.replacing.len()) }
+    // Keep first occurrence, even on disconnect (checkpoint tombstone).
+    let seen: Set<u64> = Set.new()
+    for i in 0..edit.managed.len() {
+        if seen.insert(edit.managed[i]) { slots.managed.push(i) }
+    }
+    slots
+}
+
+@export("provider_store_edit")
+pub fn wasm_provider_store_edit(input: [u8], mut out: [u8]) -> i32 {
+    let edit = std.json.decode_bytes<ProviderEdit>(input) catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode(provider_slots(edit)), mut out)
+}
+
+@export("provider_store_desired")
+pub fn wasm_provider_store_desired(oauth: bool, expires: f64, now: f64) -> bool {
+    !oauth || expires > now
+}
+
+@derive(Copy, std.Json)
+pub struct ProviderLocal {
+    pending: bool
+    managed: bool
+}
+
+@derive(std.Json)
+pub struct ProviderInventory {
+    account: bool
+    local: Vec<ProviderLocal>
+    desired: Vec<bool>
+}
+
+@derive(std.Json)
+pub struct ProviderOrder {
+    inspect: Vec<u64>
+    install: Vec<u64>
+}
+
+// Finish all removals before install. Keep duplicates: each desired slot
+// compares against the original inventory.
+pub fn provider_order(items: ProviderInventory) -> ProviderOrder {
+    let order = ProviderOrder { inspect: [], install: [] }
+    for i in 0..items.local.len() {
+        let item = items.local[i]
+        let inspect = if items.account { !item.pending } else { item.managed }
+        if inspect { order.inspect.push(i) }
+    }
+    for i in 0..items.desired.len() {
+        if items.desired[i] { order.install.push(i) }
+    }
+    order
+}
+
+@export("provider_store_order")
+pub fn wasm_provider_store_order(input: [u8], mut out: [u8]) -> i32 {
+    let items = std.json.decode_bytes<ProviderInventory>(input) catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode(provider_order(items)), mut out)
+}
+
+// 0 keep, 1 remove, 2 create, 3 activate.
+@export("provider_store_action")
+pub fn wasm_provider_store_action(install: i32, found: i32, active: i32) -> i32 {
+    if found == 0 { return if install != 0 { 2 } else { 1 } }
+    if install != 0 && active == 0 { 3 } else { 0 }
+}
+
+@export("provider_store_projection")
+pub fn wasm_provider_store_projection(oauth: i32, string_org: i32, mut out: [u8]) -> i32 {
+    if oauth == 0 { return write_text("null", mut out) }
+    write_text("{\"type\":\"oauth\",\"org\":${string_org != 0},\"refresh\":\"\",\"expires\":0}", mut out)
+}
+
+@export("provider_store_route")
+pub fn wasm_provider_store_route(scoped: i32, get: i32, put: i32) -> i32 {
+    if scoped == 0 { return 403 }
+    if get != 0 { 200 } else if put != 0 { 204 } else { 405 }
+}
+
+@export("provider_store_expiry")
+pub fn wasm_provider_store_expiry(input: [u8]) -> i32 {
+    let oauth = std.json.decode_bytes<Vec<bool>>(input) catch { std.json.Bad { .. } => { return -2 } }
+    for i in 0..oauth.len() {
+        if oauth[i] { return i.to_i32() }
+    }
+    -1
+}

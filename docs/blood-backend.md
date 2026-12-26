@@ -5520,3 +5520,28 @@ order and errors. Median microseconds per call over seven alternating warm
 25.19, save 4.31 → 6.83, list 3.07 → 4.06. These local timings exclude
 network I/O and vary with host load. The zero-import Wasm is 18,201,293 bytes,
 SHA-256 `602bb1e145c9deb2c23a313553f74c0c633a169bb164bc768d40aae787140aee`.
+
+### Agent provider store
+
+`agent_provider_store.blood` uses the provider path and the existing tenancy
+key helpers (via `src/agent-provider-store.ts`). The typed portal sends only
+scalar facts, clock values, booleans and local integer tags. Blood checks the
+next revision and UTF-16 ciphertext length, orders replacement and tombstone
+slots, and selects the first OAuth expiry. The host keeps vault operations,
+decrypted revision comparison, credential equality and the single storage put
+that updates onboarding without advancing the preferences revision.
+
+After listing, the host samples the clock once per OAuth entry. Blood orders
+eligible local and desired slots, protecting pending account labels or limiting
+workspace removals to managed integrations. The host waits for all removals
+before projecting and installing entries against the original list. Blood
+specifies blank refresh, zero expiry and the organization inclusion flag;
+the host binds access, method and optional string organization locally.
+
+Against `0790589e`, 4,564 mocked Bun comparisons matched, including errors,
+clock reads and effect order. Median µs/call in seven alternating warm batches
+of 1,000 (original → port): PUT 4.44 → 1.35, save 6.00 → 6.98, reconcile
+1.93 → 13.78 (seven local and seven snapshot entries). Timings varied under
+load and exclude real crypto, storage and network latency. Zero-import Wasm:
+18,250,251 bytes, SHA-256
+`d72ab6f2b5632bc1b364a536938a437404b11723a99f6fbed3aff353107576c6`.
