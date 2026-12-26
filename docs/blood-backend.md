@@ -8061,3 +8061,16 @@ The integrated run passed 1,712 Blood tests (1,695 cached), 48 focused Bun
 tests and 44 Workers tests. Typecheck, build, check, lint and quality passed.
 Quality excluded the three unrelated `.eval.*` snapshots. The conversation
 file limit fell by two lines and the active-work complexity allowance was removed.
+
+### Stored conversation reads and patch guards
+
+Blood selects the current queue or legacy singleton, supplies its defaults,
+and orders protected patch keys. The host preserves the spread order and
+repeated getter reads, including the legacy acceptance of arrays in object
+fields. Stored values and queued messages stay on the host.
+
+Against `3677acd6`, 10,000 mixed stored rows and 1,500 getter/fault traces
+matched. Median normalization increased from 0.196 to 0.367 µs across
+thirteen alternating batches of 10,000. Eight native, 59 Bun and 53 Workers
+tests passed, plus build, check, lint, typecheck and quality. The previous
+read complexity allowance was removed.

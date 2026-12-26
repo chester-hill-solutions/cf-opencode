@@ -301,6 +301,9 @@ export interface BloodExports extends ProviderEgressWasmExports, CredentialBroke
   workspace_patch_filename(commit: number, commitLength: number, out: number, outLength: number): number
   workspace_patch_header(input: number, length: number, out: number, outLength: number): number
   parse_workspace_patch(bytes: number, bytesLength: number, expected: number, expectedLength: number, expectedPresent: number, out: number, outLength: number): number
+  state_read_defaults(out: number, length: number): number
+  state_read_queue(array: number, legacy: number): 0 | 1 | 2
+  state_read_field(stage: number, yes: boolean): 0 | 1 | 2
   allowed_from(out: number, outLength: number): number
   can_transition(from: number, fromLength: number, to: number, toLength: number): number
   is_conversation_lease_record(input: number, length: number): number

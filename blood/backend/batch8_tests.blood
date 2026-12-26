@@ -183,3 +183,12 @@ test "conversation lease, job and idle records" {
     assert !embedded_marker_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"schemaVersion":2,"owner":"embedded"}"#)))
     assert !embedded_marker_cursor(std.json.Cursor.new(std.bytes.of_str("[]")))
 }
+
+test "modern queue takes precedence over legacy singleton" {
+    assert state_read_queue(1, 1) == 1
+    assert state_read_queue(0, 1) == 2
+    assert state_read_queue(0, 0) == 0
+    assert state_read_field(1, true) == 2
+    assert state_read_field(2, true) == 1
+    assert state_read_field(2, false) == 0
+}

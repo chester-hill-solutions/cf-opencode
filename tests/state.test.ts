@@ -502,3 +502,22 @@ describe("budget hold transactions", () => {
     expect(Object.hasOwn(state, "settlementError")).toBe(true)
   })
 })
+
+test("legacy state normalization keeps native identities and patch refusal order", async () => {
+  const storage = fakeStorage()
+  const store = new ConversationStore(storage)
+  const pending: string[] = []
+  const queue: QueuedMessage[] = []
+  const seen: string[] = []
+  storage.map.set("state", { queued: { text: "old", attempts: 0 }, queue, seen, pending, permissionNotifications: false })
+  const result = await store.get()
+  expect(result.queue).toBe(queue)
+  expect(result.seen).toBe(seen)
+  expect(Object.is(result.pending, pending)).toBe(true)
+  expect(result.permissionNotifications).toEqual({})
+  expect(Object.hasOwn(result, "queued")).toBe(false)
+  await expect(store.patch({ workspaceRepository: undefined, slackControlHistory: undefined }))
+    .rejects.toThrow("Slack control provenance requires a claimed control event")
+  await expect(store.patch({ workspaceRepositoryImport: undefined }))
+    .rejects.toThrow("Workspace repository binding conflicts with existing workspace state.")
+})

@@ -15,6 +15,7 @@ import {
 } from "./workspace-repository"
 
 import { parseWorkspaceControlEvent, workspaceControlEventKey, type WorkspaceControlEvent } from "./workspace-profile"
+import { protectedPatch, storedConversation } from "./blood/state-read.js"
 import { clearRequest, rememberBatch, reuseNotification, syncSnapshot, updateNotification } from "./blood/state-permissions.js"
 import { freshWorkspaceRepositoryState, repositoryAcknowledgement, repositorySelection } from "./blood/state-repository.js"
 import { defaultDepth, freshActivity, queueInsertion, validActivityTime, cancellationTarget, claimedHead, eligibleTurn, failurePhase, idleAfterRemoval, ownsHead, recordFailure, settleCancellation, settlement } from "./blood/state-queue.js"
@@ -97,23 +98,7 @@ export class ConversationStore {
    */
   private async read(): Promise<ConversationState> {
     const state = await this.storage.get<ConversationState>("state")
-    const legacy = state?.queued
-    const queue = Array.isArray(state?.queue) ? state.queue : legacy ? [{
-      ...legacy,
-      id: legacy.id ?? "legacy-queued",
-      enqueuedAt: legacy.enqueuedAt ?? 0,
-      source: legacy.source ?? (legacy.slack ? "slack" : "http"),
-    }] : []
-    const { queued: _legacyQueued, ...normalized } = state ?? {}
-    return {
-      ...normalized,
-      queue,
-      seen: Array.isArray(state?.seen) ? state.seen : [],
-      pending: state?.pending && typeof state.pending === "object" ? state.pending : {},
-      permissionNotifications: state?.permissionNotifications && typeof state.permissionNotifications === "object"
-        ? state.permissionNotifications
-        : {},
-    }
+    return storedConversation(state)
   }
 
   /**
@@ -251,8 +236,7 @@ export class ConversationStore {
 
   /** Merge fields into the latest state instead of writing a stale snapshot. */
   async patch(patch: Partial<ConversationState>): Promise<ConversationState> {
-    if (Object.hasOwn(patch, "slackControlHistory")) throw new Error("Slack control provenance requires a claimed control event")
-    if (Object.hasOwn(patch, "workspaceRepository") || Object.hasOwn(patch, "workspaceRepositoryImport")) throw new WorkspaceRepositoryConflictError()
+    if (protectedPatch(patch)) throw new WorkspaceRepositoryConflictError()
     return this.transact((state) => {
       const next = { ...state, ...patch }
       return { next, result: next }

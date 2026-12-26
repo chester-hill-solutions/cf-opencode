@@ -43,3 +43,23 @@ pub fn wasm_can_transition(from: [u8], to: [u8]) -> bool {
     let to_text = match read_text(to) { .Some(v) => v, .None => { return false } }
     can_transition(from_text, to_text)
 }
+
+// Normalize legacy rows without passing queue text, notifications or IDs.
+@export("state_read_defaults")
+pub fn state_read_defaults(mut out: [u8]) -> i32 {
+    write_text(r#"{"id":"legacy-queued","enqueuedAt":0,"sources":["http","slack"],"protected":["slackControlHistory","workspaceRepository","workspaceRepositoryImport"],"provenance":"Slack control provenance requires a claimed control event"}"#, mut out)
+}
+
+@export("state_read_queue")
+pub fn state_read_queue(array: i32, legacy: i32) -> i32 {
+    if array == 1 { return 1 }
+    if legacy == 1 { 2 } else { 0 }
+}
+
+// Object-valued fields historically accept arrays. Probe the type only
+// after a truthy first read, then return the original object on success.
+@export("state_read_field")
+pub fn state_read_field(stage: i32, yes: bool) -> i32 {
+    if !yes { return 0 }
+    if stage == 1 { 2 } else { 1 }
+}
