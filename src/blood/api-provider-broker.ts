@@ -1,6 +1,8 @@
 import { callOut, wasm } from "./runtime.js"
 
 export interface ProviderBrokerWasmExports {
+  repository_requested_usd(): number
+  repository_budget_exceeded(spent: number, reserved: number, slots: number, limit: number): 0 | 1
   provider_broker_refusal(status: number): 429 | 503
   provider_broker_plan(out: number, length: number): number
   provider_broker_expiry(created: number): number
@@ -24,6 +26,17 @@ type Egress = {
 }
 
 type Repository = {
+  callLimit: 3
+  turnPattern: string
+  unavailable: string
+  operation: "dispatch"
+  eligible: ("enabled" | "local" | "pinned" | "dispatch" | "audience")[]
+  target: ("key" | "slot")[]
+  checkout: ("selection" | "commit")[]
+  responsesOK: ("config" | "today")[]
+  usage: ("reconciled" | "current" | "budget" | "model" | "isolated")[]
+  credential: ("owner" | "revision")[]
+  decision: ("allow" | "fingerprint")[]
   prepare: ("stopped" | "pinned" | "inspect" | "intercept")[]
   boot: ("running" | "image" | "label")[]
   session: ("fingerprint" | "conversation" | "live" | "revision" | "generation" | "sameGeneration")[]
@@ -63,6 +76,8 @@ function checkGuards<K extends string>(guards: K[], read: Record<K, () => boolea
 
 export const providerBroker = {
   repository: plan.repository,
+  requestedUSD: wasm.repository_requested_usd,
+  budgetExceeded: wasm.repository_budget_exceeded,
   checkGuards,
   egress: plan.egress,
   refusal: wasm.provider_broker_refusal,
