@@ -14,3 +14,27 @@ export const vaultAccess = {
     return JSON.parse(callOut((p, n) => wasm.vault_access_failure(Number(read), Number(native), p, n))) as Failure
   },
 }
+
+type CredentialFailure = {
+  event: "credential.read.failed"
+  fields: { key: string | null; status?: number | null; reason?: string | null }
+}
+type WriteFailure = {
+  event: "credential.write.failed"
+  fields: { key: string | null; status: number | null }
+  message: string
+}
+
+export const credential = {
+  refused(ok: boolean): boolean {
+    return wasm.credential_read(Number(Boolean(ok))) === 1
+  },
+  failure(caught: boolean, detail: boolean): CredentialFailure {
+    return JSON.parse(callOut((p, n) =>
+      wasm.credential_read_failure(Number(caught), Number(detail), p, n),
+    )) as CredentialFailure
+  },
+  write(ok: boolean): WriteFailure | null {
+    return JSON.parse(callOut((p, n) => wasm.credential_write(Number(Boolean(ok)), p, n))) as WriteFailure | null
+  },
+}

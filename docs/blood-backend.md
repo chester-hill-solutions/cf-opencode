@@ -5691,3 +5691,25 @@ and injected response failures. Median µs/call over 11 alternating warm batches
 (4,000 each). These measure mock calls and response construction without
 storage, decryption or network I/O. Zero-import Wasm: 18,301,315 bytes,
 SHA-256 `438b86204daa4703f7b360ad103477b77b6f5564a5015884660395c4fcc35f36`.
+
+### Settings credential reads and writes
+
+`credential_read.blood` selects the read path and returns ordered failure
+fields, event names, the non-Error fallback and the write refusal message.
+`src/blood/api-vault-access.ts` passes only success, exception and detail
+flags. Each failure gets fresh fields; the host fills existing slots so a
+missing reason remains absent and an empty native message remains present.
+
+`src/credential-read.ts` keeps Settings HTTP, request serialization, status,
+keys, values, raw details, exceptions and logging on the host. Literal
+`body.value` and `body.error` accesses preserve Bun's null-body diagnostics.
+Only a refused read tolerates a rejected JSON parse. Write transport errors
+propagate; an HTTP refusal logs before throwing.
+
+Against `a78af357`, 748 Bun mock comparisons matched, including getter order,
+own telemetry keys, JSON failures, logger throws and native errors. Median
+µs/call across 11 alternating warm batches of 10,000 (original → port):
+read 0.194 → 0.352, refused read 0.633 → 1.715, write 0.195 → 0.361,
+refused write 1.023 → 2.482. These omit network, storage and log output.
+Zero-import Wasm: 18,303,250 bytes, SHA-256
+`4f1385a598d6d0f719f5a4da81fc0c94ece89667f17b28238d69f0525125985c`.
