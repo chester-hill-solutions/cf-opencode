@@ -5,6 +5,9 @@ type Read = { effect: "fetch" | "recordFetch"; url: string }
 type Interaction = { effect: "recordForward"; url: string }
 
 interface WorkerSteps {
+  authProvider: "email" | "slack" | null
+  permission: "decision" | "note" | { error: string }
+  permissionTarget: Failure | { url: string; method: "POST" }
   settings: { method: "explicit" | "GET" | "POST"; body: boolean }
   token: Failure | "verify"
   verified: Failure | null
@@ -33,6 +36,15 @@ interface WorkerSteps {
 }
 
 export const workerRoutesBackend = {
+  publicPermission(body: Record<string, unknown>) {
+    const { decision, message } = body
+    const length = message === undefined ? 0 : typeof message === "string" ? message.length : -1
+    const plan = workerRoutesBackend.workerRouteStep("permission", typeof decision === "string" ? decision : "", length)
+    if (typeof plan === "object") return plan
+    const accepted = decision as "once" | "always" | "reject"
+    return plan === "note" ? { decision: accepted, message: message as string } : { decision: accepted }
+  },
+
   workerRouteStep<K extends keyof WorkerSteps>(operation: K, value = "", count = 0): WorkerSteps[K] {
     const { firstPointer, firstLength, secondPointer, secondLength } = writePair(operation, value)
     return JSON.parse(callOut((out, size) =>

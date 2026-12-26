@@ -3,7 +3,7 @@ import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
 import { providerChannel, providerIngressError, providerPath } from "./provider-channel/routes"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
-import { PERMISSION_FEEDBACK_MAX } from "./conversation/control-plane"
+import { backend } from "./blood/backend"
 import { annotate, traceId } from "./telemetry"
 import { checkAlerts } from "./alert-scheduling"
 import { recoveryRequest } from "./recovery"
@@ -215,26 +215,6 @@ async function nativeCheckGrantRevokeRoute(request: Request, suffix: string[], c
   })
 }
 
-/** HTTP/SSE adapter: any client can drive a conversation. */
-/** An absent note is allowed; a malformed or oversized one is not. */
-function denialNote(value: unknown): { ok: true; message?: string } | { ok: false } {
-  if (value === undefined) return { ok: true }
-  if (typeof value !== "string" || value.length > PERMISSION_FEEDBACK_MAX) return { ok: false }
-  return { ok: true, ...(value ? { message: value } : {}) }
-}
-
-/** Accept one supported decision and its optional denial note. */
-function permissionBody(value: unknown): ({ decision: PermissionRequest["decision"] } & { message?: string }) | { error: string } {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "decision is required" }
-  const { decision, message } = value as { decision?: unknown; message?: unknown }
-  if (decision !== "once" && decision !== "always" && decision !== "reject") {
-    return { error: "decision is required" }
-  }
-  const note = denialNote(message)
-  if (!note.ok) return { error: `message must be at most ${PERMISSION_FEEDBACK_MAX} characters` }
-  return { decision, ...(note.message ? { message: note.message } : {}) }
-}
-
 /** `POST .../permissions/:id`: validate one decision and forward it with any denial note. */
 async function permissionRoute(
   conversation: { fetch(input: string, init?: RequestInit): Promise<Response> },
@@ -243,15 +223,16 @@ async function permissionRoute(
   record: () => void,
 ): Promise<Response> {
   const requestID = safeDecode(rawID ?? "")
-  if (!requestID) return Response.json({ error: "invalid request id" }, { status: 400 })
+  const target = backend.workerRouteStep("permissionTarget", "", Number(Boolean(requestID)))
+  if ("error" in target) return Response.json({ error: target.error }, { status: target.status })
   const parsed = await parseObjectJson(request)
   if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-  const body = permissionBody(parsed.value)
+  const body = backend.publicPermission(parsed.value)
   if ("error" in body) return Response.json({ error: body.error }, { status: 400 })
   record()
-  const res = await conversation.fetch("https://conversation/permission", {
-    method: "POST",
-    body: JSON.stringify({ requestID, ...body } satisfies PermissionRequest),
+  const res = await conversation.fetch(target.url, {
+    method: target.method,
+    body: JSON.stringify({ requestID: requestID as string, ...body } satisfies PermissionRequest),
   })
   return new Response(res.body, { status: res.status, headers: res.headers })
 }

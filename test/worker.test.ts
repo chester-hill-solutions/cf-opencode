@@ -482,3 +482,16 @@ describe("public message forwarding", () => {
     expect(trace).toEqual(["https://conversation/message/replay", '{"delivery":"queue","replaceQueue":false,"text":" x ","transport":"http"}'])
   })
 })
+
+it("validates the permission decision before counting UTF-16 note units", async () => {
+  const send = (decision: string, message: unknown) => SELF.fetch(BASE + "/api/conversations/demo/permissions/req", {
+    method: "POST", headers: API, body: JSON.stringify({ decision, message }),
+  })
+  const long = "😀".repeat(251)
+  expect(await (await send("unknown", long)).json()).toEqual({ error: "decision is required" })
+  for (const note of [long, null]) {
+    const response = await send("reject", note)
+    expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({ error: "message must be at most 500 characters" })
+  }
+})

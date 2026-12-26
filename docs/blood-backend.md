@@ -645,6 +645,8 @@ listed decisions are resolved inside Blood.
 | `src/harness-feedback-config.ts` | `harness_feedback_config.blood` | Configuration availability and preflight | Environment reads, secret comparisons and URL parsing |
 | `src/harness-feedback-routes.ts` | `harness_feedback_routes.blood` | Route selection and feedback refusal order | Request reads, authentication and response construction |
 | `src/index-messages.ts` | `message_pipeline.blood` | Public message validation, grant precedence, replay and forwarding | Request decoding, callbacks and fetch |
+| `src/harness-feedback-github.ts` | `harness_feedback_github.blood` | Approval, issue creation and rate limits | GitHub I/O, credentials, clocks and hashing |
+| `src/auth-routes.ts` | `worker_routes.blood` | Auth provider dispatch and path boundaries | URL parsing and provider calls |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -7532,3 +7534,15 @@ request fields, cancellation and header reads. Bun 1.4.4 median µs/call
 over five alternating 2,000-call batches after warmup (including Wasm):
 valid approval 1.67 → 2.16, mocked 403 lookup 1.74 → 1.99, mocked 403
 creation 2.92 → 2.84.
+
+### Auth provider dispatch and public permission replies
+
+The Worker route table distinguishes Slack path segments from email fallback.
+Permission forwarding uses the control plane's supported decisions and
+500-unit feedback limit. The adapter supplies the original UTF-16 length
+and keeps note text off the ABI. The HTTP route validates the request ID
+before reading the body and records only accepted requests.
+
+All 405 path and permission comparisons matched. Median validation rose
+from 0.035 to 0.254 µs over eleven alternating batches of 5,000. Checks
+passed for 1,668 Blood tests, 68 Workers tests, typecheck and quality.

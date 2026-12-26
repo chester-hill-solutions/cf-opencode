@@ -858,9 +858,13 @@ pub fn control_plane_permission_owner_session_value(document: std.json.Value) ->
     ca_set(out, "sessionID", ctrlp_str(session_id))
 }
 
+pub fn ctrlp_supported_decision(value: str) -> bool {
+    value == "once" || value == "always" || value == "reject"
+}
+
 pub fn control_plane_permission_reply_decision_value(document: std.json.Value) -> std.json.Value {
     let supported = match ca_opt_field(document, "decision") {
-        .Some(.Str { value }) => value == "once" || value == "always" || value == "reject",
+        .Some(.Str { value }) => ctrlp_supported_decision(value),
         _ => false,
     }
     if supported {

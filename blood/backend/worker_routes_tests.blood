@@ -38,3 +38,18 @@ test "worker settings presence, alert methods and bearer outcomes" {
     assert worker_route_step(std.bytes.of_str("token"), [], 0, mut out) == -1
     assert worker_route_step(std.bytes.of_str("unknown"), [], 0, mut out) == -2
 }
+
+test "public auth routing respects exact segment boundaries" {
+    assert worker_step("authProvider", "/api/auth", 0) == r#""email""#
+    assert worker_step("authProvider", "/api/auth/slack", 0) == r#""slack""#
+    assert worker_step("authProvider", "/api/auth/slack/callback", 0) == r#""slack""#
+    assert worker_step("authProvider", "/api/auth/slackish", 0) == r#""email""#
+    assert worker_step("authProvider", "/api/author", 0) == "null"
+}
+
+test "permission denial length is checked after the decision" {
+    assert worker_step("permission", "no", 501) == r#"{"error":"decision is required"}"#
+    assert worker_step("permission", "once", 0) == r#""decision""#
+    assert worker_step("permission", "always", 500) == r#""note""#
+    assert worker_step("permission", "reject", 501) == r#"{"error":"message must be at most 500 characters"}"#
+}

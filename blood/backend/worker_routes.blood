@@ -4,6 +4,21 @@ namespace aboiteau.backend
 // including the host UTF-8 decoder's handling of a leading BOM.
 priv fn worker_step(op: str, value: str, count: u32) -> str {
     match op {
+        "authProvider" => {
+            if value == "/api/auth/slack" || value.starts_with("/api/auth/slack/") { return r#""slack""# }
+            if value == "/api/auth" || value.starts_with("/api/auth/") { return r#""email""# }
+            "null"
+        },
+        "permission" => {
+            if !ctrlp_supported_decision(value) { return r#"{"error":"decision is required"}"# }
+            if count.to_u64() > CP_PERMISSION_FEEDBACK_MAX {
+                return "{\"error\":\"message must be at most $CP_PERMISSION_FEEDBACK_MAX characters\"}"
+            }
+            if count == 0 { r#""decision""# } else { r#""note""# }
+        },
+        "permissionTarget" => if count == 0 {
+            r#"{"status":400,"error":"invalid request id"}"#
+        } else { r#"{"url":"https://conversation/permission","method":"POST"}"# },
         "settings" => {
             let method = if count >= 2 { "explicit" } else if count == 1 { "POST" } else { "GET" }
             let body = if count % 2 == 1 { "true" } else { "false" }
