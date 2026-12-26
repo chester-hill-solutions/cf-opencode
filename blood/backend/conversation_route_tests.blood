@@ -77,3 +77,14 @@ test "conversation boundary separates context, turn fallback, copy and Slack" {
     assert conversation_boundary(42, true) == 0
     assert conversation_boundary(42, false) == 9
 }
+
+test "conversation command failures and steering outcomes" {
+    assert conversation_boundary(50, true) == 54
+    assert conversation_boundary(50, false) == 55
+    assert conversation_boundary(51, true) == 56
+    assert conversation_boundary(51, false) == 52
+    assert conversation_boundary(52, true) == 57
+    assert conversation_boundary(52, false) == 53
+    assert conversation_boundary(53, true) == 58
+    assert conversation_boundary(53, false) == 59
+}

@@ -172,12 +172,48 @@ priv fn cv_reply(stage: str) -> str {
     }
 }
 
+@derive(std.Json)
+priv struct CommandNotices {
+    cold: str
+    failed: str
+    idle: str
+    accepted: str
+    ambiguous: str
+    unknown: str
+    refused: str
+    usage: str
+    provider: str
+    threadPattern: str
+    providerBytes: i32
+    coldCode: str
+    inactive: str
+}
+
+priv fn command_notices() -> str {
+    std.json.encode<CommandNotices>(CommandNotices {
+        cold: "Check not queued: the workspace is not warm. Restore it in Work Review if a checkpoint is available, or start it from its conversation. When the workspace is idle, retry the same check command. This command did not start a runtime or model.",
+        failed: "Check could not be queued. A bound, idle, warm workspace and the configured trusted collector are required. Inspect !repo and !checks; no check execution was authorized by this refusal.",
+        idle: "No running turn to steer. Send a normal message to start or queue work.",
+        accepted: "Guidance accepted; the running turn may use it at its next step. No new budget hold was created.",
+        ambiguous: "ambiguous",
+        unknown: "Steering outcome is unknown; do not resend automatically: ",
+        refused: "Steering was refused: ",
+        usage: "Usage is temporarily unavailable",
+        provider: "Provider source unavailable",
+        threadPattern: r"^{channel}:\d+\.\d+$",
+        providerBytes: 65536,
+        coldCode: WC_RUNTIME_NOT_WARM,
+        inactive: DC_NO_ACTIVE_TURN,
+    })
+}
+
 pub fn conversation_route_abi(input: [u8], mut out: [u8]) -> i32 {
     let .Some(doc) = ca_input_object(input) else { return -2 }
     let .Some(stage) = ca_field_string(doc, "stage") else { return -2 }
     if ca_opt_field(doc, "path").is_some() && ca_field_string(doc, "path").is_none() { return -2 }
     if ca_opt_field(doc, "method").is_some() && ca_field_string(doc, "method").is_none() { return -2 }
     if ca_opt_field(doc, "yes").is_some() && ca_field_bool(doc, "yes").is_none() { return -2 }
+    if stage == "commands" { return write_text(command_notices(), mut out) }
     let reply = cv_reply(stage)
     if reply != "" { return write_text(reply, mut out) }
     let effects = cv_effects(stage, doc)
@@ -215,6 +251,10 @@ pub fn conversation_boundary(step: i32, yes: bool) -> i32 {
         30 => if yes { 5 } else { 6 }, // session: fetch context or refuse
         40 => if yes { 7 } else { 41 }, // nullish turn: consult storage
         41 => if yes { 8 } else { 0 }, // truthy turn: copy and stamp
+        50 => if yes { 54 } else { 55 }, // check failure
+        51 => if yes { 56 } else { 52 }, // inactive turn
+        52 => if yes { 57 } else { 53 }, // steering accepted
+        53 => if yes { 58 } else { 59 }, // ambiguous or refused
         42 => if yes { 0 } else { 9 }, // explicit Slack opt-out
         _ => 0,
     }

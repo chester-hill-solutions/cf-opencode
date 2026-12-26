@@ -1,4 +1,4 @@
-import { slackIngressBackend } from "./blood/api-slack-ingress"
+import { slackIngressBackend } from "./blood/api-slack-ingress.js"
 
 export const SLACK_CANARY_CHANNEL = "C0A5YNXLP6C"
 export interface SlackCanaryOptions {
