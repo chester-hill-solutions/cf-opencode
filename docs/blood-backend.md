@@ -5814,3 +5814,31 @@ flags. The host fills the slots with the original strings and context digest,
 then uses the existing operator proof canonicalizer and Web Crypto hash.
 The new portal receives no IDs, generations, context, reasoning, permission
 records or form contents. Canonical context serialization stays host-side.
+
+### Device grant and provider credential custody (2026-12-25)
+
+`device-credentials.ts` takes a detached host JSON snapshot, preserving omitted
+fields, non-finite markers, key order and lone-surrogate replacement. Renewal
+and commit share per-call array indices. Blood selects the first matching
+entry and evaluates expiry and device facts. The host restores that entry,
+fills the JSON request's `refresh_token` field and merges rotated values
+using Blood's expiry. Token validation uses nonempty string stand-ins;
+organization comparisons use temporary string IDs. Catalogue matching sees
+only credential and integration IDs from each credential. No recursive
+field-name substitution touches ordinary metadata.
+
+At `cedb3212` all nine synthetic memory scans failed. After projection all
+nine passed, including invalid-token and key-commit paths. Run
+`bun test tests/device-credentials.test.ts` for the scans and raw ABI
+differential. Only use synthetic inputs: the differential and benchmark
+deliberately exercise the old raw calls. These tests cover the specified
+wrappers; they provide no guarantee of JavaScript heap erasure or protection
+for unrelated callers, catalogue data, IDs, labels or issuer strings.
+
+`bun bench/device-credentials.ts` on Bun 1.4.4, median of five 500-call
+batches after 100 warmups, microseconds per call (raw → projected):
+
+| Token bytes each | Renew | Apply | Token | Commit | Catalogue |
+| --- | --- | --- | --- | --- | --- |
+| 64 | 9.83 → 9.12 | 7.56 → 5.07 | 2.06 → 2.46 | 6.11 → 7.13 | 8.46 → 7.95 |
+| 4096 | 22.84 → 17.61 | 27.20 → 18.40 | 13.14 → 9.28 | 18.62 → 14.09 | 17.54 → 15.52 |

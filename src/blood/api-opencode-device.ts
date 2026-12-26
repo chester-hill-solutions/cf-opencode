@@ -1,3 +1,4 @@
+import { credentialSlots, credentialSnapshot, deviceFacts, fields } from "./device-credentials.js"
 import { callDecodedJson, callFlag } from "./stored-json.js"
 import { callJson, wasm } from "./runtime.js"
 
@@ -42,21 +43,44 @@ export type OpencodeDeviceApplyJson<TCredential = Record<string, unknown>> =
 
 export const opencodeDeviceBackend = {
   opencodeDeviceIsCredential(input: { entry: unknown }): boolean {
-    return callFlag(input, wasm.opencode_device_is_credential)
+    return callFlag({ entry: deviceFacts(credentialSnapshot(input).entry) }, wasm.opencode_device_is_credential)
   },
   opencodeDeviceCredentialResult(input: { entry: unknown }): OpencodeDeviceCredentialResultJson {
-    return callDecodedJson(input, (p, l, o, ol) => wasm.opencode_device_credential_result(p, l, o, ol))
+    return callDecodedJson({ entry: deviceFacts(credentialSnapshot(input).entry) }, wasm.opencode_device_credential_result)
   },
   opencodeDeviceRenewPlan(input: {
     snapshot: unknown; now: number; refreshMargin: number
   }): OpencodeDeviceRenewPlanJson {
-    return callJson(input, (p, l, o, ol) => wasm.opencode_device_renew_plan(p, l, o, ol))
+    const { snapshot, now, refreshMargin } = credentialSnapshot(input)
+    const slots = credentialSlots(fields(snapshot).credentials)
+    const plan = callJson<OpencodeDeviceRenewPlanJson>({
+      snapshot: { credentials: slots.projected }, now, refreshMargin,
+    }, wasm.opencode_device_renew_plan)
+    if (plan.current !== null) plan.current = slots.restore(plan.current)
+    if (plan.request) {
+      const body = JSON.parse(plan.request.body)
+      body.refresh_token = fields(fields(plan.current).value).refresh ?? null
+      plan.request.body = JSON.stringify(body)
+    }
+    return plan
   },
   opencodeDeviceResponseGate(input: { ok: boolean }): OpencodeDeviceResponseGateJson {
     return callJson(input, (p, l, o, ol) => wasm.opencode_device_response_gate(p, l, o, ol))
   },
   opencodeDeviceToken(input: { value: unknown }): OpencodeDeviceTokenJson {
-    return callJson(input, (p, l, o, ol) => wasm.opencode_device_token(p, l, o, ol))
+    const { access_token, refresh_token, expires_in, org_id } = fields(credentialSnapshot(input).value)
+    const token = callJson<OpencodeDeviceTokenJson>({ value: {
+      access_token: typeof access_token === "string" && access_token ? "a" : "",
+      refresh_token: typeof refresh_token === "string" && refresh_token ? "r" : "",
+      expires_in: typeof expires_in === "number" ? expires_in : null,
+      org_id: org_id === undefined || org_id === null ? null : true,
+    } }, wasm.opencode_device_token)
+    if (token.ok) {
+      token.access = String(access_token)
+      token.refresh = String(refresh_token)
+      if (token.orgIDPresent) token.orgID = org_id
+    }
+    return token
   },
   opencodeDeviceApply<TCredential = Record<string, unknown>>(input: {
     current: unknown
@@ -67,6 +91,22 @@ export const opencodeDeviceBackend = {
     orgID: unknown
     now: number
   }): OpencodeDeviceApplyJson<TCredential> {
-    return callJson(input, (p, l, o, ol) => wasm.opencode_device_apply(p, l, o, ol))
+    const { current, access, refresh, lifetime, orgIDPresent, orgID, now } = credentialSnapshot(input)
+    const entry = fields(current)
+    const value = fields(entry.value)
+    const expected = fields(value.metadata).orgID
+    // Preserve scalar equality and the ABI's reference inequality for objects.
+    const orgSlot = (id: unknown) => {
+      if (typeof id === "string") return id === expected ? "same" : "other"
+      return id !== null && typeof id === "object" ? {} : id
+    }
+    const result = callJson<OpencodeDeviceApplyJson<{ value: { expires: number } }>>({
+      current: { value: { metadata: { orgID: orgSlot(expected) } } },
+      access: "a", refresh: "r", lifetime, orgIDPresent, orgID: orgSlot(orgID), now,
+    }, wasm.opencode_device_apply)
+    if (!result.ok) return result
+    const { expires } = result.credential.value
+    const credential = { ...entry, value: { ...value, access, refresh, expires } }
+    return { ...result, credential: credential as TCredential }
   },
 }

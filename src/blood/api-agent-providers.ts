@@ -1,3 +1,4 @@
+import { credentialSlots, credentialSnapshot, fields } from "./device-credentials.js"
 import { callFlag } from "./stored-json.js"
 import { callJson, wasm } from "./runtime.js"
 
@@ -111,7 +112,13 @@ export const agentProvidersBackend = {
     data: unknown
     credentials: unknown
   }): AgentProvidersCatalogueProjectionJson<T> {
-    return callJson(input, (p, l, o, ol) => wasm.agent_providers_project_catalogue(p, l, o, ol))
+    const { data, credentials } = credentialSnapshot(input)
+    const ids = Array.isArray(credentials) ? credentials.map(entry => {
+      if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return null
+      const { integrationID, id } = fields(entry)
+      return { integrationID, id }
+    }) : null
+    return callJson({ data, credentials: ids }, wasm.agent_providers_project_catalogue)
   },
   agentProvidersProjectModels<T = unknown>(input: { data: unknown }): AgentProvidersModelProjectionJson<T> {
     return callJson(input, (p, l, o, ol) => wasm.agent_providers_project_models(p, l, o, ol))
@@ -169,6 +176,12 @@ export const agentProvidersBackend = {
     label: string
     type: "key" | "oauth"
   }): AgentProvidersCommitPlanJson<TCredential> {
-    return callJson(input, (p, l, o, ol) => wasm.agent_providers_commit_plan(p, l, o, ol))
+    const { entries, id, label, type } = credentialSnapshot(input)
+    const slots = credentialSlots(entries)
+    const plan = callJson<AgentProvidersCommitPlanJson>({
+      entries: slots.projected, id, label, type,
+    }, wasm.agent_providers_commit_plan)
+    if (!plan.ok) return plan
+    return { ...plan, credential: slots.restore(plan.credential) as TCredential }
   },
 }
