@@ -1,5 +1,9 @@
 /** Wasm export signatures for agent tool decisions. */
 export interface AgentToolsWasmExports {
+  agent_tool_route_matches(input: number, length: number): number
+  agent_tool_route_key(input: number, length: number, out: number, outLength: number): number
+  agent_tool_route_target(input: number, length: number, out: number, outLength: number): number
+  agent_tool_route_omit_body(input: number, length: number, second: number): number
   agent_tools_constants(input: number, length: number, out: number, outLength: number): number
   agent_tools_path(input: number, length: number): number
   agent_tools_dispatch(input: number, length: number, out: number, outLength: number): number

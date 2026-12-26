@@ -5468,3 +5468,29 @@ PUT, 3.40 → 12.52 for a save, 1.88 → 5.88 for operator GET and 13.69 →
 16.39 for operator PUT. These measurements include request construction
 and mock I/O. The 18,137,946-byte Wasm has zero imports and SHA-256
 `6997e1865c639c582a8e037d95b2658cf2c7f5ebd1bc4f24214a76039ec10afd`.
+
+### Public agent tool route
+
+`src/agent-tool-route.ts` calls four UTF-8 exports in `agent_tool_route.blood`
+through `api-agent-tools.ts`. `agent_tool_route_matches` requires `/api` plus
+one of the five `agent_tools_path_value` paths or `WA_STATUS_AGENT_PATH`.
+Direct calls skip this check. `agent_tool_route_key` runs `safe_decode_text`,
+consumes one leading BOM as the previous host decoder did, then applies
+`is_conversation_key`. It returns JSON containing `key` or the 400 status
+and error body. Invalid keys resolve before URL parsing or binding access.
+
+The host parses the URL and passes only its pathname to `agent_tool_route_target`,
+which strips one initial `/api` even in `/apiary` and prepends the conversation
+origin. `agent_tool_route_omit_body` checks GET on the first probe and HEAD
+on the second, preserving short-circuit getter order. The host keeps token
+and header access, the request stream, response construction and binding
+calls. Returning the fetch result directly preserves synchronous failures
+and promise identity.
+
+Against `55aa4094`, 5,040 mocked calls matched in Bun, including effect order,
+throws, rejections, forwarded headers and body identity. Median microseconds
+per call across seven warm 10,000-call batches with reused requests and mock
+bindings (original → port): path match 0.017 → 0.179, malformed `%` 8.411 →
+0.859, GET 3.849 → 2.038, POST 3.279 → 6.259. These local timings exclude
+network I/O. The zero-import Wasm was 18,143,014 bytes, SHA-256
+`6448a8dc18e41ecb40a5f1e1a377af9461d714d8fc56d7e786dcad23d3b7711f`.
