@@ -84,26 +84,9 @@ pub fn automation_reason_text_value(reason: Option<str>) -> str {
     }
 }
 
-/// UTF-16 code-unit prefix (never splits a surrogate pair).
-priv fn prefix_utf16(text: str, limit: u64) -> str {
-    if utf16_length(text) <= limit { return text.clone() }
-    let units: u64 = 0
-    let at: u64 = 0
-    let end: u64 = 0
-    while at < text.len() {
-        let decoded = std.text.decode_char(text, at)
-        let width: u64 = if decoded.c > 0xFFFF { 2 } else { 1 }
-        if units + width > limit { break }
-        units += width
-        at += decoded.len
-        end = at
-    }
-    text[0..end].clone()
-}
-
 priv fn bounded_result(text: str) -> str {
     if utf16_length(text) <= RESULT_LIMIT { return text.clone() }
-    "${prefix_utf16(text, RESULT_LIMIT)}\n… The full result is in Work."
+    "${chs.encoding.utf16_prefix(text, RESULT_LIMIT)}\n… The full result is in Work."
 }
 
 /// One bounded Slack notice per saved-rule receipt; Work remains the retained record.
@@ -119,7 +102,7 @@ pub fn format_automation_slack_delivery_value(input: AutomationDeliveryInput) ->
     match run.turnID {
         .Some(turn_id) => {
             if turn_id.len() > 0 {
-                heading.push(" · turn `${prefix_utf16(turn_id, 8)}`")
+                heading.push(" · turn `${chs.encoding.utf16_prefix(turn_id, 8)}`")
             }
         },
         .None => {}

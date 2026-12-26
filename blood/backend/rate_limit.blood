@@ -13,7 +13,7 @@ pub fn client_key_value(direct: str, real: str, forwarded: str) -> str {
             break
         }
     }
-    let first = trim_js(forwarded[0..end])
+    let first = trim_js(forwarded[0..end].clone())
     if first.len() > 0 { first } else { "unknown" }
 }
 

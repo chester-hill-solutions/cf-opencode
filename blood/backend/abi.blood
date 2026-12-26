@@ -21,11 +21,7 @@ pub fn read_json(input: [u8]) -> Option<std.json.Value> {
 
 /// Length in UTF-16 code units, matching JavaScript's String.length.
 pub fn utf16_length(text: str) -> u64 {
-    let n: u64 = 0
-    for c in text.chars() {
-        if c > 0xFFFF { n += 2 } else { n += 1 }
-    }
-    n
+    chs.encoding.utf16_len(text)
 }
 
 /// Look up a field in a JSON object cursor; absent or malformed is None.
@@ -147,9 +143,7 @@ pub fn cursor_truthy(cursor: std.json.Cursor) -> bool {
 
 /// JavaScript \\s includes more than ASCII; this covers the code points RegExp treats as whitespace.
 pub fn is_js_whitespace(c: u32) -> bool {
-    c == 0x20 || (c >= 0x09 && c <= 0x0D) || c == 0xA0 || c == 0x1680 ||
-        (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 ||
-        c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+    chs.encoding.is_js_whitespace(c)
 }
 
 /// Collapse runs of JavaScript whitespace to one space and trim the ends.
@@ -205,23 +199,7 @@ pub fn json_string_value(input: [u8]) -> Option<str> {
 
 /// Trim JavaScript whitespace from both ends of UTF-8 text.
 pub fn trim_js(text: str) -> str {
-    let start: u64 = 0
-    let end: u64 = 0
-    let found: bool = false
-    let at: u64 = 0
-    while at < text.len() {
-        let decoded = std.text.decode_char(text, at)
-        if !is_js_whitespace(decoded.c) {
-            if !found {
-                start = at
-                found = true
-            }
-            end = at + decoded.len
-        }
-        at += decoded.len
-    }
-    if !found { return "" }
-    text[start..end].clone()
+    chs.encoding.trim_js(text)
 }
 
 /// Append UTF-8 bytes to an output buffer; -1 when too small.

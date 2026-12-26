@@ -16,31 +16,14 @@ pub fn mrkdwn_escape(text: str) -> str {
 
 /// Longest prefix that fits in `limit` UTF-16 code units without splitting a scalar.
 pub fn prefix_utf16_units(text: str, limit: u64) -> str {
-    let units: u64 = 0
-    let at: u64 = 0
-    let end: u64 = 0
-    while at < text.len() {
-        let decoded = std.text.decode_char(text, at)
-        let width: u64 = if decoded.c > 0xFFFF { 2 } else { 1 }
-        if units + width > limit { break }
-        units += width
-        at += decoded.len
-        end = at
-    }
-    text[0..end].clone()
-}
-
-priv fn is_js_space_unit(unit: u16) -> bool {
-    unit == 0x20 || (unit >= 0x09 && unit <= 0x0D) || unit == 0xA0 || unit == 0x1680 ||
-        (unit >= 0x2000 && unit <= 0x200A) || unit == 0x2028 || unit == 0x2029 ||
-        unit == 0x202F || unit == 0x205F || unit == 0x3000 || unit == 0xFEFF
+    chs.encoding.utf16_prefix(text, limit)
 }
 
 /// Trim leading JavaScript whitespace from UTF-16 units.
 priv fn trim_start_units(units: [u16], from: u64) -> u64 {
     let at = from
     while at < units.len() {
-        if !is_js_space_unit(units[at]) { return at }
+        if !is_js_whitespace(units[at].to_u32()) { return at }
         at += 1
     }
     at

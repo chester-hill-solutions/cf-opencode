@@ -596,12 +596,12 @@ pub fn split_pairs(text: str) -> Vec<str> {
     let start: u64 = 0
     for i in 0..text.len() {
         if text.byte(i) == separator {
-            let piece = trim_js(text[start..i])
+            let piece = trim_js(text[start..i].clone())
             if piece.len() > 0 { parts.push(piece) }
             start = i + 1
         }
     }
-    let tail = trim_js(text[start..text.len()])
+    let tail = trim_js(text[start..text.len()].clone())
     if tail.len() > 0 { parts.push(tail) }
     parts
 }
@@ -649,12 +649,12 @@ pub fn coerce_value(field: SlackFormField, raw: str) -> CoerceResult {
         for i in 0..value.len() {
             let c = value.byte(i)
             if c == ',' || c == ';' || c == '\n' {
-                let piece = trim_js(value[start..i])
+                let piece = trim_js(value[start..i].clone())
                 if piece.len() > 0 { parts.push(piece) }
                 start = i + 1
             }
         }
-        let tail = trim_js(value[start..value.len()])
+        let tail = trim_js(value[start..value.len()].clone())
         if tail.len() > 0 { parts.push(tail) }
         let resolved: Vec<str> = []
         for i in 0..parts.len() {
@@ -772,8 +772,8 @@ pub fn parse_form_answer_entries(form: SlackForm, input: str) -> ParseFormOutcom
             }
         }
         let eq_index = eq.to_u64()
-        let key = std.text.lower(trim_js(part[0..eq_index]))
-        let raw = trim_js(part[eq_index + 1..part.len()])
+        let key = std.text.lower(trim_js(part[0..eq_index].clone()))
+        let raw = trim_js(part[eq_index + 1..part.len()].clone())
         let field_index: i64 = -1
         for f in 0..fields.len() {
             if std.text.lower(fields[f].key) == key {

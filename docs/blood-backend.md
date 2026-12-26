@@ -6556,3 +6556,17 @@ path or query cross the ABI.
 Against `3dcd1133`, 3,377 mock configurations matched on the local flag,
 environment reads, returned origins and exceptions. Seven warmed rounds of
 10,000 localhost checks in isolation measured 0.11 → 0.30 µs per call.
+
+### Shared CHS text routines
+
+[CHS encoding](../blood/vendor/encoding/README.md) owns UTF-16 length,
+whole-scalar prefixes, ECMAScript whitespace, trimming and URI component
+encoding. The Blood workspace links these into Aboiteau's single module.
+Slack and automation now use the same prefix routine as CHS email scanning,
+DNS TXT selection and corpus excerpts. Review evidence and form truncation
+retain lossy UTF-16 slicing where a split pair must become U+FFFD.
+
+The isolated zero-import Wasm probe matched JS on 1,112,064 scalar
+whitespace tests, 7,739 prefix boundaries, 1,005 lengths, and 2,522
+trim and URI component results. The upstream regression suite covers BOM,
+NEXT LINE, combining marks and astral characters at the limit.
