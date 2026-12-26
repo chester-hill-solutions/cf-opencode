@@ -1,0 +1,64 @@
+namespace aboiteau.backend
+
+// Read one live host fact at a time. Terminal codes: refuse (0), write (1),
+// acknowledge without writing (2). Keep strict booleans distinct from truthiness.
+const HOLD_DATE: i32 = 1
+const HOLD_DISPATCH: i32 = 2
+const HOLD_RELEASE: i32 = 3
+const HOLD_RECONCILE: i32 = 4
+const HOLD_DENY: i32 = 5
+const HOLD_CANCEL: i32 = 6
+
+const HOLD_PRESENT: i32 = 3
+const HOLD_ID_MATCH: i32 = 4
+const HOLD_DAY_MATCH: i32 = 5
+const HOLD_FALSE: i32 = 6
+const HOLD_TRUE: i32 = 7
+const HOLD_TRUTHY: i32 = 8
+const HOLD_QUEUE_ID: i32 = 9
+const HOLD_HEAD_MATCH: i32 = 10
+const HOLD_SESSION: i32 = 11
+const HOLD_QUEUED: i32 = 12
+const HOLD_CAPTURE_FALSE: i32 = 13
+const HOLD_IDLE: i32 = 14
+const HOLD_ADMITTING: i32 = 15
+
+@export("state_hold_ensure")
+pub fn state_hold_ensure(present: bool) -> i32 { if present { 2 } else { 1 } }
+
+@export("state_hold_step")
+pub fn wasm_state_hold_step(op: i32, fact: i32, yes: bool) -> i32 { state_hold_step(op, fact, yes) }
+
+pub fn state_hold_step(op: i32, fact: i32, yes: bool) -> i32 {
+    if fact == 0 { return if op == HOLD_RECONCILE { HOLD_SESSION } else { HOLD_PRESENT } }
+    if fact == HOLD_QUEUED {
+        if yes { return 0 }
+        return if op == HOLD_CANCEL { HOLD_IDLE } else { HOLD_PRESENT }
+    }
+    if fact == HOLD_DAY_MATCH && op == HOLD_DATE { return if yes { 2 } else { 1 } }
+    if fact == HOLD_TRUTHY { return if yes { 0 } else { HOLD_QUEUE_ID } }
+    if fact == HOLD_QUEUE_ID { return if yes { HOLD_HEAD_MATCH } else { 1 } }
+    if fact == HOLD_IDLE { return if yes { 1 } else { HOLD_ADMITTING } }
+    if !yes { return 0 }
+
+    if fact == HOLD_SESSION { return HOLD_QUEUED }
+    if fact == HOLD_PRESENT {
+        if op == HOLD_RECONCILE { return HOLD_TRUE }
+        if op == HOLD_CANCEL { return HOLD_FALSE }
+        return HOLD_ID_MATCH
+    }
+    if fact == HOLD_TRUE || fact == HOLD_CAPTURE_FALSE { return HOLD_ID_MATCH }
+    if fact == HOLD_ID_MATCH {
+        return if op == HOLD_DATE || op == HOLD_DENY { HOLD_FALSE } else { HOLD_DAY_MATCH }
+    }
+    if fact == HOLD_FALSE {
+        if op == HOLD_CANCEL { return HOLD_CAPTURE_FALSE }
+        return if op == HOLD_DATE { HOLD_DAY_MATCH } else { 1 }
+    }
+    if fact == HOLD_DAY_MATCH {
+        if op == HOLD_DISPATCH { return HOLD_TRUTHY }
+        if op == HOLD_CANCEL { return HOLD_QUEUED }
+        return if op == HOLD_RELEASE || op == HOLD_RECONCILE { 1 } else { 0 }
+    }
+    if fact == HOLD_HEAD_MATCH || fact == HOLD_ADMITTING { 1 } else { 0 }
+}

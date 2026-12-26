@@ -17,6 +17,7 @@ import {
 } from "./workspace-repository"
 
 import { parseWorkspaceControlEvent, workspaceControlEventKey, type WorkspaceControlEvent } from "./workspace-profile"
+import { holdDecision, reuseHold } from "./blood/state-holds.js"
 import { commandCode, eventPolicy, validEventID } from "./blood/state-events.js"
 import { benignTombstone, claimedHistory, hasBenignSlackControlHistory, purgeTombstones } from "./state-events.js"
 export { hasBenignSlackControlHistory, isBenignSlackControlTombstones } from "./state-events.js"
@@ -333,7 +334,7 @@ export class ConversationStore {
    */
   async ensureBudgetReservation(proposedID: string): Promise<BudgetReservation> {
     return this.transact((state) => {
-      if (state.budgetReservation) return { result: state.budgetReservation }
+      if (reuseHold(state)) return { result: state.budgetReservation }
       const reservation = { reservationID: proposedID, dispatched: false }
       return { next: { ...state, budgetReservation: reservation }, result: reservation }
     })
@@ -342,13 +343,10 @@ export class ConversationStore {
   /** Attach Settings' origin day without replacing another or dispatched hold. */
   async setBudgetReservationDate(reservationID: string, date: string): Promise<boolean> {
     return this.transact((state) => {
-      const reservation = state.budgetReservation
-      if (!reservation || reservation.reservationID !== reservationID || reservation.dispatched !== false) {
-        return { result: false }
-      }
-      if (reservation.date === date) return { result: true }
+      const decision = holdDecision("date", state, { reservationID, date })
+      if (!decision.write) return decision
       return {
-        next: { ...state, budgetReservation: { ...reservation, date } },
+        next: { ...state, budgetReservation: { ...decision.write, date } },
         result: true,
       }
     })
@@ -362,23 +360,16 @@ export class ConversationStore {
     options: DispatchTurnOptions = {},
   ): Promise<boolean> {
     return this.transact((state) => {
-      const reservation = state.budgetReservation
-      if (!reservation || reservation.reservationID !== reservationID || reservation.date !== date) {
-        return { result: false }
-      }
-      if (reservation.dispatched) return { result: false }
-      if (options.queueID !== undefined && state.queue?.[0]?.id !== options.queueID) return { result: false }
-      return { next: dispatchConversationTurn(state, reservation, turnBaseline, options), result: true }
+      const decision = holdDecision("dispatch", state, { reservationID, date }, options)
+      if (!decision.write) return decision
+      return { next: dispatchConversationTurn(state, decision.write, turnBaseline, options), result: true }
     })
   }
 
   /** Clear only the same reference after an acknowledged Settings release. */
   async clearBudgetReservation(reservationID: string, date: string): Promise<boolean> {
     return this.transact((state) => {
-      const reservation = state.budgetReservation
-      if (!reservation || reservation.reservationID !== reservationID || reservation.date !== date) {
-        return { result: false }
-      }
+      if (!holdDecision("release", state, { reservationID, date }).result) return { result: false }
       return { next: { ...state, budgetReservation: undefined }, result: true }
     })
   }
@@ -391,12 +382,7 @@ export class ConversationStore {
     marker: OperatorReconciliationMarker
   }): Promise<boolean> {
     return this.transact((state) => {
-      const reservation = state.budgetReservation
-      if (state.sessionID !== input.sessionID || (state.queue?.length ?? 0) > 0 ||
-        !reservation || reservation.dispatched !== true ||
-        reservation.reservationID !== input.reservationID || reservation.date !== input.date) {
-        return { result: false }
-      }
+      if (!holdDecision("reconcile", state, input).result) return { result: false }
       return {
         next: {
           ...state,
@@ -413,10 +399,7 @@ export class ConversationStore {
   /** Forget a proposal only after Settings definitively denied creation. */
   async clearDeniedBudgetProposal(reservationID: string): Promise<boolean> {
     return this.transact((state) => {
-      const reservation = state.budgetReservation
-      if (!reservation || reservation.reservationID !== reservationID || reservation.dispatched !== false) {
-        return { result: false }
-      }
+      if (!holdDecision("deny", state, { reservationID }).result) return { result: false }
       return { next: { ...state, budgetReservation: undefined }, result: true }
     })
   }
@@ -424,12 +407,7 @@ export class ConversationStore {
   /** Clear only the exact captured proposal, and only while dispatch is disproven. */
   async clearUndispatchedBudgetProposal(captured: BudgetReservation): Promise<boolean> {
     return this.transact((state) => {
-      const reservation = state.budgetReservation
-      if (!reservation || reservation.dispatched !== false || captured.dispatched !== false ||
-        reservation.reservationID !== captured.reservationID || reservation.date !== captured.date ||
-        (state.queue?.length ?? 0) > 0 || ((state.phase ?? "idle") !== "idle" && state.phase !== "admitting")) {
-        return { result: false }
-      }
+      if (!holdDecision("cancel", state, captured).result) return { result: false }
       return {
         next: {
           ...state,
