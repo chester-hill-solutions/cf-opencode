@@ -5680,3 +5680,24 @@ target (including `null`). A failed delete can therefore replay without
 overwriting the target. `Promise.all` retains input order for skips; rejection
 does not roll back siblings. Settings' `blockConcurrencyWhile` guards startup.
 Only a completed migration reaches telemetry and the fresh guard listing.
+
+### Workspace credential vault
+
+`workspace_credential_vault.blood` receives scalar observations from
+`src/blood/api-workspace-credential-vault.ts`. `workspace_credential_target`
+checks the UTF-16 namespace length, then requests the team and user matches
+in order, owner hash comparison, configured connection lookup and connection
+hash. The existing Blood tenancy parser selects the agent or legacy scope.
+TypeScript uses the workspace actor pattern and hashes the original JSON
+arrays `[namespace, team, user]` and `[url, auth]` without normalization.
+
+`workspace_credential_read` distinguishes unavailable, get-secret, missing
+and check-status. The host opens the account vault even after a failed
+lookup, logs only after status resolves and returns that same result.
+`workspace_credential_remember` checks key length, printable ASCII and a
+nonnegative safe verification time before opening a transaction. The host
+supplies only the key length and character-class match to this ABI.
+`workspace_credential_transaction` requires a vault before reading the stamp.
+Equal or newer stamps succeed without writes; otherwise the host awaits the
+secret write before storing the stamp. Missing stamps permit promotion at
+time zero. Native errors propagate and prevent subsequent effects.
