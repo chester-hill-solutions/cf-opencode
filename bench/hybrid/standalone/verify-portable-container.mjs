@@ -27,7 +27,7 @@ const SOURCE_MANIFEST_PATHS = [
   "scripts/managed-stow.ts",
   "scripts/standalone-workspace-ledger.ts",
   "scripts/importer-scope.ts",
-  "stow-workspace.ts",
+  "blood/backend/aboiteau_backend.wasm", "stow-workspace.ts",
   "workspace-repository-import-stow.ts",
   "runtime/stow/s3-signing.ts",
   "runtime/stow/workspace.mjs",
@@ -39,7 +39,7 @@ const SOURCE_DIRS = ["src", "runtime/stow"]
 const SOURCE_FILES = [
   "scripts/managed-workspace-routes.ts", "scripts/managed-stow.ts", "scripts/standalone-workspace-ledger.ts", "scripts/importer-scope.ts",
   "runtime/opencode/server.ts", "runtime/opencode/options.ts", "runtime/opencode/package.json", "runtime/opencode/bun.lock",
-  "stow-workspace.ts", "workspace-repository-import-stow.ts",
+  "blood/backend/aboiteau_backend.wasm", "stow-workspace.ts", "workspace-repository-import-stow.ts",
   "bench/hybrid/standalone/portable-opencode-plugin.ts", "bench/hybrid/standalone/portable-opencode-verify.mjs",
 ]
 const PRODUCT_SOURCE_FILES = [

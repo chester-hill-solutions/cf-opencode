@@ -30,7 +30,7 @@ const SOURCE_MANIFEST_PATHS = [
   "scripts/managed-stow.ts",
   "scripts/standalone-workspace-ledger.ts",
   "scripts/importer-scope.ts",
-  "stow-workspace.ts",
+  "blood/backend/aboiteau_backend.wasm", "stow-workspace.ts",
   "workspace-repository-import-stow.ts",
   "runtime/stow/s3-signing.ts",
   "runtime/stow/workspace.mjs",
@@ -42,7 +42,7 @@ const SOURCE_DIRS = ["src", "runtime/stow"]
 const SOURCE_FILES = [
   "scripts/managed-workspace-routes.ts", "scripts/managed-stow.ts", "scripts/standalone-workspace-ledger.ts", "scripts/importer-scope.ts",
   "runtime/opencode/server.ts", "runtime/opencode/options.ts", "runtime/opencode/package.json", "runtime/opencode/bun.lock",
-  "stow-workspace.ts", "workspace-repository-import-stow.ts",
+  "blood/backend/aboiteau_backend.wasm", "stow-workspace.ts", "workspace-repository-import-stow.ts",
   "bench/hybrid/standalone/portable-opencode-plugin.ts", "bench/hybrid/standalone/portable-opencode-verify.mjs",
 ]
 const MACHINE_MEMORY = "2048M"
@@ -184,6 +184,7 @@ async function stagedEntries(sourceEntries, nodeModules, binaryPath, inputJSON, 
   const entries = []
   const addDirectory = name => entries.push({ kind: "directory", name, mode: 0o040755, size: 0 })
   for (const name of ["rootfs/workspace", "rootfs/workspace/repo", "rootfs/workspace/repo/runtime", "rootfs/workspace/repo/runtime/opencode",
+    "rootfs/workspace/repo/blood", "rootfs/workspace/repo/blood/backend",
     "rootfs/workspace/repo/scripts", "rootfs/workspace/repo/bench", "rootfs/workspace/repo/bench/hybrid",
     "rootfs/workspace/repo/bench/hybrid/standalone", "rootfs/package"]) addDirectory(name)
   entries.push(...sourceEntries)

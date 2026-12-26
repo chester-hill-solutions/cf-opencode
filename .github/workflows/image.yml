@@ -35,6 +35,8 @@ on:
       # control server imports needs a rebuild. A root workspace file is listed
       # explicitly because the container runs it directly.
       - Dockerfile
+      - .dockerignore
+      - blood/backend/aboiteau_backend.wasm
       - entrypoint.sh
       - control-*.ts
       - workspace-*.ts
