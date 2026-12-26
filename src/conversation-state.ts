@@ -6,6 +6,7 @@
  * type or a pure transition rule; importing it from `state.ts` keeps working.
  */
 
+import { commandCode } from "./blood/state-events.js"
 import { backend } from "./blood/backend"
 import type { WorkspaceRepositoryBinding, WorkspaceRepositoryImportIdentity } from "./workspace-repository"
 import type { TurnKey, TurnRecord } from "./turns"
@@ -287,8 +288,10 @@ export interface ConversationState {
   permissionNotifications?: Record<string, PermissionNotification>
 }
 
-const benignSlackControls = ["help", "status", "usage", "setup", "connect", "repo", "check", "checks", "review", "workspace"] as const
-export type BenignSlackControlCommand = typeof benignSlackControls[number]
+export type BenignSlackControlCommand = "help" | "status" | "usage" | "setup" | "connect" | "repo" | "check" | "checks" | "review" | "workspace"
+function isBenignCommand(name: string): name is BenignSlackControlCommand {
+  return commandCode(name) !== 0
+}
 export function benignSlackControlCommand(name: string): BenignSlackControlCommand | undefined {
-  return benignSlackControls.find(command => command === name)
+  return isBenignCommand(name) ? name : undefined
 }

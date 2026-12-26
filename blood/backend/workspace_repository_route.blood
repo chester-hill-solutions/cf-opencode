@@ -203,8 +203,7 @@ priv fn wrr_safe_integer(value: std.json.Value) -> Option<f64> {
     match value {
         .Number { value: number } => match number_as_f64(number) {
             .Some(parsed) => {
-                if std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
-                    std.f64.abs(parsed) <= WRR_SAFE_INTEGER_MAX {
+                if state_safe_time(parsed) {
                     .Some(parsed)
                 } else {
                     .None
@@ -502,18 +501,18 @@ priv fn wrr_benign_tombstone(value: std.json.Value) -> bool {
     if !wrr_exact_text_fields(value, allowed) { return false }
     match json_get(value, "schemaVersion") {
         .Some(.Number { value: number }) => match number_as_f64(number) {
-            .Some(version) => if version != 1.0 { return false },
+            .Some(version) => if !state_version(version) { return false },
             .None => { return false },
         },
         _ => { return false },
     }
     match json_get(value, "kind") {
-        .Some(.Str { value: kind }) => if kind != "benign_slack_control" { return false },
+        .Some(.Str { value: kind }) => if !state_kind_matches(true, kind) { return false },
         _ => { return false },
     }
     match json_get(value, "at") {
         .Some(at_value) => match wrr_safe_integer(at_value) {
-            .Some(at) => if at < 0.0 { return false },
+            .Some(at) => if !state_timestamp(at) { return false },
             .None => { return false },
         },
         .None => { return false },
@@ -531,10 +530,7 @@ pub fn wrr_benign_slack_control_tombstones(value: std.json.Value, snapshot: std.
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0..n {
                 let id = keys[i].clone()
-                if id.len() == 0u64 || utf16_length(id) > WRR_SEEN_LIMIT { return false }
-                for c in id.chars() {
-                    if c <= 0x20 || c == 0x7f { return false }
-                }
+                if !state_valid_id(id) { return false }
                 if !wrr_benign_tombstone(values[i].clone()) { return false }
             }
             true

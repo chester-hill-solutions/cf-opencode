@@ -6053,3 +6053,30 @@ the dispatch/recovery race. Median µs per successful mock call (original
 → 1.05, settle 1.05 → 1.18, recover with receipt 2.17 → 2.34.
 Zero-import Wasm: 18,446,086 bytes, SHA-256
 `e670ebefa03ae07a950159a9f009eba87df484211f253cdd6773bdc2a62012ae`.
+
+### Slack control history and event deduplication
+
+`state_events.blood` shares `img_benign_command` and the image and workspace
+repository validators' ID, kind, window and timestamp rules. The dedicated
+`src/blood/state-events.ts` ABI takes scalar facts, bounded vocabulary and
+ID chunks of at most 256 UTF-16 units. Only ASCII controls are checked on
+encoded chunks. Original JS strings govern length, membership and equality,
+so lone surrogates remain distinct from U+FFFD. Only recognized commands
+and field lists are cached.
+
+`src/state-events.ts` observes live properties in short-circuit order,
+including repeated getter reads, enumerable undefined keys and sparse
+`every`. The store owns clocks, UTC buckets, workspace intake writes,
+serialization, coercion and state updates. Neither conversation snapshots
+nor credentials are serialized. Blood decides whether to reject a claim,
+request provenance or append it, protects unproven rows on benign marks,
+and blocks finite timestamps for ages in [0, 86,400,000) ms.
+
+Against `5bba14a5`, 7,380 synthetic Bun cases matched results, stored
+values, ordered getter/clock/storage traces and errors (excluding Bun's
+embedded source excerpts), including changing accessors, injected failures,
+malformed records and TTL edges. Zero-import Wasm: 18,451,085 bytes,
+SHA-256 `6d91f51f50b842399599bcb581c2e86e224d257a987b6e93d16b7e665d611ac4`.
+Median µs per history check (original → port; four warmups, 21 alternating
+batches): one row 0.33 → 0.77 (10,000 calls/batch), 200 rows 55.30 → 98.81
+(100 calls/batch). The extra per-row Wasm calls preserve lazy reads.
