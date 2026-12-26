@@ -5390,3 +5390,20 @@ storage and network time. JSON and Wasm add overhead for active selections.
 | Bound admin | 0.117–0.300 | 2.194–9.504 |
 | Bound owner | 0.120–0.124 | 1.470–7.678 |
 | Tenant mismatch | 0.112–0.121 | 1.800–2.292 |
+
+### Workspace owner identity
+
+`workspace_authority.blood` supplies the missing-tenancy error and returns
+either `null` or the ordered field names for the owner hash. The workspace
+team-store portal passes JavaScript truthiness flags and three f64 values,
+using NaN for non-numbers to prevent Wasm coercion. Blood checks the full
+signed safe-integer range. D1, `JSON.stringify` of the original values and
+`sha256Hex` stay on the host, preserving even unpaired UTF-16 surrogates.
+
+A temporary differential against `da30357b` matched all 120 cases with
+mock D1, comparing SQL, bindings, digest bytes, results and exceptions.
+Cases included absent authority, database failure, absent rows, falsy and
+non-string IDs, fractional and non-finite dates, and safe-integer boundaries.
+Bun 1.4.4 median microseconds per call (two warmups, nine measured batches
+of 1,000, alternating order, mock D1 and real WebCrypto): missing row
+0.160 → 0.509; valid owner 1.809 → 2.865. These timings exclude D1 latency.
