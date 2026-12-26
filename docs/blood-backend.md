@@ -6908,3 +6908,22 @@ Making the admission flags explicit `i32` values produced byte-identical Wasm
 to `0b968fe7` and matched all 128 scalar comparisons. A repeat against
 `3a2422f3` matched 216 mock admission traces, with median consuming admission
 times of 8.88 → 9.61 µs using the same batch sizes.
+
+### Provider channel routes and errors
+
+Blood selects the endpoint family and retained action, validates JSON media
+and response IDs, classifies errors and pending states, and supplies limits,
+poll intervals and refusal bodies. TypeScript retains the public route
+regexp, ordered grant and response reads, request streams, private values,
+clock, hashing, Settings requests, polling and serialization.
+
+An isolated Bun harness compared 3,928 cases against `e3d4e8db`, including
+ingress statuses, MIME suffixes and synthetic retained requests with
+recorded Settings calls. All matched. Mock model-list calls took 0.60 →
+0.80 µs median across seven rounds of 2,000, excluding real authentication.
+
+Private key classification reuses the image and conversation Internet plans.
+The broker suffix check and retained routes share one lowercase digest check.
+All 4,728 synthetic key mutations and edge cases matched, including malformed
+private keys that must remain isolated. Median identity lookup fell from
+4.06 to 3.32 µs (seven rounds of 2,000 calls).

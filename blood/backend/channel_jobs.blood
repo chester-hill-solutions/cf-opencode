@@ -43,8 +43,8 @@ pub struct ChannelJobPlan {
     status: u64 = 0
 }
 
-priv fn cj_pending(f: ChannelJobFacts) -> bool {
-    f.status == "queued" || f.status == "in_progress"
+pub fn channel_pending(status: str) -> bool {
+    status == "queued" || status == "in_progress"
 }
 
 priv fn cj_missing() -> ChannelJobPlan {
@@ -65,7 +65,7 @@ priv fn cj_command(f: ChannelJobFacts) -> ChannelJobPlan {
         if !f.background {
             return ChannelJobPlan { effects: ["error"], status: 400, code: "not_background", message: "Only background responses support cancellation." }
         }
-        if cj_pending(f) { return ChannelJobPlan { effects: ["markCancel", "wake", "reply"] } }
+        if channel_pending(f.status) { return ChannelJobPlan { effects: ["markCancel", "wake", "reply"] } }
     }
     ChannelJobPlan { effects: ["reply"] }
 }
@@ -114,7 +114,7 @@ priv fn cj_run(f: ChannelJobFacts) -> ChannelJobPlan {
 priv fn cj_alarm(f: ChannelJobFacts) -> ChannelJobPlan {
     if !f.saved { return ChannelJobPlan { effects: ["absent"] } }
     if f.expired { return ChannelJobPlan { effects: ["purge"] } }
-    if cj_pending(f) { return ChannelJobPlan { effects: ["wake", "advance"], delay: 30_000 } }
+    if channel_pending(f.status) { return ChannelJobPlan { effects: ["wake", "advance"], delay: 30_000 } }
     if f.agent && f.submitted { return ChannelJobPlan { effects: ["expiry", "bounded", "clean"], delay: 1_800_000 } }
     ChannelJobPlan { effects: ["expiry"] }
 }
@@ -187,10 +187,10 @@ pub fn channel_job_plan(f: ChannelJobFacts) -> ChannelJobPlan {
             plan
         },
         "finish" => {
-            if cj_pending(f) { return ChannelJobPlan { effects: ["save"], delay: cj_poll(f, 2000) } }
+            if channel_pending(f.status) { return ChannelJobPlan { effects: ["save"], delay: cj_poll(f, 2000) } }
             ChannelJobPlan { effects: ["dropInput", "save"], delay: cj_poll(f, 2000) }
         },
-        "schedule" => if cj_pending(f) || (f.agent && f.submitted) { ChannelJobPlan { effects: ["wake"] } } else { ChannelJobPlan { effects: ["expiry"] } },
+        "schedule" => if channel_pending(f.status) || (f.agent && f.submitted) { ChannelJobPlan { effects: ["wake"] } } else { ChannelJobPlan { effects: ["expiry"] } },
         "recover" => ChannelJobPlan { effects: ["bounded"], delay: cj_poll(f, 5000) },
         _ => ChannelJobPlan { effects: ["invalid"] },
     }

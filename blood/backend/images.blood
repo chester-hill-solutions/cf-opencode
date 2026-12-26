@@ -39,7 +39,7 @@ namespace aboiteau.backend
 //   images_snapshot_clear {existing?}
 //   images_snapshot_capture {snapshot?}
 
-const IMG_BROKER_PREFIX: str = "/broker-turn-"
+pub const IMG_BROKER_PREFIX: str = "/broker-turn-"
 const IMG_LEGACY_ALARM_KEY: str = "lifecycleLegacyAlarmMigration"
 const IMG_UNKNOWN_BINDING: str = "unknown container image binding; refusing to fall back"
 const IMG_EVENTED_IMAGE_MISSING: str = "evented canary image is not configured"

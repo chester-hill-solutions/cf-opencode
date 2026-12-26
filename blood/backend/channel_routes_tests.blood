@@ -1,0 +1,46 @@
+namespace aboiteau.backend
+
+test "provider model prefixes, submit and retained response routes" {
+    assert channel_route(b"GET /v1/models-extra") == 1
+    assert channel_route(b"POST /v1/chat/completions") == 2
+    assert channel_route(b"POST /v1/responses") == 3
+    assert channel_route(b"GET /v1/responses") == 0
+    let path = "/v1/responses/resp_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert channel_retained(std.bytes.of_str(path)) == 1
+    assert channel_retained(std.bytes.of_str("$path/cancel")) == 2
+    assert channel_retained(std.bytes.of_str("$path/cancel/")) == 0
+    assert channel_retained(std.bytes.of_str(path.replace("f", "F"))) == 0
+}
+
+test "provider JSON media accepts whitespace only before parameters" {
+    assert channel_json_media(b"APPLICATION/JSON")
+    assert channel_json_media(b"application/json \t; charset=utf-8")
+    assert !channel_json_media(b"application/json ")
+    assert !channel_json_media(b" application/json")
+    assert !channel_json_media(b"application/jsonp")
+}
+
+test "provider pending states and status mapping" {
+    assert channel_wait(b"queued") && channel_wait(b"in_progress")
+    assert !channel_wait(b"completed")
+    assert channel_ingress(413.0) == 1 && channel_ingress(408.0) == 2
+    assert channel_ingress(401.0) == 0
+    assert channel_error_type(401.0) == 1 && channel_error_type(429.0) == 2
+    assert channel_error_type(499.0) == 0 && channel_error_type(500.0) == 3
+}
+
+test "provider delivery keeps background quota failures on the stored record" {
+    assert channel_delivery(1, 0, 0) == 1
+    assert channel_delivery(1, 1, 0) == 0
+    assert channel_delivery(0, 0, 1) == 2
+    assert channel_delivery(0, 0, 0) == 0
+}
+
+test "provider broker suffix validates both IDs and the exact execution alphabet" {
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let execution = "------------------------------------"
+    assert channel_broker_id(std.bytes.of_str("chatcmpl-$digest.$execution")) == 73
+    assert channel_broker_id(std.bytes.of_str("resp_$digest.$execution")) == 69
+    assert channel_broker_id(std.bytes.of_str("resp_$digest.${execution}a")) == 0
+    assert channel_broker_id(std.bytes.of_str("resp_$digest.${execution.replace("-", "G")}")) == 0
+}
