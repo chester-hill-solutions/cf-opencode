@@ -1,4 +1,4 @@
-import { callJson, wasm } from "./runtime.js"
+import { isolatedJson } from "./runtime.js"
 
 export interface WebhookSettingsMapResult {
   matched: boolean
@@ -61,14 +61,12 @@ export interface WebhookSettingsApplied<T> {
 
 export const webhookSettingsBackend = {
   webhookSettingsMapData(hook: unknown, payload: unknown): WebhookSettingsMapResult | null {
-    return callJson({ hook, payload: payload ?? null },
-      (p, l, o, ol) => wasm.webhook_settings_map_data(p, l, o, ol))
+    return isolatedJson({ hook, payload: payload ?? null }, local => local.webhook_settings_map_data)
   },
   webhookSettingsManage(stored: unknown, input: unknown, hasInput: boolean, owner: string): WebhookSettingsPlan {
-    return callJson({ stored, input: input ?? null, hasInput, owner },
-      (p, l, o, ol) => wasm.webhook_settings_manage(p, l, o, ol))
+    return isolatedJson({ stored, input: input ?? null, hasInput, owner }, local => local.webhook_settings_manage)
   },
   webhookSettingsApply<T = Record<string, unknown>>(input: WebhookSettingsApplyInput): WebhookSettingsApplied<T> {
-    return callJson(input, (p, l, o, ol) => wasm.webhook_settings_apply(p, l, o, ol))
+    return isolatedJson(input, local => local.webhook_settings_apply)
   },
 }

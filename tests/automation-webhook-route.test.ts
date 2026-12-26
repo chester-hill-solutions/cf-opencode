@@ -120,3 +120,32 @@ test("interaction and delete restrictions keep conversation keys and decoded IDs
   expect(interactionPlan("POST", ["questions", "%EF%BB%BF"])).toBeNull()
   for (const value of [key, id]) expect(Buffer.from(wasm.memory.buffer).includes(value)).toBe(false)
 })
+
+
+test("webhook credentials, stored paths and signed payloads stay out of shared Wasm memory", () => {
+  const privateValue = (value: string) => expect(Buffer.from(wasm.memory.buffer).includes(value)).toBe(false)
+  const suffix = crypto.randomUUID().replaceAll("-", "") + "aa"
+  const path = backend.automationWebhookCredentialPath("01".repeat(12), suffix)
+  privateValue(suffix)
+  expect(backend.automationWebhookRouteToken(path).ok).toBe(true)
+  privateValue(path)
+  backend.automationWebhookSigningPlan({ masterBytes: 32, purpose: "signature", path })
+  privateValue(path)
+  const secret = crypto.randomUUID()
+  const { body, webhook } = backend.webhookSettingsApply({
+    action: "create", prior: null, config: { enabled: true, event: "event", fields: ["x"] },
+    path, owner: "owner", version: crypto.randomUUID(), hasSecret: true, secret,
+  })
+  expect(body).toMatchObject({ secret })
+  privateValue(secret)
+  privateValue(path)
+  const stored = { webhook, runs: [], rule: { enabled: true } }
+  backend.automationsDeliveryFull(stored)
+  privateValue(path)
+  backend.webhookReceiveGate(webhook, path, 100, 100)
+  privateValue(path)
+  const marker = crypto.randomUUID()
+  backend.webhookEvaluate(JSON.stringify({ event: "event", x: marker }), webhook, true)
+  privateValue(marker)
+  privateValue(path)
+})

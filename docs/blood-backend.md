@@ -851,6 +851,15 @@ The webhook test deliberately faulted a receipt write. Typecheck and quality
 passed. The compiler found all 1,904 original exports; its mismatch list
 gained no new symbol names. The seven follow-up structural checks passed.
 
+Webhook creation previously left the generated secret and credential path
+in the reusable instance. Settings, signed payload, and stored automation
+calls now use private instances where those values or private task text can
+appear. In 675 comparisons across 45 calls, results and refusals matched
+the reusable ABI. Small delivery-capacity probes increased from 2.5 µs to
+1.52 ms and settings application from 10.3 µs to 1.31 ms. This is a per-call
+cost, including wiping parser memory. The focused webhook suite passed
+11 Bun tests and 35 Workers tests across four files.
+
 ### Public contract follow-up
 
 Against `167dc34f`, the compiler found all 1,904 exports across 331 original

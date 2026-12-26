@@ -1,4 +1,4 @@
-import { callJson, wasm } from "./runtime.js"
+import { callJson, isolatedJson, wasm } from "./runtime.js"
 
 export interface AutomationWebhookRouteConstants {
   prefix: "/api/automations/webhooks/"
@@ -84,14 +84,13 @@ export const automationWebhookRouteBackend = {
     purpose: "route" | "signature"
     path: string | null
   }): AutomationWebhookSigningPlan {
-    return callJson(input, (p, l, o, ol) => wasm.automation_webhook_signing_plan(p, l, o, ol))
+    return isolatedJson(input, local => local.automation_webhook_signing_plan)
   },
   automationWebhookCredentialPath(iv: string, body: string): string {
-    return callJson<AutomationWebhookCredentialPathPlan>({ iv, body },
-      (p, l, o, ol) => wasm.automation_webhook_credential_path(p, l, o, ol)).path
+    return isolatedJson<AutomationWebhookCredentialPathPlan>({ iv, body }, local => local.automation_webhook_credential_path).path
   },
   automationWebhookRouteToken(path: string): AutomationWebhookRouteTokenPlan {
-    return callJson({ path }, (p, l, o, ol) => wasm.automation_webhook_route_token(p, l, o, ol))
+    return isolatedJson({ path }, local => local.automation_webhook_route_token)
   },
   automationWebhookSource(key: string | null | undefined, agent: AutomationWebhookAgent | null): boolean {
     return callJson({ key: key ?? null, agent: agent ?? null },
@@ -106,7 +105,7 @@ export const automationWebhookRouteBackend = {
     contentType: string | null
     hasMaster: boolean
   }): AutomationWebhookIngressPlan {
-    return callJson(input, (p, l, o, ol) => wasm.automation_webhook_ingress_plan(p, l, o, ol))
+    return isolatedJson(input, local => local.automation_webhook_ingress_plan)
   },
   automationWebhookProof(input: {
     stamp: string
@@ -114,7 +113,7 @@ export const automationWebhookRouteBackend = {
     signature: string | null
     now: number
   }): AutomationWebhookProof | null {
-    return callJson(input, (p, l, o, ol) => wasm.automation_webhook_proof(p, l, o, ol))
+    return isolatedJson(input, local => local.automation_webhook_proof)
   },
   automationWebhookSignaturePrefix(stamp: string, deliveryID: string): string {
     return callJson<string>({ stamp, deliveryID },
@@ -127,8 +126,7 @@ export const automationWebhookRouteBackend = {
     body: string
   }): AutomationWebhookPayload {
     // Reserve the first field in Blood, then fill it without copying up to 64 KiB through JSON.
-    const payload = callJson<AutomationWebhookPayload>({ ...input, body: "" },
-      (p, l, o, ol) => wasm.automation_webhook_payload(p, l, o, ol))
+    const payload = isolatedJson<AutomationWebhookPayload>({ ...input, body: "" }, local => local.automation_webhook_payload)
     payload.body = input.body
     return payload
   },

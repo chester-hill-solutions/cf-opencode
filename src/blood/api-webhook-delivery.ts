@@ -1,4 +1,4 @@
-import { callJson, wasm } from "./runtime.js"
+import { callJson, isolatedJson, wasm } from "./runtime.js"
 
 export interface WebhookDeliveryConstants {
   windowMs: number
@@ -81,7 +81,7 @@ export const webhookDeliveryBackend = {
       (p, l, o, ol) => wasm.webhook_owner_gate(p, l, o, ol))
   },
   webhookIngestOwnerAllowed(ownerHash: string, stored: unknown): boolean {
-    return invoke({ ownerHash, stored }, (p, l, o, ol) => wasm.webhook_ingest_owner_allowed(p, l, o, ol))
+    return isolatedJson({ ownerHash, stored }, local => local.webhook_ingest_owner_allowed)
   },
   webhookScopeGate(input: { expectedPresent: boolean; expected: unknown; current: unknown; key: unknown }): "return_current" | "null" | "check_owner" {
     return invoke(input, (p, l, o, ol) => wasm.webhook_scope_gate(p, l, o, ol))
@@ -91,8 +91,7 @@ export const webhookDeliveryBackend = {
       (p, l, o, ol) => wasm.webhook_scope_owner_matches(p, l, o, ol))
   },
   webhookReceiveGate(hook: unknown, path: string, timestamp: number, now: number): boolean {
-    return invoke({ hook: hook ?? null, path, timestamp, now },
-      (p, l, o, ol) => wasm.webhook_receive_gate(p, l, o, ol))
+    return isolatedJson({ hook: hook ?? null, path, timestamp, now }, local => local.webhook_receive_gate)
   },
   webhookRatePlan(recent: unknown, now: number): WebhookRatePlan {
     return invoke({ recent: recent ?? null, now }, (p, l, o, ol) => wasm.webhook_rate_plan(p, l, o, ol))
@@ -122,21 +121,21 @@ export const webhookDeliveryBackend = {
     return invoke({ receipt, replayed }, (p, l, o, ol) => wasm.webhook_ack_plan(p, l, o, ol))
   },
   webhookDuplicatePlan(stored: unknown, prior: unknown, digest: string, now: number): WebhookDuplicatePlan {
-    return invoke({ stored, prior, digest, now }, (p, l, o, ol) => wasm.webhook_duplicate_plan(p, l, o, ol))
+    return isolatedJson({ stored, prior, digest, now }, local => local.webhook_duplicate_plan)
   },
   webhookErrorPlan(kind: WebhookErrorPlanKind): WebhookResponsePlan {
     return invoke({ kind }, (p, l, o, ol) => wasm.webhook_error_plan(p, l, o, ol))
   },
   webhookEvaluate(body: string, hook: unknown, enabled: boolean): WebhookEvaluation {
-    return invoke({ body, hook, enabled }, (p, l, o, ol) => wasm.webhook_evaluate(p, l, o, ol))
+    return isolatedJson({ body, hook, enabled }, local => local.webhook_evaluate)
   },
   webhookMapHookData(body: string, hook: unknown): WebhookMappedHookData | null {
-    return invoke({ body, hook }, (p, l, o, ol) => wasm.webhook_map_hook_data(p, l, o, ol))
+    return isolatedJson({ body, hook }, local => local.webhook_map_hook_data)
   },
   webhookTaskPlan(task: string, event: string, fields: unknown): WebhookTaskPlan {
-    return invoke({ task, event, fields }, (p, l, o, ol) => wasm.webhook_task_plan(p, l, o, ol))
+    return isolatedJson({ task, event, fields }, local => local.webhook_task_plan)
   },
   webhookBlockedEntry<T>(stored: unknown, input: { runID: string; at: number; status: string; reason: string }): T {
-    return invoke({ stored, ...input }, (p, l, o, ol) => wasm.webhook_blocked_entry(p, l, o, ol))
+    return isolatedJson({ stored, ...input }, local => local.webhook_blocked_entry)
   },
 }
