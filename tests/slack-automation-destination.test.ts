@@ -83,6 +83,9 @@ test("Slack destination comparison never retains bot tokens in reusable Wasm mem
   const before = { token: marker, target, botUserID: "UBOT" }
   expect(backend.automationsDestinationSame(before, { ...before })).toBe(true)
   expect(backend.automationsDestinationSame(before, { ...before, token: marker + "2" })).toBe(false)
+  expect(before.token).toBe(marker)
+  expect(Buffer.from(wasm.memory.buffer).includes(marker)).toBe(false)
+  expect(backend.automationsDestinationSame(before, { target, botUserID: "UBOT" })).toBe(false)
   expect(Buffer.from(wasm.memory.buffer).includes(marker)).toBe(false)
 })
 

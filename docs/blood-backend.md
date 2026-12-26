@@ -8333,3 +8333,15 @@ surrogates, malformed input and getter failures. Thirteen alternating
 batches of 1,000 successful calls measured 1.01 → 1.26 µs per call.
 All 26 publication Bun tests, one Slack publish Workers test, typecheck
 and quality passed. Quality excluded the pre-existing `.board/rb-diff.ts`.
+
+### Slack destination token projection
+
+For two string tokens, the adapter now replaces the pair with equality
+markers on a detached snapshot. The Blood fence still compares the team,
+token and bot. Missing or malformed tokens retain the isolated fallback.
+The test checks that the input is unchanged and memory excludes the marker
+after both paths. All 768 comparisons matched the original direct ABI,
+including nulls, malformed fields and lone surrogates. Nine alternating
+batches of 20 comparisons measured 1,655 → 5.34 µs for string tokens versus
+the isolated implementation. Six Bun and 15 Workers tests passed, along
+with typecheck and quality (excluding pre-existing `.board/rb-diff.ts`).

@@ -1,3 +1,4 @@
+import { credentialSnapshot, fields } from "./device-credentials.js"
 import { callJson, isolatedJson, wasm } from "./runtime.js"
 
 export interface AutomationsConstants {
@@ -290,7 +291,17 @@ export const automationsBackend = {
     return invoke({ verified }, (p, l, o, ol) => wasm.automations_destination_result(p, l, o, ol))
   },
   automationsDestinationSame(before: unknown, after: unknown): boolean {
-    return isolatedJson({ before, after }, local => local.automations_destination_same)
+    const pair = credentialSnapshot({ before, after })
+    const left = fields(pair.before)
+    const right = fields(pair.after)
+    if (typeof left.token !== "string" || typeof right.token !== "string") {
+      return isolatedJson(pair, local => local.automations_destination_same)
+    }
+    // Only equality matters to this fence. Replace both credentials in the
+    // detached snapshot, leaving the caller's records untouched.
+    right.token = left.token === right.token ? "a" : "b"
+    left.token = "a"
+    return invoke(pair, wasm.automations_destination_same)
   },
   automationsReadyGate(run: unknown): AutomationsReadyGate {
     return invoke({ run }, (p, l, o, ol) => wasm.automations_ready_gate(p, l, o, ol))
