@@ -5875,3 +5875,26 @@ revocation, cancellation and settlement failures. Median warm Bun times in µs
 75.41 for a reported model run. These include mock tracing and cloning, with
 no live I/O. Zero-import Wasm: 18,413,210 bytes, SHA-256
 `b1b0891b9910f9fa00a2b95453af4b2b472d6b12bdaaf035aaef52625dceabaf`.
+
+### Provider channel broker
+
+`provider_broker.blood` supplies ordered guards, proof expiry and admission
+effects through `src/blood/api-provider-broker.ts`. The portal reads the plan
+once. Host callbacks evaluate only the requested predicates, stopping at the
+first refusal. The broker exports take only creation time, activity and
+cancellation flags, the call count and the consume flag. Keys, identifiers,
+proofs, grant and settings objects, clocks and I/O stay with the host.
+
+`src/provider-channel/broker.ts` matches the named job before revalidating
+the grant, then reads settings and checks the revision. Only then does it
+reread the job alongside cancellation and the independent counter. Both
+probes and consuming requests stop at eight calls. Consumption persists the
+increment before returning the original proof; storage failures propagate.
+
+Against `3a2422f3`, 600 synthetic cases matched across all four APIs, including
+mock call order, replies, thrown errors and writes. Median warm Bun times in
+µs (original → port, 29 alternating batches of 500 after three warmups) were
+0.51 → 0.59 for eligibility, 3.23 → 3.38 for issuance, 5.48 → 5.53 for access
+and 10.16 → 10.97 for consuming admission. These include mock tracing with
+no live I/O. Zero-import Wasm: 18,418,389 bytes, SHA-256
+`47459cd1befb59af4ffd06e2e83a40aaa9f3986e32b9bc5a9a1b67c75883f124`.

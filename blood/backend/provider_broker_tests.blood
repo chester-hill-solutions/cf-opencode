@@ -1,0 +1,26 @@
+namespace aboiteau.backend
+
+test "broker checks local eligibility before policy, identity before time" {
+    let p = provider_broker_plan()
+    assert p.issue == ["revision", "eligible"]
+    assert p.matchJob == ["active", "name"]
+    assert p.outcomes == [["deny"], ["reply"], ["increment", "reply"]]
+    assert p.eligible == ["enabled", "local", "model", "emptyRepo", "unrestricted"]
+    assert p.active == ["agent", "model", "submitted", "running", "progress", "conversation", "execution", "scopeModel", "live"]
+    assert p.grant == ["sameGrant", "agent"]
+    assert p.settings == ["eligible", "sameRevision"]
+    assert p.access == ["binding", "enabled", "local"]
+    assert p.proof == ["conversation", "unexpired"]
+    assert provider_broker_expiry(123.5) == 423500.0
+}
+
+test "broker rechecks cancellation and activity even for probes" {
+    let modes: Vec<i32> = [1, 0]
+    for consume in modes {
+        assert provider_broker_admission(false, false, 0.0, consume) == 0
+        assert provider_broker_admission(true, true, 0.0, consume) == 0
+        assert provider_broker_admission(true, false, 8.0, consume) == 0
+    }
+    assert provider_broker_admission(true, false, 7.0, 0) == 1
+    assert provider_broker_admission(true, false, 7.0, 1) == 2
+}
