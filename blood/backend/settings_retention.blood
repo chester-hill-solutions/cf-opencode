@@ -1,0 +1,53 @@
+namespace aboiteau.backend
+
+// The host lists and deletes in this order. Only old usage rows require a
+// reserved-field read. Source, registry and OAuth scans follow these four.
+priv const RETENTION_SCANS: str = r#"[{"prefix":"metric:"},{"prefix":"alert:"},{"prefix":"alertMark:"},{"prefix":"usage:","protectReserved":true}]"#
+
+@export("settings_retention_scans")
+priv fn wasm_settings_retention_scans(mut out: [u8]) -> i32 {
+    write_text(RETENTION_SCANS, mut out)
+}
+
+priv fn retention_cutoff(now: f64) -> f64 {
+    now - SETTINGS_USAGE_RETENTION_DAYS_BLOOD * 86_400_000.0
+}
+
+@export("settings_retention_cutoff")
+priv fn wasm_settings_retention_cutoff(now: f64) -> f64 {
+    retention_cutoff(now)
+}
+
+// Daily keys use syntactic dates, source records use the ledger calendar.
+// Invalid (0) suppresses the second source date read; valid dates require it
+// even when the observed date is current (1) rather than old (2).
+priv fn retention_date(day: str, cutoff: str, source: bool) -> i32 {
+    let valid = if source { sul_stored_date_text(day) } else { valid_reservation_date_text(day) }
+    if !valid { return 0 }
+    if day < cutoff { 2 } else { 1 }
+}
+
+@export("settings_retention_date")
+priv fn wasm_settings_retention_date(day: [u8], cutoff: [u8], source: bool) -> i32 {
+    retention_date(read_text(day) ?? { return 0 }, read_text(cutoff) ?? { return 0 }, source)
+}
+
+priv fn oauth_deadline(now: f64) -> f64 {
+    now + 600000.0
+}
+
+@export("settings_oauth_deadline")
+priv fn wasm_settings_oauth_deadline(now: f64) -> f64 {
+    oauth_deadline(now)
+}
+
+// Only the relative lifetime crosses the ABI. Equality and NaN permit neither
+// consumption nor cleanup. Consumption itself always deletes the stored key.
+priv fn oauth_expiry(remaining: f64) -> i32 {
+    if remaining > 0.0 { 1 } else if remaining < 0.0 { -1 } else { 0 }
+}
+
+@export("settings_oauth_expiry")
+priv fn wasm_settings_oauth_expiry(remaining: f64) -> i32 {
+    oauth_expiry(remaining)
+}

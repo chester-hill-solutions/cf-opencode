@@ -6059,3 +6059,35 @@ versus **0.163 / 0.210 ms** previously (20 warmups, 100 samples). For 100
 expiry comparisons, median / p95 was 0.25 / 0.81 µs versus 0.36 / 0.76 µs
 (500 warmups, 1,000 samples of 20 scans with one limits calculation per sample).
 These timings exclude storage and HTTP.
+
+### Settings retention and OAuth expiry (2026-12-26)
+
+`settings_retention.blood` supplies the ordered daily scans (`metric:`,
+`alert:`, `alertMark:`, `usage:`) and computes the cutoff from
+`SETTINGS_USAGE_RETENTION_DAYS_BLOOD`. The host constructs the UTC date with
+`Date.toISOString()` so native range errors propagate. Only the ten-character
+date slice of a daily key reaches Blood. `valid_reservation_date_text` checks
+syntax; even impossible dates can expire. An old usage row is retained when
+`reserved === true`. Consecutive matching day slices reuse a classification,
+while every eligible row gets its own reserved check.
+
+Source dates use `sul_stored_date_text` for calendar validity. Invalid dates
+suppress the second read. Valid dates trigger a comparison read even at the
+cutoff. A changing getter keeps JS relational coercion. The host awaits each
+delete in list order, counts completed deletions, and calls the existing
+conversation registry cleanup before listing OAuth entries.
+
+OAuth issuance uses the clock to compute a ten-minute deadline. Only relative
+lifetime is passed to the expiry predicate; OAuth keys, state strings and
+stored values stay on the host. Positive lifetime permits consumption,
+negative lifetime permits pruning, and equality permits neither. Consumption
+deletes before validation and skips the clock for nonnumeric entries.
+
+Compared with `3556cc32`, 15,600 pruning combinations, 24 injected stop
+positions and 174 deadline/expiry cases matched, including list, getter and
+delete traces, native errors and removal counts. For a Bun 1.4.4 in-memory
+benchmark, each of six scans returned 100 rows. The registry helper returned
+three and async deletes were stubbed. Both versions reported 286 removals.
+Across two runs (20 warmups then 100 samples each), median / p95 milliseconds
+were 0.064 / 0.118 and 0.096 / 0.363 previously, 0.041 / 0.072 and
+0.071 / 0.086 after migration. These timings exclude storage I/O.

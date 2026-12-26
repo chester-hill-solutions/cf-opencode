@@ -1,3 +1,4 @@
+import { dayScans, oauthDeadline, retention, validOAuthExpiry } from "./blood/api-settings-retention.js"
 import { activeLease, currentBudget, leaseLimits } from "./blood/api-settings-budget.js"
 import { operatorInventory } from "./blood/api-settings-sources.js"
 import { providerAlarm, providerSettingsRoute } from "./provider-channel/jobs"
@@ -21,7 +22,6 @@ import {
   positiveUsageAmount as finiteAmount,
   reservationRetirementKey as retiredReservationKey,
   usageHasPositiveAmounts as hasPositiveUsage,
-  SETTINGS_USAGE_RETENTION_DAYS as RETENTION_DAYS,
   settingsReservationStorage,
   settingsReservationTransaction,
   type ReservationRetirement,
@@ -61,12 +61,8 @@ import {
   type OperatorReconciliationReceipt, type OperatorReconciliationSource,
 } from "./operator-reconciliation"
 
-/** How long a GitHub OAuth state value stays usable. */
-const OAUTH_STATE_TTL_MS = 10 * 60_000
 const LEASE_PREFIX = "lease:"
 const agentRoutes = new Map([["/agent-internet", updateInternetBounds], ["/agent-providers", providerStoreRoute], ["/agent-name-quota", agentNameQuota]])
-/** Days of per-day counters, alerts and usage ledger entries to keep. */
-const DAY_PREFIXES = ["metric:", "alert:", "alertMark:", "usage:"]
 
 /** Singleton Durable Object holding the harness-wide settings and secrets. */
 export class Settings extends DurableObject<Env> {
@@ -387,7 +383,7 @@ export class Settings extends DurableObject<Env> {
     if (url.pathname === "/oauth-state" && request.method === "POST") {
       const body = (await request.json()) as { state?: string }
       if (!body.state) return Response.json({ error: "state is required" }, { status: 400 })
-      await this.ctx.storage.put(`oauth:${body.state}`, Date.now() + OAUTH_STATE_TTL_MS)
+      await this.ctx.storage.put(`oauth:${body.state}`, oauthDeadline(Date.now()))
       return Response.json({ ok: true })
     }
 
@@ -397,7 +393,7 @@ export class Settings extends DurableObject<Env> {
       const key = `oauth:${body.state}`
       const expires = await this.ctx.storage.get<number>(key)
       await this.ctx.storage.delete(key)
-      return Response.json({ valid: typeof expires === "number" && expires > Date.now() })
+      return Response.json({ valid: validOAuthExpiry(expires) })
     }
 
     // Prefix route: the exact-path table above never claims this surface, so
@@ -846,19 +842,13 @@ export class Settings extends DurableObject<Env> {
    * alert check (every 15 minutes), so storage stops growing forever.
    */
   private async prune(): Promise<number> {
-    const now = Date.now()
-    const cutoffMs = now - RETENTION_DAYS * 86_400_000
-    const cutoffDate = new Date(cutoffMs).toISOString().slice(0, 10)
+    const policy = retention(Date.now())
     let removed = 0
 
-    for (const prefix of DAY_PREFIXES) {
-      const entries = await this.ctx.storage.list<{ reserved?: boolean }>({ prefix })
+    for (const scan of dayScans) {
+      const entries = await this.ctx.storage.list<{ reserved?: boolean }>({ prefix: scan.prefix })
       for (const [key, value] of entries) {
-        const day = key.slice(prefix.length, prefix.length + 10)
-        if (
-          /^\d{4}-\d{2}-\d{2}$/.test(day) && day < cutoffDate &&
-          !(prefix === "usage:" && value?.reserved === true)
-        ) {
+        if (policy.removeDay(scan, key, value)) {
           await this.ctx.storage.delete(key)
           removed++
         }
@@ -867,18 +857,18 @@ export class Settings extends DurableObject<Env> {
 
     const usageSources = await this.ctx.storage.list<UsageSource>({ prefix: "usage-source:" })
     for (const [key, value] of usageSources) {
-      if (validStoredDate(value?.date) && value.date < cutoffDate) {
+      if (policy.removeSource(value)) {
         await this.ctx.storage.delete(key)
         removed++
       }
     }
 
-    removed += await pruneRecentConversations(this.ctx.storage, cutoffMs)
+    removed += await pruneRecentConversations(this.ctx.storage, policy.cutoffMs)
 
     // OAuth state values are short-lived and are deleted on use.
     const oauth = await this.ctx.storage.list<number>({ prefix: "oauth:" })
     for (const [key, expiresAt] of oauth) {
-      if (typeof expiresAt === "number" && expiresAt < now) {
+      if (policy.removeOAuth(expiresAt)) {
         await this.ctx.storage.delete(key)
         removed++
       }
