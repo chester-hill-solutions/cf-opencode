@@ -8318,3 +8318,18 @@ repeat under load measured 14 to 164 ns. The integrated build passed 1,732
 Blood tests (eight cached), 35 focused Bun tests and 43 Workers tests.
 Build, check, lint, typecheck and quality passed with the three unrelated
 `.eval.*` snapshots excluded. Constructor and file limits fell by nine lines.
+
+### Workspace publication access
+
+The publication access portal takes a detached credential snapshot, passes
+only a blank or nonblank string to Blood and restores the untrimmed value
+only on success. Malformed non-null token types use private memory to
+preserve decoder refusals. A synthetic marker was present immediately after
+a successful call before this change. Both idle and busy paths now pass
+the memory check. The module and public ABI are unchanged.
+
+Against `d355baca`, 6,486 comparisons matched including whitespace, lone
+surrogates, malformed input and getter failures. Thirteen alternating
+batches of 1,000 successful calls measured 1.01 → 1.26 µs per call.
+All 26 publication Bun tests, one Slack publish Workers test, typecheck
+and quality passed. Quality excluded the pre-existing `.board/rb-diff.ts`.
