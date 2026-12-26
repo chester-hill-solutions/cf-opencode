@@ -1,13 +1,13 @@
-import { bytesToHex, constantTimeEqual, sha256Hex } from "./control-auth"
+import { hashOpaqueToken } from "@chester-hill-solutions/auth"
+import { Buffer } from "node:buffer"
+import { timingSafeEqual } from "node:crypto"
+import { githubReviewWebhookBackend } from "./blood/api-github-review-webhook"
+import { config, Guard, providerEgressBackend as policy } from "./blood/api-provider-egress"
 
-export const PROVIDER_PROXY_HOST = "provider.aboiteau"
-export const PROVIDER_PROXY_PATH = "/v1/chat/completions"
-export const PROVIDER_PROXY_ID = "aboiteau-proxy"
-export const PROVIDER_PROXY_TTL_MS = 900_000
-
-const PROVIDER_API_URL = "https://api.openai.com/v1/chat/completions"
-const MAX_BODY_BYTES = 1024 * 1024
-const TOKEN_PREFIX = "prx_"
+export const PROVIDER_PROXY_HOST = config.host
+export const PROVIDER_PROXY_PATH = config.path
+export const PROVIDER_PROXY_ID = config.id
+export const PROVIDER_PROXY_TTL_MS = config.ttl
 
 export interface ProviderProxyScope {
   version: 1
@@ -28,40 +28,47 @@ export async function createProviderProxyGrant(
   model: string,
   now = Date.now(),
 ): Promise<{ scope: ProviderProxyScope; token: string }> {
-  if (!conversationID || !model || !Number.isFinite(now)) throw new Error("invalid provider proxy grant scope")
+  if (!policy.grant(!!conversationID, !!model, Number.isFinite(now))) throw new Error(config.grantError)
   const random = crypto.getRandomValues(new Uint8Array(32))
-  const token = TOKEN_PREFIX + bytesToHex(random)
+  const token = config.prefix + Buffer.from(random).toString("hex")
   return {
     token,
     scope: {
       version: 1,
       conversationID,
       model,
-      tokenSHA256: await sha256Hex(token),
+      tokenSHA256: await hashOpaqueToken(token),
       expiresAt: now + PROVIDER_PROXY_TTL_MS,
     },
   }
 }
 
-function jsonError(status: number, message: string): Response {
-  return Response.json({ error: message }, {
+function jsonError(code: number): Response {
+  const { status, error } = policy.reply(code)
+  return Response.json({ error }, {
     status,
-    headers: { "cache-control": "no-store" },
+    headers: { "cache-control": config.cache },
   })
 }
 
-function validScope(scope: ProviderProxyScope, now: number): boolean {
-  return !!scope && scope.version === 1 && typeof scope.conversationID === "string" && scope.conversationID.length > 0 &&
-    typeof scope.model === "string" && scope.model.length > 0 && /^[0-9a-f]{64}$/.test(scope.tokenSHA256) &&
-    Number.isFinite(scope.expiresAt) && now < scope.expiresAt
+function scopeError(scope: ProviderProxyScope, now: number): number {
+  // Each field may be an accessor. Stop at the first refusal, including on recheck.
+  return policy.guard(Guard.scope, !!scope) ||
+    policy.guard(Guard.scope, scope.version === 1) ||
+    policy.guard(Guard.scope, typeof scope.conversationID === "string" && scope.conversationID.length > 0) ||
+    policy.guard(Guard.scope, typeof scope.model === "string" && scope.model.length > 0) ||
+    policy.guard(Guard.scope, /^[0-9a-f]{64}$/.test(scope.tokenSHA256)) ||
+    policy.guard(Guard.scope, Number.isFinite(scope.expiresAt)) ||
+    policy.guard(Guard.scope, policy.active(now, scope.expiresAt))
 }
 
 async function readBoundedBody(request: Request): Promise<Uint8Array | Response> {
-  if (!request.body) return jsonError(400, "invalid request body")
+  if (!request.body) return jsonError(policy.guard(Guard.body, false))
   const contentLength = request.headers.get("content-length")
-  if (contentLength !== null && Number.isFinite(Number(contentLength)) && Number(contentLength) > MAX_BODY_BYTES) {
+  const declared = policy.guard(Guard.declared, Number(contentLength))
+  if (declared) {
     await request.body.cancel().catch(() => {})
-    return jsonError(413, "request body too large")
+    return jsonError(declared)
   }
 
   const reader = request.body.getReader()
@@ -72,15 +79,16 @@ async function readBoundedBody(request: Request): Promise<Uint8Array | Response>
       const { done, value } = await reader.read()
       if (done) break
       size += value.byteLength
-      if (size > MAX_BODY_BYTES) {
+      const received = policy.guard(Guard.received, size)
+      if (received) {
         await reader.cancel().catch(() => {})
-        return jsonError(413, "request body too large")
+        return jsonError(received)
       }
       chunks.push(value)
     }
   } catch {
     await reader.cancel().catch(() => {})
-    return jsonError(400, "invalid request body")
+    return jsonError(policy.guard(Guard.body, false))
   } finally {
     reader.releaseLock()
   }
@@ -113,20 +121,32 @@ function authorizedToken(header: string | null): string | undefined {
   return token
 }
 
-async function checkEnvelope(request: Request, scope: ProviderProxyScope) {
-  if (!exactProxyURL(request)) return jsonError(404, "provider proxy endpoint not found")
-  if (request.method !== "POST") return jsonError(405, "method not allowed")
+function jsonMedia(header: string | null): boolean {
+  // Strip parameters and reject anything outside the JSON media type alphabet
+  // before the shared validator sees it (including arbitrary opaque tokens).
+  const media = header?.split(";", 1)[0]?.trim()
+  return media?.length === config.json.length && /^[applicationjson/]+$/i.test(media) &&
+    githubReviewWebhookBackend.githubReviewWebhookContentTypeValid(media)
+}
 
-  const contentType = request.headers.get("content-type")
-  if (!contentType || contentType.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
-    return jsonError(415, "content type must be application/json")
-  }
+async function checkEnvelope(request: Request, scope: ProviderProxyScope) {
+  const endpoint = policy.guard(Guard.endpoint, exactProxyURL(request))
+  if (endpoint) return jsonError(endpoint)
+  const method = policy.guard(Guard.method, request.method === config.method)
+  if (method) return jsonError(method)
+
+  const mime = policy.guard(Guard.mime, jsonMedia(request.headers.get("content-type")))
+  if (mime) return jsonError(mime)
 
   const token = authorizedToken(request.headers.get("authorization"))
-  if (!token || !constantTimeEqual(await sha256Hex(token), scope.tokenSHA256)) {
-    return jsonError(401, "invalid provider proxy authorization")
+  let matched = false
+  if (token) {
+    const candidate = Buffer.from(await hashOpaqueToken(token))
+    const stored = Buffer.from(scope.tokenSHA256)
+    matched = candidate.length === stored.length && timingSafeEqual(candidate, stored)
   }
-  return undefined
+  const authorization = policy.guard(Guard.authorization, matched)
+  return authorization ? jsonError(authorization) : undefined
 }
 
 async function checkPayload(request: Request, scope: ProviderProxyScope) {
@@ -136,18 +156,15 @@ async function checkPayload(request: Request, scope: ProviderProxyScope) {
   try {
     parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body))
   } catch {
-    return jsonError(400, "invalid JSON request body")
+    return jsonError(policy.guard(Guard.decoded, false))
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return jsonError(400, "request body must be a JSON object")
-  }
+  const object = policy.guard(Guard.object, !!parsed && typeof parsed === "object" && !Array.isArray(parsed))
+  if (object) return jsonError(object)
   const payload = parsed as Record<string, unknown>
-  if (payload.model !== scope.model) {
-    return jsonError(403, "model is outside provider proxy scope")
-  }
-  if (payload.stream !== undefined && typeof payload.stream !== "boolean") {
-    return jsonError(400, "stream must be a boolean")
-  }
+  const model = policy.guard(Guard.model, payload.model === scope.model)
+  if (model) return jsonError(model)
+  const stream = policy.guard(Guard.stream, payload.stream === undefined || typeof payload.stream === "boolean")
+  if (stream) return jsonError(stream)
   return payload
 }
 
@@ -158,14 +175,14 @@ export async function authorizeProviderRequest(
   ports: Pick<ProviderProxyPorts, "now"> = {},
 ): Promise<Response | Record<string, unknown>> {
   const now = ports.now?.() ?? Date.now()
-  if (!validScope(scope, now)) return jsonError(403, "provider proxy grant expired or invalid")
+  const initial = scopeError(scope, now)
+  if (initial) return jsonError(initial)
   const error = await checkEnvelope(request, scope)
   if (error) return error
   const payload = await checkPayload(request, scope)
   if (payload instanceof Response) return payload
-  if (!validScope(scope, ports.now?.() ?? Date.now())) {
-    return jsonError(403, "provider proxy grant expired or invalid")
-  }
+  const final = scopeError(scope, ports.now?.() ?? Date.now())
+  if (final) return jsonError(final)
 
   return payload
 }
@@ -181,45 +198,50 @@ export async function proxyProviderRequest(
   try {
     credential = await ports.credential()
   } catch {
-    return jsonError(503, "provider unavailable")
+    return jsonError(policy.guard(Guard.credential, 0))
   }
-  if (!credential || !/^[\x21-\x7e]{1,4096}$/.test(credential)) return jsonError(503, "provider unavailable")
+  const unavailable = policy.guard(Guard.credential, credential && /^[\x21-\x7e]+$/.test(credential) ? credential.length : 0)
+  if (unavailable) return jsonError(unavailable)
 
   let outbound: Request
   try {
     const headers = new Headers({
-      "content-type": "application/json",
+      "content-type": config.json,
       authorization: `Bearer ${credential}`,
-      accept: payload.stream === true ? "text/event-stream" : "application/json",
+      accept: payload.stream === true ? config.events : config.json,
     })
-    outbound = new Request(PROVIDER_API_URL, {
-      method: "POST",
+    outbound = new Request(config.url, {
+      method: config.method,
       headers,
       body: JSON.stringify(payload),
-      redirect: "manual",
+      redirect: config.redirect,
       signal: request.signal,
     })
   } catch {
-    return jsonError(503, "provider unavailable")
+    return jsonError(policy.guard(Guard.credential, 0))
   }
 
   let upstream: Response
   try {
     upstream = await ports.fetch(outbound)
   } catch {
-    return jsonError(503, "provider unavailable")
+    return jsonError(policy.guard(Guard.credential, 0))
   }
 
-  if (upstream.status >= 200 && upstream.status < 300) {
-    const responseHeaders = new Headers({ "cache-control": "no-store" })
+  return upstreamResponse(upstream)
+}
+
+async function upstreamResponse(upstream: Response): Promise<Response> {
+  if (policy.success(upstream)) {
+    const responseHeaders = new Headers({ "cache-control": config.cache })
     const responseType = upstream.headers.get("content-type")
     if (responseType !== null) responseHeaders.set("content-type", responseType)
-    return new Response(upstream.status === 204 || upstream.status === 205 ? null : upstream.body, {
+    return new Response(policy.empty(upstream) ? null : upstream.body, {
       status: upstream.status,
       headers: responseHeaders,
     })
   }
 
   await upstream.body?.cancel().catch(() => {})
-  return jsonError(upstream.status === 429 ? 429 : 502, "provider unavailable")
+  return jsonError(policy.guard(Guard.upstream, upstream.status))
 }

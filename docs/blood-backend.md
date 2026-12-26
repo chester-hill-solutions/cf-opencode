@@ -5842,3 +5842,28 @@ batches after 100 warmups, microseconds per call (raw → projected):
 | --- | --- | --- | --- | --- | --- |
 | 64 | 9.83 → 9.12 | 7.56 → 5.07 | 2.06 → 2.46 | 6.11 → 7.13 | 8.46 → 7.95 |
 | 4096 | 22.84 → 17.61 | 27.20 → 18.40 | 13.14 → 9.28 | 18.62 → 14.09 | 17.54 → 15.52 |
+
+### Provider egress (2026-12-25)
+
+`provider_egress.blood` supplies fixed proxy configuration, grant admission,
+strict expiry, request and response guards, byte limits and exact error replies.
+`src/blood/api-provider-egress.ts` calls the zero-import module directly.
+A scalar guard returns zero to continue or a reply code to stop. The adapter
+checks scope fields in order before the envelope and again after reading and
+validating the body. Declared overflow cancels the body; streamed overflow and
+read failures cancel the reader before releasing its lock. On success the
+content-type read precedes the 204/205 checks. On failure cancellation precedes
+the final status read that distinguishes 429 from 502.
+
+The host owns URL parsing, random bytes, CHS `hashOpaqueToken`, constant-time
+digest comparison, credential syntax, UTF-8 decoding, JSON parsing and transport.
+Only numeric observations and booleans enter the new exports. The separate
+review webhook MIME validator receives a bounded media type without parameters.
+Tokens, digests, URL credentials, provider keys and raw payloads stay in the host.
+
+A local comparison against `4cf24af6` matched 67 synthetic cases covering grant
+errors, request and scope getters, MIME, limits, payloads, upstream reads and
+cancellation. Bun 1.4.4, median of five 500-request batches after 100 warmups,
+with synthetic streams and stubbed fetch: GET rejection 2.53 → 3.06 µs;
+successful POST 31.71 → 11.45 µs. These timings include the host hashing change
+and exclude network latency.
