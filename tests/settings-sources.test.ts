@@ -40,3 +40,50 @@ test("foreign and malformed sources skip unreachable reads, including unrelated 
   expect(result.sourceBlockers).toEqual(Array(6).fill("malformed_source_inventory"))
   expect(result.sources).toEqual([{ sourceID: "ok", ...base }])
 })
+
+const reads = [
+  "date", "costUSD", "input", "output",
+  "assistantMessageID", "assistantMessageID", "sourceKind", "sourceKind", "sourceKind",
+  "operatorReceiptID", "operatorReceiptID",
+  "date", "costUSD", "input", "output",
+  "assistantMessageID", "assistantMessageID", "sourceKind", "sourceKind", "operatorReceiptID", "operatorReceiptID",
+]
+
+test("source projection re-reads getters and derives positive usage from projected amounts", () => {
+  const values = [
+    base.date, 1, 2, 3, "", "message", "native", "other", "operator_observed", "", "receipt",
+    "2025-01-01", -0, 0, 0, "present", "\ud800", "present", "native", "present", "changed",
+  ]
+  const seen: PropertyKey[] = []
+  const row = new Proxy(base, {
+    get(_, field) {
+      seen.push(field)
+      return values[seen.length - 1]
+    },
+  })
+  const result = operatorInventory(new Map([[key("\ufeffid"), row]]), "o", "s")
+  expect(seen).toEqual(reads)
+  expect(result.sources).toEqual([{
+    sourceID: "\ufeffid", date: "2025-01-01", costUSD: -0, input: 0, output: 0,
+    assistantMessageID: "\ud800", sourceKind: "native", operatorReceiptID: "changed",
+  }])
+  expect(result.observedActualBlockers).toEqual([])
+})
+
+test("source validation and projection stop at each throwing getter in order", () => {
+  for (let stop = 1; stop <= reads.length; stop++) {
+    const seen: PropertyKey[] = []
+    const failure = new Error(`read ${stop}`)
+    const row = new Proxy<UsageSource>({
+      ...base, assistantMessageID: "message", sourceKind: "operator_observed", operatorReceiptID: "receipt",
+    }, {
+      get(target, field) {
+        seen.push(field)
+        if (seen.length === stop) throw failure
+        return Reflect.get(target, field)
+      },
+    })
+    expect(() => operatorInventory(new Map([[key("id"), row]]), "o", "s")).toThrow(failure)
+    expect(seen).toEqual(reads.slice(0, stop))
+  }
+})

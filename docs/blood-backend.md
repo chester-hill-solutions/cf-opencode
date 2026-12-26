@@ -5987,34 +5987,41 @@ creation 2.92 → 2.84.
 ### Settings operator source inventory (2026-12-26)
 
 `settings_source_key` decodes the JSON tuple after the storage prefix, checks
-shape before ownership and applies reconciliation's `bounded_text` only to a
-local ID. `settings_source_row` requests amounts after a valid date, then each
-reachable optional reference. The host sends `true` for an absent reference,
-`null` for a wrong type, and the original string otherwise. Blood reuses
-`sr_stored_date_value`, `sul_valid_amount_value` and `sr_has_positive_usage`,
-emits the ordered snapshot fields, and selects malformed and positive blockers.
+shape before ownership and applies reconciliation's `bounded_text` only to
+local IDs. Its result is empty for malformed keys, `-` for foreign keys or
+`+` followed by the local ID. The prefix protects leading BOMs. Potential
+unpaired surrogates use JS JSON decoding and quoted owners/sessions for exact
+comparison, retaining the original source ID after validation.
 
-Settings retains the single storage list and its position among the other reads.
-The adapter retains `localeCompare`, restores original strings and signed zero
-in place, and supplies only requested scalars. Keys with potential unpaired
-surrogates use JS JSON decoding and quoted owner/session strings for lossless
-comparison in Blood. No credentials or unrelated row metadata cross the ABI.
+The adapter reads `settings_source_plan` once for field order, allowed source
+kinds and blockers. Scalar exports use the ledger's `sul_stored_date_text`
+and `sul_valid_amount_number` and reconciliation's bounded ID check. Non-number
+amounts cross as NaN. All three amount getters run before validation. Reference
+presence and value checks read separately, including a third source-kind read
+if the first comparison fails. Projection re-reads required fields and tests
+each optional field before reading its value again. Original JS values retain
+signed zero and lone surrogates. After locale sorting, the existing Settings
+positive-usage predicate short-circuits over the projected sources. Storage,
+credentials and unrelated metadata remain on the host.
 
-Compared with the extracted `fd06b4d5` parser, inventory loop and positive
-check, 6,111 Bun cases matched by deep equality and serialized order: 5,832
-owner/ID/target permutations, 13 key syntax cases and 266 field mutations.
-These included lone surrogates, whitespace, astral limits, leap days,
-non-finite numbers and signed zero. `tests/settings-sources.test.ts` covers
-unreachable getters and ordered output; `blood test -k settings_sources
---engine native` covers the two ABI helpers.
+Against the extracted `fd06b4d5` parser, inventory loop and positive check,
+7,145 data cases matched by deep equality and serialized order (6,859
+owner/ID/target permutations, 13 key syntax cases and 273 field mutations).
+Another 385 cases varied the first through fifth read of each of seven fields
+across eleven replacements including throws; results, errors and getter traces
+matched. `tests/settings-sources.test.ts` pins changing values, unreachable
+reads and throws at all 21 positions of a fully populated operator row.
+Native tests: `blood test -k settings_sources --engine native` and
+`blood test -k settings_usage_ledger --engine native` in `blood/backend`.
 
-Local Bun 1.4.4 microbenchmark, one in-memory Map of 100 distinct IDs, all
-references present, five warmups then 50 samples (milliseconds per inventory):
+Local Bun 1.4.4, 100 distinct IDs per in-memory Map with all references
+present, 20 warmups and 100 samples, milliseconds per inventory (median / p95):
 
-| Scope | Previous median / p95 | Blood median / p95 |
-| --- | ---: | ---: |
-| Local | 0.074 / 0.114 | 1.120 / 1.683 |
-| Foreign | 0.0085 / 0.016 | 0.118 / 0.137 |
+| Scope | Original `fd06b4d5` | Staged `204d6978` | Scalar |
+| --- | ---: | ---: | ---: |
+| Local | 0.073 / 0.123 | 0.968 / 1.188 | 0.089 / 0.117 |
+| Foreign | 0.0088 / 0.011 | 0.1135 / 0.124 | 0.032 / 0.038 |
 
-The staged protocol costs six Wasm calls per complete local row and one per
-foreign row. Timings exclude storage and network I/O.
+The scalar path removes repeated whole-row JSON encoding and decoding. Both
+paths still pay for Wasm key classification. Timings exclude storage and
+network I/O.
