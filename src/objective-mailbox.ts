@@ -13,7 +13,7 @@ export {
 type Entry = z.infer<typeof entrySchema>
 const ledgerSchema = z.strictObject({
   version: z.literal(1), scope: scopeSchema, entries: z.array(entrySchema.refine(validTimeline)).min(1)
-    .max(OBJECTIVE_MAILBOX_LIMITS.deliveries).refine(entries => new Set(entries.map(row => row.deliveryID)).size === entries.length),
+    .max(OBJECTIVE_MAILBOX_LIMITS.deliveries),
 })
 
 export type ObjectiveMailboxOperation = "accept" | "deliver" | "incorporate" | "receipt"
@@ -26,12 +26,16 @@ function receipt(scope: ObjectiveMailboxScope, entry: Entry): ObjectiveDeliveryR
   return backend.objectiveMailboxReceipt<ObjectiveDeliveryReceipt>(scope, entry)
 }
 
-function readEntries(stored: unknown, scope: ObjectiveMailboxScope) {
-  if (stored === undefined) return []
+function readEntries(stored: unknown, scope: ObjectiveMailboxScope, deliveryID: string) {
+  if (stored === undefined) return { entries: [] as Entry[], index: -1 }
   const parsed = ledgerSchema.safeParse(stored)
   if (!parsed.success) throw new Error("objective_mailbox_invalid_record")
-  if (JSON.stringify(parsed.data.scope) !== JSON.stringify(scope)) throw new Error("objective_mailbox_scope_mismatch")
-  return parsed.data.entries
+  const { entries } = parsed.data
+  const plan = backend.objectiveMailboxInbox(JSON.stringify(parsed.data.scope), JSON.stringify(scope),
+    entries.map(row => row.deliveryID), deliveryID)
+  if (plan.kind === "invalid_record") throw new Error("objective_mailbox_invalid_record")
+  if (plan.kind === "scope_mismatch") throw new Error("objective_mailbox_scope_mismatch")
+  return { entries, index: plan.index }
 }
 
 type Access = { txn: DurableObjectTransaction; entries: Entry[]; now: number; entry?: Entry; payloadKey: string }
@@ -163,9 +167,9 @@ export class ObjectiveMailbox {
       if (!id.safeParse(deliveryID).success || await this.authorize(this.scope, operation, txn, intent) !== true) {
         throw new Error("objective_mailbox_denied")
       }
-      const entries = readEntries(await txn.get(this.key), this.scope)
+      const { entries, index } = readEntries(await txn.get(this.key), this.scope, deliveryID)
       const now = time.parse(this.clock())
-      const entry = entries.find(row => row.deliveryID === deliveryID)
+      const entry = index < 0 ? undefined : entries[index]
       const payloadKey = `objective-text:v1:${this.key}:${deliveryID}`
       const access = backend.objectiveMailboxAccess(entry ?? null, now)
       if (access.kind === "clock") throw new Error("objective_mailbox_clock")

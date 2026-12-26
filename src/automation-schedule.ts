@@ -1,29 +1,9 @@
-import { z } from "zod"
 import { backend } from "./blood/backend"
-import type { ScheduleSearch } from "./blood/api-automation-schedule"
+import type { DailyScheduleRule, ScheduleSearch } from "./blood/api-automation-schedule"
 
 const DAY_MS = 86_400_000
-const LAST_DAY = Date.UTC(9999, 11, 31)
-const LAST_INSTANT = LAST_DAY + DAY_MS - 1
 
-const instantSchema = z.number().int().min(0).max(LAST_INSTANT)
-const missedRunPolicy = z.enum(["skip", "catch-up-once"])
-const dailyRuleSchema = z.strictObject({
-  schemaVersion: z.union([z.literal(1), z.literal(2)]),
-  cron: z.string().min(1).max(160).optional(),
-  scheduleEnabled: z.boolean().optional(),
-  ruleID: z.string().min(1).refine((id) => id === id.trim() && !Array.from(id).some(isControlCharacter)),
-  revision: z.number().int().positive(),
-  effectiveAt: instantSchema,
-  enabled: z.boolean(),
-  task: z.string().refine((task) => task.trim().length > 0),
-  localTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
-  timeZone: z.string().regex(/^[A-Za-z][A-Za-z0-9_+/-]*$/),
-  missedRunPolicy: missedRunPolicy.default("skip"),
-}).refine(rule => (rule.schemaVersion === 2) === (rule.cron !== undefined || rule.scheduleEnabled !== undefined))
-
-export type MissedRunPolicy = z.infer<typeof missedRunPolicy>
-export type DailyScheduleRule = z.infer<typeof dailyRuleSchema>
+export type { DailyScheduleRule, MissedRunPolicy } from "./blood/api-automation-schedule"
 
 export interface DailyOccurrence {
   localDate: string
@@ -39,26 +19,21 @@ export interface DailySchedulePlan {
   due: PlannedDailyOccurrence | null
 }
 
-function isControlCharacter(character: string): boolean {
-  const code = character.charCodeAt(0)
-  return code <= 31 || code === 127
-}
-
 export function parseDailyScheduleRule(value: unknown): DailyScheduleRule {
   return validatedSchedule(value).rule
 }
 
 function validatedSchedule(value: unknown) {
-  const result = dailyRuleSchema.safeParse(value)
-  if (!result.success) throw new Error("Invalid daily schedule rule")
+  const rule = backend.dailyScheduleRule(value)
+  if (!rule) throw new Error("Invalid daily schedule rule")
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: result.data.timeZone })
+    new Intl.DateTimeFormat("en-US", { timeZone: rule.timeZone })
   } catch {
     throw new Error("Invalid daily schedule time zone")
   }
-  const pattern = backend.schedulePattern(result.data.cron, result.data.localTime)
+  const pattern = backend.schedulePattern(rule.cron, rule.localTime)
   if (pattern.error) throw new Error(pattern.error)
-  return { rule: result.data, pattern }
+  return { rule, pattern }
 }
 
 function formatWallTime(timeZone: string): Intl.DateTimeFormat {
@@ -128,7 +103,7 @@ function findOccurrence(calendar: Calendar, future: boolean, plan: DailySchedule
 export function planDailySchedule(ruleValue: unknown, options: { now: number; processedThrough?: string }): DailySchedulePlan {
   const { rule, pattern } = validatedSchedule(ruleValue)
   const { now, processedThrough } = options
-  if (!instantSchema.safeParse(now).success) throw new Error("Invalid schedule evaluation time")
+  if (!backend.scheduleInstant(now)) throw new Error("Invalid schedule evaluation time")
   const cursor = processedLocal(processedThrough)
   const earliest = backend.scheduleStart(rule,
     processedThrough?.length === 16, cursor)

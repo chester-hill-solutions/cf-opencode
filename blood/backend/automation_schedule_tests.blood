@@ -29,3 +29,30 @@ test "schedule rejects first fold before activation and classifies lateness incl
     assert schedule_disposition(0.0, 0.0, 300001.0, false, true) == 3
     assert schedule_disposition(0.0, 0.0, 300001.0, false, false) == 4
 }
+
+test "schedule instants are integral milliseconds through the final Gregorian day" {
+    assert schedule_instant(0.0) && schedule_instant(SCH_LAST)
+    assert !schedule_instant(-1.0) && !schedule_instant(SCH_LAST + 1.0)
+    assert !schedule_instant(1.5) && !schedule_instant(std.f64.NAN)
+}
+
+test "schedule validation checks cadence presence, text facts and policy before parsing cron" {
+    let time = std.bytes.of_str("23:59")
+    let zone = std.bytes.of_str("Etc/GMT+5")
+    let skip = std.bytes.of_str("skip")
+    let catch_up = std.bytes.of_str("catch-up-once")
+    let empty = std.bytes.of_str("")
+    assert schedule_rule(1.0, -1, false, 1, true, false, 1, 1.0, SCH_LAST, false, time, zone, empty) == 1
+    assert schedule_rule(2.0, -1, true, 1, true, false, 1, 1.0, 0.0, true, time, zone, catch_up) == 2
+    assert schedule_rule(2.0, 160, false, 1, true, false, 1, 9007199254740991.0, 0.0, true, time, zone, skip) == 1
+    assert schedule_rule(2.0, 161, false, 1, true, false, 1, 1.0, 0.0, true, time, zone, skip) == 0
+    assert schedule_rule(2.0, -1, false, 1, true, false, 1, 1.0, 0.0, true, time, zone, skip) == 0
+    assert schedule_rule(1.0, -1, false, 1, true, false, 1, 1.0, 0.0, true, time, zone, empty) == 0
+    assert schedule_rule(1.0, -1, false, 1, true, true, 1, 1.0, 0.0, true, time, zone, skip) == 0
+    assert schedule_rule(1.0, -1, false, 1, true, false, 0, 1.0, 0.0, true, time, zone, skip) == 0
+    assert schedule_rule(1.0, -1, false, 1, true, false, 1, 9007199254740992.0, 0.0, true, time, zone, skip) == 0
+    assert !schedule_clock(std.bytes.of_str("24:00"))
+    assert !schedule_clock(std.bytes.of_str("00:60"))
+    assert !schedule_zone(std.bytes.of_str("+05"))
+    assert !schedule_zone(std.bytes.of_str("UTC."))
+}

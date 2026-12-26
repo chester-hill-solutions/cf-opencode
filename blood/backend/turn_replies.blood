@@ -959,6 +959,11 @@ pub fn wasm_turn_transfer_reply_fits(input: [u8]) -> bool {
     tr_transfer_reply_fits_json(input)
 }
 
+@export("turn_transfer_reply_check")
+pub fn wasm_turn_transfer_reply_check(input: [u8], mut out: [u8]) -> i32 {
+    write_text(if tr_transfer_reply_fits_json(input) { "true" } else { "false" }, mut out)
+}
+
 @export("turn_transfer_source_plan")
 pub fn wasm_turn_transfer_source_plan(input: [u8], mut out: [u8]) -> i32 {
     turn_transfer_source_plan_abi(input, mut out)

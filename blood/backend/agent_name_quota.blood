@@ -12,6 +12,48 @@ namespace aboiteau.backend
 
 pub const AGENT_NAME_DAY_MS: f64 = 86_400_000.0
 
+// Only catalog indices and numeric observations cross the boundary. The host
+// supplies NaN for non-numbers and retains original values (including -0).
+priv fn anq_counter(value: f64) -> bool {
+    value >= 0.0 && review_summary_is_safe_integer(value)
+}
+
+priv fn anq_limit(value: f64) -> bool {
+    anq_counter(value) && value <= 10.0
+}
+
+priv fn anq_fields(model: i32, version: f64) -> bool {
+    (model == 0 || model == 1) && anq_counter(version)
+}
+
+@export("agent_name_quota_day")
+pub fn agent_name_quota_day(now: f64) -> f64 {
+    std.f64.floor(now / AGENT_NAME_DAY_MS)
+}
+
+// 0 reads, 1 consumes a body, 405 refuses before body access.
+@export("agent_name_quota_action")
+pub fn agent_name_quota_action(get: i32, post: i32, put: i32) -> i32 {
+    if get == 1 { return 0 }
+    if post == 1 || put == 1 { return 1 }
+    405
+}
+
+@export("agent_name_quota_edit")
+pub fn agent_name_quota_edit(policy: i32, model: i32, version: f64, limit: f64) -> i32 {
+    if !anq_fields(model, version) { return 0 }
+    if policy == 0 || (policy == 1 && anq_limit(limit)) { 1 } else { 0 }
+}
+
+// Validate stale rows before rolling over. A policy reduction may leave
+// today's count above its current limit.
+@export("agent_name_quota_state")
+pub fn agent_name_quota_state(today: f64, day: f64, count: f64, version: f64, model: i32, limit: f64) -> i32 {
+    if !anq_counter(day) || day > today || !anq_limit(count) ||
+        !anq_fields(model, version) || !anq_limit(limit) { return 503 }
+    if day == today { 0 } else { 1 }
+}
+
 priv fn anq_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
     if !value.is_object() { return .None }
     json_get(value, key)

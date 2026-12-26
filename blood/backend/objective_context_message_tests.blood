@@ -23,3 +23,15 @@ test "objective_context_message hashes the canonical mailbox payload" {
     assert objective_message_digest_value(scope, ocv(r#"{"deliveryID":"delivery","text":"hello"}"#)).is_none()
     assert objective_message_digest_value(.Null, input).is_none()
 }
+
+test "objective delivery binds every authority fact and the half-open clock window" {
+    assert objective_payload_fits(4096.0)
+    assert !objective_payload_fits(4097.0)
+    assert objective_delivery_bound(1, 1, 1, 1, 100.0, 200.0, 100.0)
+    assert !objective_delivery_bound(1, 1, 1, 1, 100.0, 200.0, 99.0)
+    assert !objective_delivery_bound(1, 1, 1, 1, 100.0, 200.0, 200.0)
+    assert !objective_delivery_bound(0, 1, 1, 1, 100.0, 200.0, 150.0)
+    assert !objective_delivery_bound(1, 0, 1, 1, 100.0, 200.0, 150.0)
+    assert !objective_delivery_bound(1, 1, 0, 1, 100.0, 200.0, 150.0)
+    assert !objective_delivery_bound(1, 1, 1, 0, 100.0, 200.0, 150.0)
+}

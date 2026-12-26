@@ -1,4 +1,3 @@
-import { z } from "zod"
 import { backend } from "../blood/backend"
 import type { Env } from "../env"
 import type { AgentRef } from "../tenancy"
@@ -8,50 +7,18 @@ import { agentSettingsName } from "../vault"
 import { openAIKey } from "./keys"
 import { channelModel as MODEL, type ProviderResult } from "./types"
 
-const identifier = /^[A-Za-z0-9_-]+$/
-const tokens = z.number()
-const completion = z.object({
-  choices: z.array(z.object({
-    finish_reason: z.enum(["stop", "length", "tool_calls", "content_filter"]),
-    message: z.object({
-      role: z.string(), content: z.string().nullable(),
-      tool_calls: z.array(z.object({
-        id: z.string(), type: z.string(),
-        function: z.object({ name: z.string(), arguments: z.string() }),
-      })).optional(),
-    }),
-  })),
-  usage: z.object({
-    prompt_tokens: tokens, completion_tokens: tokens, total_tokens: tokens,
-    prompt_tokens_details: z.object({ cached_tokens: tokens.optional(), cache_write_tokens: tokens.optional() }).nullish(),
-  }),
-})
-
 export type Charge = { input: number; output: number; costUSD: number }
 type Result = { outcome: "reported"; result: ProviderResult; charge: Charge } | { outcome: "unknown" | "rejected" }
 
 // Project only the fields we can return. Never serialize provider text, tool
 // arguments, identifiers or credentials into the Wasm scratch region.
 function decode(value: unknown, secret: string): Result {
-  const parsed = completion.safeParse(value)
-  if (!parsed.success || !parsed.data.choices[0]) return { outcome: "unknown" }
-  const { choices, usage } = parsed.data
-  const { finish_reason, message } = parsed.data.choices[0]
-  const { prompt_tokens: input, completion_tokens: output, total_tokens } = usage
-  const costUSD = backend.channelModelCost(input, output, total_tokens,
-    usage.prompt_tokens_details?.cached_tokens ?? 0, usage.prompt_tokens_details?.cache_write_tokens ?? 0)
-  const tools = message.tool_calls ?? []
-  const result: ProviderResult = {
-    content: message.content, finishReason: finish_reason,
-    toolCalls: message.tool_calls?.map(({ id, function: fn }) => ({ id, type: "function", function: fn })),
-    usage: { prompt_tokens: input, completion_tokens: output, total_tokens },
-  }
+  const parsed = backend.channelModelProjection(value)
+  if (!parsed) return { outcome: "unknown" }
+  const { result, facts, input, output, total, cached, written } = parsed
+  const costUSD = backend.channelModelCost(input, output, total, cached, written)
   const outcome = backend.channelModelPlan({
-    stage: "completion", choices: choices.length, assistant: message.role === "assistant", ok: costUSD >= 0,
-    tools: message.tool_calls !== undefined, count: tools.length, functions: tools.every(tool => tool.type === "function"),
-    identifiers: tools.every(tool => identifier.test(tool.id) && identifier.test(tool.function.name)),
-    longestID: Math.max(0, ...tools.map(tool => tool.id.length)),
-    longestName: Math.max(0, ...tools.map(tool => tool.function.name.length)),
+    stage: "completion", ...facts, ok: costUSD >= 0,
     secretMatch: JSON.stringify(result).includes(JSON.stringify(secret).slice(1, -1)),
   })
   if (outcome === "unknown") return { outcome }

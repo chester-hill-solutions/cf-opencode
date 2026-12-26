@@ -1,3 +1,4 @@
+import type { ProviderSnapshot } from "./blood/api-provider-keys"
 import { decrypt, deriveWorkspaceKey, encrypt, keyFingerprint } from "@chester-hill-solutions/vault/core"
 import type { CredentialEntry } from "@opencode/client"
 import { backend } from "./blood/backend"
@@ -18,12 +19,7 @@ export function isProviderAccount(key: string | undefined) {
 }
 
 interface SealedProviders { revision: number; ciphertext: string; expires?: number }
-export interface ProviderSnapshot {
-  revision: number
-  credentials: CredentialEntry[]
-  // Keep tombstones so a restored checkpoint cannot reactivate a disconnected account.
-  managed: string[]
-}
+export type { ProviderSnapshot } from "./blood/api-provider-keys"
 const { path, record } = config
 
 /** Settings serializes these writes with other edits. Only ciphertext crosses the binding. */

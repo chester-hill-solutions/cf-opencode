@@ -8,6 +8,14 @@ import wasmModuleImport from "../../blood/backend/aboiteau_backend.wasm"
 import type { BloodExports } from "./wasm-exports.js"
 export type { BloodExports } from "./wasm-exports.js"
 
+// Match the wire schemas' Unicode lengths without loading Zod in the
+// dependency-free controller or copying private strings into Wasm.
+export function codePointLength(text: string) {
+  let count = 0
+  for (const _ of text) count++
+  return count
+}
+
 export class BloodRefusalError extends Error {
   constructor(readonly code: number) {
     super(`Blood backend refused the call (${code})`)

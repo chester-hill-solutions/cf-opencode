@@ -18,7 +18,25 @@ function plan<T>(input: object): T {
   return callJson(input, wasm.mcp_plan)
 }
 
+// The payload comes from Response.json(). Keep passthrough fields and IDs
+// local; only the types needed for the submit link cross the boundary.
+function receiptObject(value: unknown) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+}
+
 export const mcpBackend = {
+  mcpReceipt(value: unknown) {
+    const envelope = receiptObject(value)
+    const turn = receiptObject(envelope?.turn)
+    const fields = plan<{ omit: string } | null>({
+      stage: "receipt", id: typeof turn?.id === "string", state: typeof turn?.state === "string",
+    })
+    if (!fields || !turn || !envelope) return
+    // Match the declared passthrough schema's field order and exclusions.
+    const { [fields.omit]: _outer, turn: _turn, ...extra } = envelope
+    const { [fields.omit]: _inner, id, state, ...rest } = turn
+    return { turn: { id: id as string, state: state as string, ...rest }, ...extra }
+  },
   mcpTool(tool: Exclude<Tool, "wait" | "answer">): McpCall {
     return plan({ stage: "tool", tool })
   },

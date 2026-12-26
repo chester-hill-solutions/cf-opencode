@@ -50,3 +50,38 @@ test "agent_name_quota mutation enforces versions, approval, outage and daily li
     assert anq_status(granted) == 204.0
     assert json_get(granted, "next_state") == .Some(anqt(r#"{"day":100,"count":3,"version":1,"model":"gpt-4o-mini","limit":10}"#))
 }
+
+test "agent_name_quota UTC day and action gates" {
+    assert agent_name_quota_day(-1.0) == -1.0
+    assert agent_name_quota_day(86_399_999.0) == 0.0
+    assert agent_name_quota_day(86_400_000.0) == 1.0
+    assert agent_name_quota_action(1, 0, 0) == 0
+    assert agent_name_quota_action(0, 1, 0) == 1
+    assert agent_name_quota_action(0, 0, 1) == 1
+    assert agent_name_quota_action(0, 0, 0) == 405
+}
+
+test "agent_name_quota shared edit accepts only catalog models and safe counters" {
+    assert agent_name_quota_edit(0, 0, -0.0, std.f64.NAN) == 1
+    assert agent_name_quota_edit(1, 1, 9_007_199_254_740_991.0, 10.0) == 1
+    assert agent_name_quota_edit(1, 0, 1.0, -0.0) == 1
+    assert agent_name_quota_edit(0, -1, 0.0, 0.0) == 0
+    assert agent_name_quota_edit(1, 2, 0.0, 1.0) == 0
+    assert agent_name_quota_edit(0, 0, 9_007_199_254_740_992.0, 0.0) == 0
+    assert agent_name_quota_edit(1, 0, -1.0, 0.0) == 0
+    assert agent_name_quota_edit(1, 0, std.f64.INFINITY, 0.0) == 0
+    assert agent_name_quota_edit(1, 0, 0.0, std.f64.NAN) == 0
+    assert agent_name_quota_edit(1, 0, 0.0, 0.1) == 0
+    assert agent_name_quota_edit(1, 0, 0.0, 11.0) == 0
+}
+
+test "agent_name_quota validates stored fields before rollover" {
+    assert agent_name_quota_state(2.0, 2.0, 10.0, 3.0, 1, 0.0) == 0
+    assert agent_name_quota_state(2.0, 1.0, 10.0, 3.0, 1, 0.0) == 1
+    assert agent_name_quota_state(2.0, 3.0, 0.0, 0.0, 0, 10.0) == 503
+    assert agent_name_quota_state(2.0, 1.5, 0.0, 0.0, 0, 10.0) == 503
+    assert agent_name_quota_state(2.0, 1.0, 11.0, 0.0, 0, 10.0) == 503
+    assert agent_name_quota_state(2.0, 1.0, 0.0, std.f64.NAN, 0, 10.0) == 503
+    assert agent_name_quota_state(2.0, 1.0, 0.0, 0.0, -1, 10.0) == 503
+    assert agent_name_quota_state(2.0, 1.0, 0.0, 0.0, 0, -1.0) == 503
+}

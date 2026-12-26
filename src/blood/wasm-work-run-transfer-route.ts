@@ -1,5 +1,6 @@
 /** Wasm export signatures for work-run transfer route decisions. */
 export interface WorkRunTransferRouteWasmExports {
+  work_run_transfer_body(input: number, length: number, out: number, outLength: number): number
   work_run_transfer_route_plan(input: number, length: number, out: number, outLength: number): number
   work_run_transfer_auth_gate(input: number, length: number, out: number, outLength: number): number
   work_run_transfer_recipient_plan(input: number, length: number, out: number, outLength: number): number

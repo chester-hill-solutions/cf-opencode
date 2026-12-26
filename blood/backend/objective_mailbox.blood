@@ -27,6 +27,38 @@ pub const OBJECTIVE_MAILBOX_BYTES: f64 = 4096.0
 pub const OBJECTIVE_MAILBOX_LIFETIME: f64 = 86_400_000.0
 pub const OBJECTIVE_MAILBOX_DELIVERIES: f64 = 8.0
 
+// Only the Zod-parsed, canonical scope snapshots and bounded IDs cross this
+// boundary. Validate the entire ledger before accepting a matching entry.
+@derive(std.Json)
+pub struct ObjectiveInbox {
+    stored: str
+    scope: str
+    ids: Vec<str>
+    deliveryID: str
+}
+
+@export("objective_mailbox_inbox")
+pub fn wasm_objective_mailbox_inbox(input: [u8], mut out: [u8]) -> i32 {
+    objective_mailbox_inbox(input, mut out)
+}
+
+pub fn objective_mailbox_inbox(input: [u8], mut out: [u8]) -> i32 {
+    let inbox = try { std.json.decode_bytes<ObjectiveInbox>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if inbox.ids.is_empty() || inbox.ids.len().to_f64() > OBJECTIVE_MAILBOX_DELIVERIES {
+        return write_text(r#"{"kind":"invalid_record"}"#, mut out)
+    }
+    let seen: Vec<str> = []
+    let index: i64 = -1
+    for i in 0..inbox.ids.len() {
+        let id = inbox.ids[i]
+        if seen.contains(id) { return write_text(r#"{"kind":"invalid_record"}"#, mut out) }
+        seen.push(id.clone())
+        if id == inbox.deliveryID { index = i.to_i64() }
+    }
+    if inbox.stored != inbox.scope { return write_text(r#"{"kind":"scope_mismatch"}"#, mut out) }
+    write_text("{\"kind\":\"ok\",\"index\":${index}}", mut out)
+}
+
 priv fn om_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
     if !value.is_object() { return .None }
     json_get(value, key)

@@ -1,5 +1,25 @@
 namespace aboiteau.backend
 
+test "feedback github: link, optional pull request projection and event gates" {
+    assert feedback_github_labels(100.0)
+    assert !feedback_github_labels(101.0)
+    assert feedback_github_link(true, true, true, true)
+    assert !feedback_github_link(false, true, true, true)
+    assert !feedback_github_link(true, false, true, true)
+    assert !feedback_github_link(true, true, true, false)
+    assert feedback_github_details(true, 128.0, 8000.0, true, false, true) == 1
+    assert feedback_github_details(true, 0.0, 0.0, true, true, true) == 2
+    assert feedback_github_details(true, 0.0, 0.0, true, true, false) == 0
+    assert feedback_github_details(true, 129.0, 0.0, true, false, true) == 0
+    assert feedback_github_details(true, 0.0, 8001.0, true, false, true) == 0
+    assert feedback_github_details(true, -1.0, 0.0, true, false, true) == 0
+    assert feedback_github_details(false, 0.0, 0.0, true, false, true) == 0
+    assert feedback_github_event(true, true, true, true, true, true, true)
+    assert !feedback_github_event(true, true, false, true, true, true, true)
+    assert !feedback_github_event(true, true, true, true, true, false, true)
+    assert !feedback_github_event(true, true, true, true, true, true, false)
+}
+
 test "feedback github: approval and live issue identity" {
     let hex = "0123456789abcdef"
     let digest = std.bytes.of_str("${hex}${hex}${hex}${hex}")

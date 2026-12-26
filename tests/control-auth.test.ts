@@ -1,3 +1,6 @@
+import { z } from "zod"
+import { transferBody } from "../src/blood/api-work-run-transfer-route"
+import { workRunTransferReplyFits, workRunTransferSourceSelection, workRunTransferOfferInput } from "../src/work-run-transfer"
 import { backend } from "../src/blood/backend"
 import { isolatedJson, wasm } from "../src/blood/runtime"
 import { describe, expect, test } from "bun:test"
@@ -131,4 +134,48 @@ test("isolated calls wipe grown memory on refusal and exceptions", () => {
     expect(memory).toBeDefined()
     if (memory) expect(new Uint8Array(memory.buffer).some(Boolean)).toBe(false)
   }
+})
+
+test("work transfer inputs match the public schemas and keep addresses private", () => {
+  const source = { sourceConversation: "chan:1", sourceTurnID: "turn_" + crypto.randomUUID() }
+  const offer = { ...source, requestID: crypto.randomUUID(), recipientEmail: "  A+b@Example.test ", expectedReplySHA256: "a".repeat(64) }
+  for (const [create, fields, schema] of [
+    [false, source, workRunTransferSourceSelection], [true, offer, workRunTransferOfferInput],
+  ] as const) {
+    for (const key of [...Object.keys(fields), "extra"]) {
+      for (const value of [null, false, 1, "", "😀", "\ud800", {}, "a@b.co", "a".repeat(250) + "@b.co"]) {
+        const input = { ...fields, [key]: value }
+        const expected = schema.safeParse(input)
+        const actual = transferBody(create, input, z.regexes.email)
+        expect(Boolean(actual)).toBe(expected.success)
+      }
+    }
+  }
+  const reply = crypto.randomUUID()
+  expect(workRunTransferReplyFits(reply)).toBe(true)
+  expect(Buffer.from(wasm.memory.buffer).includes(reply)).toBe(false)
+  const email = crypto.randomUUID() + "@example.test"
+  expect(transferBody(true, { ...offer, recipientEmail: email }, z.regexes.email)).toEqual({ ...offer, recipientEmail: email })
+  expect(Buffer.from(wasm.memory.buffer).includes(email)).toBe(false)
+  expect(transferBody(true, offer, z.regexes.email)?.recipientEmail).toBe("a+b@example.test")
+})
+
+
+test("work transfer storage keeps recipient addresses and replies in private instances", () => {
+  const email = crypto.randomUUID() + "@example.test"
+  expect(backend.workRunTransferStoreNormalizeEmail({ email }).email).toBe(email)
+  expect(Buffer.from(wasm.memory.buffer).includes(email)).toBe(false)
+  const reply = crypto.randomUUID()
+  expect(backend.workRunTransferStoreReplyGate({ reply }).ok).toBe(true)
+  expect(Buffer.from(wasm.memory.buffer).includes(reply)).toBe(false)
+  const row = { id: "o1", request_id: "r1", source_conversation: "c1", recipient_sha256: "aaa", expires_at: 1000,
+    source_turn_id: "t1", source_finished_at: 900, source_reply_sha256: "bbb", reply,
+    claimed_at: 950, claimed_tenant_id: "tenant", claimed_user_id: "user" }
+  expect(backend.workRunTransferStoreRow({ row })?.reply).toBe(reply)
+  expect(Buffer.from(wasm.memory.buffer).includes(reply)).toBe(false)
+  const claim = { row, tenantID: "tenant", userID: "user" }
+  expect(backend.workRunTransferStoreClaimedRow(claim)?.reply).toBe(reply)
+  expect(Buffer.from(wasm.memory.buffer).includes(reply)).toBe(false)
+  backend.workRunTransferStoreRecipientOffer({ ...claim, now: 990, recipientSHA256: "aaa" })
+  expect(Buffer.from(wasm.memory.buffer).includes(reply)).toBe(false)
 })

@@ -18,3 +18,35 @@ test "channel model response provenance, secret gate and settlement order" {
     assert channel_model_plan(ChannelModelFacts { stage: "usage", ok: true }) == "release"
     assert channel_model_plan(ChannelModelFacts { stage: "release", ok: true }) == "done"
 }
+
+test "channel model validates all choice shapes before projecting the first" {
+    let shape = ChannelCompletionShape {
+        choices: [ChannelChoiceShape { finish: 1, role: true, content: "null", calls: "undefined", tools: [] }],
+        prompt: true, completion: true, total: true, details: "null", cached: "undefined", written: "undefined",
+    }
+    let .Some(plain) = channel_model_projection(shape) else { assert false; return }
+    assert plain.finishReason == "stop" && plain.toolType.is_none()
+    shape.choices.push(ChannelChoiceShape { finish: 0, role: true, content: "string", calls: "undefined", tools: [] })
+    assert channel_model_projection(shape).is_none()
+    shape.choices = [ChannelChoiceShape {
+        finish: 3, role: true, content: "string", calls: "array",
+        tools: [ChannelToolShape { id: true, kind: true, name: true, arguments: true }],
+    }]
+    let .Some(calls) = channel_model_projection(shape) else { assert false; return }
+    assert calls.finishReason == "tool_calls"
+    assert (calls.toolType ?? "") == "function"
+    shape.choices.push(ChannelChoiceShape {
+        finish: 2, role: true, content: "null", calls: "array",
+        tools: [ChannelToolShape { id: true, kind: true, name: true, arguments: false }],
+    })
+    assert channel_model_projection(shape).is_none()
+    shape.choices = [ChannelChoiceShape { finish: 4, role: true, content: "string", calls: "undefined", tools: [] }]
+    shape.details = "object"
+    shape.cached = "number"
+    assert channel_model_projection(shape).is_some()
+    shape.written = "null"
+    assert channel_model_projection(shape).is_none()
+    shape.choices = []
+    shape.written = "undefined"
+    assert channel_model_projection(shape).is_none()
+}

@@ -800,6 +800,49 @@ excluded the three unrelated `.eval.*` scratch snapshots. Two clean Blood
 0.0.22 workspace loads produced the same artifact. The incremental build
 was one byte larger with the same export names and kinds.
 
+### Runtime and validation follow-up
+
+At `0574a85f`, the zero-import module was 19,484,165 bytes with 2,517 exports
+(SHA-256 `2223eed1f0062c2ed36ed65fc3e5670c085faa7f953e9a84204975bfd21acdbc`).
+Seven fresh Bun imports took 171.3 ms median (169.3–198.7 ms). Blood ran
+1,744 tests and Bun ran 1,666 across 225 files. Workers passed 1,202 tests in 166 files. The workspace-checks run
+logged two `Network connection lost.` exceptions while all 21 tests passed.
+Lint identities dropped from 689 to 686 and the conversation
+file limit from 467 to 464 lines.
+
+The CHS encoding subset at `b1f7ef39bbf697d83cb582b4bb0c592bb9f5d975`
+provides UTF-16 ordering. Differential checks covered 4,096 blocker lists,
+428 busy/error traces, 2,018 trace IDs, 8,072 archive projections, 256
+readiness results and 128 warm-runtime combinations. Median times in ns
+before and after: trace 8.7 → 8.5, archive metadata 14.7 → 18.1, cached
+readiness 77.7 → 35.2, suffix labels 56.2 → 63.2. Canonicalizing empty
+and singleton lists improved from 31 to 16 and 49 to 9 ns. Restoring
+the original JS strings by index preserves lone surrogates but costs more
+for larger lists: 0.152 → 1.383 µs for five, 2.266 → 19.357 µs for 64.
+
+The provider request, reply, prompt, history and response-message calls
+previously retained input in shared memory. Private instances matched all
+220 comparisons including refusals. Small-call medians rose from 1.7–9.9 µs
+to 1.25–1.69 ms, including clearing the private memory. Completion projection
+uses shape and numeric observations so tool arguments and model output stay
+in JavaScript. MCP receipt projection keeps extensions in their original
+order and excludes `__proto__` at both levels. The SDK output schemas remain
+available to clients. Wire-format projection, exported Zod schemas, Unicode
+regex observations and Intl timezone probes still run on the host.
+
+The validation tranche passed 1,758 native tests, 1,683 Bun tests across
+225 files, and 88 focused Workers tests across 11 files. Configuration,
+browser bundle, typecheck and quality passed. The zero-import artifact
+had 2,536 exports, 19,590,240 bytes and SHA-256
+`7bcd69daf7f4ac9df4d43223f087b3a947703cfb19fbed8255c4134430c87d85`.
+Differentials against `0574a85f` matched 1,233 daily rule cases, 1,732
+quota cases, 933 completions, 408 protocol requests and 100 MCP receipts.
+Zod 4.6.7 counts Unicode code points for string limits. String iteration
+keeps those limits in the standalone controller without a Zod dependency.
+Transfer storage, offer and result projections that handle private text
+now use short-lived instances. The provider isolation rerun measured
+1.90–2.11 ms under concurrent verification load.
+
 ### Public contract follow-up
 
 Against `167dc34f`, the compiler found all 1,904 exports across 331 original
@@ -830,8 +873,17 @@ With ARM64 Bun 1.4.5, both executables passed fresh prepare, readiness,
 signed import, restart, secret rotation, retry, conflicting root refusal
 and shutdown on isolated tmpfs. The AMD64 executable ran under emulation.
 Emulated AMD64 Bun rejected both `ca1717a5` and `c0fcdaf8` at the same
-`v128` local in function 50. Native AMD64 controller verification and
-migration rehearsal remain outstanding.
+`v128` local in function 50. A minimal SIMD probe crashed Bun 1.4.5 under
+QEMU, which reported no AVX support. Native AMD64 remains unverified.
+
+On Linux ARM64, a disposable 0.4.4 filesystem store held one binary
+object with custom metadata and one pending multipart upload. With all
+processes stopped, RC5 converted a separate copy to a new sibling directory.
+Read-only signed requests verified object bytes, ETag, content type, custom
+metadata and the pending part number and ETag. Starting 0.4.4 read-only
+on another copy of the untouched backup reproduced the same results.
+No live store was involved. This does not qualify guarded or capacity-bound
+stores.
 
 The package has 549 Blood files, including 254 test suites, and
 185,043 lines. There are 2,510 `@export` declarations and 2,515

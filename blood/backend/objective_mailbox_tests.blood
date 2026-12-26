@@ -7,6 +7,7 @@ priv fn omv(text: str) -> std.json.Value {
 priv fn om_out(kind: str, input: str) -> str {
     let out: [u8; 32768] = [0; 32768]
     let n = if kind == "receipt" { objective_mailbox_receipt_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "inbox" { objective_mailbox_inbox(std.bytes.of_str(input), mut out) }
     else if kind == "access" { objective_mailbox_access_abi(std.bytes.of_str(input), mut out) }
     else if kind == "accept" { objective_mailbox_accept_abi(std.bytes.of_str(input), mut out) }
     else if kind == "precheck" { objective_mailbox_deliver_precheck_abi(std.bytes.of_str(input), mut out) }
@@ -73,4 +74,12 @@ test "objective_mailbox incorporate transitions enforce delivery, confirmation a
     let incorporated = omv(om_out("incorporate", "{\"scope\":${om_scope()},\"entry\":${om_entry(",\"deliveredAt\":1100")},\"digest\":\"${digest}\",\"now\":1200}"))
     assert json_get(incorporated, "kind") == .Some(.Str { value: "incorporated" })
     assert json_get(json_get(incorporated, "receipt") ?? .Null, "incorporation") == .Some(.Str { value: "confirmed" })
+}
+
+test "objective inbox rejects duplicates before scope mismatch and returns only the selected index" {
+    assert om_out("inbox", r#"{"stored":"s","scope":"s","ids":["a","b"],"deliveryID":"b"}"#) == r#"{"kind":"ok","index":1}"#
+    assert om_out("inbox", r#"{"stored":"s","scope":"s","ids":["a"],"deliveryID":"b"}"#) == r#"{"kind":"ok","index":-1}"#
+    assert om_out("inbox", r#"{"stored":"s","scope":"t","ids":["a"],"deliveryID":"a"}"#) == r#"{"kind":"scope_mismatch"}"#
+    assert om_out("inbox", r#"{"stored":"s","scope":"t","ids":["a","a"],"deliveryID":"a"}"#) == r#"{"kind":"invalid_record"}"#
+    assert om_out("inbox", r#"{"stored":"s","scope":"s","ids":[],"deliveryID":"a"}"#) == r#"{"kind":"invalid_record"}"#
 }

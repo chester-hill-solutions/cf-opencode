@@ -361,3 +361,25 @@ test "work run transfer list reply preserves selection order and payload shape" 
     assert wrtr_out("listReply", "{\"results\":${results}}") == wrtr_reply_json(200.0, expected)
     assert wrtr_out("listReply", "[]") == "REFUSED:-2"
 }
+
+test "work transfers enforce exact preview and offer shapes before hashing" {
+    let body = WrtrBody {
+        offer: false, fields: 2, conversation: "chan:1", turn: wrtr_turn_id(),
+        email: false, emailUnits: 0, request: wrtr_id(), digest: wrtr_digest_a(),
+    }
+    assert wrtr_body_valid(body)
+    body.fields = 5
+    assert !wrtr_body_valid(body)
+    body.offer = true
+    body.email = true
+    body.emailUnits = 254
+    assert wrtr_body_valid(body)
+    body.emailUnits = 255
+    assert !wrtr_body_valid(body)
+    body.emailUnits = 12
+    body.digest = "F".repeat(64)
+    assert !wrtr_body_valid(body)
+    body.digest = wrtr_digest_b()
+    body.turn = wrtr_id()
+    assert !wrtr_body_valid(body)
+}

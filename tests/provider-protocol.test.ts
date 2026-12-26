@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test"
+import { backend } from "../src/blood/backend"
+import { wasm } from "../src/blood/runtime"
 import { normalizeProviderRequest, serializeProviderReply } from "../src/provider-channel/protocol"
 import type { ProviderKind, ProviderRecord, ProviderTarget } from "../src/provider-channel/types"
 
@@ -158,4 +160,25 @@ describe("OpenAI-compatible provider output", () => {
     expect(await serializeProviderReply(partial, false).json()).toMatchObject({ incomplete_details: { reason: "max_output_tokens" } })
     expect(await serializeProviderReply(partial, true).text()).toContain("event: response.incomplete")
   })
+})
+
+test("provider prompts, tool arguments and replies stay out of reusable Wasm memory", () => {
+  const secret = () => "private-" + crypto.randomUUID()
+  const check = (run: (value: string) => unknown) => {
+    const value = secret()
+    run(value)
+    expect(Buffer.from(wasm.memory.buffer).includes(value)).toBe(false)
+  }
+  check(value => backend.providerResponseMessages("prompt", value))
+  check(value => backend.providerCompleteHistory([{ role: "user", content: value }]))
+  check(value => backend.providerAgentPrompt([{ role: "user", content: value }]))
+  check(value => parse("chat", { messages: [{ role: "user", content: value }] }))
+  check(value => parse("responses", { input: [
+    { type: "function_call", call_id: call.id, name: "status", arguments: value },
+    { type: "function_call_output", call_id: call.id, output: "ok" },
+  ] }))
+  for (const streaming of [true, false]) check(value => serializeProviderReply({
+    kind: "chat", id: "r", alias: model, created: 1, status: "completed", background: false, store: false,
+    result: { content: value, finishReason: "stop", usage },
+  }, streaming))
 })

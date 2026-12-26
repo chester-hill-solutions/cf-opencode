@@ -1,4 +1,4 @@
-import { callJson, callOut, wasm } from "./runtime.js"
+import { isolatedJson, callOut, wasm } from "./runtime.js"
 
 export interface WorkRunTransferStoreConstantsJson {
   selectColumns: string
@@ -43,13 +43,13 @@ export const workRunTransferStoreBackend = {
       wasm.work_run_transfer_store_constants(0, 0, out, outLength))) as WorkRunTransferStoreConstantsJson
   },
   workRunTransferStoreReplyGate(input: { reply: string | null }): WorkRunTransferStoreReplyGateJson {
-    return callJson(input, (p, l, o, ol) => wasm.work_run_transfer_store_reply_gate(p, l, o, ol))
+    return isolatedJson(input, local => local.work_run_transfer_store_reply_gate)
   },
   workRunTransferStoreNormalizeEmail(input: { email: string }): WorkRunTransferStoreEmailJson {
-    return callJson(input, (p, l, o, ol) => wasm.work_run_transfer_store_normalize_email(p, l, o, ol))
+    return isolatedJson(input, local => local.work_run_transfer_store_normalize_email)
   },
   workRunTransferStoreRow(input: { row: unknown }): WorkRunTransferStoreRecordJson | null {
-    return callJson(input, (p, l, o, ol) => wasm.work_run_transfer_store_row(p, l, o, ol))
+    return isolatedJson(input, local => local.work_run_transfer_store_row)
   },
   workRunTransferStoreRecipientOffer(input: {
     row: unknown
@@ -58,13 +58,13 @@ export const workRunTransferStoreBackend = {
     userID: string
     tenantID: string
   }): WorkRunTransferStoreRecordJson | null {
-    return callJson(input, (p, l, o, ol) => wasm.work_run_transfer_store_recipient_offer(p, l, o, ol))
+    return isolatedJson(input, local => local.work_run_transfer_store_recipient_offer)
   },
   workRunTransferStoreClaimedRow(input: {
     row: unknown
     userID: string
     tenantID: string
   }): WorkRunTransferStoreRecordJson | null {
-    return callJson(input, (p, l, o, ol) => wasm.work_run_transfer_store_claimed_row(p, l, o, ol))
+    return isolatedJson(input, local => local.work_run_transfer_store_claimed_row)
   },
 }

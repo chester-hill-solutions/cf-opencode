@@ -1,5 +1,7 @@
+import { z } from "zod"
 import { personalResultsAllowed } from "./browser-agent-access"
 import { authenticateRequest, withSessionCookies, type AuthActor } from "./auth-session"
+import { transferBody } from "./blood/api-work-run-transfer-route"
 import { backend } from "./blood/backend"
 import { bytesToHex, sha256Hex } from "./control-auth"
 import type { Env } from "./env"
@@ -9,8 +11,8 @@ import { conversationStub } from "./worker-routes"
 import { WorkRunTransferStore } from "./work-run-transfer-store"
 import {
   WORK_RUN_TRANSFER_OFFER_LIFETIME_MS, WORK_RUN_TRANSFER_REPLY_LIMIT,
-  WORK_RUN_TRANSFER_SOURCE_PATH, workRunTransferOfferInput, workRunTransferSnapshot,
-  workRunTransferSourceSelection, type WorkRunTransferOfferInput, type WorkRunTransferRecord,
+  WORK_RUN_TRANSFER_SOURCE_PATH, workRunTransferSnapshot,
+  type WorkRunTransferRecord,
   type WorkRunTransferSnapshot, type WorkRunTransferSourceSelection,
 } from "./work-run-transfer"
 
@@ -69,10 +71,10 @@ async function sourceSnapshot(env: Env, selected: WorkRunTransferSourceSelection
 }
 
 async function preview(request: Request, env: Env): Promise<Response> {
-  const selection = workRunTransferSourceSelection.safeParse(await parseBody(request))
-  const gate = backend.workRunTransferRequestGate({ routeKind: "preview", valid: selection.success })
-  if (!selection.success || gate.action !== "proceed") return replyPlan(gate)
-  const snapshot = await sourceSnapshot(env, selection.data)
+  const selection = transferBody(false, await parseBody(request), z.regexes.email)
+  const gate = backend.workRunTransferRequestGate({ routeKind: "preview", valid: Boolean(selection) })
+  if (!selection || gate.action !== "proceed") return replyPlan(gate)
+  const snapshot = await sourceSnapshot(env, selection)
   return replyPlan(backend.workRunTransferPreviewReply({
     snapshotPresent: snapshot !== undefined,
     snapshot: snapshot ?? null,
@@ -80,10 +82,9 @@ async function preview(request: Request, env: Env): Promise<Response> {
 }
 
 async function createOffer(request: Request, env: Env, context: TransferContext): Promise<Response> {
-  const parsed = workRunTransferOfferInput.safeParse(await parseBody(request))
-  const gate = backend.workRunTransferRequestGate({ routeKind: "create", valid: parsed.success })
-  if (!parsed.success || gate.action !== "proceed") return replyPlan(gate)
-  const input: WorkRunTransferOfferInput = parsed.data
+  const input = transferBody(true, await parseBody(request), z.regexes.email)
+  const gate = backend.workRunTransferRequestGate({ routeKind: "create", valid: Boolean(input) })
+  if (!input || gate.action !== "proceed") return replyPlan(gate)
   const store = new WorkRunTransferStore(context.tenancy)
   const [prior, recipientSHA256] = await Promise.all([
     store.offerByRequest(input.requestID),

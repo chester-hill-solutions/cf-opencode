@@ -1,4 +1,4 @@
-import { channelRoutes } from "../blood/api-channel-routes"
+import { channelRoutes } from "../blood/api-channel-routes.js"
 
 export const channelModel = "gpt-6-luna"
 export type ProviderKind = "chat" | "responses"

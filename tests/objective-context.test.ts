@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test"
 import { observeExecutionContext, prepareExecutionContext } from "../integrations/harness/objective-context"
+import { createHash } from "node:crypto"
+import { backend } from "../src/blood/backend"
+import { wasm } from "../src/blood/runtime"
+import { checkObjectiveDelivery, objectiveMessageDigest, scopeSchema } from "../src/objective-context-message"
 import { contextInput } from "./objective-fixture"
 
 test("only the consumer gets the supervisor update, proposed revision and stale dependency path", async () => {
@@ -60,4 +64,44 @@ test("provider observation requires a single, live, byte-identical block without
   const observation = observeExecutionContext(context, "Inspect consumer.\n" + context.text)
   expect(observation).toEqual({ ...context.receipt, inclusion: "observed", modelConsumption: "unknown" })
   expect(context).toEqual(original)
+})
+
+test("objective binding and inbox agree with strict JS comparisons at boundaries", () => {
+  for (let mask = 0; mask < 16; mask++) {
+    for (const now of [99, 100, 199, 200]) {
+      const bound = backend.objectiveDeliveryBound([!!(mask & 1), !!(mask & 2), !!(mask & 4), !!(mask & 8)], 100, 200, now)
+      expect(bound).toBe(mask === 15 && now >= 100 && now < 200)
+    }
+  }
+})
+
+test("objective inbox matches strict JS comparisons at boundaries", () => {
+  for (const ids of [[], ["a"], ["a", "A"], ["a", "a"], Array.from({ length: 9 }, (_, i) => String(i))]) {
+    for (const scope of ["stored", "other"]) {
+      const invalid = !ids.length || ids.length > 8 || new Set(ids).size !== ids.length
+      expect(backend.objectiveMailboxInbox("stored", scope, ids, "A")).toEqual(invalid ? { kind: "invalid_record" }
+        : scope !== "stored" ? { kind: "scope_mismatch" } : { kind: "ok", index: ids.indexOf("A") })
+    }
+  }
+})
+
+test("objective text stays out of shared memory; task mismatch skips the second turn read", async () => {
+  const scope = scopeSchema.parse({ tenantID: "pilot", objectiveID: "case", senderID: "from", recipientID: "to",
+    taskID: "task", turnID: "turn", grantID: "grant" })
+  const marker = crypto.randomUUID()
+  const text = marker + "\n😀"
+  const acceptedAt = Date.now()
+  const expiresAt = acceptedAt + 60_000
+  const deliveryID = "note"
+  const digest = await objectiveMessageDigest(scope, { deliveryID, text, expiresAt })
+  expect(digest).toBe(createHash("sha256").update(JSON.stringify(["objective-mailbox-v1", scope, deliveryID, expiresAt, text])).digest("hex"))
+  const receipt = { taskID: scope.taskID, turnID: scope.turnID, deliveryID, digest, acceptedAt,
+    deliveredAt: acceptedAt, expiresAt, incorporation: "unknown", modelConsumption: "unknown" }
+  const reads: string[] = []
+  const watched = { ...scope, get taskID() { reads.push("task"); return scope.taskID },
+    get turnID() { reads.push("turn"); return scope.turnID } }
+  await expect(checkObjectiveDelivery(watched, digest, { text, receipt: { ...receipt, taskID: "other" } }))
+    .rejects.toThrow("objective_context_scope_mismatch")
+  expect(reads).toEqual(["task", "turn", "task"])
+  expect(Buffer.from(wasm.memory.buffer).includes(marker)).toBe(false)
 })

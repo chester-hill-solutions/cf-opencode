@@ -25,6 +25,45 @@ test("approval strips extra fields, requires exact marker, open issue and both l
   ]) expect(parse(fields)).toBeUndefined()
 })
 
+test("approval preserves projected properties and Unicode boundaries without serializing extras", () => {
+  const title = "😀".repeat(127) + "\ud800"
+  const body = marker + "😀".repeat(8000 - marker.length)
+  const labels = [...issue.labels, ...Array(98).fill({ name: "\udfff", ignored: 1 })]
+  const input = { ...issue, title, body, labels, pull_request: undefined, get ignored() { throw Error("extra") } }
+  const parse = (value: unknown) => feedbackApproval({ ...event, issue: value }, repo)
+  const result = parse(Object.create(input))
+  expect(result?.issue).toStrictEqual({ ...issue, title, body, labels: labels.map(({ name }) => ({ name })), pull_request: undefined })
+  expect(Object.hasOwn(result?.issue ?? {}, "pull_request")).toBe(true)
+  expect(Object.hasOwn(parse(issue)?.issue ?? {}, "pull_request")).toBe(false)
+  expect(parse({ ...issue, body: body + "x" })).toBeUndefined()
+  expect(parse({ ...issue, labels: issue.labels.concat(new Array(1)) })).toBeUndefined()
+  for (const id of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "1", 1n]) {
+    expect(feedbackApproval({ ...event, repository: { ...event.repository, id } }, repo)).toBeUndefined()
+  }
+  for (const fields of [{ action: "edited" }, { sender: { type: "Bot" } }, { label: issue.labels[1] }]) {
+    expect(feedbackApproval({ ...event, ...fields }, repo)).toBeUndefined()
+  }
+})
+
+test("approval visits nested getters in schema order after failures and skips oversized arrays", () => {
+  const reads: string[] = []
+  const trace = (value: object) => new Proxy(value, {
+    get(target, key) { reads.push(String(key)); return Reflect.get(target, key) },
+  })
+  const invalid = trace({
+    action: "other", label: trace(event.label ?? {}), sender: trace(event.sender), repository: trace(event.repository),
+    issue: trace({ ...issue, labels: [trace({ name: null }), trace(issue.labels[1] ?? {})], title: trace({ length: 2 }) }),
+  })
+  expect(feedbackApproval(invalid, repo)).toBeUndefined()
+  expect(reads).toEqual(["action", "label", "name", "sender", "type", "repository", "full_name", "id",
+    "issue", "number", "html_url", "labels", "name", "name", "title", "length", "length", "body", "state", "pull_request"])
+  const labels = Array(101)
+  Object.defineProperty(labels, 0, { get() { throw Error("entry") } })
+  expect(feedbackApproval({ ...event, issue: { ...issue, labels } }, repo)).toBeUndefined()
+  labels.length = 100
+  expect(() => feedbackApproval({ ...event, issue: { ...issue, labels } }, repo)).toThrow("entry")
+})
+
 test("lookup reads reset only for exhausted rate limits and cancels before headers", async () => {
   const approval = feedbackApproval(event, repo)
   if (!approval) throw new Error("expected approval")
@@ -44,6 +83,10 @@ test("lookup reads reset only for exhausted rate limits and cancels before heade
       expect(reads).toEqual(["cancel", "retry-after", ...(status === 503 ? [] : ["x-ratelimit-remaining"]),
         ...(status === 403 || status === 429 ? ["x-ratelimit-reset"] : [])])
     }
+    fetchMock.mockResolvedValueOnce(Response.json(issue))
+    expect(await lookup()).toBe("active")
+    fetchMock.mockResolvedValueOnce(Response.json({ ...issue, pull_request: {} }))
+    expect(await lookup()).toBe("stale")
     fetchMock.mockResolvedValueOnce(Response.json({ ...issue, title: "changed" }))
     expect(await lookup()).toBe("stale")
     fetchMock.mockResolvedValueOnce(new Response("invalid"))
@@ -68,5 +111,12 @@ test("creation keeps mention escaping, request headers and unlabeled receipts", 
       title: "[Harness] ＠org", labels: ["harness-feedback"],
       body: `<!-- aboiteau-harness-feedback:v1 ${digest} -->\n\n**Category** bug\n\n    a\n    b\rc\n`,
     })
+    const link = { number: issue.number, html_url: issue.html_url, labels: issue.labels }
+    post.mockResolvedValueOnce(Response.json(link, { status: 201 }))
+    expect(await createFeedbackIssue(repo, "fixture", report, digest)).toEqual({
+      status: "created", receipt: { number: 7, url: issue.html_url, labeled: true },
+    })
+    post.mockResolvedValueOnce(Response.json({ ...link, labels: [{ name: 1 }] }, { status: 201 }))
+    expect(await createFeedbackIssue(repo, "fixture", report, digest)).toEqual({ status: "unknown" })
   } finally { post.mockRestore() }
 })

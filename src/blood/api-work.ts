@@ -29,9 +29,11 @@ import type {
 import {
   BloodRefusalError,
   bool,
+  callJson,
   callOut,
   callText,
   encodeText,
+  isolatedJson,
   jsonForBlood,
   wasm,
   writeBytes,
@@ -525,29 +527,32 @@ export const workBackend = {
     return JSON.parse(raw) as T
   },
   providerResponseMessages<T>(input: unknown, instructions: string | null | undefined): T[] {
-    const raw = callText((p, l, o, ol) =>
-      wasm.provider_response_messages(p, l, o, ol),
-    jsonForBlood({ input, instructions: instructions ?? null }))
-    return JSON.parse(raw) as T[]
+    return isolatedJson({ input, instructions: instructions ?? null }, local => local.provider_response_messages)
   },
   providerCompleteHistory(messages: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.provider_complete_history(p, l, o, ol), jsonForBlood(messages))
-    return JSON.parse(raw) as boolean
+    return isolatedJson(messages, local => local.provider_complete_history)
   },
   providerAgentPrompt(messages: unknown): string | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.provider_agent_prompt(p, l, o, ol), jsonForBlood(messages))
-    return JSON.parse(raw) as string | null
+    return isolatedJson(messages, local => local.provider_agent_prompt)
+  },
+  objectivePayloadFits(length: number): boolean {
+    return bool(wasm.objective_payload_fits(length))
+  },
+  objectiveDeliveryBound(checks: [boolean, boolean, boolean, boolean],
+    delivered: number, expires: number, now: number): boolean {
+    const [task, turn, expected, recomputed] = checks
+    return bool(wasm.objective_delivery_bound(Number(task), Number(turn), Number(expected), Number(recomputed),
+      delivered, expires, now))
+  },
+  objectiveMailboxInbox(stored: string, scope: string, ids: string[], deliveryID: string):
+    { kind: "ok"; index: number } | { kind: "invalid_record" } | { kind: "scope_mismatch" } {
+    return callJson({ stored, scope, ids, deliveryID }, (p, l, o, ol) => wasm.objective_mailbox_inbox(p, l, o, ol))
   },
   validObjectiveTimeline(entry: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.valid_objective_timeline(p, l, o, ol), jsonForBlood(entry))
-    return JSON.parse(raw) as boolean
+    return isolatedJson(entry, local => local.valid_objective_timeline)
   },
   objectiveMessageDigest(scope: unknown, input: unknown): string {
-    return callText((p, l, o, ol) =>
-      wasm.objective_message_digest(p, l, o, ol), jsonForBlood({ scope, input }))
+    return isolatedJson({ scope, input }, local => local.objective_message_digest_json)
   },
   objectiveAuthorityReason<T>(frozen: unknown): T | null {
     const raw = callText((p, l, o, ol) =>
@@ -716,14 +721,10 @@ export const workBackend = {
     return JSON.parse(raw) as T
   },
   providerNormalizeRequest<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.provider_normalize_request(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return isolatedJson(input, local => local.provider_normalize_request)
   },
   providerSerializeReply<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.provider_serialize_reply(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return isolatedJson(input, local => local.provider_serialize_reply)
   },
   usageExecutionTerminal<T>(input: unknown): T | null {
     const raw = callText((p, l, o, ol) =>

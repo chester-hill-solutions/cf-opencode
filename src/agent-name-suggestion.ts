@@ -7,7 +7,7 @@ import { createProviderProxyGrant, PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH, pro
 import { conversationKey, type AgentRef } from "./tenancy"
 import { agentSettingsName } from "./vault"
 import { liveAgentModels, liveModelHeader, providerRevisionHeader } from "./agent-provider-route"
-import { namingModels, original, policySchema, requestSchema, type Policy } from "./agent-name-quota"
+import { namingModels, original, parseNameEdit, type Policy } from "./agent-name-quota"
 export { agentNameQuota } from "./agent-name-quota"
 
 async function credential(env: Env, agent: AgentRef) {
@@ -61,8 +61,7 @@ async function catalog(env: Env, agent: AgentRef) {
 function submission(method: SuggestMethod, body: object) {
   // PUT goes directly through the policy parser, even for a null runtime input.
   const plan = suggestion.submission(method, method !== SuggestMethod.Put && !Object.keys(body).length)
-  if (plan === Submission.Policy) return policySchema.safeParse(body)
-  return requestSchema.safeParse(plan === Submission.Default ? original : body)
+  return parseNameEdit(plan === Submission.Default ? original : body, plan === Submission.Policy)
 }
 
 function quotaResult(operation: SuggestMethod, plan: Reservation, quota: Response, current: boolean) {
@@ -73,10 +72,10 @@ function quotaResult(operation: SuggestMethod, plan: Reservation, quota: Respons
 export async function nameSuggestions(env: Env, agent: AgentRef, method: string, body: object) {
   const operation = suggestion.method(method)
   const parsed = submission(operation, body)
-  if (!parsed.success) return failure(400)
+  if (!parsed) return failure(400)
   const { current, models } = await catalog(env, agent)
   const settings = env.SETTINGS.getByName(agentSettingsName(agent))
-  const { model } = parsed.data
+  const { model } = parsed
   const plan = suggestion.quota(operation, !!current, models.some(item => item.id === model))
   if (plan === Reservation.Unavailable) return failure(plan)
   const approval = new Headers()
@@ -86,7 +85,7 @@ export async function nameSuggestions(env: Env, agent: AgentRef, method: string,
   }
   const quota = plan === Reservation.Read
     ? await settings.fetch(quotaURL)
-    : await settings.fetch(quotaURL, { method, headers: approval, body: JSON.stringify(parsed.data) })
+    : await settings.fetch(quotaURL, { method, headers: approval, body: JSON.stringify(parsed) })
   const result = quotaResult(operation, plan, quota, !!current)
   if (result === Outcome.Policy) return Response.json({ ...await quota.json<Policy>(), models }, { headers })
   if (result !== Outcome.Infer) return failure(result)

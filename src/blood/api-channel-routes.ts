@@ -1,6 +1,8 @@
-import { bool, callOut, wasm, writeText } from "./runtime.js"
+import { bool, codePointLength, callOut, wasm, writeText } from "./runtime.js"
 
 export interface ChannelRoutesWasmExports {
+  provider_request_options(modelPoints: number, supplied: number, tokens: number): number
+  provider_request_refusals(out: number, length: number): number
   channel_broker_id(p: number, length: number): number
   channel_route(p: number, length: number): 0 | 1 | 2 | 3
   channel_retained(p: number, length: number): 0 | 1 | 2
@@ -10,6 +12,13 @@ export interface ChannelRoutesWasmExports {
   channel_ingress(status: number): 0 | 1 | 2
   channel_error_type(status: number): 0 | 1 | 2 | 3
   channel_route_defaults(out: number, length: number): number
+}
+
+type Refusal = [number, string, string]
+export const requestRefusals: { invalid: Refusal; normalized: Refusal } = JSON.parse(callOut(wasm.provider_request_refusals))
+export function requestOptions(model: string, first?: number, second?: number) {
+  const supplied = Number(first !== undefined) + Number(second !== undefined)
+  return bool(wasm.provider_request_options(codePointLength(model), supplied, first ?? second ?? 0))
 }
 
 type Failure = "missing" | "tooLarge" | "timeout" | "body" | "query" | "arguments" | "json" | "media"

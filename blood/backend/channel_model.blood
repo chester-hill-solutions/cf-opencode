@@ -16,6 +16,81 @@ pub fn channel_model_cost(input: f64, output: f64, total: f64, cached: f64, writ
 @export("channel_model_reservation")
 pub fn channel_model_reservation() -> f64 { 0.266 }
 
+// Required records are represented by the observations on their fields.
+// Missing or malformed records cannot satisfy the required field checks.
+@derive(Copy, std.Json)
+pub struct ChannelToolShape {
+    id: bool
+    kind: bool
+    name: bool
+    arguments: bool
+}
+
+@derive(std.Json)
+pub struct ChannelChoiceShape {
+    finish: u64
+    role: bool
+    content: str
+    calls: str
+    tools: Vec<ChannelToolShape>
+}
+
+@derive(std.Json)
+pub struct ChannelCompletionShape {
+    choices: Vec<ChannelChoiceShape>
+    prompt: bool
+    completion: bool
+    total: bool
+    details: str
+    cached: str
+    written: str
+}
+
+@derive(std.Json)
+pub struct ChannelProjection {
+    finishReason: str
+    toolType: Option<str>
+}
+
+priv fn channel_finish(code: u64) -> str {
+    match code {
+        1 => "stop",
+        2 => "length",
+        3 => "tool_calls",
+        4 => "content_filter",
+        _ => "",
+    }
+}
+
+pub fn channel_model_projection(shape: ChannelCompletionShape) -> Option<ChannelProjection> {
+    if shape.choices.is_empty() || !shape.prompt || !shape.completion || !shape.total { return .None }
+    if shape.details != "undefined" && shape.details != "null" && shape.details != "object" { return .None }
+    if shape.cached != "undefined" && shape.cached != "number" { return .None }
+    if shape.written != "undefined" && shape.written != "number" { return .None }
+    // Validate even the choices that won't be projected. Cardinality and
+    // semantic checks apply later, after pricing and inspecting choice zero.
+    for choice in shape.choices {
+        if channel_finish(choice.finish).is_empty() || !choice.role { return .None }
+        if choice.content != "null" && choice.content != "string" { return .None }
+        if choice.calls != "undefined" && choice.calls != "array" { return .None }
+        for tool in choice.tools {
+            if !tool.id || !tool.kind || !tool.name || !tool.arguments { return .None }
+        }
+    }
+    .Some(ChannelProjection {
+        finishReason: channel_finish(shape.choices[0].finish),
+        toolType: if shape.choices[0].calls == "array" { .Some("function") } else { .None },
+    })
+}
+
+@export("channel_model_projection")
+pub fn wasm_channel_model_projection(input: [u8], mut out: [u8]) -> i32 {
+    let shape = std.json.decode_bytes<ChannelCompletionShape>(input) catch {
+        std.json.Bad { .. } => { return write_text("null", mut out) }
+    }
+    write_text(std.json.encode<Option<ChannelProjection>>(channel_model_projection(shape)), mut out)
+}
+
 @derive(std.Json)
 pub struct ChannelModelFacts {
     stage: str

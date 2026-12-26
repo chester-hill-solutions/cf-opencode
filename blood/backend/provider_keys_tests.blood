@@ -41,3 +41,36 @@ test "provider key expiry and daily admission boundaries" {
     t.window = 0.0
     assert pk_plan(t).action == "reset"
 }
+
+test "provider key input requires strict fields, valid mode and UUID" {
+    let f = PkFacts { stage: "create", revisionString: true, mode: "agent", cleanName: true, integerDays: true, integerLimit: true }
+    assert pk_plan(f).action == "parse"
+    f.extras = true
+    assert pk_plan(f).action == "skip"
+    f.extras = false
+    f.mode = "other"
+    assert pk_plan(f).action == "skip"
+    f.stage = "remove"
+    f.id = "aaaaaaaa-aaaa-4aaa-7aaa-aaaaaaaaaaaa"
+    assert pk_plan(f).action == "skip"
+    f.id = "aaaaaaaa-aaaa-4aaa-Baaa-aaaaaaaaaaaa"
+    assert pk_plan(f).action == "parse"
+}
+
+test "provider key eligibility gates value access and printable length" {
+    let f = PkFacts { stage: "candidate", count: 2 }
+    assert pk_plan(f).action == "skip"
+    f.count = 1
+    assert pk_plan(f).action == "inspect"
+    f.stage = "keyShape"
+    f.keyType = true
+    f.printable = true
+    assert pk_plan(f).action == "skip"
+    f.keyLength = 4096
+    assert pk_plan(f).action == "use"
+    f.keyLength = 4097
+    assert pk_plan(f).action == "skip"
+    f.keyLength = 1
+    f.printable = false
+    assert pk_plan(f).action == "skip"
+}

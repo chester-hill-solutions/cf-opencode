@@ -1,7 +1,6 @@
 import { backend } from "../blood/backend"
 import type { ProviderKeyPlan } from "../blood/api-provider-keys"
 import { ownerIdentity } from "../workspace-owner-identity"
-import { z } from "zod"
 import { AgentProviderStore } from "../agent-provider-store"
 import type { AuthActor } from "../auth-session"
 import { hashOpaqueToken } from "@chester-hill-solutions/auth"
@@ -16,13 +15,6 @@ import { providerError, type ProviderTarget } from "./types"
 export const keyPath = "/api/agent/provider-keys"
 const storageKey = "provider-channel.keys"
 const base = "https://settings/provider-channel/"
-const revision = z.string()
-const create = z.strictObject({
-  expectedRevision: revision, mode: z.enum(["model", "agent"]),
-  name: z.string().trim().regex(/^[^\p{Cc}\p{Cf}]+$/u),
-  expiresDays: z.number().int(), dailyRequests: z.number().int(),
-})
-const remove = z.strictObject({ expectedRevision: revision, id: z.string().uuid() })
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "private, no-store" } })
 function refusal({ status, message, code }: ProviderKeyPlan) {
   return code ? providerError(status, code, message) : json({ error: message }, status)
@@ -40,14 +32,7 @@ export type ProviderGrant = ProviderProof & ProviderTarget & { id: string; creat
 
 export async function openAIKey(env: Env, agent: AgentRef, revision?: number) {
   const snapshot = await new AgentProviderStore(env.SETTINGS.getByName(agentSettingsName(agent)), agent, env.VAULT_MASTER_KEY).load()
-  const eligibility = backend.providerKeyPlan({ stage: "snapshot", matched: revision === undefined || snapshot.revision === revision,
-    available: snapshot.managed.includes("openai") })
-  if (eligibility.action !== "inspect") return
-  const active = snapshot.credentials.filter(entry => entry.integrationID === "openai" && entry.active)
-  const value = active.length === 1 ? active[0]?.value : undefined
-  const plan = backend.providerKeyPlan({ stage: "credential", count: active.length,
-    valid: value?.type === "key" && /^[!-~]{1,4096}$/.test(value.key) })
-  return plan.action === "use" && value?.type === "key" ? value.key : undefined
+  return backend.providerOpenAIKey(snapshot, revision)
 }
 
 function aliases(owner: string) {
@@ -70,10 +55,10 @@ function list(ring: Ring, owner: string, body: Management, secret?: string) {
 type Management = { enabled: ReturnType<typeof enabledModes>; userID: string; modelAvailable: boolean; input?: unknown }
 
 function revoke(ring: Ring, input: unknown) {
-  const parsed = remove.safeParse(input)
-  const remaining = parsed.success ? ring.keys.filter(item => item.id !== parsed.data.id) : ring.keys
-  const plan = backend.providerKeyPlan({ stage: "mutate", method: "DELETE", valid: parsed.success, revisionLength: parsed.data?.expectedRevision.length,
-    matched: parsed.data?.expectedRevision === ring.revision, count: ring.keys.length - remaining.length })
+  const parsed = backend.providerKeyRemove(input)
+  const remaining = parsed ? ring.keys.filter(item => item.id !== parsed.id) : ring.keys
+  const plan = backend.providerKeyPlan({ stage: "mutate", method: "DELETE", valid: Boolean(parsed), revisionLength: parsed?.expectedRevision.length,
+    matched: parsed?.expectedRevision === ring.revision, count: ring.keys.length - remaining.length })
   if (plan.action !== "revoke") return refusal(plan)
   ring.keys = remaining
   return { secret: undefined }
@@ -83,9 +68,9 @@ async function mutate(request: Request, ring: Ring, scope: { owner: string; agen
   const method = request.method
   if (method === "DELETE") return revoke(ring, body.input)
   const { owner, agent, setting } = scope
-  const parsed = create.safeParse(body.input)
-  if (!parsed.success) return refusal(backend.providerKeyPlan({ stage: "mutate", method, valid: false, matched: false, count: 0 }))
-  const { mode, dailyRequests, name, expiresDays, expectedRevision } = parsed.data
+  const parsed = backend.providerKeyCreate(body.input)
+  if (!parsed) return refusal(backend.providerKeyPlan({ stage: "mutate", method, valid: false, matched: false, count: 0 }))
+  const { mode, dailyRequests, name, expiresDays, expectedRevision } = parsed
   const plan = backend.providerKeyPlan({ stage: "mutate", method, valid: true, setting, mode,
     revisionLength: expectedRevision.length, nameLength: name.length, matched: expectedRevision === ring.revision,
     count: ring.keys.length, available: Boolean(body.modelAvailable), days: expiresDays, limit: dailyRequests })

@@ -3,19 +3,11 @@ import { baseBackend } from "./blood/api-base.js"
 import { HARNESS_FEEDBACK_LABEL, HARNESS_FEEDBACK_READY, type HarnessFeedbackReport } from "./harness-feedback-contract.js"
 import { readBoundedJsonResponse } from "./http-json.js"
 import { retryAfterSeconds } from "./backoff.js"
-import { z } from "zod"
 
-const issueLabels = z.array(z.object({ name: z.string() })).max(githubPolicy.maxLabels)
-const issueNumber = z.number().int().positive().safe()
-const issueLink = z.object({ number: issueNumber, html_url: z.string(), labels: issueLabels })
-const issueDetails = issueLink.extend({ title: z.string().max(githubPolicy.maxTitle), body: z.string().max(githubPolicy.maxBody), state: z.literal("open"), pull_request: z.never().optional() })
-const labeledIssue = z.object({
-  action: z.literal("labeled"), label: z.object({ name: z.literal(HARNESS_FEEDBACK_READY) }),
-  sender: z.object({ type: z.literal("User") }),
-  repository: z.object({ full_name: z.string(), id: issueNumber }), issue: issueDetails,
-})
-
-export type FeedbackIssue = z.infer<typeof issueDetails>
+export type FeedbackIssue = {
+  number: number; html_url: string; labels: { name: string }[]
+  title: string; body: string; state: "open"; pull_request?: undefined
+}
 export type FeedbackApproval = { repositoryID: number; issue: FeedbackIssue }
 export type FeedbackIssueReceipt = { number: number; url: string; labeled: boolean }
 
@@ -32,9 +24,9 @@ function isApproved(issue: FeedbackIssue, repository: string, source = true): bo
 
 /** The approval event names one open issue on the configured repository. */
 export function feedbackApproval(value: unknown, repository: string): FeedbackApproval | undefined {
-  const parsed = labeledIssue.safeParse(value)
-  if (!parsed.success) return
-  const { repository: source, issue } = parsed.data
+  const parsed = feedbackGithub.approval(value, HARNESS_FEEDBACK_READY)
+  if (!parsed) return
+  const { repository: source, issue } = parsed
   if (!isApproved(issue, repository, `https://github.com/${source.full_name.toLowerCase()}` === repository)) return
   return { repositoryID: source.id, issue }
 }
@@ -73,9 +65,8 @@ export async function createFeedbackIssue(
       await response.body?.cancel().catch(() => {})
       return { status: feedbackGithub.write(response.status) === "rejected" ? "rejected" : "unknown" }
     }
-    const parsed = issueLink.safeParse(await readBoundedJsonResponse(response, githubPolicy.maxBytes, githubPolicy.writeMs))
-    if (!parsed.success) return { status: "unknown" }
-    const issue = parsed.data
+    const issue = feedbackGithub.issueLink(await readBoundedJsonResponse(response, githubPolicy.maxBytes, githubPolicy.writeMs))
+    if (!issue) return { status: "unknown" }
     const url = `${repository}/issues/${issue.number}`
     const labeled = feedbackGithub.receipt(issue.html_url.toLowerCase() === url, hasLabel(issue.labels, HARNESS_FEEDBACK_LABEL))
     if (labeled === undefined) return { status: "unknown" }
@@ -93,10 +84,10 @@ export async function currentFeedbackApproval(
       await response.body?.cancel().catch(() => {})
       return lookupFailure(response)
     }
-    const parsed = issueDetails.safeParse(await readBoundedJsonResponse(response, githubPolicy.maxBytes, githubPolicy.bodyMs))
-    if (!parsed.success || !isApproved(parsed.data, repository)) return "stale"
+    const parsed = feedbackGithub.issueDetails(await readBoundedJsonResponse(response, githubPolicy.maxBytes, githubPolicy.bodyMs))
+    if (!parsed || !isApproved(parsed, repository)) return "stale"
     const { title, body, number } = approval.issue
-    return feedbackGithub.current(parsed.data.title === title, parsed.data.body === body, parsed.data.number === number) ? "active" : "stale"
+    return feedbackGithub.current(parsed.title === title, parsed.body === body, parsed.number === number) ? "active" : "stale"
   } catch { return { retryAfterMs: feedbackGithub.delay(false, 0) } }
 }
 

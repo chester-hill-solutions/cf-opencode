@@ -1,4 +1,8 @@
 export interface AutomationScheduleWasmExports {
+  schedule_instant(value: number): number
+  schedule_rule(version: number, cronLength: number, scheduled: number, idLength: number, trimmed: number,
+    control: number, taskLength: number, revision: number, effective: number, hasPolicy: number,
+    time: number, timeLength: number, zone: number, zoneLength: number, policy: number, policyLength: number): 0 | 1 | 2
   schedule_pattern(input: number, length: number, hour: number, minute: number, out: number, outLength: number): number
   schedule_start(enabled: number, scheduled: number, cron: number, timed: number, cursor: number): number
   schedule_day(months: number, days: number, week: number, either: number, nowLocal: number, activeLocal: number,

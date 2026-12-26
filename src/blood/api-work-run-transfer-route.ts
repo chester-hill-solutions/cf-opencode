@@ -1,4 +1,4 @@
-import { callJson, callOut, wasm } from "./runtime.js"
+import { callJson, callOut, isolatedJson, wasm } from "./runtime.js"
 
 export interface WorkRunTransferReplyJson {
   status: number
@@ -64,6 +64,28 @@ export interface WorkRunTransferOwnedInput {
   claimedUserID: string | null
   recipientTenantID: string
   recipientUserID: string
+}
+
+// Only called on parsed JSON. Unrecognized fields contribute to the strict
+// field count but never enter Wasm. All identifier alphabets are ASCII.
+function identifier(value: unknown) {
+  return typeof value === "string" && !/[\ud800-\udfff]/u.test(value) ? value : ""
+}
+
+export function transferBody(offer: boolean, raw: unknown, email: RegExp) {
+  const fields = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
+  const sourceConversation = identifier(fields.sourceConversation)
+  const sourceTurnID = identifier(fields.sourceTurnID)
+  const recipientEmail = typeof fields.recipientEmail === "string" ? fields.recipientEmail.trim() : ""
+  const requestID = identifier(fields.requestID)
+  const expectedReplySHA256 = identifier(fields.expectedReplySHA256)
+  const valid = isolatedJson<boolean>({
+    offer, fields: Object.keys(fields).length, conversation: sourceConversation, turn: sourceTurnID,
+    email: email.test(recipientEmail), emailUnits: recipientEmail.length,
+    request: requestID, digest: expectedReplySHA256,
+  }, local => local.work_run_transfer_body)
+  if (!valid) return
+  return { sourceConversation, sourceTurnID, recipientEmail: recipientEmail.toLowerCase(), requestID, expectedReplySHA256 }
 }
 
 export const workRunTransferRouteBackend = {
@@ -132,7 +154,7 @@ export const workRunTransferRouteBackend = {
     snapshotPresent: boolean
     snapshot: unknown
   }): WorkRunTransferReplyJson {
-    return callJson(input, (p, l, o, ol) => wasm.work_run_transfer_preview_reply(p, l, o, ol))
+    return isolatedJson<WorkRunTransferReplyJson>(input, local => local.work_run_transfer_preview_reply)
   },
   workRunTransferCreateSourceGate(input: {
     snapshotPresent: boolean
@@ -145,15 +167,14 @@ export const workRunTransferRouteBackend = {
     record: unknown
     status: number
   }): WorkRunTransferReplyJson {
-    return callJson(input, (p, l, o, ol) => wasm.work_run_transfer_offer_receipt(p, l, o, ol))
+    return isolatedJson(input, local => local.work_run_transfer_offer_receipt)
   },
   workRunTransferSameOffer(input: {
     record: unknown
     input: unknown
     recipientSHA256: string
   }): boolean {
-    const result = callJson<WorkRunTransferSameOfferJson>(input,
-      (p, l, o, ol) => wasm.work_run_transfer_same_offer(p, l, o, ol))
+    const result = isolatedJson<WorkRunTransferSameOfferJson>(input, local => local.work_run_transfer_same_offer)
     return result.same
   },
   workRunTransferOfferReplay(input: {
@@ -161,7 +182,7 @@ export const workRunTransferRouteBackend = {
     input: unknown
     recipientSHA256: string
   }): WorkRunTransferReplyJson {
-    return callJson(input, (p, l, o, ol) => wasm.work_run_transfer_offer_replay(p, l, o, ol))
+    return isolatedJson<WorkRunTransferReplyJson>(input, local => local.work_run_transfer_offer_replay)
   },
   workRunTransferOfferInsertReply(input: {
     record: unknown
@@ -169,7 +190,7 @@ export const workRunTransferRouteBackend = {
     recipientSHA256: string
     requestedID: string
   }): WorkRunTransferReplyJson {
-    return callJson(input, (p, l, o, ol) => wasm.work_run_transfer_offer_insert_reply(p, l, o, ol))
+    return isolatedJson<WorkRunTransferReplyJson>(input, local => local.work_run_transfer_offer_insert_reply)
   },
   workRunTransferOfferReply(input: {
     present: boolean
@@ -180,7 +201,7 @@ export const workRunTransferRouteBackend = {
     source: unknown
     reply: unknown
   }): WorkRunTransferReplyJson {
-    return callJson(input, (p, l, o, ol) => wasm.work_run_transfer_offer_reply(p, l, o, ol))
+    return isolatedJson<WorkRunTransferReplyJson>(input, local => local.work_run_transfer_offer_reply)
   },
   workRunTransferOwned(input: WorkRunTransferOwnedInput): boolean {
     const result = callJson<WorkRunTransferOwnedJson>(input,
@@ -210,7 +231,7 @@ export const workRunTransferRouteBackend = {
     source: unknown
     reply: unknown
   }): WorkRunTransferReplyJson {
-    return callJson(input, (p, l, o, ol) => wasm.work_run_transfer_result_reply(p, l, o, ol))
+    return isolatedJson<WorkRunTransferReplyJson>(input, local => local.work_run_transfer_result_reply)
   },
   workRunTransferListReply(input: { results: unknown[] }): WorkRunTransferReplyJson {
     return callJson(input, (p, l, o, ol) => wasm.work_run_transfer_list_reply(p, l, o, ol))

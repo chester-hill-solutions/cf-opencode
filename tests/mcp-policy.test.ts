@@ -70,3 +70,11 @@ test("MCP missing poll JSON stays raw and errors take precedence", () => {
   expect(backend.mcpResult(true, false, true, false)).toEqual({ action: "default", value: { ok: true } })
   expect(backend.mcpResult(true, true, true, false)).toEqual({ action: "receipt" })
 })
+
+test("MCP submit receipts retain extension order without prototype fields", () => {
+  const payload = JSON.parse('{"extra":1,"turn":{"seen":true,"state":"queued","id":"id","__proto__":2},"__proto__":3}')
+  expect(JSON.stringify(backend.mcpReceipt(payload))).toBe('{"turn":{"id":"id","state":"queued","seen":true},"extra":1}')
+  for (const value of [null, [], {}, { turn: null }, { turn: { id: 1, state: "" } }, { turn: { id: "" } }]) {
+    expect(backend.mcpReceipt(value)).toBeUndefined()
+  }
+})

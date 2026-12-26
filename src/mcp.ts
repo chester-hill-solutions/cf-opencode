@@ -101,10 +101,10 @@ function structured(value: unknown) {
 }
 
 function submitReceipt(payload: unknown, conversation: string, requestURL: string): unknown {
-  const receipt = TURN_ENVELOPE.safeParse(payload)
-  if (!receipt.success) return payload
-  const workURL = workTurnURL(new URL(requestURL), conversation, receipt.data.turn.id)
-  return workURL ? { ...receipt.data, workURL } : payload
+  const receipt = backend.mcpReceipt(payload)
+  if (!receipt) return payload
+  const workURL = workTurnURL(new URL(requestURL), conversation, receipt.turn.id)
+  return workURL ? { ...receipt, workURL } : payload
 }
 
 /** Bounded polling; recursion keeps the wait out of a loop the auditor rejects. */

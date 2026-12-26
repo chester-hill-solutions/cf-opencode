@@ -614,6 +614,11 @@ export interface BloodExports extends ConversationClientWasmExports, ProviderEgr
   provider_response_messages(input: number, length: number, out: number, outLength: number): number
   provider_complete_history(input: number, length: number, out: number, outLength: number): number
   provider_agent_prompt(input: number, length: number, out: number, outLength: number): number
+  objective_payload_fits(length: number): number
+  objective_delivery_bound(task: number, turn: number, expected: number, recomputed: number,
+    delivered: number, expires: number, now: number): number
+  objective_mailbox_inbox(input: number, length: number, out: number, outLength: number): number
+  objective_message_digest_json(input: number, length: number, out: number, outLength: number): number
   valid_objective_timeline(input: number, length: number, out: number, outLength: number): number
   objective_message_digest(input: number, length: number, out: number, outLength: number): number
   objective_live_layout(out: number, length: number): number
@@ -625,6 +630,10 @@ export interface BloodExports extends ConversationClientWasmExports, ProviderEgr
   exceeds_objective_budget(admitted: number, limit: number): number
   agent_name_accepts_raw(hasControl: number): number
   agent_name(input: number, length: number, hasContent: number, maxLength: number, out: number, outLength: number): number
+  agent_name_quota_day(now: number): number
+  agent_name_quota_action(get: number, post: number, put: number): 0 | 1 | 405
+  agent_name_quota_edit(policy: number, model: number, version: number, limit: number): 0 | 1
+  agent_name_quota_state(today: number, day: number, count: number, version: number, model: number, limit: number): 0 | 1 | 503
   agent_name_quota_view(input: number, length: number, out: number, outLength: number): number
   agent_name_quota_mutate(input: number, length: number, out: number, outLength: number): number
   job_failure_reason(input: number, length: number, out: number, outLength: number): number
@@ -784,6 +793,7 @@ export interface BloodExports extends ConversationClientWasmExports, ProviderEgr
   turn_id_plan(input: number, length: number, out: number, outLength: number): number
   turn_status_projection(input: number, length: number, out: number, outLength: number): number
   turn_route_plan(input: number, length: number, out: number, outLength: number): number
+  turn_transfer_reply_check(input: number, length: number, out: number, capacity: number): number
   turn_transfer_reply_fits(input: number, length: number): number
   turn_transfer_source_plan(input: number, length: number, out: number, outLength: number): number
 }

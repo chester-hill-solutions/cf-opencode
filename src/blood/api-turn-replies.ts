@@ -1,4 +1,4 @@
-import { bool, callJson, jsonForBlood, wasm, writeText } from "./runtime.js"
+import { callJson, isolatedJson, wasm } from "./runtime.js"
 
 export interface TurnQueuedEntryJson {
   id: string
@@ -99,10 +99,9 @@ export const turnRepliesBackend = {
     return callJson(input, (p, l, o, ol) => wasm.turn_route_plan(p, l, o, ol))
   },
   turnTransferReplyFits(value: unknown): boolean {
-    const encoded = writeText(jsonForBlood(value))
-    return bool(wasm.turn_transfer_reply_fits(encoded.pointer, encoded.length))
+    return isolatedJson(value, local => local.turn_transfer_reply_check)
   },
   turnTransferSourcePlan(input: unknown): TurnTransferSourcePlanJson {
-    return callJson(input, (p, l, o, ol) => wasm.turn_transfer_source_plan(p, l, o, ol))
+    return isolatedJson(input, local => local.turn_transfer_source_plan)
   },
 }

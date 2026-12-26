@@ -208,3 +208,46 @@ test("the final UTC minute runs once and its cron cursor exhausts the calendar",
   expect(plan).toEqual({ next: null, due: { localDate: "9999-12-31", dueAt: now - 59999, disposition: "due" } })
   expect(planDailySchedule(schedule, { now, processedThrough: "9999-12-31T23:59" })).toEqual({ next: null, due: null })
 })
+
+test("daily rule retains UTF-16 strings, explicit undefined, negative zero and schema key order", () => {
+  const input = rule({ task: " \ud800 ", ruleID: "\u0085\udfff", effectiveAt: -0, revision: Number.MAX_SAFE_INTEGER })
+  const parsed = parseDailyScheduleRule({ ...input, cron: undefined, scheduleEnabled: undefined, missedRunPolicy: undefined })
+  expect(Object.keys(parsed)).toEqual(["schemaVersion", "cron", "scheduleEnabled", ...Object.keys(input).slice(1)])
+  expect(parsed.task).toBe(input.task)
+  expect(parsed.ruleID).toBe(input.ruleID)
+  expect(parsed.effectiveAt).toBe(-0)
+  expect(parsed.missedRunPolicy).toBe("skip")
+  expect(Object.hasOwn(parseDailyScheduleRule(input), "cron")).toBe(false)
+  const version2 = rule({ schemaVersion: 2 })
+  expect(() => parseDailyScheduleRule({ ...version2, cron: "😀".repeat(160) })).toThrow("Invalid five-field cron expression")
+  expect(() => parseDailyScheduleRule({ ...version2, cron: "😀".repeat(160) + "x" })).toThrow("Invalid daily schedule rule")
+})
+
+test("daily rule reads declared getters once in order even after an invalid field", () => {
+  const seen: string[] = []
+  const input = Object.create(rule({ revision: 0 }))
+  Object.defineProperties(input, {
+    timeZone: { get() { seen.push("zone"); return "UTC" } },
+    cron: { get() { seen.push("cron"); return undefined } },
+    missedRunPolicy: { get() { throw new Error("policy getter") } },
+  })
+  expect(() => parseDailyScheduleRule(input)).toThrow("policy getter")
+  expect(seen).toEqual(["cron", "zone"])
+  const inherited = Object.create(rule({ schemaVersion: 2, scheduleEnabled: false }))
+  expect(parseDailyScheduleRule(inherited)).toEqual(rule({ schemaVersion: 2, scheduleEnabled: false }))
+  Object.defineProperty(inherited, "extra", { enumerable: true, get() { throw new Error("extra getter") } })
+  expect(() => parseDailyScheduleRule(Object.create(inherited))).toThrow("Invalid daily schedule rule")
+})
+
+test("daily validation rejects unsafe primitives without invoking serialization or coercion", () => {
+  const secret = { toJSON() { throw new Error("secret") }, valueOf() { throw new Error("secret") } }
+  for (const patch of [
+    { revision: secret }, { revision: 2 ** 53 }, { revision: 1.5 }, { effectiveAt: 253402300800000 },
+    { task: secret }, { task: "\ufeff" }, { ruleID: "a\u007f" }, { ruleID: "\u00a0a" }, { enabled: 1 },
+    { missedRunPolicy: null }, { scheduleEnabled: null }, { cron: 1n }, { ["__proto__"]: secret },
+  ]) expect(() => parseDailyScheduleRule({ ...rule(), ...patch })).toThrow("Invalid daily schedule rule")
+  const paused = rule({ enabled: false })
+  for (const now of [NaN, Infinity, 0.5, 253402300800000]) {
+    expect(() => planDailySchedule(paused, { now })).toThrow("Invalid schedule evaluation time")
+  }
+})

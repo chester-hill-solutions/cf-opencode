@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
+import { wasm } from "../src/blood/runtime"
 import { backend } from "../src/blood/backend"
 
 const agent = { tenantID: "tenant-1", agentID: "agent-1" }
@@ -109,4 +110,49 @@ test("reservation status and acknowledgement gate usage before release", async (
   expect(effects).toHaveLength(1)
   await expect(settleModel(env, agent, hold)).rejects.toThrow("Release unavailable")
   expect(effects.slice(1)).toEqual([["/usage/release", hold]])
+})
+
+test("completion projection validates every choice, preserves own undefined and strips nested extras", () => {
+  const usage = { prompt_tokens: -0, completion_tokens: 1, total_tokens: 1 }
+  const message = { role: "assistant", content: "\ud800", tool_calls: undefined }
+  const choice = { finish_reason: "stop", message }
+  const project = (choices: unknown[], details?: unknown) => backend.channelModelProjection({
+    choices, usage: { ...usage, prompt_tokens_details: details },
+  })
+  for (const finish_reason of ["stop", "length", "tool_calls", "content_filter"] as const) {
+    const result = project([{ finish_reason, message }], null)?.result
+    expect(result).toStrictEqual({ content: "\ud800", finishReason: finish_reason, toolCalls: undefined, usage })
+    expect(Object.keys(result ?? {})).toEqual(["content", "finishReason", "toolCalls", "usage"])
+    expect(Object.is(result?.usage?.prompt_tokens, -0)).toBe(true)
+  }
+  const tool = { id: "case_id", type: "function", function: { name: "test", arguments: "{}", ignored: secret }, ignored: secret }
+  const withTools = (tool_calls: unknown) => ({ ...choice, message: { ...message, content: null, tool_calls } })
+  expect(project([withTools([tool])], { cached_tokens: undefined })?.result).toStrictEqual({
+    content: null, finishReason: "stop", toolCalls: [{ id: "case_id", type: "function", function: { name: "test", arguments: "{}" } }], usage,
+  })
+  expect(project([choice, choice])?.facts.choices).toBe(2)
+  for (const extra of [
+    null, {}, { ...choice, finish_reason: secret }, { ...choice, message: { role: "assistant" } },
+    { ...choice, message: { ...message, role: null } }, withTools(null), withTools({}), withTools([null]),
+    withTools([{ ...tool, type: 1 }]), withTools([{ ...tool, id: false }]),
+    withTools([{ ...tool, function: { name: "f", arguments: {} } }]),
+  ]) expect(project([choice, extra])).toBeNull()
+  for (const details of [[], false, { cached_tokens: null }, { cache_write_tokens: "0" }]) {
+    expect(project([choice], details)).toBeNull()
+  }
+  expect(project([])).toBeNull()
+  expect(project([choice], { cached_tokens: Infinity })).toBeNull()
+  expect(backend.channelModelProjection({ choices: [choice], usage: { ...usage, total_tokens: NaN } })).toBeNull()
+  expect(backend.channelModelProjection({ choices: [choice], usage: { ...usage, total_tokens: "1" } })).toBeNull()
+})
+
+test("completion data never enters reusable Wasm memory", () => {
+  const marker = "private_probe_8e169cd24e"
+  const tool = { id: marker, type: "function", function: { name: marker, arguments: marker } }
+  const message = { role: "assistant", content: marker, tool_calls: [tool] }
+  const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }
+  for (const finish_reason of ["stop", marker]) {
+    backend.channelModelProjection({ choices: [{ finish_reason, message }], usage, [marker]: marker })
+    expect(Buffer.from(wasm.memory.buffer).includes(marker)).toBe(false)
+  }
 })

@@ -61,3 +61,17 @@ test "provider_normalization enforces protocol errors without echoing values" {
     let agent_prompt = pn_out(r#"{"kind":"responses","value":{"model":"alias","input":"   "},"target":{"mode":"agent","alias":"alias"}}"#)
     assert pn_str_field(agent_prompt, "message") == "Agent runs accept text history ending in a user message."
 }
+
+test "provider request options reject duplicate ceilings and count model code units" {
+    assert provider_request_options(256.0, 0, 0.0)
+    assert provider_request_options(1.0, 1, 1.0)
+    assert provider_request_options(1.0, 1, 4096.0)
+    assert !provider_request_options(0.0, 0, 0.0)
+    assert !provider_request_options(257.0, 0, 0.0)
+    assert !provider_request_options(1.0, 2, 1.0)
+    for limit in [-1.0f64, 0.0, 1.5, 4097.0] {
+        assert !provider_request_options(1.0, 1, limit)
+    }
+    let tiny: [u8; 1] = [0; 1]
+    assert provider_request_refusals(mut tiny) == -1
+}

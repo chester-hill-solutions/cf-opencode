@@ -52,6 +52,11 @@ pub fn mcp_plan_abi(input: [u8], mut out: [u8]) -> i32 {
         else if ca_truthy_field(doc, "expired") { r#"{"timedOut":true}"# }
         else { r#"{"delayMs":1000}"# }
     }
+    else if stage == "receipt" {
+        if ca_truthy_field(doc, "id") && ca_truthy_field(doc, "state") {
+            r#"{"omit":"__proto__"}"#
+        } else { "null" }
+    }
     else if stage == "result" {
         if !ca_truthy_field(doc, "ok") { r#"{"action":"error","fallback":"request_failed"}"# }
         else if ca_truthy_field(doc, "poll") { r#"{"action":"raw"}"# }

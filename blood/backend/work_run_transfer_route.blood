@@ -303,6 +303,32 @@ pub fn wrtr_route_id_valid(text: str) -> bool {
     true
 }
 
+@derive(std.Json)
+pub struct WrtrBody {
+    offer: bool
+    fields: u64
+    conversation: str
+    turn: str
+    email: bool
+    emailUnits: u64
+    request: str
+    digest: str
+}
+
+pub fn wrtr_body_valid(body: WrtrBody) -> bool {
+    if !is_conversation_key(body.conversation) || !body.turn.starts_with("turn_") { return false }
+    if !wrtr_route_id_valid(body.turn[5..body.turn.len()]) { return false }
+    if !body.offer { return body.fields == 2 }
+    body.fields == 5 && body.email && body.emailUnits >= 3 && body.emailUnits <= 254 &&
+        wrtr_route_id_valid(body.request) && workspace_check_digest_text(body.digest)
+}
+
+@export("work_run_transfer_body")
+pub fn wasm_work_run_transfer_body(input: [u8], mut out: [u8]) -> i32 {
+    let body = std.json.decode_bytes<WrtrBody>(input) ?? { return -2 }
+    write_text(if wrtr_body_valid(body) { "true" } else { "false" }, mut out)
+}
+
 priv fn wrtr_none_route() -> WrtrRouteMatch {
     WrtrRouteMatch { kind: "", id: "" }
 }

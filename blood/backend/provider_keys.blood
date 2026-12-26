@@ -23,6 +23,15 @@ pub struct PkFacts {
     method: str = ""
     setting: str = ""
     mode: str = ""
+    extras: bool = false
+    revisionString: bool = false
+    cleanName: bool = false
+    integerDays: bool = false
+    integerLimit: bool = false
+    id: str = ""
+    keyType: bool = false
+    printable: bool = false
+    keyLength: u64 = 0
     valid: bool = false
     matched: bool = false
     available: bool = false
@@ -109,7 +118,16 @@ pub fn pk_plan(f: PkFacts) -> PkPlan {
         },
         "owner" => if f.matched { PkPlan { action: "allow" } } else { pk_error(403, "Workspace owner required.") },
         "snapshot" => if f.matched && f.available { PkPlan { action: "inspect" } } else { PkPlan { action: "skip" } },
-        "credential" => if f.count == 1 && f.valid {
+        "create" => if !f.extras && f.revisionString && (f.mode == "model" || f.mode == "agent") &&
+            f.cleanName && f.integerDays && f.integerLimit {
+            PkPlan { action: "parse" }
+        } else { PkPlan { action: "skip" } },
+        "remove" => if !f.extras && f.revisionString && branch_uuid_text(f.id) {
+            PkPlan { action: "parse" }
+        } else { PkPlan { action: "skip" } },
+        "candidate" => if f.count == 1 { PkPlan { action: "inspect" } } else { PkPlan { action: "skip" } },
+        "credential" => if f.count == 1 && f.valid { PkPlan { action: "use" } } else { PkPlan { action: "skip" } },
+        "keyShape" => if f.keyType && f.printable && f.keyLength > 0 && f.keyLength <= 4096 {
             PkPlan { action: "use" }
         } else { PkPlan { action: "skip" } },
         "bearer" => if f.valid { PkPlan { action: "check" } } else { pk_invalid() },

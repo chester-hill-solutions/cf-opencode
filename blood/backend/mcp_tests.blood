@@ -39,3 +39,10 @@ test "MCP result precedence and ABI refusals" {
     let tiny: [u8; 1] = [0; 1]
     assert mcp_plan_abi(std.bytes.of_str(r#"{"stage":"gate"}"#), mut tiny) == -1
 }
+
+test "MCP submit links require string turn ID and state" {
+    assert mcp_test_plan(r#"{"stage":"receipt","id":true,"state":true}"#) == r#"{"omit":"__proto__"}"#
+    assert mcp_test_plan(r#"{"stage":"receipt","id":true}"#) == "null"
+    assert mcp_test_plan(r#"{"stage":"receipt","state":true}"#) == "null"
+    assert mcp_test_plan(r#"{"stage":"receipt"}"#) == "null"
+}

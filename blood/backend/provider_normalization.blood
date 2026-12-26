@@ -11,6 +11,32 @@ namespace aboiteau.backend
 
 pub const PROVIDER_CHANNEL_MODEL: str = "gpt-6-luna"
 
+const PN_OUTPUT_LIMIT: f64 = 4096.0
+
+// Zod projects the wire format. Check lengths and token choices before
+// reading the target grant, even when its alias would also be rejected.
+@export("provider_request_options")
+pub fn wasm_provider_request_options(model_units: f64, supplied: i32, tokens: f64) -> bool {
+    provider_request_options(model_units, supplied, tokens)
+}
+
+pub fn provider_request_options(model_units: f64, supplied: i32, tokens: f64) -> bool {
+    if model_units < 1.0 || model_units > 256.0 { return false }
+    supplied == 0 || (supplied == 1 && tokens >= 1.0 && tokens <= PN_OUTPUT_LIMIT && std.f64.floor(tokens) == tokens)
+}
+
+@export("provider_request_refusals")
+pub fn wasm_provider_request_refusals(mut out: [u8]) -> i32 {
+    provider_request_refusals(mut out)
+}
+
+pub fn provider_request_refusals(mut out: [u8]) -> i32 {
+    write_text(r#"{
+        "invalid":[400,"invalid_request","Expected text input, optional function tools and a maximum of 4096 output tokens. Unsupported fields are rejected."],
+        "normalized":[413,"request_too_large","Limit the normalized input to 64 KiB."]
+    }"#, mut out)
+}
+
 priv fn pn_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
     if !value.is_object() { return .None }
     json_get(value, key)
@@ -371,7 +397,7 @@ pub fn provider_normalize_request_value(document: std.json.Value) -> Option<str>
             .None => 0
         }
         let limit = pn_limit(request, is_chat)
-        let limit_value = match limit { .Some(v) => v, .None => 4096.0 }
+        let limit_value = match limit { .Some(v) => v, .None => PN_OUTPUT_LIMIT }
         let messages_json = std.json.encode<std.json.Value>(messages_value)
         let upstream: str = "{\"model\":\"${PROVIDER_CHANNEL_MODEL}\",\"reasoning_effort\":\"none\",\"service_tier\":\"default\",\"stream\":false,\"store\":false,\"n\":1,\"max_completion_tokens\":${js_number_to_string(limit_value)},\"messages\":${messages_json}"
         match pn_response_format(request, is_chat) {
