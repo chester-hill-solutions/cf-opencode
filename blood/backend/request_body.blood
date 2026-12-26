@@ -138,3 +138,28 @@ pub fn wasm_request_body_limit(path: [u8]) -> f64 {
         .None => -1.0,
     }
 }
+
+// Content-Length is advisory. Apply the same strict upper bound to each
+// observed chunk. NaN (unparseable header) must not preempt the actual read.
+@export("body_exceeds_limit")
+pub fn body_exceeds_limit(observed: f64, available: f64) -> bool {
+    observed > available
+}
+
+// The host parses bytes, preserving native JSON values and exceptions.
+// 0 = object, 1 = malformed or unreadable, 2 = non-object, 3 = over limit.
+@export("body_json_result")
+pub fn body_json_result(status: f64, parsed: i32, object: i32) -> i32 {
+    if status == 413.0 { return 3 }
+    if parsed == 0 { return 1 }
+    if object == 0 { return 2 }
+    0
+}
+
+@export("body_read_layout")
+pub fn body_read_layout(mut out: [u8]) -> i32 {
+    let layout = r#"{"timeout":5000,"cache":"private, no-store","large":[413,"request body too large"],"timeoutReply":[408,"request body timed out"],"invalid":[400,"invalid request body"],"missing":"Response has no body","size":"Response exceeds its size limit","deadline":"Response exceeded its read deadline","json":["","invalid json","#
+    layout.push(std.json.encode<str>(SETTINGS_BODY_ERROR))
+    layout.push("]}")
+    write_text(layout, mut out)
+}

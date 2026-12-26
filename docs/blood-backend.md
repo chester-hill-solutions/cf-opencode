@@ -296,6 +296,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-provider-egress.ts` | Proxy grant, request limits, authorization and response policy (typed portal) |
 | `src/blood/api-onboarding.ts` | GitHub verification gates and refusal policy (typed portal) |
 | `src/blood/api-objective-plan.ts` | Manifest validation and branch projection (typed portal) |
+| `src/blood/api-request-body.ts` | JSON object results and response limits (typed portal) |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -425,7 +426,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/provider-catalog-cache.ts` | `provider_catalog_cache.blood` | credential-to-provider connection attachment, missing-provider rows, cache slot/read/expiry/retention thresholds, live cache decision | Map/Durable Object storage and async cache orchestration |
 | `src/conversation/provider-repair.ts` | `provider_repair.blood` (reusing `conversation_admissions.blood` JSON/ordered-object/strict-equality helpers, `slack_forms.blood` JS number formatting/coercion, `objective_evidence.blood` UTF-16 ordering, `control_plane.blood` JS string coercion and `abi.blood` JSON/UTF-16 helpers) | canonical stable JSON and escaping, key/request/repair validation (format/UTF-16/safe-integer/depth/size bounds), selection/source/prior matching and active/type precedence, identity and preview hash-input/response projections, eligibility/checkpoint/history/capsule-metadata/bundle/source/destination/current/activation/restored/pending/warm/prepare/preview-match/pending-limit gates, row creation/completion/effect descriptors and exact route/reply/error bodies | storage/DO transactions, R2/checkpoint encryption/decryption and body cancellation, OpenCode port calls, SHA-256 hashing, clocks (`Date.now`), error classes/throws, `Response` construction and async orchestration |
 | `src/objective-evidence.ts` | `objective_evidence.blood` | graph validation (identifiers, closed values, limits), active receipt selection, contradiction/unknown propagation, deterministic shortest cause paths, report assembly | types only |
-| `src/request-body.ts` | `request_body.blood` | path canonicalisation and the 17-entry request body limit table | Request/ReadableStream bounding and 413/408/400 responses |
+| `src/request-body.ts` | `request_body.blood` | Path canonicalisation, 17 route limits, byte ceilings and error replies | Stream reads, timers, cancellation and response construction |
 | `src/settings.ts` | `settings.blood`, `settings_defaults.blood` | settings model validation, normalization, limits and default permission lists (permission counts/lengths, default poll interval, four-key env projection) | stored-settings types |
 | `src/slack-command-format.ts` | `slack_command_format.blood` | model refs, argument cleaning, model/session list formatting, command parsing, suggestions and session choice resolution | Slack command wiring |
 | `src/slack-commands.ts` | `slack_commands.blood` (reusing `slack_command_format.blood`, `slack_forms.blood`, `adapters_slack.blood`, `work_progress.blood`, `workspace_source_checkpoint.blood`, `workspace_repository.blood`, `workspace_review_summary.blood` and `abi.blood` helpers) | command routing and unknown-command text; setup query and fragment redaction; runtime-required/new/steer/stop/workspace plans; quota error classification and error reply; model catalogue filtering, active-model precedence, cold/model list/switch/suggestion plans; session directory filtering, stable recency sorting, argument cleaning, page/prefix/exact target selection and recheck replies; status panel ordering (work progress, attention/settlement/retry, source recovery/checkpoint/failure lines, workspace binding, retention, queue bounding/escaping, overdue/error problems) and session detail/form mutation; bounded Slack text escaping/truncation; memory scope/forget parsing, result replies and listing render; form precheck, pending-form precedence, cancel/show/parse/answer plans and reply strings | WHATWG URL serialization, locale collation, storage/workspace profile reads, Slack/OpenCode callback I/O, clocks, Error/String extraction, Promise orchestration and effect ordering |
@@ -632,6 +633,7 @@ listed decisions are resolved inside Blood.
 | `src/provider-proxy-config.ts` | `provider_egress.blood` | Model and token guards, configuration constants | Secret shape, SDK object assembly |
 | `src/onboarding-github-token.ts` | `onboarding.blood` | GitHub verification gates and refusal policy | Credential, network and Settings writes |
 | `src/objective-plan.ts` | `objective_plan.blood` | Manifest validation and branch projection | Property snapshots, hashing and turn digest |
+| `src/http-json.ts` | `request_body.blood` | JSON object results and response limits | Native parsing, decoding, streams and cancellation |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -7320,3 +7322,22 @@ original Web Crypto calls and concurrent turn hashing. With this correction,
 Bun 1.4.4 measured fixture preparation at 86.49 → 80.88 µs and blank goal
 rejection at 5.10 → 6.31 µs (median of five 500-call batches after 100
 warmups, including hashing and the Wasm boundary).
+
+### Request and response body limits
+
+The request body portal shares a strict byte ceiling between declared
+lengths and stream chunks. An invalid numeric header does not bypass the
+actual size check. Blood selects the public JSON result and error strings
+from status and type facts. Payloads stay on the host, which also owns
+UTF-8 decoding, JSON parsing, the abort deadline and stream cancellation.
+The CHS HTTP schema parser accepts a body and validates its contents.
+These adapters must preserve the original JS value and native errors
+while enforcing a byte cap before parsing.
+
+All 1,320 mocked comparisons matched, including non-finite limits, missing
+bodies, lone surrogates, malformed JSON and contradictory headers.
+A synthetic credential in a JSON object was absent from shared memory.
+Median object parsing was 7.14 → 7.00 µs and response reading was
+4.09 → 4.05 µs (13 alternating batches of 250). The build had zero
+imports. Blood check and lint, 1,653 native tests, 13 Bun tests, 27 Workers
+tests, typecheck and quality passed.

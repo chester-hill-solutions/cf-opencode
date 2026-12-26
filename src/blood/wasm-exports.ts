@@ -393,6 +393,9 @@ export interface BloodExports extends ProviderEgressWasmExports, CredentialBroke
   work_turn_protocol_valid(protocol: number, protocolLength: number): number
   work_turn_url(protocol: number, protocolLength: number, origin: number, originLength: number, conversation: number, conversationLength: number, turnId: number, turnIdLength: number, out: number, outLength: number): number
   read_work_turn_link(search: number, searchLength: number, out: number, outLength: number): number
+  body_read_layout(out: number, length: number): number
+  body_exceeds_limit(observed: number, available: number): number
+  body_json_result(status: number, parsed: number, object: number): number
   max_json_bytes(): number
   request_body_limit(path: number, pathLength: number): number
   assess_objective_evidence(input: number, length: number, out: number, outLength: number): number

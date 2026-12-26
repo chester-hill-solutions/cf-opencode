@@ -194,3 +194,15 @@ test "conversation workspace profile, discard, verify, repair and checks routes"
     assert limit("/api/conversations/c/providers/repair/extra") == MAX_JSON_BYTES
     assert limit("/api/conversations/c/workspace/checks/extra") == MAX_JSON_BYTES
 }
+
+test "body guard includes the exact limit and selects JSON errors in order" {
+    assert !body_exceeds_limit(10.0, 10.0)
+    assert body_exceeds_limit(10.0, 9.5)
+    assert !body_exceeds_limit(0.0, 0.0)
+    assert body_json_result(413.0, 0, 0) == 3
+    assert body_json_result(408.0, 0, 0) == 1
+    assert body_json_result(0.0, 1, 0) == 2
+    assert body_json_result(0.0, 1, 1) == 0
+    let small: [u8; 1] = [0; 1]
+    assert body_read_layout(mut small) == -1
+}
