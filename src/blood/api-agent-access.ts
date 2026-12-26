@@ -49,6 +49,12 @@ function plan({ options, grant, personal, choice: { grantRevision: revision }, t
     +(revision === grant?.revision), +(revision === undefined), out, n)))
 }
 
+function teamOption(row: Teams[number] | undefined) {
+  if (!row) throw new Error("Invalid agent option index")
+  const { selector: _selector, ...option } = row
+  return option
+}
+
 function activeRef(ref: AgentRef | undefined, source: number) {
   if (ref) return project(ref, layout().ref)
   return source === Source.Legacy ? DEFAULT_AGENT : null
@@ -56,10 +62,11 @@ function activeRef(ref: AgentRef | undefined, source: number) {
 
 export const agentAccess = {
   binding(actor: AuthActor) {
-    if (actor.kind !== "session") return
+    if (actor.kind !== "session") return undefined
     const home = actor.binding
     if (home && wasm.agent_bound(1, +!!home.revokedAt, +(home.sessionID === actor.sessionID),
       +(home.userID === actor.userID), +validAgentRef(project(home, layout().ref)))) return home
+    return undefined
   },
   selection(choice: AgentChoice, home: AuthBinding) {
     return bool(wasm.agent_selection(+!!choice.agentScope, +!!choice.userID, +(choice.userID === home.userID)))
@@ -80,10 +87,7 @@ export const agentAccess = {
     const { grant, options, choice, personal } = input
     const { keep, legacy, active, next } = plan(input)
     const agents: Option[] = [personal]
-    for (const i of keep) {
-      const { selector: _selector, ...option } = options[i]
-      agents.push(option)
-    }
+    for (const i of keep) agents.push(teamOption(options[i]))
     if (legacy && grant) agents.push(project({ ...DEFAULT_AGENT, ...layout().legacy, name: grant.name }, layout().shared))
     const member = options[active]
     const ref = active === Source.Home ? personal : member
@@ -109,6 +113,7 @@ export const agentAccess = {
     const same = tenantID === home.tenantID && agentID === home.agentID
     const purpose = wasm.agent_destination(Object.keys(data).length, +(typeof tenantID === "string"), +(typeof agentID === "string"), +same)
     if (purpose !== -2 && typeof tenantID === "string" && typeof agentID === "string") return { purpose, target: { tenantID, agentID } }
+    return undefined
   },
   commit(headers: { session: boolean; scope: boolean }, value: Resolution, target: AgentRef, userID: string) {
     const allowed = value.agents.find(agent => matches(agent, target))
