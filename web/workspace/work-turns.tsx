@@ -135,6 +135,7 @@ function useRetainedTurn(context: TurnControlContext, selection: WorkTurnSelecti
 }
 
 function deadlineDuration(ms: number) {
+  if (ms > 0 && ms < 1_000) return "under 1s"
   const seconds = Math.max(0, Math.round(ms / 1000))
   const minutes = Math.floor(seconds / 60)
   return minutes ? minutes + "m " + (seconds % 60) + "s" : seconds + "s"
@@ -142,7 +143,7 @@ function deadlineDuration(ms: number) {
 
 /** Read-only preview shared with Slack; it never steers, stops or settles a turn. */
 function DeadlinePreview({ preview }: { preview: NonNullable<TurnControlContext["work"]["deadline"]> }) {
-  const paused = Math.max(0, preview.wallElapsedMs - preview.activeElapsedMs)
+  const paused = preview.remainingMs > 0 ? Math.max(0, preview.wallElapsedMs - preview.activeElapsedMs) : 0
   const status = preview.stopReason
     ? "stop deadline due (" + (preview.stopReason === "wall" ? "wall clock" : "active time") + " limit)"
     : preview.due === "stop" ? "stop deadline due"
