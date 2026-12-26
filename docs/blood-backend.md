@@ -7428,3 +7428,24 @@ return values, field access order and thrown error names/messages. Bun 1.4.4
 median µs/call over five 3,000-call batches after one warmup batch, including
 Wasm: enabled runtime 3.20 → 3.76, unlisted preflight 6.34 → 7.51, valid
 report token 0.037 → 0.066.
+
+### Workspace and branch credential lifetime
+
+The branch portal passes a representative alphabet and collision facts.
+Workspace status plans use an empty header value and the host restores the
+key. Unescaped JSON with an identifier-shaped key uses an unused marker for
+echoes, so Blood retains control of normalized field and value redaction.
+For ambiguous or escaped JSON and form submission, the host instantiates
+the same compiled module with private memory and wipes all pages in a
+finally block. This limits Wasm retention; JavaScript strings remain subject
+to garbage collection. Submission gates receive only the turn and origin
+alongside the hash. Link issuance and rendering restore the capability on
+the host.
+
+Nine pre-fix memory regressions now pass. Additional coverage checks grown
+memory on refusal and exceptions. All 4,686 comparisons with the original
+exports matched. Medians for branch parsing rose from 0.61 to 1.30 µs;
+ordinary status redaction measured 4.92 → 4.96 µs (nine alternating
+batches of 2,000 and 30 respectively). Private instantiation cost about
+2.23 ms per small response locally, so the common status path avoids it.
+All 17 control-auth Bun tests and seven workspace access Workers tests passed.

@@ -1,4 +1,4 @@
-import { callJson, callText, jsonForBlood, wasm } from "./runtime.js"
+import { callJson, isolatedJson, scalarText, callText, jsonForBlood, wasm } from "./runtime.js"
 import { UNDEFINED_MARKER, callBoolJson, callStoredTextJson } from "./stored-json.js"
 
 export interface WorkspaceAccessConstants {
@@ -140,7 +140,7 @@ export const workspaceAccessBackend = {
     return callJson(input, (p, l, o, ol) => wasm.workspace_access_issue_input(p, l, o, ol))
   },
   workspaceAccessSubmitInput(input: { value: unknown }): WorkspaceAccessSubmitInputResult {
-    return callJson(input, (p, l, o, ol) => wasm.workspace_access_submit_input(p, l, o, ol))
+    return isolatedJson(input, local => local.workspace_access_submit_input)
   },
   workspaceAccessToolInput(input: { value: unknown }): WorkspaceAccessToolInputResult {
     return callJson(input, (p, l, o, ol) => wasm.workspace_access_tool_input(p, l, o, ol))
@@ -208,10 +208,21 @@ export const workspaceAccessBackend = {
     record: T
     reply: { origin: string; thread: string; capability: string }
   } {
-    return callStoredJson(input, (p, l, o, ol) => wasm.workspace_access_issue_link_result(p, l, o, ol), ["expiresAt"])
+    const facts = { ...input as Record<string, unknown> }
+    const capability = facts.capability
+    if (typeof capability === "string") facts.capability = ""
+    const result = callStoredJson<{ record: T; reply: { origin: string; thread: string; capability: string } }>(
+      facts, wasm.workspace_access_issue_link_result, ["expiresAt"],
+    )
+    if (typeof capability === "string") result.reply.capability = scalarText(capability)
+    return result
   },
   workspaceAccessSubmitGate(input: unknown): { action: "closed" | "proceed" } {
-    return callJson(input, (p, l, o, ol) => wasm.workspace_access_submit_gate(p, l, o, ol))
+    // Only the turn and origin are used alongside the capability hash.
+    const envelope = input as { input?: WorkspaceAccessSubmitValue }
+    const submission = envelope?.input
+    const facts = submission ? { ...envelope, input: { turnID: submission.turnID, origin: submission.origin } } : input
+    return callJson(facts, wasm.workspace_access_submit_gate)
   },
   workspaceAccessSubmitResult(input: unknown): { ok: boolean; status: number } {
     return callJson(input, (p, l, o, ol) => wasm.workspace_access_submit_result(p, l, o, ol))

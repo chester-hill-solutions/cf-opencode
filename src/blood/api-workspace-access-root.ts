@@ -1,4 +1,4 @@
-import { callJson, wasm, writeText } from "./runtime.js"
+import { callJson, isolatedJson, scalarText, wasm, writeText } from "./runtime.js"
 import { callBoolJson } from "./stored-json.js"
 
 export interface WorkspaceAccessRootConstants {
@@ -95,15 +95,29 @@ export const workspaceAccessRootBackend = {
     return callJson(input, (p, l, o, ol) => wasm.workspace_access_root_url_from_slack(p, l, o, ol))
   },
   workspaceAccessRootValidKey(input: { key: string }): boolean {
-    return callBoolJson(input, wasm.workspace_access_root_valid_key)
+    const { key } = input
+    const sample = typeof key === "string" ? key.replace(/[!-~]/g, key.startsWith("x") ? "y" : "x").replace(/[^xy]/g, " ") : ""
+    return callBoolJson({ key: sample }, wasm.workspace_access_root_valid_key)
   },
   workspaceAccessRootStatusPlan(input: { connection: unknown; key: string }): WorkspaceAccessRootStatusPlan {
-    return callJson(input, (p, l, o, ol) => wasm.workspace_access_root_status_plan(p, l, o, ol))
+    const { connection, key } = input
+    const plan = callJson<WorkspaceAccessRootStatusPlan>({ connection, key: "" }, wasm.workspace_access_root_status_plan)
+    const name = Object.hasOwn(plan.headers, "authorization") ? "authorization" : "x-api-key"
+    if (typeof key === "string") plan.headers[name] += scalarText(key)
+    return plan
   },
   workspaceAccessRootStatusResponse(input: { ok: boolean; status: number }): { kind: "read" | "denied" | "unavailable" } {
     return callJson(input, (p, l, o, ol) => wasm.workspace_access_root_status_response(p, l, o, ol))
   },
   workspaceAccessRootStatusBody(input: { text: string; key: string; projection: unknown }): { ok: boolean; data: unknown } {
-    return callJson(input, (p, l, o, ol) => wasm.workspace_access_root_status_body(p, l, o, ol))
+    // In unescaped JSON, a long identifier containing a non-exponent
+    // letter can only appear inside strings. Use a collision-free marker
+    // so Blood still handles duplicate fields, redaction and size limits.
+    const { text, key, projection } = input
+    const marker = "\uE000"
+    if (/^[A-Za-z0-9_-]{8,}$/.test(key) && /[a-df-z]/i.test(key) && !text.includes("\\") && !text.includes(marker)) {
+      return callJson({ text: text.replaceAll(key, marker), key: marker, projection }, wasm.workspace_access_root_status_body)
+    }
+    return isolatedJson(input, local => local.workspace_access_root_status_body)
   },
 }

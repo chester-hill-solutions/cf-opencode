@@ -1,5 +1,5 @@
 import { callFlag } from "./stored-json.js"
-import { callOut, callJson, callText, jsonForBlood, wasm } from "./runtime.js"
+import { callOut, callJson, isolatedJson, scalarText, callText, jsonForBlood, wasm } from "./runtime.js"
 
 export interface WorkspaceAccessIngressTarget {
   key: string
@@ -99,7 +99,9 @@ export const workspaceAccessIngressBackend = {
     return callText((p, l, o, ol) => wasm.workspace_access_ingress_target_path(p, l, o, ol), jsonForBlood(input))
   },
   workspaceAccessIngressLinkMessage(input: { href: string }): string {
-    return callText((p, l, o, ol) => wasm.workspace_access_ingress_link_message(p, l, o, ol), jsonForBlood(input))
+    const marker = "{private-link}"
+    const template = callText(wasm.workspace_access_ingress_link_message, jsonForBlood({ href: marker }))
+    return template.replace(marker, () => scalarText(input.href))
   },
   workspaceAccessIngressPage(input: {
     status: number
@@ -113,7 +115,7 @@ export const workspaceAccessIngressBackend = {
     return callFlag(input, wasm.workspace_access_ingress_submission_type)
   },
   workspaceAccessIngressSubmission(input: { body: string }): WorkspaceAccessIngressSubmission {
-    return callJson(input, (p, l, o, ol) => wasm.workspace_access_ingress_submission(p, l, o, ol))
+    return isolatedJson(input, local => local.workspace_access_ingress_submission)
   },
   workspaceAccessIngressConnectRoute(input: {
     method: string
@@ -128,7 +130,7 @@ export const workspaceAccessIngressBackend = {
     return callJson(input, (p, l, o, ol) => wasm.workspace_access_ingress_forward_plan(p, l, o, ol))
   },
   workspaceAccessIngressSubmitPayload(input: WorkspaceAccessIngressSubmitPayload): WorkspaceAccessIngressSubmitPayload {
-    return callJson(input, (p, l, o, ol) => wasm.workspace_access_ingress_submit_payload(p, l, o, ol))
+    return isolatedJson(input, local => local.workspace_access_ingress_submit_payload)
   },
   workspaceAccessIngressLinkPayload(input: WorkspaceAccessIngressLinkPayload): WorkspaceAccessIngressLinkPayload {
     return callJson(input, (p, l, o, ol) => wasm.workspace_access_ingress_link_payload(p, l, o, ol))

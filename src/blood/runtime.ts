@@ -34,21 +34,21 @@ async function readWasmBytes(source: string): Promise<ArrayBuffer> {
 type InstantiateFromBytes = (
   source: ArrayBuffer,
   imports?: Record<string, Record<string, unknown>>,
-) => Promise<{ instance: WebAssembly.Instance }>
+) => Promise<{ instance: WebAssembly.Instance; module: WebAssembly.Module }>
 
-async function instantiate(): Promise<WebAssembly.Instance> {
+async function instantiate() {
   if (wasmModule instanceof WebAssembly.Module) {
-    return WebAssembly.instantiate(wasmModule, {})
+    return { module: wasmModule, instance: await WebAssembly.instantiate(wasmModule, {}) }
   }
   const bytes = await readWasmBytes(String(wasmModule))
   // @cloudflare/workers-types declares only the Module overload; Bun and the
   // browser take an ArrayBuffer and resolve to { module, instance }.
   const rawInstantiate: unknown = Reflect.get(WebAssembly, "instantiate")
   const instantiateBytes = rawInstantiate as InstantiateFromBytes
-  return (await instantiateBytes(bytes, {})).instance
+  return instantiateBytes(bytes, {})
 }
 
-const instance = await instantiate()
+const { instance, module: compiled } = await instantiate()
 export const wasm = instance.exports as BloodExports
 wasm.__wasm_call_ctors()
 
@@ -198,4 +198,33 @@ export function callJson<T>(
 export function jsonForBlood(value: unknown): string {
   return JSON.stringify(value, (_key: string, item: unknown) =>
     typeof item === "number" && !Number.isFinite(item) ? { __aboiteauNonFiniteNumber__: true } : item) ?? "null"
+}
+
+// Form decoding and response redaction can copy credentials into parser
+// allocations. Reuse the compiled module, but never reuse that instance.
+// Wipe all pages, including grown memory, on success, refusal or trap.
+export function isolatedJson<T>(
+  input: unknown,
+  select: (instance: BloodExports) => (p: number, n: number, out: number, capacity: number) => number,
+): T {
+  const source = encoder.encode(jsonForBlood(input))
+  const local = new WebAssembly.Instance(compiled, {}).exports as BloodExports
+  try {
+    local.__wasm_call_ctors()
+    const invoke = select(local)
+    const pointer = local.blood_alloc(source.length, 1)
+    if (!pointer) throw new Error("Blood backend: input allocation failed")
+    new Uint8Array(local.memory.buffer, pointer, source.length).set(source)
+    for (let capacity = 4096; ; capacity *= 2) {
+      const out = local.blood_alloc(capacity, 1)
+      if (!out) throw new Error("Blood backend: output allocation failed")
+      const written = invoke(pointer, source.length, out, capacity)
+      if (written >= 0) return JSON.parse(decoder.decode(new Uint8Array(local.memory.buffer, out, written))) as T
+      if (written !== -1) throw new BloodRefusalError(written)
+      local.blood_free(out, capacity)
+    }
+  } finally {
+    source.fill(0)
+    new Uint8Array(local.memory.buffer).fill(0)
+  }
 }

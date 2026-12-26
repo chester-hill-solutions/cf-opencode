@@ -1,5 +1,5 @@
 import { backend } from "../src/blood/backend"
-import { wasm } from "../src/blood/runtime"
+import { isolatedJson, wasm } from "../src/blood/runtime"
 import { describe, expect, test } from "bun:test"
 import { bearerAuthorized, constantTimeEqual } from "../src/control-auth"
 
@@ -65,4 +65,70 @@ test("work transfer routing uses only the secret length", () => {
   const secret = crypto.randomUUID()
   backend.workRunTransferRoutePlan({ pathname: "/", method: "GET", hasQuery: false, tenancy: true, secret })
   expect(Buffer.from(wasm.memory.buffer).includes(secret)).toBe(false)
+})
+
+test("branch grant checks leave bearer and privileged tokens out of Wasm memory", () => {
+  const token = crypto.randomUUID()
+  const api = crypto.randomUUID()
+  const mcp = crypto.randomUUID()
+  for (const value of [token, api, mcp, token + "!"]) {
+    const header = "Bearer " + value
+    expect(backend.branchBearerToken(header)).toBe(value === token + "!" ? null : value)
+    expect(Buffer.from(wasm.memory.buffer).includes(token)).toBe(false)
+    expect(backend.branchTokenAllowed(header, api, mcp)).toBe(value === token)
+    for (const secret of [token, api, mcp]) expect(Buffer.from(wasm.memory.buffer).includes(secret)).toBe(false)
+  }
+})
+
+for (const step of ["validate", "plan", "body", "form", "payload", "submit", "gate"] as const) {
+  test(`workspace ${step} keeps keys out of reusable Wasm memory`, () => {
+    const key = crypto.randomUUID()
+    const capability = crypto.randomUUID().replaceAll("-", "").repeat(2)
+    const value = { key, capability, origin: "https://example.org", turnID: "turn_example" }
+    if (step === "validate") expect(backend.workspaceAccessRootValidKey({ key })).toBe(true)
+    if (step === "plan") {
+      for (const auth of ["bearer", "api-key"]) {
+        const plan = backend.workspaceAccessRootStatusPlan({ connection: { auth }, key })
+        expect(Object.values(plan.headers)).toContain(auth === "bearer" ? "Bearer " + key : key)
+      }
+    }
+    if (step === "body") {
+      const text = JSON.stringify({ echo: [key, key] }).replace("-", "\\u002d")
+      expect(backend.workspaceAccessRootStatusBody({ text, key, projection: null }))
+        .toEqual({ ok: true, data: { echo: ["[redacted]", "[redacted]"] } })
+    }
+    if (step === "form") backend.workspaceAccessIngressSubmission({ body: `link=${capability}&key=${key}` })
+    if (step === "payload") expect(backend.workspaceAccessIngressSubmitPayload(value)).toEqual(value)
+    if (step === "submit") backend.workspaceAccessSubmitInput({ value })
+    if (step === "gate") backend.workspaceAccessSubmitGate({ input: value, row: null, state: {}, hash: "", now: 0 })
+    expect(Buffer.from(wasm.memory.buffer).includes(key)).toBe(false)
+    expect(Buffer.from(wasm.memory.buffer).includes(capability)).toBe(false)
+  })
+}
+
+test("workspace link issuance and Slack rendering keep capabilities private", () => {
+  const capability = crypto.randomUUID().replaceAll("-", "").repeat(2)
+  const { reply } = backend.workspaceAccessIssueLinkResult({ row: {}, hash: "", capability, now: 0 })
+  expect(reply.capability).toBe(capability)
+  expect(Buffer.from(wasm.memory.buffer).includes(capability)).toBe(false)
+  const href = "https://example.org/#" + capability
+  expect(backend.workspaceAccessIngressLinkMessage({ href })).toContain(href)
+  expect(Buffer.from(wasm.memory.buffer).includes(capability)).toBe(false)
+})
+
+test("isolated calls wipe grown memory on refusal and exceptions", () => {
+  for (const trap of [false, true]) {
+    let memory: WebAssembly.Memory | undefined
+    expect(() => isolatedJson({ key: crypto.randomUUID() }, local => {
+      memory = local.memory
+      return () => {
+        local.memory.grow(1)
+        new Uint8Array(local.memory.buffer).fill(1)
+        if (trap) throw new Error("trap")
+        return -2
+      }
+    })).toThrow(trap ? "trap" : "Blood backend refused the call (-2)")
+    expect(memory).toBeDefined()
+    if (memory) expect(new Uint8Array(memory.buffer).some(Boolean)).toBe(false)
+  }
 })

@@ -735,17 +735,6 @@ export const turnsBackend = {
       wasm.branch_scope(pointer, length, out, outLength), jsonForBlood(grant))
     return JSON.parse(raw) as { ok: boolean; error: string; value: T | null }
   },
-  branchBearerToken(authorization: string | null): string | null {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.branch_bearer_token(pointer, length, out, outLength), jsonForBlood(authorization))
-    return (JSON.parse(raw) as { token: string | null }).token
-  },
-  branchTokenAllowed(authorization: string | null, apiToken: string | null, mcpToken: string | null): boolean {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.branch_token_allowed(pointer, length, out, outLength),
-    jsonForBlood({ authorization, apiToken, mcpToken }))
-    return JSON.parse(raw) === true
-  },
   conversationSessionParseModelRef<T>(input: unknown): T | null {
     const raw = callText((p, l, o, ol) =>
       wasm.conversation_session_parse_model_ref(p, l, o, ol), jsonForBlood(input))
