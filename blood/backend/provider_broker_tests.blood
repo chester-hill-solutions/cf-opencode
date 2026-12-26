@@ -24,3 +24,22 @@ test "broker rechecks cancellation and activity even for probes" {
     assert provider_broker_admission(1, 0, 7.0, 0) == 1
     assert provider_broker_admission(1, 0, 7.0, 1) == 2
 }
+
+test "broker probes before consuming and reserves before inference" {
+    let p = provider_broker_plan()
+    assert p.denied == 403
+    assert p.egress.request == ["probe", "authorize", "normalize", "requireUpstream", "consume", "uuid", "reserve", "infer"]
+    assert provider_broker_refusal(429.0) == 429
+    assert provider_broker_refusal(429.5) == 503
+    assert provider_broker_refusal(403.0) == 503
+}
+
+test "broker retains uncertain holds and settles before replying" {
+    let p = provider_broker_plan().egress
+    assert p.failure == 502
+    assert p.unknown == ["fail"]
+    assert p.rejected == ["release", "fail"]
+    assert p.reported == ["charge", "serialize"]
+    assert p.kind == "chat" && p.mode == "model" && p.prefix == "chatcmpl-"
+    assert p.status == "completed" && !p.store && !p.background && p.includeUsage
+}

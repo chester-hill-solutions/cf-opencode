@@ -5904,3 +5904,28 @@ Making the admission flags explicit `i32` values produced byte-identical Wasm
 to `0b968fe7` and matched all 128 scalar comparisons. A repeat against
 `3a2422f3` matched 216 mock admission traces, with median consuming admission
 times of 8.88 → 9.61 µs using the same batch sizes.
+
+### Broker egress
+
+`provider_broker_plan` includes the ordered request and completion effects
+read once by `src/blood/api-provider-broker.ts`. A probe supplies the scope
+for authorization. A native response from authorization or normalization
+ends the sequence unchanged. Only a normalized request with upstream input
+consumes an admission, generates an ID and reserves a hold. The sole new
+runtime argument to Blood is a numeric reservation refusal: exactly 429
+stays 429, all others become 503.
+
+`model_settlement` shares the channel job's usage policy. The inline broker
+retains the hold on unknown usage and returns 502, releases it before 502
+on rejection, and settles the reported charge before creating the chat
+reply. Exceptions stop execution with an empty 403, without retry or
+compensating settlement. The Worker owns credentials, hashes, request and
+reply contents, IDs, time, holds, storage, native exceptions and I/O.
+
+Against `2400c44d`, 108 synthetic Bun cases matched response status, body,
+pass-through identity and ordered mock arguments across both stream modes,
+three inference outcomes, refusals and injected exceptions. Median warm
+times in µs (original → port, 29 alternating batches of 500 after three
+warmups, including tracing, no live I/O): reported 0.83 → 1.69, unknown
+0.54 → 1.29, rejected 0.53 → 1.42. Zero-import Wasm: 18,423,544 bytes,
+SHA-256 `cdc1ce5ac5901cd045e04dd499aadc5a74ef1ba1703cf3f2be420bc135a927a3`.

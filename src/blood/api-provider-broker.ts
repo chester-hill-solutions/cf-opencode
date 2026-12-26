@@ -1,12 +1,30 @@
 import { callOut, wasm } from "./runtime.js"
 
 export interface ProviderBrokerWasmExports {
+  provider_broker_refusal(status: number): 429 | 503
   provider_broker_plan(out: number, length: number): number
   provider_broker_expiry(created: number): number
   provider_broker_admission(active: number, cancelled: number, calls: number, consume: number): 0 | 1 | 2
 }
 
+type Completion = ("charge" | "release" | "serialize" | "fail")[]
+type Egress = {
+  request: ("probe" | "authorize" | "normalize" | "requireUpstream" | "consume" | "uuid" | "reserve" | "infer")[]
+  reported: Completion
+  rejected: Completion
+  unknown: Completion
+  failure: number
+  kind: "chat"
+  mode: "model"
+  prefix: string
+  status: "completed"
+  store: boolean
+  background: boolean
+  includeUsage: boolean
+}
+
 type Plan = {
+  egress: Egress
   issue: ("revision" | "eligible")[]
   matchJob: ("active" | "name")[]
   outcomes: [["deny"], ["reply"], ["increment", "reply"]]
@@ -21,10 +39,12 @@ type Plan = {
 }
 
 const plan: Plan = JSON.parse(callOut(wasm.provider_broker_plan))
-type Stage = Exclude<keyof Plan, "denied" | "unavailable" | "outcomes">
+type Stage = Exclude<keyof Plan, "denied" | "unavailable" | "outcomes" | "egress">
 type Admission = { active: boolean; cancelled: boolean; calls: number; consume: boolean }
 
 export const providerBroker = {
+  egress: plan.egress,
+  refusal: wasm.provider_broker_refusal,
   denied: plan.denied,
   unavailable: plan.unavailable,
   expiry: wasm.provider_broker_expiry,
