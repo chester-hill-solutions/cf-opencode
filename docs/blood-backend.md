@@ -7889,3 +7889,30 @@ from 3.82 to 6.25 µs over thirteen alternating batches of 1,000, excluding
 real Git and Stow I/O. Four native, 70 Bun and 18 Workers tests passed, as did
 typecheck and quality. The branch lint scan excluded the pre-existing
 `.board/rb-diff.ts` via temporary configuration.
+
+### Worker onboarding and GitHub callback
+
+`onboarding.blood` supplies the route observations, effect transitions and
+reply layout for `handleOnboarding` and `handleGithubCallback`. The dedicated
+`wasm-worker-onboarding.js` bridge uses the existing proxy allowlist. Only
+step IDs and boolean observations cross the new scalar ABI. The Worker owns
+GitHub credentials, OAuth state, CHS vault key derivation, checkpoint bytes,
+JSON field evaluation and I/O. It reads provider status only when Settings
+has no connection timestamp and decodes only a successful status response.
+A missing vault logs the skip under the existing encryption policy. A failed
+checkpoint still permits completion without recording a new connection.
+
+Two temporary Workers differentials against `bbce383b` matched 274 mocked
+traces: 144 route/response combinations and 130 order and fault cases with
+instrumented getters, settings, snapshot writes and GitHub calls. No live
+requests. Two focused native tests, eight Bun tests and eleven Workers tests
+(`--maxWorkers=1`) passed. Blood check and lint were clean. Six lint
+allowances were removed. The zero-import Wasm grew by 1,897 bytes to
+19,430,330 bytes (SHA-256
+`4e810a7c3872f3f45e0313cf07eb418fd1e55f9cf42f1ef3157fb051c78ea2f2`).
+
+Bun 1.4.4 median process CPU per call in µs (original → port): status
+1.248 → 1.506, finish 1.066 → 1.784, callback 1.486 → 2.070. The extracted
+handlers used in-memory settings, a recorded connection with an unavailable
+checkpoint and a successful mock GitHub profile. One warmup and seven
+alternating batches of 1,000 calls per version exclude real I/O latency.

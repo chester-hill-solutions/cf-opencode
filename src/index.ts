@@ -1,3 +1,5 @@
+import { accepted, admittedPath, needsBody, advance, effect, wizard, wizardFailure, wizardRoute } from "./blood/wasm-worker-onboarding.js"
+import { onboarding as github } from "./blood/api-onboarding.js"
 import { boundApiRequest } from "./request-body"
 import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
@@ -13,7 +15,6 @@ import { handleSlackIngress } from "./slack-ingress"
 import { GITHUB_LOGIN_KEY, GITHUB_TOKEN_KEY, archiveKeyId, legacySettings, seedAgent, workspaceID } from "./vault"
 import { encryptBytes } from "./archive-crypto"
 import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
-import { isOnboardingProxyPath } from "./onboarding"
 import { validateOpencodeKey } from "./opencode-key-validation"
 import { logEvent } from "./log"
 import { authRoute } from "./auth-routes"
@@ -377,11 +378,106 @@ async function handleApi(
 
 // ------------------------------------------------------------------ onboarding
 
-const GITHUB_AUTHORIZE = "https://github.com/login/oauth/authorize"
-const GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
-const GITHUB_USER_URL = "https://api.github.com/user"
-/** The conversation DO whose container performs provider onboarding. */
-const ONBOARDING_KEY = "onboarding"
+function githubConfigured(env: Env) {
+  return Boolean(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET)
+}
+
+async function wizardStatus(env: Env, step: number) {
+  const settings = (await (await settingsDo(env, effect(wizard.settings, step))).json()) as {
+    onboarding?: Record<string, unknown>
+    workspaceRepo?: string
+    workspaceBranch?: string
+    model?: string
+  }
+  step = advance(step, true)
+  const secrets = (await (await settingsDo(env, effect(wizard.settings, step))).json().catch(() => ({}))) as {
+    keys?: string[]
+  }
+  const keys = secrets.keys ?? []
+  return Response.json({
+    configured: {
+      github: githubConfigured(env),
+      vault: Boolean(env.VAULT_MASTER_KEY),
+    },
+    onboarding: settings.onboarding ?? {},
+    workspace: {
+      repo: settings.workspaceRepo ?? "",
+      branch: settings.workspaceBranch ?? wizard.branch,
+    },
+    model: settings.model ?? "",
+    secrets: {
+      github: keys.includes(GITHUB_TOKEN_KEY),
+    },
+  })
+}
+
+async function wizardProxy(request: Request, env: Env, parts: string[]) {
+  const path = decodePathSegments(parts.slice(3))
+  if (!admittedPath(path, request)) return wizardFailure(0)
+  if (advance(11, request.method === "POST" && path.startsWith(wizard.integration)) === 12) {
+    const parsed = await parseObjectJson(request.clone())
+    if (!accepted(12, parsed)) return Response.json({ error: parsed.error }, { status: wizard.parseStatus })
+    if (advance(13, path === wizard.validate) === 15) {
+      const validation = await validateOpencodeKey(parsed.value.key)
+      if (!accepted(15, validation)) return Response.json({ error: validation.error, code: validation.code }, { status: validation.status })
+    }
+  }
+  const conversation = conversationStub(env, wizard.key)
+  const body = needsBody(request) ? await request.text() : undefined
+  const res = await conversation.fetch(`${wizard.proxy}${path}`, {
+    method: request.method,
+    ...(body === undefined ? {} : { body }),
+  })
+  const headers = new Headers(res.headers)
+  for (const name of wizard.strip) headers.delete(name)
+  return new Response(res.body, { status: res.status, headers })
+}
+
+async function wizardSnapshot(env: Env) {
+  if (advance(45, encryptionRequired(env)) === 48) {
+    logEvent(wizard.skip, { reason: wizard.reason })
+    return false
+  }
+  try {
+    const conversation = conversationStub(env, wizard.key)
+    const res = await conversation.fetch(wizard.checkpoint)
+    if (advance(49, res.ok) === 51) return false
+    const bytes = await res.arrayBuffer()
+    if (advance(50, bytes.byteLength > 0) === 51) return false
+    const master = env.VAULT_MASTER_KEY
+    const key = master ? await deriveWorkspaceKey(master, workspaceID(env)) : undefined
+    const stored = key
+      ? await encryptBytes(new Uint8Array(bytes), key)
+      : new Uint8Array(bytes)
+    await env.CHECKPOINTS.put(accountStateKey(seedAgent(env, wizard.key)), stored, {
+      httpMetadata: { contentType: "application/gzip" },
+      ...(master ? { customMetadata: { encrypted: "1", keyId: await archiveKeyId(master, workspaceID(env)) } } : {}),
+    })
+    return true
+  } catch {
+    // A missing state only means the next conversation reconnects.
+    return false
+  }
+}
+
+async function finishWizard(env: Env) {
+  const current = await (await settingsDo(env, effect(wizard.settings, 42))).json<{ onboarding?: { opencodeConnectedAt?: number } }>()
+  if (advance(42, Boolean(current.onboarding?.opencodeConnectedAt)) === 43) {
+    const status = await conversationStub(env, wizard.key).fetch(wizard.probe)
+    const step = advance(43, status.ok)
+    if (step !== 44) return wizardFailure(step)
+    const body = await status.json<{ connected?: boolean }>()
+    const next = advance(step, body.connected === true)
+    if (next !== 45) return wizardFailure(next)
+  }
+  const snapshot = await wizardSnapshot(env)
+  const now = Date.now()
+  await settingsDo(env, wizard.update, {
+    completedAt: now,
+    ...(advance(51, snapshot) === 53 ? { opencodeConnectedAt: now } : {}),
+  })
+  return Response.json({ ok: true, snapshot })
+}
 
 export async function handleOnboarding(
   request: Request,
@@ -389,176 +485,50 @@ export async function handleOnboarding(
   url: URL,
   parts: string[],
 ): Promise<Response> {
-  const section = parts[2]
-
-  if (section === "status" && request.method === "GET") {
-    const settings = (await (await settingsDo(env, "/get")).json()) as {
-      onboarding?: Record<string, unknown>
-      workspaceRepo?: string
-      workspaceBranch?: string
-      model?: string
-    }
-    const secrets = (await (await settingsDo(env, "/secrets")).json().catch(() => ({}))) as {
-      keys?: string[]
-    }
-    const keys = secrets.keys ?? []
-    return Response.json({
-      configured: {
-        github: Boolean(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET),
-        vault: Boolean(env.VAULT_MASTER_KEY),
-      },
-      onboarding: settings.onboarding ?? {},
-      workspace: {
-        repo: settings.workspaceRepo ?? "",
-        branch: settings.workspaceBranch ?? "main",
-      },
-      model: settings.model ?? "",
-      secrets: {
-        github: keys.includes(GITHUB_TOKEN_KEY),
-      },
-    })
-  }
-
-  // Provider onboarding is proxied into the conversation container, where
-  // OpenCode owns the OAuth attempt and the live model catalogue. Only the
-  // wizard's own endpoints are reachable; control-plane routes are internal.
-  if (section === "opencode") {
-    const path = decodePathSegments(parts.slice(3))
-    if (!path || !isOnboardingProxyPath(path, request.method)) {
-      return Response.json({ error: "not found" }, { status: 404 })
-    }
-    if (request.method === "POST" && path.startsWith("/integrations/")) {
-      const parsed = await parseObjectJson(request.clone())
-      if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-      if (path === "/integrations/opencode/connect/key") {
-        const validation = await validateOpencodeKey(parsed.value.key)
-        if (!validation.ok) return Response.json({ error: validation.error, code: validation.code }, { status: validation.status })
-      }
-    }
-    const conversation = conversationStub(env, ONBOARDING_KEY)
-    const body =
-      request.method === "GET" || request.method === "HEAD" ? undefined : await request.text()
-    const res = await conversation.fetch(`https://conversation/onboarding${path}`, {
-      method: request.method,
-      ...(body === undefined ? {} : { body }),
-    })
-    const headers = new Headers(res.headers)
-    headers.delete("content-encoding")
-    headers.delete("content-length")
-    return new Response(res.body, { status: res.status, headers })
-  }
-
-  if (section === "reset" && request.method === "POST") {
-    const conversation = conversationStub(env, ONBOARDING_KEY)
-    const res = await conversation.fetch("https://conversation/reset", { method: "POST" })
+  let step = wizardRoute(parts, request)
+  if (step === 2) return wizardStatus(env, step)
+  if (step === 10) return wizardProxy(request, env, parts)
+  if (step === 21) {
+    const res = await conversationStub(env, wizard.key).fetch(wizard.reset, { method: "POST" })
     return new Response(res.body, { status: res.status, headers: res.headers })
   }
-
-  if (section === "github" && parts[3] === "start" && request.method === "GET") {
-    if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) {
-      return Response.json(
-        { error: "GitHub OAuth is not configured", configured: false },
-        { status: 503 },
-      )
-    }
+  if (step === 34) step = advance(step, githubConfigured(env))
+  if (step === 35) {
     const state = crypto.randomUUID().replace(/-/g, "")
-    await settingsDo(env, "/oauth-state", { state })
-    const redirect = `${url.origin}/api/onboarding/github/callback`
-    const authorize = new URL(GITHUB_AUTHORIZE)
-    authorize.searchParams.set("client_id", env.GITHUB_CLIENT_ID)
+    await settingsDo(env, effect(wizard.settings, step), { state })
+    const redirect = `${url.origin}${wizard.callback}`
+    const authorize = new URL(effect(wizard.authorization, advance(step, true)))
+    authorize.searchParams.set("client_id", env.GITHUB_CLIENT_ID as string)
     authorize.searchParams.set("redirect_uri", redirect)
-    authorize.searchParams.set("scope", "repo read:user")
+    authorize.searchParams.set("scope", wizard.scope)
     authorize.searchParams.set("state", state)
     return Response.json({ url: authorize.toString(), redirect })
   }
-
-  if (section === "github" && parts[3] === "disconnect" && request.method === "POST") {
-    await settingsDo(env, "/secrets/delete", { key: GITHUB_TOKEN_KEY })
-    await settingsDo(env, "/secrets/delete", { key: GITHUB_LOGIN_KEY })
-    await settingsDo(env, "/onboarding", { githubConnectedAt: undefined, githubLogin: undefined })
+  if (step === 37) {
+    await settingsDo(env, effect(wizard.settings, step), { key: GITHUB_TOKEN_KEY })
+    step = advance(step, true)
+    await settingsDo(env, effect(wizard.settings, step), { key: GITHUB_LOGIN_KEY })
+    await settingsDo(env, effect(wizard.settings, advance(step, true)), { githubConnectedAt: undefined, githubLogin: undefined })
     return Response.json({ ok: true })
   }
-
-  // Persist the account state (OpenCode config + credentials) so every new
-  // conversation starts already connected.
-  if (section === "finish" && request.method === "POST") {
-    // The wizard disables Finish without a provider; enforce it on the server
-    // too, since the API is reachable directly.
-    const current = (await (await settingsDo(env, "/get")).json()) as {
-      onboarding?: { opencodeConnectedAt?: number }
-    }
-    if (!current.onboarding?.opencodeConnectedAt) {
-      const conversation = conversationStub(env, ONBOARDING_KEY)
-      // Ask the owning runtime for a small serialized status, rather than
-      // parsing a forwarded (possibly compressed) provider response across DOs.
-      const status = await conversation.fetch("https://conversation/provider-status")
-      if (!status.ok) {
-        return Response.json(
-          { error: "provider status unavailable", retryable: true },
-          { status: 503 },
-        )
-      }
-      const body = (await status.json()) as { connected?: boolean }
-      if (body.connected !== true) {
-        return Response.json({ error: "connect a provider before finishing" }, { status: 400 })
-      }
-    }
-
-    let snapshot = false
-    // The account snapshot carries provider credentials. Without a vault key it
-    // is skipped rather than written to R2 in plaintext; the next conversation
-    // simply reconnects the provider.
-    if (encryptionRequired(env)) {
-      logEvent("onboarding.snapshot.skipped", { reason: "vault_key_missing" })
-    } else {
-      try {
-        const conversation = conversationStub(env, ONBOARDING_KEY)
-        const res = await conversation.fetch("https://conversation/onboarding/state-checkpoint")
-        if (res.ok) {
-          const bytes = await res.arrayBuffer()
-          if (bytes.byteLength > 0) {
-            const master = env.VAULT_MASTER_KEY
-            const key = master ? await deriveWorkspaceKey(master, workspaceID(env)) : undefined
-            const stored = key
-              ? await encryptBytes(new Uint8Array(bytes), key)
-              : new Uint8Array(bytes)
-            await env.CHECKPOINTS.put(accountStateKey(seedAgent(env, ONBOARDING_KEY)), stored, {
-              httpMetadata: { contentType: "application/gzip" },
-              ...(master ? { customMetadata: { encrypted: "1", keyId: await archiveKeyId(master, workspaceID(env)) } } : {}),
-            })
-            snapshot = true
-          }
-        }
-      } catch {
-        // A missing state only means the next conversation reconnects.
-      }
-    }
-    const now = Date.now()
-    await settingsDo(env, "/onboarding", {
-      completedAt: now,
-      ...(snapshot ? { opencodeConnectedAt: now } : {}),
-    })
-    return Response.json({ ok: true, snapshot })
-  }
-
-  return Response.json({ error: "not found" }, { status: 404 })
+  if (step === 42) return finishWizard(env)
+  return wizardFailure(step)
 }
 
 export async function handleGithubCallback(request: Request, env: Env, url: URL): Promise<Response> {
-  const back = (status: string) =>
-    Response.redirect(`${url.origin}/onboarding/?step=github&status=${status}`, 302)
+  const back = (step: number) =>
+    Response.redirect(`${url.origin}${wizard.back}${effect(wizard.statuses, step)}`, wizard.redirect)
 
   const code = url.searchParams.get("code")
   const state = url.searchParams.get("state")
-  if (!code || !state) return back("cancelled")
-  if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) return back("unconfigured")
+  let step = advance(60, Boolean(code && state))
+  if (step === 61) step = advance(step, githubConfigured(env))
+  if (step !== 62) return back(step)
+  const consumed = await (await settingsDo(env, wizard.consume, { state })).json<{ valid?: boolean }>()
+  step = advance(step, Boolean(consumed.valid))
+  if (step !== 63) return back(step)
 
-  const consumed = (await (await settingsDo(env, "/oauth-state/consume", { state })).json()) as {
-    valid?: boolean
-  }
-  if (!consumed.valid) return back("invalid_state")
-
-  const tokenResponse = await fetch(GITHUB_TOKEN_URL, {
+  const tokenResponse = await fetch(wizard.exchange, {
     method: "POST",
     headers: { accept: "application/json", "content-type": "application/json" },
     body: JSON.stringify({
@@ -568,29 +538,33 @@ export async function handleGithubCallback(request: Request, env: Env, url: URL)
     }),
   })
   const tokenBody = (await tokenResponse.json().catch(() => ({}))) as { access_token?: string }
-  if (!tokenBody.access_token) return back("denied")
-
+  step = advance(step, Boolean(tokenBody.access_token))
+  if (step !== 64) return back(step)
   let login: string | undefined
   try {
-    const user = await fetch(GITHUB_USER_URL, {
+    const user = await fetch(github.url, {
       headers: {
         authorization: `Bearer ${tokenBody.access_token}`,
-        accept: "application/vnd.github+json",
-        "user-agent": "aboiteau",
+        accept: github.accept,
+        "user-agent": github.agent,
       },
     })
-    if (user.ok) login = ((await user.json()) as { login?: string }).login
+    if (advance(step, user.ok) === 65) login = ((await user.json()) as { login?: string }).login
   } catch {
     // The token still works for cloning without a display name.
   }
 
-  await settingsDo(env, "/secrets/put", { key: GITHUB_TOKEN_KEY, value: tokenBody.access_token })
-  if (login) await settingsDo(env, "/secrets/put", { key: GITHUB_LOGIN_KEY, value: login })
-  await settingsDo(env, "/onboarding", {
+  await settingsDo(env, wizard.put, { key: GITHUB_TOKEN_KEY, value: tokenBody.access_token })
+  step = advance(66, Boolean(login))
+  if (step === 67) {
+    await settingsDo(env, wizard.put, { key: GITHUB_LOGIN_KEY, value: login })
+    step = advance(step, true)
+  }
+  await settingsDo(env, wizard.update, {
     githubConnectedAt: Date.now(),
-    ...(login ? { githubLogin: login } : {}),
+    ...(step === 69 ? { githubLogin: login } : {}),
   })
-  return back("connected")
+  return back(advance(step, true))
 }
 
 /** Route shape for span attributes, e.g. `messages` or `debug/messages`. */

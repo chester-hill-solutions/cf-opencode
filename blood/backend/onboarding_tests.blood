@@ -13,3 +13,18 @@ test "GitHub onboarding refuses malformed tokens before verification and vault w
         assert github_onboarding_step(stage.to_i32(), 1, 32.0) == 0
     }
 }
+
+test "wizard gates provider status, snapshot and callback effects" {
+    assert wizard_step(31, false) == 32
+    assert wizard_step(42, true) == 45
+    assert wizard_step(43, false) == 46
+    assert wizard_step(44, false) == 47
+    assert wizard_step(45, true) == 48
+    assert wizard_step(50, false) == 51
+    assert wizard_step(51, false) == 54
+    assert wizard_step(62, false) == 72
+    assert wizard_step(63, false) == 73
+    assert wizard_step(64, false) == 66
+    assert wizard_step(66, true) == 67
+    assert wizard_step(68, false) == 74
+}
