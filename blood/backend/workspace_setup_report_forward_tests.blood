@@ -1,0 +1,22 @@
+namespace aboiteau.backend
+
+test "setup report forward plan and upstream body gate" {
+    let small: [u8; 1] = [0; 1]
+    assert wasm_workspace_setup_report_forward_plan(mut small) == -1
+    let out: [u8; 256] = [0; 256]
+    let n = wasm_workspace_setup_report_forward_plan(mut out)
+    assert n > 0
+    let plan = std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+    assert plan == "{\"origin\":\"https://conversation\",\"method\":\"POST\",\"keyHeader\":\"x-conversation-key\",\"contentType\":\"application/json\",\"cacheControl\":\"no-store\"}"
+    assert !wasm_workspace_setup_report_read_ack(0)
+    assert wasm_workspace_setup_report_read_ack(1)
+}
+
+test "setup report acknowledgement short circuits on either mismatch" {
+    let id = std.bytes.of_str("22222222-2222-4222-8222-222222222222")
+    let sha = std.bytes.of_str("a".repeat(64))
+    assert wasm_workspace_setup_report_ack_status(id, [], 0) == 503
+    assert wasm_workspace_setup_report_ack_status(id, id, 0) == 0
+    assert wasm_workspace_setup_report_ack_status(sha, std.bytes.of_str("A".repeat(64)), 1) == 503
+    assert wasm_workspace_setup_report_ack_status(sha, sha, 1) == 200
+}

@@ -1,4 +1,4 @@
-import { callJson, wasm } from "./runtime.js"
+import { bool, callJson, callOut, wasm, writePair } from "./runtime.js"
 import { callFlag } from "./stored-json.js"
 
 export interface WorkspaceOfflineSetupReportsReplyJson {
@@ -24,7 +24,33 @@ export interface WorkspaceOfflineSetupReportsSourceDecisionJson {
   kind: "match" | "mismatch" | "invalid"
 }
 
+interface SetupReportForwardPlan {
+  origin: string
+  method: "POST"
+  keyHeader: string
+  contentType: string
+  cacheControl: string
+}
+
+function ackStatus(actual: string, expected: string, digest: boolean) {
+  const pair = writePair(actual, typeof expected === "string" ? expected : "")
+  return wasm.workspace_setup_report_ack_status(
+    pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength, Number(digest),
+  )
+}
+
 export const workspaceOfflineSetupReportsBackend = {
+  workspaceSetupReportForwardPlan(): SetupReportForwardPlan {
+    return JSON.parse(callOut(wasm.workspace_setup_report_forward_plan)) as SetupReportForwardPlan
+  },
+  workspaceSetupReportReadAck(ok: boolean): boolean {
+    return bool(wasm.workspace_setup_report_read_ack(Number(ok)))
+  },
+  workspaceSetupReportAckStatus(
+    ack: { requestID: string; reportSHA256: string }, expected: { requestID: string; reportSHA256: string },
+  ) {
+    return ackStatus(ack.requestID, expected.requestID, false) || ackStatus(ack.reportSHA256, expected.reportSHA256, true)
+  },
   workspaceOfflineSetupReportsRequestPlan(input: { method: string; configPresent: boolean }): WorkspaceOfflineSetupReportsRequestPlanJson {
     return callJson(input, (p, l, o, ol) => wasm.workspace_offline_setup_reports_request_plan(p, l, o, ol))
   },

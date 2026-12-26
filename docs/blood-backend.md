@@ -5387,3 +5387,27 @@ The 18,114,950-byte Wasm has zero imports and SHA-256
 `a534e733bc1649c526b9ff84986b34dcfc3f58392e47cb3e44a6181fba436f51`.
 Blood check and lint passed, as did 1,445 Blood tests (four new) and 25
 targeted Bun tests across four suites.
+
+### Workspace setup report forwarding
+
+`workspace_setup_report_forward.blood` supplies the cached POST plan, decides
+whether to read an upstream acknowledgement, and returns 503 on either
+mismatch or 200 on success. A zero result after comparing request IDs asks
+the portal to read the expected digest. The existing offline setup parser
+validates and orders the acknowledgement fields before comparison.
+TypeScript keeps binding lookup, path interpolation, opaque body serialization,
+native JSON errors and response construction. Non-OK responses pass through
+unread with their identity intact.
+
+Against `12043d6c`, 5,670 mocked Bun cases matched on binding arguments,
+getter order, response identity, body consumption, headers, status, text
+and errors. Cases included malformed replies, unpaired surrogates, cyclic
+bodies, BigInt and injected failures. Median microseconds per call before
+→ after (two warm-ups, seven alternating batches of 500): upstream 503
+0.38 → 0.44, matching acknowledgement 3.23 → 5.57, request ID mismatch
+2.89 → 3.08. These measurements exclude binding latency.
+
+The 18,117,007-byte Wasm has zero imports and SHA-256
+`a97107e604c2eddfbaefc4070c5d9cb30548262aa880b7e10eceb332ab3b4710`.
+Blood check, lint and 1,447 tests (two new), 18 targeted Bun tests,
+typecheck and quality checks passed.
