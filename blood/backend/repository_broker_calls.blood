@@ -1,0 +1,50 @@
+namespace aboiteau.backend
+
+// Each edge is [expected phase, replacement phase]. Dispatch and recovery
+// compete for the same reserving record in the host transaction.
+@derive(std.Json)
+pub struct RepositoryCallPlan {
+    state: str
+    admit: Vec<str>
+    prior: Vec<str>
+    dispatch: Vec<str>
+    settle: Vec<str>
+    release: Vec<str>
+    finish: Vec<str>
+    reconcile: Vec<str>
+    receipt: Vec<str>
+    recovery: Vec<RepositoryRecoveryRule>
+}
+
+@derive(std.Json)
+pub struct RepositoryRecoveryRule {
+    guards: Vec<str>
+    action: str
+}
+
+pub fn repository_call_plan() -> RepositoryCallPlan {
+    RepositoryCallPlan {
+        state: "repository-broker:v1",
+        admit: ["generation", "capacity", "live", "history"],
+        prior: ["different", "settled"],
+        dispatch: ["reserving", "uncertain"],
+        settle: ["uncertain", "settling"],
+        release: ["reserving", "settling"],
+        finish: ["settling", "settled"],
+        reconcile: ["uncertain", "reconciled"],
+        receipt: ["cleared", "identified", "date", "reservation", "session", "conversation"],
+        recovery: [
+            RepositoryRecoveryRule { guards: ["settled"], action: "return" },
+            RepositoryRecoveryRule { guards: ["reconciled"], action: "return" },
+            RepositoryRecoveryRule { guards: ["reserving"], action: "reserve" },
+            RepositoryRecoveryRule { guards: ["held", "settling"], action: "finish" },
+            RepositoryRecoveryRule { guards: ["held"], action: "verify" },
+            RepositoryRecoveryRule { guards: [], action: "refresh" },
+        ],
+    }
+}
+
+@export("repository_call_plan")
+pub fn wasm_repository_call_plan(mut out: [u8]) -> i32 {
+    write_text(std.json.encode(repository_call_plan()), mut out)
+}

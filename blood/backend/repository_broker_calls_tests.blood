@@ -1,0 +1,29 @@
+namespace aboiteau.backend
+
+test "repository calls admit fresh requests only after all earlier calls settled" {
+    let p = repository_call_plan()
+    assert p.state == "repository-broker:v1"
+    assert p.admit == ["generation", "capacity", "live", "history"]
+    assert p.prior == ["different", "settled"]
+    assert p.receipt == ["cleared", "identified", "date", "reservation", "session", "conversation"]
+}
+
+test "repository dispatch and recovery compete for one reservation" {
+    let p = repository_call_plan()
+    assert p.dispatch == ["reserving", "uncertain"]
+    assert p.release == ["reserving", "settling"]
+    assert p.settle == ["uncertain", "settling"]
+    assert p.finish == ["settling", "settled"]
+    assert p.reconcile == ["uncertain", "reconciled"]
+}
+
+test "repository recovery reads phase before hold and verifies only remaining holds" {
+    let rules = repository_call_plan().recovery
+    assert rules.len() == 6
+    assert rules[0].guards == ["settled"] && rules[0].action == "return"
+    assert rules[1].guards == ["reconciled"] && rules[1].action == "return"
+    assert rules[2].guards == ["reserving"] && rules[2].action == "reserve"
+    assert rules[3].guards == ["held", "settling"] && rules[3].action == "finish"
+    assert rules[4].guards == ["held"] && rules[4].action == "verify"
+    assert rules[5].guards.is_empty() && rules[5].action == "refresh"
+}

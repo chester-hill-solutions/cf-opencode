@@ -1,3 +1,4 @@
+import { repositoryCalls as policy } from "../blood/api-repository-broker-calls.js"
 import type { OperatorReconciliationReceipt } from "../operator-reconciliation"
 import type { ProviderProxyScope } from "../provider-egress"
 import type { AgentRef } from "../tenancy"
@@ -5,7 +6,10 @@ import { agentSettingsName } from "../vault"
 import { reserveModel, settleModel, type Charge, type ModelHold } from "./model"
 import { callLimit, denied, type RepositoryHost } from "./repository-broker-authority"
 
-export const brokerState = "repository-broker:v1"
+export const brokerState = policy.state
+const [reserving] = policy.dispatch
+const [settling, settled] = policy.finish
+const [, reconciled] = policy.reconcile
 type Call = {
   id: string
   digest: string
@@ -39,11 +43,14 @@ export function update({ storage }: RepositoryHost, modify: (session: Session) =
   })
 }
 
-function transition(host: RepositoryHost, id: string, from: Call["phase"], patch: Partial<Call>) {
+function transition(
+  host: RepositoryHost, id: string, [from, phase]: [Call["phase"], Call["phase"]],
+  patch?: Pick<Call, "hold" | "charge" | "receiptID">,
+) {
   return update(host, session => {
     const last = session.calls.at(-1)
     if (last?.id !== id || last.phase !== from) throw denied()
-    Object.assign(last, patch)
+    Object.assign(last, { phase, ...patch })
   })
 }
 
@@ -52,23 +59,30 @@ function transition(host: RepositoryHost, id: string, from: Call["phase"], patch
 export async function beginCall(host: RepositoryHost, digest: string, session: Session) {
   const id = crypto.randomUUID()
   await update(host, current => {
-    if (!current.generation || current.calls.length >= callLimit || current.scope.expiresAt <= Date.now()) throw denied()
-    if (current.calls.some(call => call.digest === digest || call.phase !== "settled")) throw denied()
-    current.calls.push({ id, digest, phase: "reserving" })
+    if (!policy.checkGuards(policy.admit, {
+      generation: () => !!current.generation,
+      capacity: () => !(current.calls.length >= callLimit),
+      live: () => !(current.scope.expiresAt <= Date.now()),
+      history: () => !current.calls.some(call => !policy.checkGuards(policy.prior, {
+        different: () => call.digest !== digest,
+        settled: () => call.phase === settled,
+      })),
+    })) throw denied()
+    current.calls.push({ id, digest, phase: reserving })
   })
   const hold = await reserveModel(host.env, session.actor, id)
   if (typeof hold === "number") return hold
-  await transition(host, id, "reserving", { phase: "uncertain", hold })
+  await transition(host, id, policy.dispatch, { hold })
   return hold
 }
 
 async function finish(host: RepositoryHost, actor: AgentRef, hold: ModelHold, charge?: Charge) {
   await settleModel(host.env, actor, hold, charge)
-  await transition(host, hold.reservationID, "settling", { phase: "settled" })
+  await transition(host, hold.reservationID, policy.finish)
 }
 
 export async function settleCall(host: RepositoryHost, actor: AgentRef, hold: ModelHold, charge?: Charge) {
-  await transition(host, hold.reservationID, "uncertain", { phase: "settling", charge })
+  await transition(host, hold.reservationID, policy.settle, { charge })
   await finish(host, actor, hold, charge)
 }
 
@@ -83,9 +97,15 @@ async function verifiedReceipt(host: RepositoryHost, actor: AgentRef, hold: Mode
   const { existingReceipt: receipt, hold: current } = await response.json<{
     existingReceipt?: OperatorReconciliationReceipt; hold: unknown
   }>()
-  if (current !== null || !receipt?.receiptID || receipt.originDate !== date) return
-  if (receipt.reservationID !== reservationID || receipt.sessionID !== reservationID || receipt.conversationID !== conversationID) return
-  return receipt.receiptID
+  if (!policy.checkGuards(policy.receipt, {
+    cleared: () => current === null,
+    identified: () => !!receipt?.receiptID,
+    date: () => receipt?.originDate === date,
+    reservation: () => receipt?.reservationID === reservationID,
+    session: () => receipt?.sessionID === reservationID,
+    conversation: () => receipt?.conversationID === conversationID,
+  })) return
+  return receipt?.receiptID
 }
 
 /** Trusted accounting recovery after the sender has stopped. No inference,
@@ -93,19 +113,30 @@ async function verifiedReceipt(host: RepositoryHost, actor: AgentRef, hold: Mode
 export async function recoverRepositoryCall(host: RepositoryHost) {
   const { actor, calls } = await readSession(host)
   const last = calls.at(-1)
-  if (!last || last.phase === "settled" || last.phase === "reconciled") return last
-  if (last.phase === "reserving") {
+  if (!last) return last
+  const action = policy.recover({
+    settled: () => last.phase === settled,
+    reconciled: () => last.phase === reconciled,
+    reserving: () => last.phase === reserving,
+    held: () => !!last.hold,
+    settling: () => last.phase === settling,
+  })
+  if (action === "return") return last
+  if (action === "reserve") {
     // Re-obtain the same hold idempotently. Dispatch requires a successful
     // reserving -> uncertain CAS. Winning this transition precludes dispatch.
     const hold = await reserveModel(host.env, actor, last.id)
     if (typeof hold === "number") return last
-    await transition(host, last.id, "reserving", { phase: "settling", hold })
+    await transition(host, last.id, policy.release, { hold })
     await finish(host, actor, hold)
-  } else if (last.hold && last.phase === "settling") {
-    await finish(host, actor, last.hold, last.charge)
-  } else if (last.hold) {
-    const receiptID = await verifiedReceipt(host, actor, last.hold)
-    if (receiptID) await transition(host, last.id, "uncertain", { phase: "reconciled", receiptID })
+  } else if (action === "finish" || action === "verify") {
+    const hold = last.hold
+    if (!hold) throw denied()
+    if (action === "finish") await finish(host, actor, hold, last.charge)
+    else {
+      const receiptID = await verifiedReceipt(host, actor, hold)
+      if (receiptID) await transition(host, last.id, policy.reconcile, { receiptID })
+    }
   }
   return (await readSession(host)).calls.at(-1)
 }

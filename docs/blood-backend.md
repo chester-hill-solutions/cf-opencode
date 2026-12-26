@@ -6029,3 +6029,27 @@ boundaries and nonfinite values. Warm median time per successful mock
 authorization rose from 1.78 to 4.69 µs (four warmups, 21 alternating
 batches of 1,000, no external I/O). Zero-import Wasm: 18,440,856 bytes,
 SHA-256 `66bef87bdfb2aeee10e4b73dff460fbef4326c57a3946c7f86e60748723f7c92`.
+
+### Repository broker calls
+
+`repository_call_plan` takes only an output buffer. The dedicated typed
+portal caches the admission and receipt guards, phase transitions and
+ordered recovery rules. It reuses the broker's lazy guard runner and
+the authority's call limit. IDs, digests, credentials, holds, charges,
+receipts, clocks and storage operations stay in the host.
+
+The transaction appends `reserving` before Settings reserves. Dispatch
+and recovery both require that exact last ID and phase: dispatch moves to
+`uncertain`, recovery to `settling` for release. Settlement records the
+charge before calling Settings and marks `settled` only after success.
+Only a cleared hold and matching operator receipt allow `uncertain` to
+become `reconciled`. That terminal state still blocks new admissions.
+
+Against `39f2020b`, 896 synthetic Bun cases matched results, errors,
+stored state and ordered effects across all five functions, including
+injected failures. Deferred reservations also matched both winners of
+the dispatch/recovery race. Median µs per successful mock call (original
+→ port, four warmups then 21 alternating batches of 1,000): begin 0.90
+→ 1.05, settle 1.05 → 1.18, recover with receipt 2.17 → 2.34.
+Zero-import Wasm: 18,446,086 bytes, SHA-256
+`e670ebefa03ae07a950159a9f009eba87df484211f253cdd6773bdc2a62012ae`.
