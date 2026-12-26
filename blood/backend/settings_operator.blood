@@ -1,0 +1,63 @@
+namespace aboiteau.backend
+
+// Evaluate the predicates against live records, in order. A rejected preview
+// must never trigger a later retention check, storage read or clock sample.
+priv const OPERATOR_POLICY: str = r#"{
+  "basis":"historical_origin_date_attribution",
+  "day":["malformed_projected_day_usage","malformed_projected_day_hold"],
+  "ledger":"malformed_ledger:",
+  "legacy":"uncorrelated_legacy_usage:",
+  "owner":["conversationID","reservationID"],
+  "scope":["conversationID","sessionID","reservationID"],
+  "holdKind":"reservation",
+  "blockers":[
+    ["hold","matching_reservation_missing_or_malformed"],
+    ["expired","reservation_date_outside_retention"],
+    ["extra","additional_or_legacy_holds_present"],
+    ["epoch","existing_cutover_epoch"],
+    ["foreign","existing_receipt_owner_mismatch"]
+  ],
+  "preview":[["changed","snapshot"],["blocked","blocked"],["date","date"]],
+  "measured":[["sources","session-source"],["invalid","usage-date"]],
+  "observed":"observed_actual",
+  "conflicts":{"receipt":"receipt-id","ownerReceipt":"owner-receipt","hold":"hold-owner",
+    "retirement":"retired","aggregate":"legacy-source","source":"source-exists",
+    "coverage":"coverage-exists","overflow":"overflow"},
+  "prefix":"operator reconciliation conflict: ",
+  "status":409,"invalidStatus":400,
+  "sourcePrefix":"operator-reconciliation:","sourceKind":"operator_observed",
+  "import":["aggregate","source","coverage"],
+  "finish":["release","retirement","receipt","owner"],
+  "reason":"released","released":true,"sourced":true
+}"#
+
+@export("settings_operator_policy")
+priv fn wasm_settings_operator_policy(mut out: [u8]) -> i32 {
+    write_text(OPERATOR_POLICY, mut out)
+}
+
+// A direct lookup already selected the receipt ID. An owner lookup instead
+// selected the conversation and reservation. Never re-read either on mismatch.
+priv fn operator_replay(by_owner: bool, same_digest: bool) -> str {
+    if !same_digest { return "null" }
+    if by_owner { return r#"["receiptID"]"# }
+    r#"["conversationID","reservationID"]"#
+}
+
+@export("settings_operator_replay")
+priv fn wasm_settings_operator_replay(by_owner: bool, same_digest: bool, mut out: [u8]) -> i32 {
+    write_text(operator_replay(by_owner, same_digest), mut out)
+}
+
+// Legacy keys bypass the reserved getter. Other reserved rows contribute
+// nothing here: the reservation inventory owns their cost.
+@export("settings_operator_day")
+priv fn wasm_settings_operator_day(legacy: bool, reserved: bool) -> i32 {
+    if legacy { 1 } else if reserved { -1 } else { 0 }
+}
+
+// JS addition may concatenate or throw. Classify only the resulting numbers.
+@export("settings_operator_finite")
+priv fn wasm_settings_operator_finite(cost: f64, input: f64, output: f64) -> bool {
+    std.f64.is_finite(cost) && std.f64.is_finite(input) && std.f64.is_finite(output)
+}

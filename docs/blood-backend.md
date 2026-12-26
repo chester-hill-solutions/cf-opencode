@@ -8074,3 +8074,26 @@ matched. Median normalization increased from 0.196 to 0.367 µs across
 thirteen alternating batches of 10,000. Eight native, 59 Bun and 53 Workers
 tests passed, plus build, check, lint, typecheck and quality. The previous
 read complexity allowance was removed.
+
+### Settings operator reconciliation (2026-12-26)
+
+`settings_operator.blood` supplies the historical day classification, ordered
+blockers and preview guards, replay field selection, conflict labels, statuses
+and write order. The dedicated ABI accepts flags and numeric totals. IDs,
+receipts, proposals and evidence stay out of these new calls. The existing
+source inventory, budget arithmetic, key builders and digest helpers retain
+their own contracts.
+
+Settings reads each predicate lazily, hashes the original JSON field order,
+and preserves repeated observation blockers. It adds aggregate values in JS
+before the finite check so malformed values retain their coercions and errors.
+Measured imports write aggregate, source and coverage before the common hold
+deletion, retirement, receipt and owner writes in the same transaction.
+
+Against `20c0ee48`, 1,820 trace comparisons across 23 scenarios including
+injected failures matched getters, storage operations, clock calls, canonical
+JSON, responses and errors. A Bun benchmark of successful measured applies
+with mock storage, ledger, budget, keys and digests took 15.98 µs before and
+16.83 µs after (median of nine alternating 10,000-call batches after two
+warmups). This excludes real I/O and startup. Wasm grew by 2,681 bytes to
+19,448,123 bytes with zero imports.

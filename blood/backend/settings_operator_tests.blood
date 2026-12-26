@@ -1,0 +1,22 @@
+namespace aboiteau.backend
+
+test "settings_operator projected attribution and finite aggregate" {
+    assert wasm_settings_operator_day(true, true) == 1
+    assert wasm_settings_operator_day(false, true) == -1
+    assert wasm_settings_operator_day(false, false) == 0
+    assert wasm_settings_operator_finite(-1.0, 0.0, 1.0)
+    assert !wasm_settings_operator_finite(0.0, std.f64.NAN, 1.0)
+}
+
+test "settings_operator guard priority and ordered effects" {
+    assert OPERATOR_POLICY.contains(r#"[["changed","snapshot"],["blocked","blocked"],["date","date"]]"#)
+    assert OPERATOR_POLICY.contains(r#"["aggregate","source","coverage"]"#)
+    assert OPERATOR_POLICY.contains(r#"["release","retirement","receipt","owner"]"#)
+}
+
+test "settings_operator replay compares only fields not covered by the lookup" {
+    assert operator_replay(true, false) == "null"
+    assert operator_replay(false, false) == "null"
+    assert operator_replay(true, true) == r#"["receiptID"]"#
+    assert operator_replay(false, true) == r#"["conversationID","reservationID"]"#
+}
