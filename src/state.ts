@@ -8,16 +8,15 @@ import {
   parseWorkspaceRepositoryImportIdentity,
   parseWorkspaceRepositoryReceipt,
   parseWorkspaceRepositorySelection,
-  sameWorkspaceRepositorySelection,
   WorkspaceRepositoryConflictError,
   type WorkspaceRepositoryBinding,
   type WorkspaceRepositoryImportIdentity,
-  type WorkspaceRepositoryReceipt,
   type WorkspaceRepositorySelection,
 } from "./workspace-repository"
 
 import { parseWorkspaceControlEvent, workspaceControlEventKey, type WorkspaceControlEvent } from "./workspace-profile"
 import { clearRequest, rememberBatch, reuseNotification, syncSnapshot, updateNotification } from "./blood/state-permissions.js"
+import { freshWorkspaceRepositoryState, repositoryAcknowledgement, repositorySelection } from "./blood/state-repository.js"
 import { holdDecision, reuseHold } from "./blood/state-holds.js"
 import { commandCode, eventPolicy, validEventID } from "./blood/state-events.js"
 import { benignTombstone, claimedHistory, hasBenignSlackControlHistory, purgeTombstones } from "./state-events.js"
@@ -28,7 +27,6 @@ import { abandonedTurn, admitTurn, blockedQueuedRevision, cancelWaitingTurns, di
 
 import {
   canTransition,
-  STATE_METADATA_FIELDS,
   STATE_VERSION,
   type BenignSlackControlCommand,
   type BudgetReservation,
@@ -65,42 +63,6 @@ function activeToolObservationTurn(state: ConversationState, turnID: string, ses
   const turn = turnByID(state, turnID)
   if (!turn || turn.sessionID !== sessionID) return undefined
   return turn.state === "running" || turn.state === "dispatched" ? turn : undefined
-}
-
-function importAcknowledgementBinding(state: ConversationState, receipt: WorkspaceRepositoryReceipt,
-  identity: WorkspaceRepositoryImportIdentity): WorkspaceRepositoryBinding | undefined {
-  let binding: WorkspaceRepositoryBinding
-  try { binding = parseWorkspaceRepositoryBinding(state.workspaceRepository) }
-  catch { return undefined }
-  const matchesReceipt = binding.bindingID === receipt.bindingID && sameWorkspaceRepositorySelection(binding, receipt)
-  const matchesCommit = binding.status !== "bound" || receipt.baseCommit === binding.baseCommit
-  if (!matchesReceipt || !matchesCommit || identity.bindingID !== receipt.bindingID || identity.commit !== receipt.baseCommit) return undefined
-  return binding
-}
-
-function existingImportIdentity(state: ConversationState, identity: WorkspaceRepositoryImportIdentity): boolean | undefined {
-  if (state.workspaceRepositoryImport === undefined) return undefined
-  let prior: WorkspaceRepositoryImportIdentity
-  try { prior = parseWorkspaceRepositoryImportIdentity(state.workspaceRepositoryImport) }
-  catch { return false }
-  return JSON.stringify(prior) === JSON.stringify(identity)
-}
-
-/** Reject evidence of any previous execution; harmless pre-start preferences may remain. */
-function freshWorkspaceRepositoryState(state: ConversationState): boolean {
-  const allowed = new Set<string>([
-    ...STATE_METADATA_FIELDS,
-    "phase", "seen", "pending", "queue", "permissionNotifications", "announcedForms",
-    "modelOverride", "transport", "slack", "slackEngaged", "slackControlHistory", "containerStarts",
-  ])
-  const benignHistory = hasBenignSlackControlHistory(state)
-  if (Object.entries(state).some(([key, value]) => value !== undefined && !allowed.has(key))) return false
-  return (state.phase === undefined || state.phase === "idle") &&
-    (state.seen.length === 0 || benignHistory) && Object.keys(state.pending).length === 0 &&
-    (state.queue?.length ?? 0) === 0 && Object.keys(state.permissionNotifications ?? {}).length === 0 &&
-    (state.announcedForms?.length ?? 0) === 0 && (state.slackEngaged !== true || benignHistory) &&
-    (state.slackControlHistory === undefined || benignHistory) &&
-    (state.containerStarts === undefined || state.containerStarts === 0)
 }
 
 const EVENT_LIMIT = 200
@@ -195,16 +157,7 @@ export class ConversationStore {
   async selectWorkspaceRepository(selection: WorkspaceRepositorySelection, bindingID: string): Promise<WorkspaceRepositorySelectionResult> {
     const canonical = parseWorkspaceRepositorySelection(selection)
     const candidate = parseWorkspaceRepositoryBinding({ ...canonical, schemaVersion: 1, bindingID, status: "pending", baseCommit: null })
-    return this.transact<WorkspaceRepositorySelectionResult>(state => {
-      if (state.workspaceRepository !== undefined) {
-        let existing: WorkspaceRepositoryBinding
-        try { existing = parseWorkspaceRepositoryBinding(state.workspaceRepository) }
-        catch { return { result: { kind: "conflict" } } }
-        return { result: { kind: sameWorkspaceRepositorySelection(existing, canonical) ? "existing" : "conflict", binding: existing } }
-      }
-      if (!freshWorkspaceRepositoryState(state)) return { result: { kind: "busy" } }
-      return { next: { ...state, workspaceRepository: candidate }, result: { kind: "selected", binding: candidate } }
-    })
+    return this.transact<WorkspaceRepositorySelectionResult>(state => repositorySelection(state, canonical, candidate))
   }
 
   /** Only a matching materialization receipt can resolve the original immutable base. */
@@ -212,14 +165,7 @@ export class ConversationStore {
     let receipt: ReturnType<typeof parseWorkspaceRepositoryReceipt>
     try { receipt = parseWorkspaceRepositoryReceipt(value) }
     catch { return false }
-    return this.transact(state => {
-      let binding: WorkspaceRepositoryBinding
-      try { binding = parseWorkspaceRepositoryBinding(state.workspaceRepository) }
-      catch { return { result: false } }
-      if (binding.bindingID !== receipt.bindingID || !sameWorkspaceRepositorySelection(binding, receipt)) return { result: false }
-      if (binding.status === "bound") return { result: binding.baseCommit === receipt.baseCommit }
-      return { next: { ...state, workspaceRepository: receipt }, result: true }
-    })
+    return this.transact(state => repositoryAcknowledgement(state, receipt))
   }
 
   /** Persist the bound selection and verified Stow root in one state write. */
@@ -230,17 +176,7 @@ export class ConversationStore {
       receipt = parseWorkspaceRepositoryReceipt(value)
       identity = parseWorkspaceRepositoryImportIdentity(identityValue)
     } catch { return false }
-    return this.transact(state => {
-      const binding = importAcknowledgementBinding(state, receipt, identity)
-      if (!binding) return { result: false }
-      const priorMatches = existingImportIdentity(state, identity)
-      if (priorMatches === false) return { result: false }
-      if (priorMatches === true && binding.status === "bound" && binding.baseCommit === receipt.baseCommit) return { result: true }
-      return {
-        next: { ...state, workspaceRepository: receipt, workspaceRepositoryImport: identity },
-        result: true,
-      }
-    })
+    return this.transact(state => repositoryAcknowledgement(state, receipt, identity))
   }
 
   /** Claim an event for processing; false when it was already claimed. */

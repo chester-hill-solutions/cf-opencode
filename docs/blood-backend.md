@@ -7949,3 +7949,25 @@ mock storage and `{}` bodies. Median time per fetch was 4.35 µs before and
 of 1,200 per version in Bun. This excludes startup and real I/O. One focused
 native test, 45 Bun tests, 42 Workers tests, typecheck, quality and Blood
 build/check/lint passed. The rebuilt Wasm has zero imports.
+
+### Conversation repository selection and acknowledgements
+
+`state_repository.blood` supplies the allowed pre-start fields and requests
+observations in order. A stored binding takes precedence over freshness.
+An import checks the receipt and incoming identity before reading prior
+evidence. Matching retries skip storage writes unless a pending binding
+still needs to be resolved. The host reuses the Blood repository parsers,
+selection comparison and Slack history checks. The new ABI receives only
+scalar facts; unknown keys, private state and object references stay local.
+
+Against `c0fcdaf8`, 2,226 two-attempt scenarios matched on results, errors,
+storage reads and writes, getter traces and candidate identity. They included
+malformed state and lost write acknowledgements. A local in-memory benchmark
+alternated eleven measured batches of 1,500 operations per version after
+warmup, evenly mixing fresh selection, receipt retry and import retry.
+Median time was 21.25 µs per operation before and 20.49 µs after. These
+measurements exclude Durable Object storage latency.
+
+Focused runs passed 18 native Blood tests, 27 Bun tests and 18 Workers
+tests with one worker. The rebuilt Wasm has zero imports. The migration
+removed the freshness helper's complexity allowance.
