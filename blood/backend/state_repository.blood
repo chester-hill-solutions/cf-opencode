@@ -1,0 +1,62 @@
+namespace aboiteau.backend
+
+// Return the vocabulary to the host: even unknown state keys stay local.
+@export("state_repository_fields")
+pub fn state_repository_fields(mut out: [u8]) -> i32 {
+    write_text("phase,seen,pending,queue,permissionNotifications,announcedForms,modelOverride,transport,slack,slackEngaged,slackControlHistory,containerStarts", mut out)
+}
+
+// Terminal: 0 busy, 1 fresh. Only reread phase and starts when defined.
+@export("state_repository_fresh")
+pub fn wasm_state_repository_fresh(fact: i32, yes: bool, benign: i32) -> i32 {
+    state_repository_fresh(fact, yes, benign)
+}
+
+pub fn state_repository_fresh(fact: i32, yes: bool, benign: i32) -> i32 {
+    match fact {
+        2 => if yes { 3 } else { 0 }, // only allowed fields
+        3 => if yes { 5 } else { 4 }, // phase absent
+        4 => if yes { 5 } else { 0 }, // idle
+        5 => if yes || benign == 1 { 6 } else { 0 }, // no seen events
+        6 | 7 | 8 | 9 => if yes { fact + 1 } else { 0 }, // empty collections
+        10 | 11 => if yes || benign == 1 { fact + 1 } else { 0 }, // Slack
+        12 => if yes { 1 } else { 13 }, // starts absent
+        13 => if yes { 1 } else { 0 }, // zero starts
+        _ => 0,
+    }
+}
+
+// 0 conflict, 1 existing, 2 inspect freshness, 3 busy, 4 select.
+@export("state_repository_select")
+pub fn wasm_state_repository_select(stage: i32, yes: bool) -> i32 {
+    state_repository_select(stage, yes)
+}
+
+pub fn state_repository_select(stage: i32, yes: bool) -> i32 {
+    match stage {
+        0 => if yes { 5 } else { 2 }, // present: compare before considering freshness
+        5 => if yes { 1 } else { 0 },
+        2 => if yes { 4 } else { 3 },
+        _ => 0,
+    }
+}
+
+// 0 reject, 1 persist, 2 idempotent. Check prior evidence last.
+@export("state_repository_ack")
+pub fn wasm_state_repository_ack(importing: i32, bound: i32, fact: i32, yes: bool) -> i32 {
+    state_repository_ack(importing, bound, fact, yes)
+}
+
+pub fn state_repository_ack(importing: i32, bound: i32, fact: i32, yes: bool) -> i32 {
+    if fact == 8 { return if yes { 1 } else { 9 } } // absent prior
+    if !yes { return 0 }
+    if fact == 3 { return 4 } // binding ID -> selection
+    if fact == 4 && bound == 1 { return 5 } // immutable commit
+    if fact == 4 || fact == 5 {
+        if importing == 1 { return 6 }
+        return if bound == 1 { 2 } else { 1 }
+    }
+    if fact == 6 || fact == 7 { return fact + 1 } // import ID, commit
+    if fact == 9 { return if bound == 1 { 2 } else { 1 } } // identical prior
+    0
+}

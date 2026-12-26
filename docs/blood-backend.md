@@ -665,6 +665,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/request-boundary.ts` | `conversation_route.blood` | Dispatch, preview and request decisions | Lazy reads, JSON parsing and HTTP responses |
 | `src/stow-workspace-check-source.ts` | `stow_workspace.blood` | Import verification, history bounds and check publications | Immutable reads, file comparisons and Git snapshots |
 | `src/state.ts` | `state_holds.blood` | Reservation transitions and dispatch guards | Serialized storage, reference comparisons and writes |
+| `src/state.ts` | `state_repository.blood` | Freshness, selection, immutable receipts and import retries | Ordered observations, canonical objects and serialized writes |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -7932,3 +7933,25 @@ TypeScript presets on Blood 0.0.19 and 0.0.22. Median cached lookup time was
 100,000. These timings exclude module initialization. The branch passed
 1,695 Blood tests, 21 Bun tests across both hosts, 20 Workers tests,
 typecheck, quality and Blood lint. The Wasm has zero imports.
+
+### Conversation repository selection and acknowledgements
+
+`state_repository.blood` supplies the allowed pre-start fields and requests
+observations in order. A stored binding takes precedence over freshness.
+An import checks the receipt and incoming identity before reading prior
+evidence. Matching retries skip storage writes unless a pending binding
+still needs to be resolved. The host reuses the Blood repository parsers,
+selection comparison and Slack history checks. The new ABI receives only
+scalar facts; unknown keys, private state and object references stay local.
+
+Against `c0fcdaf8`, 2,226 two-attempt scenarios matched on results, errors,
+storage reads and writes, getter traces and candidate identity. They included
+malformed state and lost write acknowledgements. A local in-memory benchmark
+alternated eleven measured batches of 1,500 operations per version after
+warmup, evenly mixing fresh selection, receipt retry and import retry.
+Median time was 21.25 µs per operation before and 20.49 µs after. These
+measurements exclude Durable Object storage latency.
+
+Focused runs passed 18 native Blood tests, 27 Bun tests and 18 Workers
+tests with one worker. The rebuilt Wasm has zero imports. The migration
+removed the freshness helper's complexity allowance.
