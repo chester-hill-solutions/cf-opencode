@@ -5,7 +5,7 @@ namespace aboiteau.backend
 // Cadence normalization, same-schedule comparison, saved-rule plans
 // (unchanged/revision/effectiveAt/ruleID descriptors), preview plans and
 // result/error projection, and cron text normalization live here. TypeScript
-// retains zod schema declarations, Intl schedule planning/validation, storage/DO
+// retains Zod execution and issue formatting, Intl schedule planning/validation, storage/DO
 // transactions, crypto.randomUUID, clocks, error construction/throw mapping and
 // orchestration.
 //
@@ -80,6 +80,32 @@ priv fn atm_prior_destination_url(prior: std.json.Value) -> std.json.Value {
 
 // ---------------------------------------------------------------------------
 // Validation/normalization helpers
+
+// Field order is observable through getters and validation issues. Keep the
+// two request shapes distinct from the stricter persisted schedule contract.
+@export("automation_timing_schema")
+pub fn wasm_automation_timing_schema(input: [u8], mut out: [u8]) -> i32 {
+    if ca_input_object(input).is_none() { return -2 }
+    write_text(r#"{
+        "clock":"^(?:[01]\\d|2[0-3]):[0-5]\\d$",
+        "minimum":1,"zoneLimit":128,"cronLimit":160,"urlLimit":512,
+        "count":3,"policies":["skip","catch-up-once"],
+        "timing":{"localTime":"clock","timeZone":"zone","cron":"optionalNullableCron"},
+        "preview":{"count":"optionalCount"},
+        "save":{
+            "expectedRevision":"nullablePositiveInteger",
+            "expectedRuleID":"optionalNullableUUID",
+            "expectedProfileID":"nonempty",
+            "expectedBindingID":"nullableNonempty",
+            "task":"trimmedNonempty",
+            "enabled":"boolean",
+            "scheduleEnabled":"optionalBoolean",
+            "missedRunPolicy":"optionalPolicy",
+            "slackDelivery":"optionalBoolean",
+            "expectedSlackDestinationURL":"optionalNullableURL"
+        }
+    }"#, mut out)
+}
 
 /// Zod trims and bounds cron before this transform runs; trim here keeps the
 /// pure helper identical when called directly. Runs of spaces/tabs collapse to

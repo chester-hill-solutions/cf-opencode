@@ -3,6 +3,11 @@ namespace aboiteau.backend
 // Only protocol constants are cached by the host. Grants stay request-local.
 @derive(std.Json)
 pub struct BranchMcpPlan {
+    grantLimit: u64
+    route: str
+    receiptURL: str
+    repositoryURL: str
+    messageURL: str
     enabled: str
     claimed: str
     cancel: str
@@ -14,6 +19,11 @@ pub struct BranchMcpPlan {
 @export("branch_mcp_plan")
 pub fn branch_mcp_plan(mut out: [u8]) -> i32 {
     write_text(std.json.encode(BranchMcpPlan {
+        grantLimit: 32,
+        route: "/mcp/branches",
+        receiptURL: "https://conversation/branch-receipt",
+        repositoryURL: "https://conversation/workspace/repository",
+        messageURL: "https://conversation/message",
         enabled: "true",
         claimed: "claimed",
         cancel: "cancel",
@@ -25,7 +35,7 @@ pub fn branch_mcp_plan(mut out: [u8]) -> i32 {
 
 pub fn branch_mcp_target(found: i32, expires: f64, now: f64) -> str {
     if found == 0 { return "Slot outside this grant." }
-    if expires <= now { return "Grant expired." }
+    if branch_grant_expired(expires, now) != 0 { return "Grant expired." }
     ""
 }
 

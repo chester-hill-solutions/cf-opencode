@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { branchAuthorization } from "./blood/api-branch-mcp"
 import { backend } from "./blood/backend"
 import { constantTimeEqual, sha256Hex } from "./control-auth"
 import { agentBelongsToTenant, tenancyMode, validTenantID, type TenancyEnv } from "./tenancy"
@@ -77,10 +78,10 @@ async function authorize(request: Request, env: GrantEnv, config: string) {
     return undefined
   }
   const digest = await sha256Hex(token)
-  const grants = z.array(branchGrant).max(32).parse(JSON.parse(config))
+  const grants = z.array(branchGrant).max(branchAuthorization.limit).parse(JSON.parse(config))
   const matches = grants.filter(grant => constantTimeEqual(digest, grant.tokenSHA256))
   const grant = matches[0]
-  if (matches.length !== 1 || !grant || Date.parse(grant.expiresAt) <= Date.now()) return undefined
+  if (!branchAuthorization.unique(matches.length) || !grant || branchAuthorization.expired(grant.expiresAt)) return undefined
   const siblings = grants.filter(item => item.runID === grant.runID)
   if (!siblings.every(item => sameRun(item, grant))) return undefined
   return grant
@@ -91,14 +92,19 @@ export function sameRun(left: z.infer<typeof branchGrant>, right: z.infer<typeof
 }
 
 export async function resolveBranchScope(request: Request, env: GrantEnv): Promise<BranchScope | Response> {
-  if (!env.BRANCH_MCP_GRANTS) return new Response(null, { status: 404 })
+  if (!env.BRANCH_MCP_GRANTS) return new Response(null, { status: branchAuthorization.status({ hasGrants: false }) })
   try {
     const grant = await authorize(request, env, env.BRANCH_MCP_GRANTS)
-    if (!grant) return new Response(null, { status: 401 })
-    if (!env.TENANCY || tenancyMode(env) !== "strict") return new Response(null, { status: 503 })
-    if (!await agentBelongsToTenant(env.TENANCY, grant)) return new Response(null, { status: 403 })
+    if (!grant) return new Response(null, { status: branchAuthorization.status({}) })
+    if (!env.TENANCY) return new Response(null, { status: branchAuthorization.status({ authorized: true }) })
+    const facts = { authorized: true, tenancyPresent: true, tenancyMode: tenancyMode(env) }
+    // Only query D1 if a positive lookup could authorize this request.
+    const preflight = branchAuthorization.status({ ...facts, agentBelongs: true })
+    if (preflight !== 200) return new Response(null, { status: preflight })
+    const status = branchAuthorization.status({ ...facts, agentBelongs: await agentBelongsToTenant(env.TENANCY, grant) })
+    if (status !== 200) return new Response(null, { status })
     return await branchScope(grant)
   } catch {
-    return new Response(null, { status: 503 })
+    return new Response(null, { status: branchAuthorization.status({ failed: true }) })
   }
 }

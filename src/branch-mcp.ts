@@ -55,7 +55,7 @@ function describeBranch({ slot, selection }: BranchTarget) {
 }
 
 async function inspect(env: Env, url: URL, target: BranchTarget) {
-  const response = await conversationStub(env, target.key).fetch("https://conversation/branch-receipt")
+  const response = await conversationStub(env, target.key).fetch(branchMcp.receiptURL)
   branchMcp.check("receipt", response.ok)
   const { binding, ...receipt } = await response.json<ReturnType<typeof branchReceipt>>()
   branchMcp.check("inspectedBinding", !binding || sameWorkspaceRepositorySelection(parseWorkspaceRepositoryBinding(binding), target.selection))
@@ -67,14 +67,14 @@ interface Client { env: Env; ctx: ExecutionContext; url: URL }
 
 async function start({ env, ctx, url }: Client, target: BranchTarget, input: z.infer<typeof taskInput>) {
   const stub = conversationStub(env, target.key)
-  const selected = await stub.fetch("https://conversation/workspace/repository", {
+  const selected = await stub.fetch(branchMcp.repositoryURL, {
     method: "PUT", body: JSON.stringify(target.selection),
   })
   branchMcp.check("bind", selected.ok)
   const binding = parseWorkspaceRepositoryBinding((await selected.json<{ workspaceRepository: unknown }>()).workspaceRepository)
   branchMcp.check("selectedBinding", sameWorkspaceRepositorySelection(binding, target.selection))
   const { goal, acceptanceCriteria, context, constraints } = input
-  const response = await stub.fetch("https://conversation/message", {
+  const response = await stub.fetch(branchMcp.messageURL, {
     method: "POST", body: JSON.stringify({
       branchBindingID: binding.bindingID, text: goal, transport: branchMcp.transport, delivery: branchMcp.delivery,
       workOrder: { acceptanceCriteria, context, constraints },
@@ -138,6 +138,6 @@ export async function branchMcpRoute(request: Request, env: Env, ctx: ExecutionC
   // Never cache the factory or its grant across concurrent clients.
   const { createMcpHandler } = await import("agents/mcp")
   return createMcpHandler(() => branchServer(scope, env, ctx, new URL(request.url)), {
-    route: "/mcp/branches", corsOptions: false,
+    route: branchMcp.route, corsOptions: false,
   })(request, env, ctx)
 }

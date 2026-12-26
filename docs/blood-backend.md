@@ -843,6 +843,14 @@ Transfer storage, offer and result projections that handle private text
 now use short-lived instances. The provider isolation rerun measured
 1.90–2.11 ms under concurrent verification load.
 
+The next build added the branch grant limit, expiry and membership status
+plan, objective slot and refusal checks, and the automation timing schema
+and receipt mappings. It passed 1,760 native tests, 1,689 Bun tests across
+226 files, 64 Workers tests across ten files and 420 timing comparisons.
+The webhook test deliberately faulted a receipt write. Typecheck and quality
+passed. The compiler found all 1,904 original exports; its mismatch list
+gained no new symbol names. The seven follow-up structural checks passed.
+
 ### Public contract follow-up
 
 Against `167dc34f`, the compiler found all 1,904 exports across 331 original

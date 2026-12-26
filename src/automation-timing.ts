@@ -6,27 +6,35 @@ import {
 } from "./automation-schedule"
 import type { AutomationScope } from "./conversation-state"
 
-const timing = {
-  localTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
-  timeZone: z.string().min(1).max(128),
-  cron: z.string().trim().min(1).max(160).transform(text => backend.automationTimingNormalizeCron(text)).nullable().optional(),
+// Build the exported Zod objects once. Zod owns getter traversal, string
+// length semantics, optional-key presence, transforms and structured errors.
+const schema = backend.automationTimingSchema()
+const validators = {
+  clock: z.string().regex(new RegExp(schema.clock)),
+  zone: z.string().min(schema.minimum).max(schema.zoneLimit),
+  optionalNullableCron: z.string().trim().min(schema.minimum).max(schema.cronLimit)
+    .transform(text => backend.automationTimingNormalizeCron(text)).nullable().optional(),
+  optionalCount: z.literal(schema.count).optional(),
+  nullablePositiveInteger: z.number().int().positive().nullable(),
+  optionalNullableUUID: z.string().uuid().nullable().optional(),
+  nonempty: z.string().min(schema.minimum),
+  nullableNonempty: z.string().min(schema.minimum).nullable(),
+  trimmedNonempty: z.string().trim().min(schema.minimum),
+  boolean: z.boolean(),
+  optionalBoolean: z.boolean().optional(),
+  optionalPolicy: z.enum(schema.policies).optional(),
+  optionalNullableURL: z.string().max(schema.urlLimit).nullable().optional(),
 }
 
-export const previewSchema = z.strictObject({ ...timing, count: z.literal(3).optional() })
+function shape<T extends Record<string, keyof typeof validators>>(fields: T) {
+  return Object.fromEntries(Object.entries(fields).map(([key, kind]) => [key, validators[kind]])) as {
+    [K in keyof T]: (typeof validators)[T[K]]
+  }
+}
 
-export const saveSchema = z.strictObject({
-  ...timing,
-  expectedRevision: z.number().int().positive().nullable(),
-  expectedRuleID: z.string().uuid().nullable().optional(),
-  expectedProfileID: z.string().min(1),
-  expectedBindingID: z.string().min(1).nullable(),
-  task: z.string().trim().min(1),
-  enabled: z.boolean(),
-  scheduleEnabled: z.boolean().optional(),
-  missedRunPolicy: z.enum(["skip", "catch-up-once"]).optional(),
-  slackDelivery: z.boolean().optional(),
-  expectedSlackDestinationURL: z.string().max(512).nullable().optional(),
-})
+const timing = shape(schema.timing)
+export const previewSchema = z.strictObject({ ...timing, ...shape(schema.preview) })
+export const saveSchema = z.strictObject({ ...timing, ...shape(schema.save) })
 
 type Update = z.infer<typeof saveSchema>
 type Previous = { rule: DailyScheduleRule; scope: AutomationScope; slackDestination?: { url: string } }

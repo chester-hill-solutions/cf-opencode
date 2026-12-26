@@ -216,9 +216,58 @@ pub fn objective_decision_value(
     "{\"decision\":\"${decision}\",\"reason\":\"${outcome_reason}\",\"fingerprint\":${std.json.encode<str>(fingerprint)},\"policyRevision\":${std.json.encode<str>(policy_revision)}}"
 }
 
+// Tagged calls use the same ABI as validated facts (which have no step).
+// Null continues the check; slot returns the unique host index.
+priv fn oa_plan(step: str, input: std.json.Value) -> Option<str> {
+    if step == "scope" {
+        let .Some(now) = oa_number(input, "now") else { return .None }
+        let .Some(expiry) = oa_number(input, "expiresAt") else { return .None }
+        if expiry <= now { return .Some(r#""branch_expired""#) }
+        for key in ["run", "repository", "base", "commit"] {
+            let .Some(same) = ca_field_bool(input, key) else { return .None }
+            if !same { return .Some(r#""resource_mismatch""#) }
+        }
+        return .Some("null")
+    }
+    if step == "slot" {
+        let .Some(slot) = oa_string(input, "slot") else { return .None }
+        let .Some(slots) = oa_string_list(input, "slots") else { return .None }
+        let index = slots.len()
+        for i in 0..slots.len() {
+            if slots[i] == slot {
+                if index != slots.len() { return .Some(r#""slot_denied""#) }
+                index = i
+            }
+        }
+        if index == slots.len() { return .Some(r#""slot_denied""#) }
+        return .Some(std.json.encode<u64>(index))
+    }
+    if step == "key" || step == "selection" {
+        let .Some(same) = ca_field_bool(input, "same") else { return .None }
+        if same { return .Some("null") }
+        if step == "key" { return .Some(r#""actor_mismatch""#) }
+        return .Some(r#""resource_mismatch""#)
+    }
+    if step == "decision" {
+        for key in ["own", "scope", "budget"] {
+            match oa_field(input, key) {
+                .Some(.Str { value }) => { return .Some(std.json.encode<str>(value)) },
+                .Some(.Null) => {},
+                _ => { return .None },
+            }
+        }
+        return .Some("null")
+    }
+    .None
+}
+
 pub fn objective_identity_reason_abi(input: [u8], mut out: [u8]) -> i32 {
     let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
     if !document.is_object() { return -2 }
+    if oa_string(document, "step") is .Some(step) {
+        let .Some(plan) = oa_plan(step, document) else { return -2 }
+        return write_text(plan, mut out)
+    }
     match objective_identity_reason_value(document) {
         .Some(reason) => write_text(std.json.encode<str>(reason), mut out),
         .None => write_text("null", mut out),

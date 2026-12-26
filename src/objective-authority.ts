@@ -54,24 +54,34 @@ export function exceedsObjectiveBudget(admitted: number, limit: number): boolean
 }
 
 async function scopeReason({ actor, parent, grant, now }: Facts, scope: z.infer<typeof scoped>) {
-  if (Date.parse(scope.expiresAt) <= now) return "branch_expired"
-  const { runID, repository, baseBranch, expectedBaseCommit } = parent
-  if (scope.runID !== runID || scope.repository !== repository || scope.baseBranch !== baseBranch ||
-    scope.expectedBaseCommit !== expectedBaseCommit) return "resource_mismatch"
+  // Project comparisons only. Keys and raw repository selections stay off the plan ABI.
+  const reason = backend.objectiveAuthorityReason<"branch_expired" | "resource_mismatch">({
+    step: "scope", expiresAt: Date.parse(scope.expiresAt), now,
+    run: scope.runID === parent.runID, repository: scope.repository === parent.repository,
+    base: scope.baseBranch === parent.baseBranch, commit: scope.expectedBaseCommit === parent.expectedBaseCommit,
+  })
+  if (reason !== null) return reason
   return matchSlot(scope, actor, grant.slot)
 }
 
 async function matchSlot(scope: BranchScope, actor: AgentRef, slot: string) {
   const { runID, repository, baseBranch, expectedBaseCommit } = scope
-  const targets = scope.branches.filter(item => item.slot === slot)
-  const target = targets[0]
-  if (targets.length !== 1 || !target) return "slot_denied"
+  const index = backend.objectiveAuthorityReason<number | "slot_denied">({
+    step: "slot", slot, slots: scope.branches.map(item => item.slot),
+  })
+  if (index === null) throw new Error("Missing objective slot plan")
+  if (typeof index !== "number") return index
+  const target = scope.branches[index]
+  if (!target) return "slot_denied"
   const { branches } = await branchTargets({ runID, ...actor, repository, baseBranch, expectedBaseCommit, slots: [slot] })
   const expected = branches[0]
-  if (target.key !== expected?.key) return "actor_mismatch"
+  const reason = backend.objectiveAuthorityReason<"actor_mismatch">({ step: "key", same: target.key === expected?.key })
+  if (reason !== null) return reason
+  if (!expected) return "actor_mismatch"
   const selection = parseWorkspaceRepositorySelection(target.selection)
-  if (!sameWorkspaceRepositorySelection(selection, expected.selection)) return "resource_mismatch"
-  return undefined
+  return backend.objectiveAuthorityReason<"resource_mismatch">({
+    step: "selection", same: sameWorkspaceRepositorySelection(selection, expected.selection),
+  }) ?? undefined
 }
 
 type PureRefusal = "parent_revoked" | "grant_revoked" | "expired" | "subject_mismatch" | "actor_mismatch" | "policy_changed" |
@@ -110,9 +120,10 @@ export async function decideObjectiveAuthority(input: ObjectiveAuthorityInput): 
     const { scope, ...snapshot } = input
     const frozen = facts.parse(snapshot)
     const selected = scoped.parse(scope)
-    const own = backend.objectiveAuthorityReason<PureRefusal>(frozen) ?? undefined
+    const own = backend.objectiveAuthorityReason<PureRefusal>(frozen)
     const scopedReason = await scopeReason(frozen, selected)
-    const budget = backend.objectiveBudgetReason<"missing_bound" | "budget_exhausted">(frozen) ?? undefined
-    return await decision(frozen, own ?? scopedReason ?? budget)
+    const budget = backend.objectiveBudgetReason<"missing_bound" | "budget_exhausted">(frozen)
+    const reason = backend.objectiveAuthorityReason<Refusal>({ step: "decision", own, scope: scopedReason ?? null, budget })
+    return await decision(frozen, reason ?? undefined)
   } catch { return denyObjective("invalid_input") }
 }

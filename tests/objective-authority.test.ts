@@ -85,6 +85,42 @@ describe("objective authority", () => {
     expect(await decide(x)).toMatchObject({ decision: "deny", reason })
   })
 
+  test("checks the unique matching slot before parsing and preserves denial precedence", async () => {
+    const x = await fixture()
+    const selected = target(x)
+    const sibling = { ...structuredClone(selected), slot: "consumer" }
+    sibling.selection.repository = ""
+    x.scope.branches.unshift(sibling)
+    const allowed = await decide(x)
+    expect(allowed.decision).toBe("allow")
+    x.budget.requestedUSD = 1
+    expect((await decide(x)).reason).toBe("budget_exhausted")
+    selected.selection.repository = ""
+    x.scope.branches.push(selected)
+    expect(await decide(x)).toEqual({ ...allowed, decision: "deny", reason: "slot_denied" })
+    x.scope.branches.pop()
+    const key = selected.key
+    selected.key = "other"
+    expect((await decide(x)).reason).toBe("actor_mismatch")
+    x.parent.revoked = true
+    expect((await decide(x)).reason).toBe("parent_revoked")
+    selected.key = key
+    expect(await decide(x)).toEqual({ decision: "deny", reason: "invalid_input", fingerprint: null, policyRevision: null })
+  })
+
+  test("expiry precedes resource and slot failures; projection still runs first", async () => {
+    const x = await fixture()
+    x.scope.expiresAt = new Date(now).toISOString()
+    x.scope.baseBranch = "other"
+    target(x).slot = "consumer"
+    expect((await decide(x)).reason).toBe("branch_expired")
+    x.scope.expiresAt = new Date(now + 1).toISOString()
+    expect((await decide(x)).reason).toBe("resource_mismatch")
+    x.scope.expiresAt = new Date(now).toISOString()
+    delete target(x).selection.expectedBaseCommit
+    expect((await decide(x)).reason).toBe("invalid_input")
+  })
+
   test("S1 local claim and S7 fresh recovery give deterministic credential-free evidence", async () => {
     const x = await fixture()
     x.parent.budgetUSD = x.grant.budgetUSD = 0

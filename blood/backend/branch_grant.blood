@@ -566,6 +566,25 @@ pub fn branch_token_allowed_value(
     true
 }
 
+// The host compares every digest before asking which grant, if any, to use.
+@export("branch_unique_match")
+pub fn wasm_branch_unique_match(count: i32) -> i32 {
+    branch_unique_match(count)
+}
+
+pub fn branch_unique_match(count: i32) -> i32 {
+    if count == 1 { 1 } else { 0 }
+}
+
+@export("branch_grant_expired")
+pub fn wasm_branch_grant_expired(expires: f64, now: f64) -> i32 {
+    branch_grant_expired(expires, now)
+}
+
+pub fn branch_grant_expired(expires: f64, now: f64) -> i32 {
+    if expires <= now { 1 } else { 0 }
+}
+
 /// Exact pure decision sequence of resolveBranchScope:
 /// missing grants -> 404; thrown work -> 503; rejected authorize -> 401;
 /// tenancy missing/legacy -> 503; agent outside tenant -> 403; otherwise 200.

@@ -333,6 +333,15 @@ test "automations receipt builders preserve field order, reason mapping and pend
         "{\"stored\":${base},\"runID\":\"r2\",\"localDate\":\"2026-01-01\",\"dueAt\":100,\"at\":101,\"status\":\"skipped\",\"reason\":\"missed\"}")))
     assert scheduled ==
         "{\"runID\":\"r2\",\"trigger\":\"scheduled\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":\"2026-01-01\",\"dueAt\":100,\"status\":\"skipped\",\"reason\":\"missed\",\"at\":101,\"slackDelivery\":\"pending\"}"
+    let explicit_input = am_test_doc("{\"stored\":${base},\"runID\":\"r1\",\"requestID\":\"req\",\"at\":5,\"trigger\":\"manual\"}")
+    assert am_test_opt(automations_explicit_blocked_receipt_value(ca_set(explicit_input, "decision", .Str { value: "blocked_full" }))) == blocked_full
+    assert am_test_opt(automations_explicit_blocked_receipt_value(ca_set(explicit_input, "decision", .Str { value: "blocked_scope" }))) == blocked_scope
+    let due = am_test_doc("{\"stored\":${base},\"runID\":\"r2\",\"localDate\":\"2026-01-01\",\"dueAt\":100,\"at\":101}")
+    assert am_test_opt(automations_scheduled_receipt_value(ca_set(due, "decision", .Str { value: "skipped_missed" }))) == scheduled
+    let changed = ca_set(ca_set(due, "status", .Str { value: "blocked" }), "reason", .Str { value: "scope_changed" })
+    assert am_test_opt(automations_scheduled_receipt_value(ca_set(due, "decision", .Str { value: "blocked_scope" }))) ==
+        am_test_opt(automations_scheduled_receipt_value(changed))
+    assert automations_scheduled_receipt_value(ca_set(due, "decision", .Str { value: "enqueue" })).is_none()
     let occurrence_full = am_test_opt(automations_occurrence_blocked_full_value(am_test_doc(
         "{\"stored\":${base},\"runID\":\"r3\",\"occurrence\":{\"localDate\":\"2026-01-01\",\"dueAt\":100,\"disposition\":\"due\"},\"at\":101}")))
     assert occurrence_full ==

@@ -1026,8 +1026,15 @@ pub fn automations_explicit_blocked_receipt_value(document: std.json.Value) -> O
     let request_id = am_prop(document, "requestID")
     let at = am_prop(document, "at")
     let trigger = match ca_field_string(document, "trigger") { .Some(v) => v, .None => { return .None } }
-    let reason = match ca_field_string(document, "reason") { .Some(v) => v, .None => { return .None } }
-    let apply_pending = ca_truthy_field(document, "applyPending")
+    // Keep accepting the original explicit reason/applyPending ABI.
+    let decision = ca_field_string(document, "decision")
+    let reason = match decision {
+        .Some("blocked_full") => "queue_full",
+        .Some("blocked_scope") => "scope_changed",
+        .Some(_) => { return .None },
+        .None => match ca_field_string(document, "reason") { .Some(v) => v, .None => { return .None } },
+    }
+    let apply_pending = if decision.is_none() { ca_truthy_field(document, "applyPending") } else { decision == .Some("blocked_scope") }
     let rule = am_prop(stored, "rule")
     let out = ca_empty_object()
     let out = ca_set(out, "runID", am_str(run_id))
@@ -1049,8 +1056,18 @@ pub fn automations_scheduled_receipt_value(document: std.json.Value) -> Option<s
     let local_date = am_prop(document, "localDate")
     let due_at = am_prop(document, "dueAt")
     let at = am_prop(document, "at")
-    let status = match ca_field_string(document, "status") { .Some(v) => v, .None => { return .None } }
-    let reason = match ca_field_string(document, "reason") { .Some(v) => v, .None => { return .None } }
+    let decision = ca_field_string(document, "decision")
+    let status = match decision {
+        .Some("blocked_scope") => "blocked",
+        .Some("skipped_missed") => "skipped",
+        .Some(_) => { return .None },
+        .None => match ca_field_string(document, "status") { .Some(v) => v, .None => { return .None } },
+    }
+    let reason = match decision {
+        .Some("blocked_scope") => "scope_changed",
+        .Some("skipped_missed") => "missed",
+        _ => match ca_field_string(document, "reason") { .Some(v) => v, .None => { return .None } },
+    }
     let rule = am_prop(stored, "rule")
     let out = ca_empty_object()
     let out = ca_set(out, "runID", am_str(run_id))

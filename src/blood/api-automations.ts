@@ -261,13 +261,13 @@ export const automationsBackend = {
     return invoke({ stored, trigger, runID }, (p, l, o, ol) => wasm.automations_queue_owner(p, l, o, ol))
   },
   automationsExplicitBlockedReceipt<T>(stored: unknown, input: {
-    runID: string; requestID: string; at: number; trigger: string; reason: string; applyPending: boolean
-  }): T {
+    runID: string; requestID: string; at: number; trigger: string
+  } & ({ decision: "blocked_full" | "blocked_scope" } | { reason: string; applyPending: boolean })): T {
     return invoke({ stored, ...input }, (p, l, o, ol) => wasm.automations_explicit_blocked_receipt(p, l, o, ol))
   },
   automationsScheduledReceipt<T>(stored: unknown, input: {
-    runID: string; localDate: string | null; dueAt: number | null; at: number; status: string; reason: string
-  }): T {
+    runID: string; localDate: string | null; dueAt: number | null; at: number
+  } & ({ decision: "blocked_scope" | "skipped_missed" } | { status: string; reason: string })): T {
     return invoke({ stored, ...input }, (p, l, o, ol) => wasm.automations_scheduled_receipt(p, l, o, ol))
   },
   automationsOccurrenceBlockedFull<T>(stored: unknown, runID: string, occurrence: unknown, at: number): T {

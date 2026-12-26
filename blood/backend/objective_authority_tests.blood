@@ -53,3 +53,24 @@ test "objective live headroom preserves zero recovery, precedence and daily roun
     assert objective_live_headroom(1.0, 2.0, 1.0, 1, 0) == 1
     assert objective_live_headroom(1.0, -1.0, 1.0, 1, 1) == 1
 }
+
+priv fn oa_check_plan(input: str) -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = objective_identity_reason_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "refused" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "invalid"
+}
+
+test "objective authority plan orders scope, target and completed checks" {
+    let scope = r#"{"step":"scope","now":10,"expiresAt":10,"run":false,"repository":true,"base":true,"commit":true}"#
+    assert oa_check_plan(scope) == r#""branch_expired""#
+    assert oa_check_plan(scope.replace("At\":10", "At\":11")) == r#""resource_mismatch""#
+    assert oa_check_plan(r#"{"step":"slot","slot":"a","slots":["b","a"]}"#) == "1"
+    assert oa_check_plan(r#"{"step":"slot","slot":"a","slots":["a","b","a"]}"#) == r#""slot_denied""#
+    assert oa_check_plan(r#"{"step":"key","same":false}"#) == r#""actor_mismatch""#
+    assert oa_check_plan(r#"{"step":"selection","same":false}"#) == r#""resource_mismatch""#
+    let reasons = r#"{"step":"decision","own":"expired","scope":"slot_denied","budget":"missing_bound"}"#
+    assert oa_check_plan(reasons) == r#""expired""#
+    assert oa_check_plan(reasons.replace("\"expired\"", "null")) == r#""slot_denied""#
+    assert oa_check_plan(r#"{"step":"decision","own":null,"scope":null,"budget":null}"#) == "null"
+}

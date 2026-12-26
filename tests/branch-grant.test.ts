@@ -3,7 +3,7 @@ import { mkdtemp, readFile, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { issueBranches } from "../integrations/harness/grant"
-import { branchGrant, branchScope } from "../src/branch-grant"
+import { branchGrant, branchScope, resolveBranchScope } from "../src/branch-grant"
 import { sha256Hex } from "../src/control-auth"
 import { KEY_PATTERN } from "../src/conversation-key"
 
@@ -47,4 +47,47 @@ describe("branch setup", () => {
     await expect(issueBranches([...args, "../other"], tmpdir())).rejects.toThrow()
     await expect(issueBranches([...args, ..."abcdefg"], tmpdir())).rejects.toThrow()
   })
+})
+
+test("branch authorization short-circuits environment reads and keeps refusals empty", async () => {
+  const token = "x".repeat(32)
+  const grant = {
+    tokenSHA256: await sha256Hex(token), runID: crypto.randomUUID(), tenantID: "tenant", agentID: "agent",
+    repository: "https://github.com/example/demo", baseBranch: "main", expectedBaseCommit: "a".repeat(40),
+    slots: ["tests"], expiresAt: "2099-01-01T00:00:00Z",
+  }
+  const request = new Request("https://example.test", { headers: { authorization: `Bearer ${token}` } })
+  for (const [grants, status, reads] of [
+    [undefined, 404, ["config"]],
+    [[grant, grant], 401, ["config", "config"]],
+    [Array(33).fill(grant), 503, ["config", "config"]],
+    [[grant], 503, ["config", "config", "db"]],
+  ] as const) {
+    const seen: string[] = []
+    const response = await resolveBranchScope(request, {
+      get BRANCH_MCP_GRANTS() { seen.push("config"); return JSON.stringify(grants) },
+      get TENANCY() { seen.push("db"); return undefined },
+      get TENANCY_MODE() { seen.push("mode"); return "strict" },
+    })
+    expect(seen).toEqual([...reads])
+    if (!(response instanceof Response)) throw new Error("Expected refusal")
+    expect(response.status).toBe(status)
+    expect(await response.text()).toBe("")
+  }
+
+  for (const mode of ["legacy", "strict"]) {
+    const seen: string[] = []
+    const response = await resolveBranchScope(request, {
+      BRANCH_MCP_GRANTS: JSON.stringify([grant]),
+      get TENANCY() {
+        seen.push("db")
+        return { prepare(): never { seen.push("query"); throw new Error("private database failure") } }
+      },
+      get TENANCY_MODE() { seen.push("mode"); return mode },
+    })
+    expect(seen).toEqual(mode === "legacy" ? ["db", "db", "mode"] : ["db", "db", "mode", "db", "query"])
+    if (!(response instanceof Response)) throw new Error("Expected refusal")
+    expect(response.status).toBe(503)
+    expect(await response.text()).toBe("")
+  }
 })

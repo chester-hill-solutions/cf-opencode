@@ -575,14 +575,16 @@ export class ConversationAutomations {
   private async explicitReceipt(stored: StoredAutomation, requestID: string, trigger: "manual" | "webhook", task: string): Promise<RunReceipt> {
     const at = this.now()
     const runID = crypto.randomUUID()
-    if (backend.automationsExplicitGate(stored) === "blocked_full") {
+    const gate = backend.automationsExplicitGate(stored)
+    if (gate === "blocked_full") {
       return backend.automationsExplicitBlockedReceipt<RunReceipt>(stored, {
-        runID, requestID, at, trigger, reason: "queue_full", applyPending: false,
+        runID, requestID, at, trigger, decision: gate,
       })
     }
-    if (backend.automationsExplicitScopeGate(stored, await this.options.scope()) === "blocked_scope") {
+    const decision = backend.automationsExplicitScopeGate(stored, await this.options.scope())
+    if (decision === "blocked_scope") {
       const receipt = backend.automationsExplicitBlockedReceipt<RunReceipt>(stored, {
-        runID, requestID, at, trigger, reason: "scope_changed", applyPending: true,
+        runID, requestID, at, trigger, decision,
       })
       if (backend.automationsReceiptPending(receipt)) await this.options.scheduleDelivery?.(at)
       return receipt
@@ -637,10 +639,9 @@ export class ConversationAutomations {
     const decision = backend.automationsOccurrenceDecision(stored, await this.options.scope(), occurrence)
     if (decision === "blocked_scope" || decision === "skipped_missed") {
       const runID = crypto.randomUUID()
-      const blocked = decision === "blocked_scope"
       return backend.automationsScheduledReceipt<RunReceipt>(stored, {
         runID, localDate: occurrence.localDate, dueAt: occurrence.dueAt, at: now,
-        status: blocked ? "blocked" : "skipped", reason: blocked ? "scope_changed" : "missed",
+        decision,
       })
     }
     const runID = crypto.randomUUID()

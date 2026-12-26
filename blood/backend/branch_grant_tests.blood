@@ -506,3 +506,12 @@ test "branch_grant resolve_branch_scope_status follows the exact 404/503/401/503
     assert branch_grant_resolve_status_abi(std.bytes.of_str(r#"{"hasGrants":true,"failed":false,"authorized":true,"tenancyPresent":true,"tenancyMode":5,"agentBelongs":true}"#), mut out) == -2
     assert branch_grant_resolve_status_abi(std.bytes.of_str(r#"{"hasGrants":true,"failed":false,"authorized":true,"tenancyPresent":true,"tenancyMode":null,"agentBelongs":true,"extra":1}"#), mut out) == -2
 }
+
+test "branch authorization requires one match before testing inclusive expiry" {
+    assert branch_unique_match(0) == 0
+    assert branch_unique_match(1) == 1
+    assert branch_unique_match(2) == 0
+    assert branch_grant_expired(1.0, 2.0) == 1
+    assert branch_grant_expired(2.0, 2.0) == 1
+    assert branch_grant_expired(3.0, 2.0) == 0
+}
