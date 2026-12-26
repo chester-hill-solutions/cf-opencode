@@ -1,0 +1,117 @@
+namespace aboiteau.backend
+
+// Continuations mirrored by GrantStep.
+priv const ACCESS_READY: i32 = 0
+priv const ACCESS_VERIFY: i32 = 1
+priv const ACCESS_INVALIDATE: i32 = 2
+priv const ACCESS_READ: i32 = 3
+priv const ACCESS_PARSE: i32 = 4
+priv const ACCESS_FORWARD: i32 = 5
+priv const ACCESS_BROWSER: i32 = 6
+priv const ACCESS_PUT: i32 = 7
+priv const ACCESS_DELETE: i32 = 8
+priv const ACCESS_UNSUPPORTED: i32 = 9
+priv const ACCESS_REVOKE: i32 = 10
+priv const ACCESS_RECEIPT: i32 = 11
+priv const ACCESS_GRANT: i32 = 12
+
+// An exception during verification
+// never reaches the invalidation decision.
+@export("access_freshness")
+pub fn access_freshness(active: i32, checked: i32, found: i32, pinned: i32) -> i32 {
+    if active != 1 { return ACCESS_READY }
+    if checked != 1 { return ACCESS_VERIFY }
+    if found == 1 && pinned == 1 { return ACCESS_READY }
+    ACCESS_INVALIDATE
+}
+
+@export("access_admin")
+pub fn access_admin(method: [u8], available: i32) -> i32 {
+    if available != 1 { return -1 }
+    if bytes_equal_text(method, "GET") { return ACCESS_READ }
+    if bytes_equal_text(method, "PUT") || bytes_equal_text(method, "DELETE") { return ACCESS_PARSE }
+    -2
+}
+
+@export("access_forward")
+pub fn access_forward(object_body: i32, array: i32) -> i32 {
+    if object_body == 1 && array == 0 { ACCESS_FORWARD } else { -3 }
+}
+
+@export("access_store")
+pub fn access_store(method: [u8]) -> i32 {
+    if bytes_equal_text(method, "GET") { return ACCESS_READ }
+    if bytes_equal_text(method, "POST") { return ACCESS_BROWSER }
+    if bytes_equal_text(method, "PUT") { return ACCESS_PUT }
+    if bytes_equal_text(method, "DELETE") { return ACCESS_DELETE }
+    ACCESS_UNSUPPORTED
+}
+
+@export("access_browser")
+pub fn access_browser(active: i32, user: i32, tenant: i32, agent: i32) -> bool {
+    active == 1 && user == 1 && tenant == 1 && agent == 1
+}
+
+@export("access_mutation")
+pub fn access_mutation(method: i32, fresh: i32, active: i32, keys: i32) -> i32 {
+    if fresh != 1 { return -4 }
+    if method == ACCESS_PUT {
+        if active == 1 { return -5 }
+        if keys != 7 { return -6 }
+        return 1
+    }
+    if method != ACCESS_DELETE || keys != 1 { return -7 }
+    if active == 1 { ACCESS_REVOKE } else { ACCESS_RECEIPT }
+}
+
+priv fn access_user(user: str) -> bool {
+    if user.is_empty() || user.len() > 256 { return false }
+    for i in 0..user.len() {
+        let c = user.byte(i)
+        if !tenancy_ascii_alnum(c) && c != '_' && c != '.' && c != ':' && c != '@' && c != '-' { return false }
+    }
+    true
+}
+
+@export("access_candidate")
+pub fn access_candidate(input: [u8], email: i32, hash: i32) -> bool {
+    if email != 1 || hash != 1 { return false }
+    let root = std.json.Cursor.new(input)
+    let .Some(user) = cursor_string(root, "userID") else { return false }
+    let .Some(team) = cursor_string(root, "slackTeamID") else { return false }
+    let .Some(tenant) = cursor_string(root, "tenantID") else { return false }
+    let .Some(agent) = cursor_string(root, "agentID") else { return false }
+    access_user(user) && valid_tenant_id_text(team) && valid_agent_ref(.Some(AgentRef { tenantID: tenant, agentID: agent }))
+}
+
+@export("access_mapped")
+pub fn access_mapped(count: f64) -> bool {
+    count > 0.0
+}
+
+@export("access_verified")
+pub fn access_verified(found: i32, email: i32, mappings: i32) -> i32 {
+    if found == 1 && email == 1 && mappings == 1 { ACCESS_GRANT } else { -8 }
+}
+
+// Only field names cross the boundary for host digests and private records.
+@export("access_layout")
+pub fn access_layout(mut out: [u8]) -> i32 {
+    write_text(r#"{"pin":["userID","tenantID","agentID","slackTeamID","channelHash","email","userCreated","tenantCreated","agentCreated","sharedCreated","targetCreated"],"receipt":["revision","updatedAt","grant"],"event":["action","revision","previousRevision"],"access":["name","revision"],"recipient":["tenantID","agentID","userID"],"grant":["tenantID","agentID","userID","slackTeamID","channelHash","channelCount"]}"#, mut out)
+}
+
+@export("access_failure")
+pub fn access_failure(code: i32, mut out: [u8]) -> i32 {
+    let reply = match code {
+        -1 => r#"{"status":503,"error":"Settings unavailable"}"#,
+        -2 => r#"{"status":405,"error":null}"#,
+        -3 => r#"{"status":400,"error":"Expected a grant request"}"#,
+        -4 => r#"{"status":409,"error":"Grant revision changed"}"#,
+        -5 => r#"{"status":409,"error":"Revoke existing access first"}"#,
+        -6 => r#"{"status":400,"error":"Specify the exact recipient and Slack team"}"#,
+        -7 => r#"{"status":400,"error":"Expected a revision"}"#,
+        -8 => r#"{"status":409,"error":"Recipient, shared agent or Slack mapping mismatch"}"#,
+        _ => { return -2 }
+    }
+    write_text(reply, mut out)
+}

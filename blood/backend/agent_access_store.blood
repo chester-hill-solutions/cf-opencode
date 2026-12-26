@@ -1,0 +1,67 @@
+namespace aboiteau.backend
+
+// ChoiceStep continuations. Only the route head includes literal path bytes.
+priv const CHOICE_TEAM: i32 = 1
+priv const CHOICE_GRANT: i32 = 2
+priv const CHOICE_SESSION: i32 = 3
+priv const CHOICE_READ: i32 = 4
+priv const CHOICE_PARSE: i32 = 5
+priv const CHOICE_BINDING: i32 = 6
+priv const CHOICE_WRITE: i32 = 7
+
+@export("choice_route")
+pub fn choice_route(head: [u8], size: i32, alphabet: i32) -> i32 {
+    if bytes_equal_text(head, "team/") { return CHOICE_TEAM }
+    if bytes_equal_text(head, "grant") { return CHOICE_GRANT }
+    if bytes_equal_text(head, "session/") && size >= 1 && size <= 128 && alphabet == 1 {
+        return CHOICE_SESSION
+    }
+    -1
+}
+
+@export("choice_authorize")
+pub fn choice_authorize(route: i32, owner: i32, db: i32) -> i32 {
+    if owner != 1 { return -1 }
+    if route == CHOICE_SESSION || (route == CHOICE_GRANT && db == 1) { return route }
+    -1
+}
+
+// String lengths use -1 for other types and -2 for explicit null.
+@export("choice_valid")
+pub fn choice_valid(user: i32, scope: i32, revision: i32) -> bool {
+    user >= 0 && scope > 0 && (revision == -2 || revision > 0)
+}
+
+@export("choice_current")
+pub fn choice_current(method: i32, missing: i32, valid: i32) -> i32 {
+    if missing != 1 && valid != 1 { return -2 }
+    if method == ACCESS_READ { return CHOICE_READ }
+    if method == ACCESS_BROWSER { return CHOICE_PARSE }
+    -3
+}
+
+@export("choice_compare")
+pub fn choice_compare(valid: i32, fresh: i32) -> i32 {
+    if valid != 1 { return -4 }
+    if fresh != 1 { return -5 }
+    CHOICE_BINDING
+}
+
+@export("choice_bound")
+pub fn choice_bound(found: i32, revoked: i32, session: i32, user: i32, owner: i32) -> i32 {
+    if revoked == 0 && access_browser(found, session, user, owner) { CHOICE_WRITE } else { -6 }
+}
+
+@export("choice_failure")
+pub fn choice_failure(code: i32, mut out: [u8]) -> i32 {
+    let reply = match code {
+        -1 => r#"{"status":403,"body":null}"#,
+        -2 => r#"{"status":503,"body":{"error":"Invalid selection"}}"#,
+        -3 => r#"{"status":405,"body":null}"#,
+        -4 => r#"{"status":400,"body":{"error":"Invalid selection"}}"#,
+        -5 => r#"{"status":409,"body":{"code":"agent_scope_changed","error":"Reload the active agent"}}"#,
+        -6 => r#"{"status":403,"body":{"error":"Access denied"}}"#,
+        _ => { return -2 }
+    }
+    write_text(reply, mut out)
+}

@@ -1,12 +1,10 @@
+import { accessGrant, grantLayout, GrantStep, project, type Candidate, type Grant, type Recipient } from "./blood/api-agent-access-grant"
 import { sha256Hex } from "./control-auth"
 import { readBoundedJsonResponse } from "./http-json"
 import { logEvent } from "./log"
-import { validAgentRef, validTenantID, type AgentRef, type TenancyDatabase } from "./tenancy"
+import type { TenancyDatabase } from "./tenancy"
 import { agentSettingsName, DEFAULT_AGENT, type SettingsEnv } from "./vault"
 
-type Recipient = AgentRef & { userID: string }
-type Candidate = Recipient & { slackTeamID: string }
-type Grant = Candidate & { channelHash: string; channelCount: number }
 type Action = "grant" | "revoke" | "invalidated"
 interface RecordState {
   revision: string
@@ -23,8 +21,13 @@ export function accessResponse(value: object, status = 200) {
   return Response.json(value, { status, headers: { "cache-control": "private, no-store" } })
 }
 
-function receipt({ revision, updatedAt, grant }: RecordState) {
-  return { revision, updatedAt, grant }
+function failure(code: GrantStep) {
+  const { error, status } = accessGrant.failure(code)
+  return error === null ? new Response(null, { status }) : accessResponse({ error }, status)
+}
+
+function receipt(record: RecordState) {
+  return project(record, grantLayout().receipt)
 }
 
 /** Never copy the email, auth headers or credential material into a receipt or log. */
@@ -32,7 +35,7 @@ async function commit(storage: DurableObjectStorage, current: RecordState, actio
   next?: { grant: Grant; fingerprint: string }): Promise<RecordState> {
   const revision = crypto.randomUUID()
   const record = { revision, updatedAt: Date.now(), grant: next?.grant ?? null, fingerprint: next?.fingerprint ?? null }
-  const event = { action, revision, previousRevision: current.revision }
+  const event = project({ action, revision, previousRevision: current.revision }, grantLayout().event)
   await storage.put({ [key]: record, [key + ":audit:" + revision]: { ...event, ...receipt(record) } })
   logEvent("tenancy.admin.browser-access", event)
   return record
@@ -75,74 +78,67 @@ async function identity(db: TenancyDatabase, grant: Candidate) {
     .first<IdentityRow>()
   if (!row) return null
   const mappings = await mappingSummary(row.channels)
-  if (!mappings.channelCount) return null
-  const pinned = [grant.userID, grant.tenantID, grant.agentID, grant.slackTeamID, mappings.channelHash,
-    row.email, row.userCreated, row.tenantCreated, row.agentCreated, row.sharedCreated, row.targetCreated]
+  if (!accessGrant.mapped(mappings.channelCount)) return null
+  const fields = { ...grant, ...row, ...mappings }
+  const pinned = grantLayout().pin.map(field => fields[field])
   return { email: row.email, name: row.name, mappings, fingerprint: await sha256Hex(JSON.stringify(pinned)) }
 }
 
 async function validated(storage: DurableObjectStorage, db: TenancyDatabase) {
   const current = (await storage.get<RecordState>(key)) ?? initial
-  if (!current.grant) return { current }
+  if (accessGrant.freshness(!!current.grant) === GrantStep.Ready || !current.grant) return { current }
   const verified = await identity(db, current.grant)
-  if (verified && verified.fingerprint === current.fingerprint) return { current, name: verified.name }
+  const step = accessGrant.freshness(true, true, !!verified, verified?.fingerprint === current.fingerprint)
+  if (step === GrantStep.Ready) return { current, name: verified?.name }
   return { current: await commit(storage, current, "invalidated") }
 }
 
-function parseGrant(input: Record<string, unknown>): Candidate | null {
-  const { tenantID, agentID, userID, slackTeamID } = input
-  if (Object.keys(input).length !== 7 || typeof userID !== "string" || typeof slackTeamID !== "string") return null
-  if (!/^[A-Za-z0-9_.:@-]{1,256}$/.test(userID) || !validTenantID(slackTeamID)) return null
-  if (typeof tenantID !== "string" || typeof agentID !== "string" || !validAgentRef({ tenantID, agentID })) return null
-  return { tenantID, agentID, userID, slackTeamID }
-}
-
 async function grantAccess(storage: DurableObjectStorage, db: TenancyDatabase, current: RecordState, body: Record<string, unknown>) {
-  if (current.grant) return accessResponse({ error: "Revoke existing access first" }, 409)
-  const candidate = parseGrant(body)
-  if (!candidate || typeof body.channelHash !== "string" || typeof body.email !== "string" || !body.email) return accessResponse({ error: "Specify the exact recipient and Slack team" }, 400)
+  const candidate = accessGrant.candidate(body)
+  if (!candidate) return failure(GrantStep.Invalid)
   const user = await identity(db, candidate)
-  if (!user || user.email !== body.email || user.mappings.channelHash !== body.channelHash) {
-    return accessResponse({ error: "Recipient, shared agent or Slack mapping mismatch" }, 409)
-  }
-  const grant = { ...candidate, ...user.mappings }
+  const step = accessGrant.verified(!!user, user?.email === body.email, user?.mappings.channelHash === body.channelHash)
+  if (step !== GrantStep.Grant || !user) return failure(GrantStep.Mismatch)
+  const grant = project({ ...candidate, ...user.mappings }, grantLayout().grant)
   const record = await commit(storage, current, "grant", { grant, fingerprint: user.fingerprint })
   return accessResponse(receipt(record))
-}
-
-function browserGrant(current: RecordState, body: Record<string, unknown>, name?: string) {
-  const grant = current.grant
-  const matches = grant && grant.userID === body.userID && grant.tenantID === body.tenantID && grant.agentID === body.agentID
-  return accessResponse({ access: matches ? { name, revision: current.revision } : null })
 }
 
 /** The target Settings queue owns the sole grant. No overwrite or stale revocation. */
 export async function grantStoreRoute(request: Request, storage: DurableObjectStorage, db: TenancyDatabase) {
   const { current, name } = await validated(storage, db)
-  if (request.method === "GET") return accessResponse({ ...receipt(current), mappings: await readSlackMappings(db) })
+  const method = accessGrant.store(request.method)
+  if (method === GrantStep.Read) return accessResponse({ ...receipt(current), mappings: await readSlackMappings(db) })
   const body = await request.json<Record<string, unknown>>()
-  if (request.method === "POST") return browserGrant(current, body, name)
-  if (current.revision !== body.expectedRevision) return accessResponse({ error: "Grant revision changed" }, 409)
-  if (request.method === "PUT") return grantAccess(storage, db, current, body)
-  if (request.method !== "DELETE" || Object.keys(body).length !== 1) return accessResponse({ error: "Expected a revision" }, 400)
-  return accessResponse(receipt(current.grant ? await commit(storage, current, "revoke") : current))
+  if (method === GrantStep.Browser) {
+    const matches = accessGrant.browser(current.grant, body)
+    return accessResponse({ access: matches ? project({ name, revision: current.revision }, grantLayout().access) : null })
+  }
+  const step = accessGrant.mutation(method, current.revision === body.expectedRevision, !!current.grant, Object.keys(body).length)
+  switch (step) {
+    case GrantStep.Verify: return grantAccess(storage, db, current, body)
+    case GrantStep.Revoke: return accessResponse(receipt(await commit(storage, current, "revoke")))
+    case GrantStep.Receipt: return accessResponse(receipt(current))
+    default: return failure(step)
+  }
 }
 
-export async function readAgentGrant(env: SettingsEnv, { tenantID, agentID, userID }: Recipient) {
+export async function readAgentGrant(env: SettingsEnv, recipient: Recipient) {
   const target = env.SETTINGS.getByName(agentSettingsName(DEFAULT_AGENT))
-  const result = await target.fetch(grantURL, { method: "POST", body: JSON.stringify({ tenantID, agentID, userID }) })
+  const result = await target.fetch(grantURL, { method: "POST", body: JSON.stringify(project(recipient, grantLayout().recipient)) })
   if (!result.ok) throw new Error("Agent grant unavailable")
   return (await result.json<{ access: { name: string; revision: string } | null }>()).access
 }
 
 /** Only the API bearer route can forward operator commands. POST is reserved for internal reads. */
 export async function adminGrantRoute(request: Request, settings?: SettingsEnv["SETTINGS"]) {
-  if (!settings) return accessResponse({ error: "Settings unavailable" }, 503)
   const { method } = request
-  if (!["GET", "PUT", "DELETE"].includes(method)) return new Response(null, { status: 405 })
+  const step = accessGrant.admin(method, !!settings)
+  if (!settings || step === GrantStep.Unavailable || step === GrantStep.Method) return failure(step)
   const target = settings.getByName(agentSettingsName(DEFAULT_AGENT))
-  if (method === "GET") return target.fetch(grantURL)
+  if (step === GrantStep.Read) return target.fetch(grantURL)
   const input = await readBoundedJsonResponse(new Response(request.body), 4096, 5000).catch(() => null)
-  if (!input || typeof input !== "object" || Array.isArray(input)) return accessResponse({ error: "Expected a grant request" }, 400)
+  const forward = accessGrant.forward(input)
+  if (forward !== GrantStep.Forward) return failure(forward)
   return target.fetch(grantURL, { method, body: JSON.stringify(input) })
 }
