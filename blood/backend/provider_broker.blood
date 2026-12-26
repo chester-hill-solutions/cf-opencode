@@ -12,6 +12,7 @@ pub struct ProviderBrokerPlan {
     settings: Vec<str>
     access: Vec<str>
     proof: Vec<str>
+    egress: BrokerEgressPlan
     denied: u64
     unavailable: str
 }
@@ -27,6 +28,20 @@ pub fn provider_broker_plan() -> ProviderBrokerPlan {
         settings: ["eligible", "sameRevision"],
         access: ["binding", "enabled", "local"],
         proof: ["conversation", "unexpired"],
+        egress: BrokerEgressPlan {
+            request: ["probe", "authorize", "normalize", "requireUpstream", "consume", "uuid", "reserve", "infer"],
+            reported: broker_completion("reported"),
+            rejected: broker_completion("rejected"),
+            unknown: broker_completion("unknown"),
+            failure: 502,
+            kind: "chat",
+            mode: "model",
+            prefix: "chatcmpl-",
+            status: "completed",
+            store: false,
+            background: false,
+            includeUsage: true,
+        },
         denied: 403,
         unavailable: "Isolated provider unavailable",
     }
@@ -47,4 +62,33 @@ pub fn provider_broker_expiry(created: f64) -> f64 {
 pub fn provider_broker_admission(active: i32, cancelled: i32, calls: f64, consume: i32) -> i32 {
     if active == 0 || cancelled != 0 || calls >= 8.0 { return 0 }
     if consume != 0 { 2 } else { 1 }
+}
+
+@derive(std.Json)
+pub struct BrokerEgressPlan {
+    request: Vec<str>
+    reported: Vec<str>
+    rejected: Vec<str>
+    unknown: Vec<str>
+    failure: u64
+    kind: str
+    mode: str
+    prefix: str
+    status: str
+    store: bool
+    background: bool
+    includeUsage: bool
+}
+
+priv fn broker_completion(outcome: str) -> Vec<str> {
+    match model_settlement(outcome) {
+        "report" => ["charge", "serialize"],
+        "reject" => ["release", "fail"],
+        _ => ["fail"],
+    }
+}
+
+@export("provider_broker_refusal")
+pub fn provider_broker_refusal(status: f64) -> i32 {
+    if status == 429.0 { 429 } else { 503 }
 }

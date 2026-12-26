@@ -123,6 +123,15 @@ priv fn cj_poll(f: ChannelJobFacts, delay: u64) -> u64 {
     if f.age > 360_000.0 { 1_800_000 } else { delay }
 }
 
+// Both the durable job and the inline broker retain uncertain holds.
+priv fn model_settlement(outcome: str) -> str {
+    match outcome {
+        "reported" => "report",
+        "rejected" => "reject",
+        _ => "retain",
+    }
+}
+
 pub fn channel_job_plan(f: ChannelJobFacts) -> ChannelJobPlan {
     let done = ChannelJobPlan { effects: [] }
     match f.stage {
@@ -176,10 +185,10 @@ pub fn channel_job_plan(f: ChannelJobFacts) -> ChannelJobPlan {
         },
         "dispatch" => if f.cancelled { ChannelJobPlan { effects: ["reject", "save", "settle"], delay: 2000 } } else { ChannelJobPlan { effects: ["recheck"] } },
         "recheck" => if f.ok { ChannelJobPlan { effects: ["infer"] } } else { ChannelJobPlan { effects: ["reject", "save", "settle"], delay: 2000 } },
-        "inferred" => match f.outcome {
-            "reported" => ChannelJobPlan { effects: ["report", "save", "settle"], delay: 2000 },
-            "rejected" => ChannelJobPlan { effects: ["reject", "save", "settle"], delay: 2000 },
-            _ => cj_failure("usage_unknown"),
+        "inferred" => {
+            let effect = model_settlement(f.outcome)
+            if effect == "retain" { return cj_failure("usage_unknown") }
+            ChannelJobPlan { effects: [effect, "save", "settle"], delay: 2000 }
         },
         "settled" => {
             let plan = if f.cancelled { cj_cancel("") } else if f.result { cj_complete(f) } else { cj_failure("model_rejected") }

@@ -6927,3 +6927,54 @@ The broker suffix check and retained routes share one lowercase digest check.
 All 4,728 synthetic key mutations and edge cases matched, including malformed
 private keys that must remain isolated. Median identity lookup fell from
 4.06 to 3.32 µs (seven rounds of 2,000 calls).
+
+### Broker egress
+
+`provider_broker_plan` includes the ordered request and completion effects
+read once by `src/blood/api-provider-broker.ts`. A probe supplies the scope
+for authorization. A native response from authorization or normalization
+ends the sequence unchanged. Only a normalized request with upstream input
+consumes an admission, generates an ID and reserves a hold. The sole new
+runtime argument to Blood is a numeric reservation refusal: exactly 429
+stays 429, all others become 503.
+
+`model_settlement` shares the channel job's usage policy. The inline broker
+retains the hold on unknown usage and returns 502, releases it before 502
+on rejection, and settles the reported charge before creating the chat
+reply. Exceptions stop execution with an empty 403, without retry or
+compensating settlement. The Worker owns credentials, hashes, request and
+reply contents, IDs, time, holds, storage, native exceptions and I/O.
+
+Against `2400c44d`, 108 synthetic Bun cases matched response status, body,
+pass-through identity and ordered mock arguments across both stream modes,
+three inference outcomes, refusals and injected exceptions. Median warm
+times in µs (original → port, 29 alternating batches of 500 after three
+warmups, including tracing, no live I/O): reported 0.83 → 1.69, unknown
+0.54 → 1.29, rejected 0.53 → 1.42. Zero-import Wasm: 18,423,544 bytes,
+SHA-256 `cdc1ce5ac5901cd045e04dd499aadc5a74ef1ba1703cf3f2be420bc135a927a3`.
+
+### Provider agent
+
+`provider_agent_plan` supplies the isolated conversation prefix, dispatch
+paths, delivery settings, deadlines, errors and ordered reply checks to
+`src/blood/api-provider-agent.ts`. Admission reuses
+`valid_workspace_access_turn_id`: `turn_` plus 36 lowercase hex digits or
+dashes in any arrangement takes precedence over retry, then the original
+status passes through. Only cancellation accepts a 409 as confirmation.
+
+Observation checks identity and unknown outcome before approval, then
+terminal states. Running turns alone read questions; an unscoped or matching
+question requests input. Only completion without a truthy settlement reads
+the transfer source. The host parses it and checks identity and size before
+hashing. Blood receives bounded admission IDs, state and attention tags,
+flags and HTTP status. Routing handles, raw bodies, hashes, credentials,
+storage and I/O stay on the host.
+
+Against `34136290`, 793 synthetic Bun cases matched results, errors and
+ordered mock traces (target, URL, method, body, deadline, conversation
+header and JSON reads). Median warm µs (original → port, 29 alternating
+batches of 500 after three warmups, mocked timeouts and I/O): start
+2.16 → 2.34, running with question 2.48 → 2.60, completed with digest
+15.67 → 10.72, cancel conflict 2.06 → 2.16, delete 2.05 → 1.96.
+Zero-import Wasm: 18,431,263 bytes, SHA-256
+`f9904b669883f53ac6315bc6492169e0018345be4de120fa2d8434d9ce164db2`.
