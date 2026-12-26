@@ -30,14 +30,17 @@ export const registry = {
   layout(): Layout {
     return cached ??= JSON.parse(callOut(wasm.registry_layout))
   },
-  route(method: string, path: string, scope: string | null) {
-    return wasm.registry_route(+(method === "GET"), +(method === "POST"), +(path === this.layout().list), +!!scope)
+  routeFacts(get: boolean, post: boolean, list: boolean, scope: string | null) {
+    return wasm.registry_route(+get, +post, +list, +!!scope)
   },
   write(key: unknown, path: string, branch: unknown) {
     return wasm.registry_write(+!!key, +(path === this.layout().delete), +(branch !== undefined))
   },
   conversations(rows: Iterable<RegistryItem>, step: RegistryStep.Summary | RegistryStep.Full) {
-    const entries = [...rows].sort((a, b) => wasm.registry_order(a.lastSeenAt - b.lastSeenAt))
+    // Ask for the direction once. Native subtraction preserves getter order
+    // and JS coercion, including ties for invalid timestamps.
+    const descending = wasm.registry_order(1) < 0
+    const entries = [...rows].sort((a, b) => descending ? b.lastSeenAt - a.lastSeenAt : a.lastSeenAt - b.lastSeenAt)
     if (step === RegistryStep.Full) return entries
     const keys = projection(false)
     return entries.map(({ key, lastSeenAt }) => project<RegistryItem, keyof RegistryItem>({ key, lastSeenAt }, keys))

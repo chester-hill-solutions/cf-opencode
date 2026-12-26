@@ -6245,3 +6245,11 @@ An isolated build matched 62,232 comparisons against `60bbcb7e` for property
 read order, exceptions, booleans, routing, response bytes and headers.
 Seven warmed rounds of 10,000 calls measured median times of 0.03 → 0.22 µs
 for an empty environment and 0.93 → 2.36 µs for configured signup.
+
+### Conversation registry read order
+
+A second comparison against `affda8ad` added observable method, URL and
+timestamp getters and injected failures. All 1,215 traces matched after
+deferring scope reads to lists and delete-path reads to valid POSTs.
+The adapter now queries the Blood sort direction once per list and uses
+native subtraction in the original operand order.
