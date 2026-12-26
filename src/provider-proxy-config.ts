@@ -1,8 +1,5 @@
 import { channelModel } from "./provider-channel/types"
-import {
-  PROVIDER_PROXY_HOST,
-  PROVIDER_PROXY_ID,
-} from "./provider-egress"
+import { config as proxy } from "./blood/api-provider-egress"
 
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const PROXY_TOKEN = /^prx_[0-9a-f]{64}$/
@@ -26,13 +23,13 @@ export function providerProxyConfig(model: string, token: string): ProviderProxy
   if (!PROXY_TOKEN.test(token)) throw new TypeError("invalid provider proxy token")
 
   return {
-    model: `${PROVIDER_PROXY_ID}/${model}`,
+    model: `${proxy.id}/${model}`,
     providers: {
-      [PROVIDER_PROXY_ID]: {
+      [proxy.id]: {
         name: "Scoped provider proxy",
         package: "@opencode/ai/providers/openai-compatible",
         settings: {
-          baseURL: `http://${PROVIDER_PROXY_HOST}/v1`,
+          baseURL: `http://${proxy.host}/v1`,
           apiKey: token,
         },
         models: {
