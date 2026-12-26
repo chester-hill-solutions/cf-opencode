@@ -7109,3 +7109,74 @@ The host inserts the encoded token in the final link and escapes apostrophes
 in HTML. A synthetic memory regression failed before the change and passed
 afterward. All 1,728 template and link comparisons matched; median verification
 rendering was 6.04 → 5.28 µs (11 batches of 1,000).
+
+### Runtime quiescence
+
+`runtime_quiescence` checks scalar evidence after each ordered native read.
+The host reads the generation, waits for idle, then reads session, context,
+inbox, permissions, forms and each form detail before rechecking generation.
+An invalid record stops the scan. Abort takes precedence over known evidence
+errors, and unexpected failures receive a generic message.
+
+`runtime_quiescence_timeout` uses a direct f64 argument to preserve positive
+fractions and the original handling of NaN and infinities. The host uses the
+returned duration for one shared abort timer. A zero result is invalid.
+
+Blood returns a fresh `QuiescenceOut` with ordered slots and the four proof
+flags. The host fills the slots with the original strings and context digest,
+then uses the existing operator proof canonicalizer and Web Crypto hash.
+The new portal receives no IDs, generations, context, reasoning, permission
+records or form contents. Canonical context serialization stays host-side.
+
+### Device grant and provider credential custody (2026-12-25)
+
+`device-credentials.ts` takes a detached host JSON snapshot, preserving omitted
+fields, non-finite markers, key order and lone-surrogate replacement. Renewal
+and commit share per-call array indices. Blood selects the first matching
+entry and evaluates expiry and device facts. The host restores that entry,
+fills the JSON request's `refresh_token` field and merges rotated values
+using Blood's expiry. Token validation uses nonempty string stand-ins;
+organization comparisons use temporary string IDs. Catalogue matching sees
+only credential and integration IDs from each credential. No recursive
+field-name substitution touches ordinary metadata.
+
+At `cedb3212` all nine synthetic memory scans failed. After projection all
+nine passed, including invalid-token and key-commit paths. Run
+`bun test tests/device-credentials.test.ts` for the scans and raw ABI
+differential. Only use synthetic inputs: the differential and benchmark
+deliberately exercise the old raw calls. These tests cover the specified
+wrappers; they provide no guarantee of JavaScript heap erasure or protection
+for unrelated callers, catalogue data, IDs, labels or issuer strings.
+
+`bun bench/device-credentials.ts` on Bun 1.4.4, median of five 500-call
+batches after 100 warmups, microseconds per call (raw → projected):
+
+| Token bytes each | Renew | Apply | Token | Commit | Catalogue |
+| --- | --- | --- | --- | --- | --- |
+| 64 | 9.83 → 9.12 | 7.56 → 5.07 | 2.06 → 2.46 | 6.11 → 7.13 | 8.46 → 7.95 |
+| 4096 | 22.84 → 17.61 | 27.20 → 18.40 | 13.14 → 9.28 | 18.62 → 14.09 | 17.54 → 15.52 |
+
+### Provider egress (2026-12-25)
+
+`provider_egress.blood` supplies fixed proxy configuration, grant admission,
+strict expiry, request and response guards, byte limits and exact error replies.
+`src/blood/api-provider-egress.ts` calls the zero-import module directly.
+A scalar guard returns zero to continue or a reply code to stop. The adapter
+checks scope fields in order before the envelope and again after reading and
+validating the body. Declared overflow cancels the body; streamed overflow and
+read failures cancel the reader before releasing its lock. On success the
+content-type read precedes the 204/205 checks. On failure cancellation precedes
+the final status read that distinguishes 429 from 502.
+
+The host owns URL parsing, random bytes, CHS `hashOpaqueToken`, constant-time
+digest comparison, credential syntax, UTF-8 decoding, JSON parsing and transport.
+Only numeric observations and booleans enter the new exports. The separate
+review webhook MIME validator receives a bounded media type without parameters.
+Tokens, digests, URL credentials, provider keys and raw payloads stay in the host.
+
+A local comparison against `4cf24af6` matched 67 synthetic cases covering grant
+errors, request and scope getters, MIME, limits, payloads, upstream reads and
+cancellation. Bun 1.4.4, median of five 500-request batches after 100 warmups,
+with synthetic streams and stubbed fetch: GET rejection 2.53 → 3.06 µs;
+successful POST 31.71 → 11.45 µs. These timings include the host hashing change
+and exclude network latency.

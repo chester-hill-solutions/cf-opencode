@@ -79,6 +79,44 @@ describe("provider egress grant", () => {
 })
 
 describe("provider egress proxy", () => {
+  test("short-circuits invalid scope and endpoint before subsequent getters", async () => {
+    const { scope, token } = await grant()
+    const request = incoming(token)
+    Object.defineProperty(request, "headers", { get() { throw new Error("unexpected header read") } })
+    Object.defineProperty(request, "method", { get() { throw new Error("unexpected method read") } })
+    Object.defineProperty(request, "url", { get() { throw new Error("unexpected URL read") } })
+    const invalid = { ...scope, conversationID: "" }
+    Object.defineProperty(invalid, "model", { get() { throw new Error("unexpected model read") } })
+    const spy = ports()
+    expect((await proxyProviderRequest(request, invalid, spy.value)).status).toBe(403)
+    expect((await proxyProviderRequest(request, scope, spy.value)).status).toBe(404)
+    expect(spy.counts()).toEqual({ credentialCalls: 0, fetchCalls: 0 })
+  })
+
+  test("observes upstream status around header reads and cancellation", async () => {
+    const { scope, token } = await grant()
+    const reads: string[] = []
+    async function run(status: number) {
+      reads.length = 0
+      const response = new Response(null)
+      const stream = new ReadableStream({ cancel() { reads.push("cancel") } })
+      Object.defineProperties(response, {
+        status: { get() { reads.push("status"); return status } },
+        headers: { get() { reads.push("headers"); return new Headers() } },
+        body: { get() { reads.push("body"); return stream } },
+      })
+      return proxyProviderRequest(incoming(token), scope, ports({ fetch: async () => response }).value)
+    }
+    expect((await run(204)).status).toBe(204)
+    expect(reads).toEqual(["status", "status", "headers", "status", "status"])
+    expect((await run(205)).status).toBe(205)
+    expect(reads).toEqual(["status", "status", "headers", "status", "status", "status"])
+    expect((await run(429)).status).toBe(429)
+    expect(reads).toEqual(["status", "status", "body", "cancel", "status"])
+    expect((await run(199)).status).toBe(502)
+    expect(reads).toEqual(["status", "body", "cancel", "status"])
+  })
+
   test("sends only the bounded, model-scoped request to the fixed upstream", async () => {
     const { scope, token } = await grant()
     const body = JSON.stringify({ model: "gpt-test", messages: [{ role: "user", content: "hello" }], stream: true })

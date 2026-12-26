@@ -1,0 +1,74 @@
+namespace aboiteau.backend
+
+// Scalar observations only. Each guard runs before the host reads the next
+// property. Zero continues; a positive result identifies the terminal reply.
+@export("provider_egress_config")
+pub fn provider_egress_config(mut out: [u8]) -> i32 {
+    write_text(r#"{"host":"provider.aboiteau","path":"/v1/chat/completions","id":"aboiteau-proxy","ttl":900000,"url":"https://api.openai.com/v1/chat/completions","grantError":"invalid provider proxy grant scope","json":"application/json","events":"text/event-stream","method":"POST","cache":"no-store","redirect":"manual","prefix":"prx_"}"#, mut out)
+}
+
+@export("provider_egress_guard")
+pub fn provider_egress_guard(stage: i32, fact: f64) -> i32 {
+    // Keep in sync with Guard in api-provider-egress.ts.
+    match stage {
+        1 => if fact == 1.0 { 0 } else { 1 }, // scope
+        2 => if fact == 1.0 { 0 } else { 2 }, // endpoint
+        3 => if fact == 1.0 { 0 } else { 3 }, // method
+        4 => if fact == 1.0 { 0 } else { 4 }, // MIME
+        5 => if fact == 1.0 { 0 } else { 5 }, // authorization
+        6 => if fact == 1.0 { 0 } else { 6 }, // reader
+        7 => if std.f64.is_finite(fact) && fact > 1048576.0 { 7 } else { 0 },
+        8 => if fact > 1048576.0 { 7 } else { 0 },
+        9 => if fact == 1.0 { 0 } else { 8 }, // decode
+        10 => if fact == 1.0 { 0 } else { 9 }, // object
+        11 => if fact == 1.0 { 0 } else { 10 }, // model
+        12 => if fact == 1.0 { 0 } else { 11 }, // stream
+        13 => if fact >= 1.0 && fact <= 4096.0 { 0 } else { 12 }, // printable credential length
+        14 => if fact == 429.0 { 13 } else { 14 }, // after cancellation
+        _ => -2,
+    }
+}
+
+@export("provider_egress_reply")
+pub fn provider_egress_reply(code: i32, mut out: [u8]) -> i32 {
+    let reply: str = match code {
+        1 => r#"{"status":403,"error":"provider proxy grant expired or invalid"}"#,
+        2 => r#"{"status":404,"error":"provider proxy endpoint not found"}"#,
+        3 => r#"{"status":405,"error":"method not allowed"}"#,
+        4 => r#"{"status":415,"error":"content type must be application/json"}"#,
+        5 => r#"{"status":401,"error":"invalid provider proxy authorization"}"#,
+        6 => r#"{"status":400,"error":"invalid request body"}"#,
+        7 => r#"{"status":413,"error":"request body too large"}"#,
+        8 => r#"{"status":400,"error":"invalid JSON request body"}"#,
+        9 => r#"{"status":400,"error":"request body must be a JSON object"}"#,
+        10 => r#"{"status":403,"error":"model is outside provider proxy scope"}"#,
+        11 => r#"{"status":400,"error":"stream must be a boolean"}"#,
+        12 => r#"{"status":503,"error":"provider unavailable"}"#,
+        13 => r#"{"status":429,"error":"provider unavailable"}"#,
+        14 => r#"{"status":502,"error":"provider unavailable"}"#,
+        _ => { return -2 }
+    }
+    write_text(reply, mut out)
+}
+
+// Status is deliberately observed again for each comparison.
+@export("provider_egress_status")
+pub fn provider_egress_status(step: i32, status: f64) -> bool {
+    match step {
+        1 => status >= 200.0,
+        2 => status < 300.0,
+        3 => status == 204.0,
+        4 => status == 205.0,
+        _ => false,
+    }
+}
+
+@export("provider_egress_grant")
+pub fn provider_egress_grant(conversation: bool, model: bool, finite: bool) -> bool {
+    conversation && model && finite
+}
+
+@export("provider_egress_active")
+pub fn provider_egress_active(now: f64, expires: f64) -> bool {
+    now < expires
+}
