@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers"
 import { Lifecycle } from "agents/lifecycle"
-import { ClientError } from "@opencode/client"
+import { countFailure, decide, hasContainer, imageBinding, pendingSync, recycleClient, releaseStopped, Step, syncBlocked } from "./blood/conversation-client"
 import { type makeClient, withPortClient, type ContainerPort } from "./opencode"
 import { ConversationStore, type BudgetReservation } from "./state"
 import type { ConversationEvent } from "./events"
@@ -55,7 +55,6 @@ import { staleAction } from "./lifecycle"
 import { withCleanupUsage } from "./conversation/cleanup-usage"
 import { GITHUB_TOKEN_KEY, conversationSettings, workspaceID } from "./vault"
 import { LEGACY_ACCOUNT_STATE_KEY } from "./tenancy"
-import { AccountingPolicyError } from "./accounting-policy"
 import { WorkspaceRepositoryConflictError } from "./workspace-repository"
 import { AgentProviderAccount } from "./conversation/agent-providers"
 import type { ConversationJobPayload } from "./conversation/jobs"
@@ -860,10 +859,9 @@ export class Conversation extends DurableObject<Env> {
 
   private async workspaceSyncBlocked(): Promise<boolean> {
     const state = await this.store.get()
-    if ((state.phase ?? "idle") !== "idle" || state.queue?.length || state.budgetReservation || state.settlementError) return true
-    if (this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active) return true
-    return (await Promise.all([this.runtimeUpgrades.hasPending(), this.providerRepair.hasPending(),
-      this.workspaceLifecycle.hasPending()])).some(Boolean)
+    if (syncBlocked(state, () => this.wakeBusy(Wake.RetryAdmission))) return true
+    return pendingSync(await Promise.all([this.runtimeUpgrades.hasPending(), this.providerRepair.hasPending(),
+      this.workspaceLifecycle.hasPending()]))
   }
 
   private workspacePreflight(request: Request): Promise<Response> {
@@ -1039,12 +1037,10 @@ export class Conversation extends DurableObject<Env> {
   /** Start the container, preferring a snapshot when one is available. */
   private async startContainer(): Promise<boolean> {
     const container = this.ctx.container
-    if (!container) throw new Error("no container bound")
-    const imageBinding = await this.ctx.storage.get<unknown>("containerImageVariant")
-    if (imageBinding !== undefined && imageBinding !== "evented") {
-      throw new Error("unknown container image binding; refusing to fall back")
-    }
-    if (imageBinding === "evented") this.runtime.bindImage("evented")
+    if (!hasContainer(container)) throw new Error("no container bound")
+    const binding = imageBinding(await this.ctx.storage.get<unknown>("containerImageVariant"))
+    if (binding === Step.Refuse) throw new Error("unknown container image binding; refusing to fall back")
+    if (binding === Step.Bind) this.runtime.bindImage("evented")
     // Resolve and durably bind the selected image before token creation or
     // lease acquisition. A canary capacity retry then reuses this binding.
     await this.images.prepareContainerImageVariant(container)
@@ -1054,7 +1050,7 @@ export class Conversation extends DurableObject<Env> {
     try {
       return await this.startBoundContainer(container)
     } catch (error) {
-      if (await this.runtime.stop()) await this.leases.releaseAfterStop()
+      if (releaseStopped(await this.runtime.stop())) await this.leases.releaseAfterStop()
       throw error
     }
   }
@@ -1229,28 +1225,22 @@ export class Conversation extends DurableObject<Env> {
       this.consecutiveFailures = 0
       return result
     } catch (error) {
-      if (error instanceof AccountingPolicyError || error instanceof IdleClosePendingError || error instanceof WorkspaceRepositoryConflictError || error instanceof ProviderRepairError || error instanceof WorkspaceMaintenanceError) throw error
-      // An invalid command/form or an unsupported optional endpoint does not
-      // prove the container is wedged. Never recycle live work for that. Real
-      // transport failures keep the existing recovery behavior.
-      if (!recoverOnRejection && !(error instanceof ClientError && error.reason === "Transport")) throw error
-      // A cold start that outlasts the wait is slow, not wedged; never recycle it.
-      if (error instanceof Error && error.message.includes("did not become ready")) throw error
+      if (!countFailure(error, recoverOnRejection)) throw error
       this.consecutiveFailures++
-      // Two consecutive failures: assume the container is wedged and recycle it.
-      const recycle = this.consecutiveFailures >= 2
+      const recycle = recycleClient(this.consecutiveFailures)
       if (recycle) {
         this.consecutiveFailures = 0
         void this.count("container.recycled")
         logEvent("container.recycled")
       }
-      if (used) {
+      if (decide(Step.Borrowed, Boolean(used)) === Step.Port) {
         await this.runtimeAccess.exclusive(async () => {
           // A newer prepare may have replaced this generation after the read
           // borrow ended. Never invalidate or destroy that newer runtime.
-          if (this.runtime.apiPort !== used!.port || this.runtime.generation !== used!.generation) return
+          const step = decide(Step.Port, this.runtime.apiPort === used!.port)
+          if (step !== Step.Generation || decide(step, this.runtime.generation === used!.generation) !== Step.Invalidate) return
           this.runtime.invalidate()
-          if (recycle && await this.runtime.stop()) await this.leases.releaseAfterStop()
+          if (decide(Step.Recycle, recycle) === Step.Stop && releaseStopped(await this.runtime.stop())) await this.leases.releaseAfterStop()
         })
       }
       throw error
@@ -1259,12 +1249,13 @@ export class Conversation extends DurableObject<Env> {
 
   /** Prepare the runtime without acquiring a second RuntimeAccess borrow. */
   private async ensureReadyOwned(): Promise<ContainerPort> {
-    if (!this.key) throw new Error("conversation identity unavailable; runtime preparation is blocked")
-    if (await this.workspaceLifecycle.hasPending()) throw new WorkspaceMaintenanceError()
-    if (!this.providerRepair.active && await this.providerRepair.hasPending()) throw new ProviderRepairError("PROVIDER_REPAIR_PENDING")
+    if (decide(Step.Identity, Boolean(this.key)) === Step.Refuse) throw new Error("conversation identity unavailable; runtime preparation is blocked")
+    if (decide(Step.PendingMaintenance, Boolean(await this.workspaceLifecycle.hasPending())) === Step.Maintenance) throw new WorkspaceMaintenanceError()
+    const step = decide(Step.Active, Boolean(this.providerRepair.active))
+    if (step === Step.PendingRepair && decide(step, Boolean(await this.providerRepair.hasPending())) === Step.Repair) throw new ProviderRepairError("PROVIDER_REPAIR_PENDING")
     await this.idleClose.beforePrepareOwned()
     const port = await this.runtime.ensureReady(() => this.readiness.prepare())
-    if (!this.providerRepair.active) await this.providerRepair.verifyPrepared(port)
+    if (decide(Step.PreparedActive, Boolean(this.providerRepair.active)) === Step.Verify) await this.providerRepair.verifyPrepared(port)
     await this.workspaceSync.arm().catch(() => {})
     return port
   }

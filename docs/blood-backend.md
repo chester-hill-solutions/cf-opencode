@@ -8126,3 +8126,28 @@ time rose from 0.41 to 1.16 µs per call with a fixed clock and mocked I/O.
 Focused runs passed 11 native, 20 Bun and 27 Workers tests (one worker).
 Blood build, check and lint, typecheck and quality passed. The Wasm has
 zero imports.
+
+### Conversation client recovery, preparation and workspace sync
+
+`conversation_client.blood` orders the host's observations. The typed ABI
+takes a step and a boolean, or the numeric failure count for the recycle
+threshold. Error objects, message text, credentials, bindings, ports and
+generation IDs stay in the host. The five policy exceptions short-circuit
+before transport and slow-start checks. A second counted failure resets the
+counter even when no port was borrowed. With exclusive access, port identity
+must match before reading the generation. Only a confirmed stop releases the
+lease, including after a failed bound start.
+
+Preparation checks maintenance before repair and samples repair activity
+again after readiness. Startup validates the stored binding before selecting
+an image, obtaining a token and acquiring a lease. Workspace sync reuses the
+wake activity checks and launches all three pending probes together only
+after the local checks pass.
+
+Against `d8758ff3`, 3,136 in-memory cases plus 13,496 injected-fault
+comparisons matched across the four methods. The harness traced prototype
+and getter reads, clock calls, error and port identity, counters and effects.
+A fixed-clock Bun benchmark with mocked I/O and equal shares of the four
+methods measured 1.91 µs before and 2.27 µs after per call, including fixture
+setup (median of nine alternating 8,000-call batches after two warmups).
+The zero-import Wasm grew by 1,178 bytes to 19,458,776 bytes.
