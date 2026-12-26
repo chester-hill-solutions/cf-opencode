@@ -5291,3 +5291,30 @@ checks add Wasm calls to preserve native short-circuit errors.
 `check:blood` passed with zero lint findings; `test:blood` passed 1,434 tests
 (five new).
 Seven targeted Bun suites passed 97 tests. Typecheck and quality passed without ratchet changes.
+
+### Slack automation destination
+
+`slack_destination.blood` checks the seven registry fields, matches the
+conversation and scope with `is_conversation_key` and
+`automations_same_scope_values`, builds the thread URL, and verifies Slack's
+identity and permalink responses. The host enforces the 4,096-code-unit
+limit before JSON parsing, checks token presence before calling the existing
+Slack actor verdict, and owns credentials, abort signals, HTTP and bounded
+response parsing. The portal projects only the fields needed from Slack.
+JSON-escaped string contents preserve lone UTF-16 surrogates; scope lengths
+are measured before escaping. Missing binding IDs remain distinct from null.
+
+A temporary Bun 1.4.4 differential against
+`git show 056d0ca1:src/slack-automation-destination.ts` matched 1,283
+outcomes including field order, environment reads, mocked fetch traces and
+errors. Median microseconds per call before → after (two warm-ups, seven
+alternating batches of 1,000, or 150 for mocked verification): authorized
+resolution 1.69 → 6.61, team denial 1.43 → 4.32, view 0.16 → 1.91,
+verification 20.40 → 26.25. The additional serialization and Wasm calls
+cost most on the synchronous paths.
+
+`build:blood` produced 18,083,716 bytes with zero imports, SHA-256
+`fe9b54f57ae1a4b60881052ed01bc10e601f37c7436bdfe9d07ea73acdd559cf`.
+`check:blood` passed with zero lint findings; `test:blood` passed 1,437
+tests (three new). Five targeted Bun suites passed 36 tests.
+Typecheck and quality passed without ratchet changes.
