@@ -1,0 +1,30 @@
+namespace aboiteau.backend
+
+test "agent automations accepts only a single owned cursor or no cursor" {
+    assert agent_automations_cursor(0, false)
+    assert agent_automations_cursor(1, true)
+    assert !agent_automations_cursor(1, false)
+    assert !agent_automations_cursor(2, true)
+}
+
+test "agent automations bounds the registry and checks continuation before fanout" {
+    assert !agent_automations_size(false, 0, 12)
+    assert agent_automations_size(true, 12, 12)
+    assert !agent_automations_size(true, 13, 12)
+    assert agent_automations_registry(true, true, false, false)
+    assert agent_automations_registry(true, false, true, true)
+    assert !agent_automations_registry(false, true, false, false)
+    assert !agent_automations_registry(true, false, false, true)
+    assert !agent_automations_registry(true, false, true, false)
+}
+
+test "agent automations forgets only confirmed empty provisional schedules" {
+    assert agent_automations_schedule(true, false, false)
+    assert agent_automations_schedule(false, true, true)
+    assert !agent_automations_schedule(false, false, true)
+    assert !agent_automations_schedule(false, true, false)
+    assert agent_automations_row(false, true, true) == 0
+    assert agent_automations_row(true, false, true) == 1
+    assert agent_automations_row(true, true, true) == 2
+    assert agent_automations_row(true, true, false) == 3
+}

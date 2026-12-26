@@ -5331,3 +5331,32 @@ each requested day and submits only the first successful round trip in
 descending offset order. A rejected first fold consumes that minute; a gap
 or skipped day resumes the search. No timezone database, host imports or
 per-search mutable state are required in Wasm.
+
+### Agent automation pages
+
+`agent_automations.blood` checks cursor multiplicity, registry size and
+continuation, validates schedule shape and classifies settled reads. The host
+uses `automationSource` and `AUTOMATION_PAGE_SIZE` from the shared index.
+It checks size before inspecting keys and completes registry validation before
+calling any conversation. The ABI takes scalar facts; full schedule objects
+stay in TypeScript, preserving extra fields and source order. The cached JSON
+contract supplies errors, timeout, cache policy and the legacy discovery flag.
+
+Rejected reads (including malformed schedules) are unavailable. Only a
+successful JSON null can trigger provisional cleanup. The host awaits that
+best-effort delete and keeps the registry cursor even on an empty page.
+
+Against `b457a0b1`, 37 mocked cases matched on response or exception and
+ordered settings/conversation calls. Bun 1.4.4, microseconds per request,
+range of three run medians (two warm-ups then seven alternating batches of
+200 per implementation; mocked fetch, real Response and AbortSignal):
+
+| Case | Original | Blood |
+| --- | ---: | ---: |
+| Foreign cursor | 3.80–12.00 | 3.87–13.25 |
+| Empty registry | 4.59–18.29 | 4.52–5.45 |
+| One schedule | 8.14–17.26 | 8.34–24.90 |
+| Twelve mixed reads | 38.74–89.11 | 50.32–153.54 |
+
+These local timings were noisy and exclude network latency. Standalone build
+on that base: 18,111,370 bytes (+1,132), zero imports.
