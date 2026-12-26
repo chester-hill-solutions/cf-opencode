@@ -6826,3 +6826,85 @@ the existing default-agent derivation. Secret validation sends only allowlist
 membership and UTF-16 length. Passwords, bearer and reset tokens, vault values,
 raw bodies, SQL, Settings calls, Better Auth, clocks, logs and exception handling
 stay on the host.
+
+### Browser tunnel supervision
+
+`blood/backend/browser_tunnel.blood` selects the environment action, validates
+the DNS name, port and credential facts, and supplies command defaults and
+ordered effects through `src/blood/api-browser-tunnel.ts`. DNS labels share
+the Internet policy predicate. Tunnel suffixes must be alphabetic and at
+least two letters; internal suffixes are allowed. The command keeps the
+original case. Only the hostname, flags and counts enter Wasm. The host
+measures UTF-8 token bytes and UTF-16 Access lengths and scans for C0 and
+DEL locally. Calling the shared `printable` export would copy credentials
+into Wasm memory.
+
+The host writes the token, chmods it to `0600`, then spawns before reading
+the clock. The attachment retry predicate checks the deadline before each
+probe, preserving unordered comparisons. A failed probe waits the full
+100 ms. Timeout kills before throwing. A rejected probe propagates directly.
+Files, sockets, child handles, native exceptions and all credentials stay
+on the host. The existing controller image includes the portal and Wasm.
+
+Against `750525df`, 2,918 synthetic spec/environment comparisons and 32
+mocked lifecycle traces matched, including probe and kill exceptions.
+Median warm spec time with paired Access credentials across 11 alternating
+batches of 10,000 was 0.31 µs for both versions (Bun, no I/O). No live
+tunnels. Zero-import Wasm: 18,349,543 bytes, SHA-256
+`dcaca153ee9fe4ef3cd8c1875d00d177b52c1347daef7058d15ea9e06c21d863`.
+
+### Provider channel jobs
+
+`channel_jobs.blood` returns ordered effects through `channel_job_plan` and
+`src/blood/api-channel-jobs.ts`. Inputs are lifecycle tags, elapsed time and
+predicates such as grant ownership, digest conflict and report presence.
+`src/provider-channel/jobs.ts` retains the objects behind those predicates:
+credentials, hashes, prompts, upstream bodies, results, charges and holds.
+It runs the effects, reads clocks, constructs responses, handles native
+exceptions and writes each job and its alarm in one storage transaction.
+
+The watchdog precedes advancement. Agent replay uses the original execution
+identity and retains input until turn acceptance. A model dispatch first
+persists the hold and drops the input. A reported charge or rejection is
+checkpointed before settlement, which precedes the final cancellation read.
+Recovery can settle that checkpoint without dispatching again. Unconfirmed
+usage retains the reservation. Cleanup arms a bounded retry before attempting
+to delete the workspace.
+
+Against `0b270b82`, 1,012 synthetic command and alarm traces matched, including
+ordered mock calls, persisted fields, replies, exceptions, transaction rollback,
+revocation, cancellation and settlement failures. Median warm Bun times in µs
+(original → port, nine alternating batches of 500 after warmup) were 9.56 →
+14.03 for a stored GET, 20.11 → 37.31 for a pending agent poll, and 39.12 →
+75.41 for a reported model run. These include mock tracing and cloning, with
+no live I/O. Zero-import Wasm: 18,413,210 bytes, SHA-256
+`b1b0891b9910f9fa00a2b95453af4b2b472d6b12bdaaf035aaef52625dceabaf`.
+
+### Provider channel broker
+
+`provider_broker.blood` supplies ordered guards, proof expiry and admission
+effects through `src/blood/api-provider-broker.ts`. The portal reads the plan
+once. Host callbacks evaluate only the requested predicates, stopping at the
+first refusal. The broker exports take only creation time, activity and
+cancellation flags, the call count and the consume flag. The typed portal
+converts all three named booleans to `i32` (0 or 1). Keys, identifiers,
+proofs, grant and settings objects, clocks and I/O stay with the host.
+
+`src/provider-channel/broker.ts` matches the named job before revalidating
+the grant, then reads settings and checks the revision. Only then does it
+reread the job alongside cancellation and the independent counter. Both
+probes and consuming requests stop at eight calls. Consumption persists the
+increment before returning the original proof; storage failures propagate.
+
+Against `3a2422f3`, 600 synthetic cases matched across all four APIs, including
+mock call order, replies, thrown errors and writes. Median warm Bun times in
+µs (original → port, 29 alternating batches of 500 after three warmups) were
+0.51 → 0.59 for eligibility, 3.23 → 3.38 for issuance, 5.48 → 5.53 for access
+and 10.16 → 10.97 for consuming admission. These include mock tracing with
+no live I/O. Zero-import Wasm: 18,418,389 bytes, SHA-256
+`47459cd1befb59af4ffd06e2e83a40aaa9f3986e32b9bc5a9a1b67c75883f124`.
+
+Making the admission flags explicit `i32` values produced byte-identical Wasm
+to `0b968fe7` and matched all 128 scalar comparisons. A repeat against
+`3a2422f3` matched 216 mock admission traces, with median consuming admission
+times of 8.88 → 9.61 µs using the same batch sizes.

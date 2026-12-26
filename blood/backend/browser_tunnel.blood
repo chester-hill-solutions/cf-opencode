@@ -1,0 +1,50 @@
+namespace aboiteau.backend
+
+// Synchronous effects run before the first clock read. Native exceptions
+// bypass timeout cleanup.
+@export("browser_tunnel_plan")
+pub fn browser_tunnel_plan(mut out: [u8]) -> i32 {
+    write_text(r#"{"port":18765,"binary":"/usr/local/bin/cloudflared","wait":15000,"delay":100,"file":"crab-browser-tcp.token","mode":384,"loopback":"127.0.0.1","command":["access","tcp","--hostname"],"url":"--url","token":["write","chmod"],"start":["token","spawn"],"timeout":["kill","reject"]}"#, mut out)
+}
+
+@export("browser_tunnel_env")
+pub fn browser_tunnel_env(host: i32, credentials: i32) -> i32 {
+    if host != 0 { return 1 }
+    if credentials != 0 { 2 } else { 0 }
+}
+
+// Internal suffixes allowed, but no root dot or nonalphabetic suffix.
+@export("browser_tunnel_hostname")
+pub fn browser_tunnel_hostname(input: [u8]) -> bool {
+    if input.len() > 253 { return false }
+    let .Some(host) = read_text(input) else { return false }
+    let labels = std.text.ascii_lower_str(host).split(".")
+    if labels.len() < 2 { return false }
+    for label in labels {
+        if !dns_label_ok(label) { return false }
+    }
+    let suffix = labels[labels.len() - 1]
+    if suffix.len() < 2 { return false }
+    for i in 0..suffix.len() {
+        if suffix.byte(i) < 'a' || suffix.byte(i) > 'z' { return false }
+    }
+    true
+}
+
+@export("browser_tunnel_port")
+pub fn browser_tunnel_port(port: f64) -> bool {
+    port >= 1024.0 && port <= 65535.0 && accounting_count(port)
+}
+
+@export("browser_tunnel_token")
+pub fn browser_tunnel_token(bytes: f64) -> bool { bytes >= 16.0 }
+
+// -1 means undefined. Only UTF-16 counts and control flags cross the ABI.
+@export("browser_tunnel_access")
+pub fn browser_tunnel_access(id: i32, secret: i32, id_control: i32, secret_control: i32) -> i32 {
+    if (id < 0) != (secret < 0) { return 1 }
+    if id < 0 { return 0 }
+    if id == 0 || id > 512 || id_control != 0 { return 2 }
+    if secret == 0 || secret > 512 || secret_control != 0 { return 3 }
+    4
+}

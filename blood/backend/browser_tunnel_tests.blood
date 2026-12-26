@@ -1,0 +1,30 @@
+namespace aboiteau.backend
+
+test "browser tunnel DNS and port boundaries" {
+    assert browser_tunnel_hostname("B-2.a.TEST")
+    assert !browser_tunnel_hostname("a.test.")
+    assert !browser_tunnel_hostname("a.1a")
+    assert !browser_tunnel_hostname("a.b")
+    assert !browser_tunnel_hostname("-x.example")
+    assert browser_tunnel_port(1024.0)
+    assert browser_tunnel_port(65535.0)
+    assert !browser_tunnel_port(1023.0)
+    assert !browser_tunnel_port(1024.5)
+    assert !browser_tunnel_port(65536.0)
+}
+
+test "browser tunnel credential presence and first failure" {
+    assert browser_tunnel_env(0, 0) == 0
+    assert browser_tunnel_env(1, 0) == 1
+    assert browser_tunnel_env(0, 1) == 2
+    assert !browser_tunnel_token(15.0)
+    assert browser_tunnel_token(16.0)
+    assert browser_tunnel_access(-1, -1, 0, 0) == 0
+    assert browser_tunnel_access(0, -1, 0, 0) == 1
+    assert browser_tunnel_access(0, 0, 0, 0) == 2
+    assert browser_tunnel_access(512, 512, 0, 0) == 4
+    assert browser_tunnel_access(513, 512, 0, 0) == 2
+    assert browser_tunnel_access(512, 513, 0, 0) == 3
+    assert browser_tunnel_access(1, 1, 1, 1) == 2
+    assert browser_tunnel_access(1, 1, 0, 1) == 3
+}

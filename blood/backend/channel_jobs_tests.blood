@@ -1,0 +1,78 @@
+namespace aboiteau.backend
+
+test "job command checks ownership before digest before visibility" {
+    let f = ChannelJobFacts { stage: "command", action: "cancel", saved: true, conflict: true }
+    assert channel_job_plan(f).status == 404
+    f.owner = true
+    assert channel_job_plan(f).code == "idempotency_conflict"
+    f.conflict = false
+    assert channel_job_plan(f).status == 404
+    f.store = true
+    assert channel_job_plan(f).code == "not_background"
+    f.background = true
+    f.status = "queued"
+    assert channel_job_plan(f).effects == ["markCancel", "wake", "reply"]
+    f.status = "completed"
+    assert channel_job_plan(f).effects == ["reply"]
+}
+
+test "job watchdog precedes work and cleanup retry precedes deletion" {
+    let f = ChannelJobFacts { stage: "alarm", saved: true, status: "queued", agent: true, submitted: true }
+    assert channel_job_plan(f).effects == ["wake", "advance"]
+    assert channel_job_plan(f).delay == 30000
+    f.status = "failed"
+    assert channel_job_plan(f).effects == ["expiry", "bounded", "clean"]
+    f.expired = true
+    assert channel_job_plan(f).effects == ["purge"]
+    f.stage = "recover"
+    f.age = 360000.0
+    assert channel_job_plan(f).delay == 5000
+    f.age = 360001.0
+    assert channel_job_plan(f).delay == 1800000
+}
+
+test "agent replay preserves stop priority and retains prompt until accepted" {
+    let f = ChannelJobFacts { stage: "stop", age: 300000.0 }
+    assert channel_job_plan(f).code == "timeout"
+    f.cancelled = true
+    assert channel_job_plan(f).code == "cancel"
+    f.stop = "access_revoked"
+    assert channel_job_plan(f).effects == ["run"]
+    f.stage = "run"
+    assert channel_job_plan(f).code == "access_revoked"
+    f.agent = true
+    f.submitted = true
+    f.prompt = true
+    f.model = true
+    assert channel_job_plan(f).effects == ["in_progress", "submitted", "save", "replay"]
+    f.stage = "started"
+    f.retry = true
+    assert channel_job_plan(f).effects.is_empty()
+    f.retry = false
+    f.turn = true
+    assert channel_job_plan(f).effects == ["turn", "dropInput"]
+    f.stage = "observed"
+    f.outcome = "cancelled"
+    assert channel_job_plan(f).code == "access_revoked"
+}
+
+test "job report checkpoint and cancellation after settlement" {
+    let f = ChannelJobFacts { stage: "reserved", ok: true }
+    assert channel_job_plan(f).effects == ["hold", "submitted", "dropInput", "save", "dispatch"]
+    f.stage = "advance"
+    f.hold = true
+    f.submitted = true
+    assert channel_job_plan(f).code == "usage_unknown"
+    f.stage = "inferred"
+    f.outcome = "reported"
+    assert channel_job_plan(f).effects == ["report", "save", "settle"]
+    f.stage = "advance"
+    f.settlement = true
+    assert channel_job_plan(f).effects == ["settle"]
+    f.stage = "settled"
+    f.result = true
+    f.finish = "length"
+    assert channel_job_plan(f).effects == ["incomplete", "result", "release"]
+    f.cancelled = true
+    assert channel_job_plan(f).effects == ["cancelled", "release"]
+}

@@ -1,0 +1,50 @@
+namespace aboiteau.backend
+
+// Each guard requests one lazy host predicate. Stop at the first refusal.
+@derive(std.Json)
+pub struct ProviderBrokerPlan {
+    issue: Vec<str>
+    matchJob: Vec<str>
+    outcomes: Vec<Vec<str>>
+    eligible: Vec<str>
+    active: Vec<str>
+    grant: Vec<str>
+    settings: Vec<str>
+    access: Vec<str>
+    proof: Vec<str>
+    denied: u64
+    unavailable: str
+}
+
+pub fn provider_broker_plan() -> ProviderBrokerPlan {
+    ProviderBrokerPlan {
+        issue: ["revision", "eligible"],
+        matchJob: ["active", "name"],
+        outcomes: [["deny"], ["reply"], ["increment", "reply"]],
+        eligible: ["enabled", "local", "model", "emptyRepo", "unrestricted"],
+        active: ["agent", "model", "submitted", "running", "progress", "conversation", "execution", "scopeModel", "live"],
+        grant: ["sameGrant", "agent"],
+        settings: ["eligible", "sameRevision"],
+        access: ["binding", "enabled", "local"],
+        proof: ["conversation", "unexpired"],
+        denied: 403,
+        unavailable: "Isolated provider unavailable",
+    }
+}
+
+@export("provider_broker_plan")
+pub fn wasm_provider_broker_plan(mut out: [u8]) -> i32 {
+    write_text(std.json.encode(provider_broker_plan()), mut out)
+}
+
+@export("provider_broker_expiry")
+pub fn provider_broker_expiry(created: f64) -> f64 {
+    created * 1000.0 + 300000.0
+}
+
+// 0 deny, 1 reply, 2 persist increment then reply. Probes share the limit.
+@export("provider_broker_admission")
+pub fn provider_broker_admission(active: i32, cancelled: i32, calls: f64, consume: i32) -> i32 {
+    if active == 0 || cancelled != 0 || calls >= 8.0 { return 0 }
+    if consume != 0 { 2 } else { 1 }
+}
