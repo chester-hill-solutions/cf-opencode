@@ -1,0 +1,45 @@
+namespace aboiteau.backend
+
+// Only native observations cross this boundary. Even malformed identifiers
+// and unpaired UTF-16 surrogates stay in the host's original strings.
+@export("vault_stale")
+pub fn vault_stale(tuple_prefix: bool) -> i32 {
+    if tuple_prefix { 0 } else { 1 }
+}
+
+@export("vault_identity")
+pub fn vault_identity(separator: i32, length: i32) -> i32 {
+    if separator > 0 && separator < length - 1 { 1 } else { 0 }
+}
+
+// A non-string has length -1. No trimming or ciphertext inspection.
+@export("vault_read")
+pub fn vault_read(identity: bool, ciphertext_length: i32) -> i32 {
+    if identity && ciphertext_length > 0 { 1 } else { 0 }
+}
+
+// Read success -> put then delete, or delete alone on replay.
+// The host stops at the first exception within each independent record.
+@export("vault_after_read")
+pub fn vault_after_read(missing: bool) -> i32 {
+    if missing { 1 } else { 0 }
+}
+
+@export("vault_projection")
+pub fn vault_projection(created: i32, updated: i32, mut out: [u8]) -> i32 {
+    let keep_created = created > 0
+    let keep_updated = updated > 0
+    write_text("{\"createdAt\":$keep_created,\"updatedAt\":$keep_updated,\"lastUsedAt\":null,\"expiresAt\":null}", mut out)
+}
+
+@export("vault_report")
+pub fn vault_report(migrated: u32, skipped: u32) -> i32 {
+    if migrated > 0 || skipped > 0 { 1 } else { 0 }
+}
+
+// The NUL is a slot for the opaque sample. Split before insertion.
+@export("vault_guard")
+pub fn vault_guard(count: u32, mut out: [u8]) -> i32 {
+    if count == 0 { return 0 }
+    write_text("Found $count vault record(s) that predate the package swap; sample key: \x00. Delete them or re-enter the credential.", mut out)
+}

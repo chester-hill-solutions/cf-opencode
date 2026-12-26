@@ -6384,3 +6384,64 @@ Median µs/call over 11 alternating warm batches of 10,000 (original → port):
 factory 2.673 → 4.312, cookie detection 0.132 → 0.125. These measurements
 exclude real provider setup and I/O. Zero-import Wasm: 18,298,615 bytes,
 SHA-256 `e4da38ea1cec47375714f6d6dd6d972845b0a2de19d6c25590b2aac984d9cb9f`.
+
+### Vault record migration
+
+`src/vault-records.ts` passes prefix observations, UTF-16 offsets, string
+lengths (`-1` for non-strings, capped at one for timestamps), target absence and counts through
+`src/blood/api-vault-records.ts`. `blood/backend/vault_records.blood` decides
+staleness, legacy identity validity, read eligibility, replay, timestamp
+selection, null metadata, reporting and the final guard. The host inserts
+the original sample key at the guard's NUL slot. Keys, ciphertext and dates
+never enter Wasm.
+
+The host snapshots and filters before starting concurrent reads. Each record
+deletes its legacy key only after a successful put or a read of an existing
+target (including `null`). A failed delete can therefore replay without
+overwriting the target. `Promise.all` retains input order for skips; rejection
+does not roll back siblings. Settings' `blockConcurrencyWhile` guards startup.
+Only a completed migration reaches telemetry and the fresh guard listing.
+
+### Workspace credential vault
+
+`workspace_credential_vault.blood` receives scalar observations from
+`src/blood/api-workspace-credential-vault.ts`. `workspace_credential_target`
+checks the UTF-16 namespace length, then requests the team and user matches
+in order, owner hash comparison, configured connection lookup and connection
+hash. The existing Blood tenancy parser selects the agent or legacy scope.
+TypeScript uses the workspace actor pattern and hashes the original JSON
+arrays `[namespace, team, user]` and `[url, auth]` without normalization.
+
+`workspace_credential_read` distinguishes unavailable, get-secret, missing
+and check-status. The host opens the account vault even after a failed
+lookup, logs only after status resolves and returns that same result.
+`workspace_credential_remember` checks key length, printable ASCII and a
+nonnegative safe verification time before opening a transaction. The host
+supplies only the key length and character-class match to this ABI.
+`workspace_credential_transaction` requires a vault before reading the stamp.
+Equal or newer stamps succeed without writes; otherwise the host awaits the
+secret write before storing the stamp. Missing stamps permit promotion at
+time zero. Native errors propagate and prevent subsequent effects.
+
+### Shared Worker routes
+
+`worker_routes.blood` drives `src/worker-routes.ts` through `worker_route_step`.
+The typed portal passes two UTF-8 slices (operation and observation) and a
+scalar (length, presence or comparison result). Settings packs body presence
+in bit 0 and a non-nullish method in bit 1. JSON results name the next read,
+a forwarding plan, an error or a miss. Unknown operations and invalid UTF-8
+return `-2`; `-1` requests a larger output buffer.
+
+The host keeps binding lookups, key stamping, HTTP objects, body serialization
+and native exceptions. The token gate requests the existing `bearerAuthorized`
+helper only when configured. The route ABI receives only the two booleans.
+Alert deletion alone reads the query. Settings omits `body` only for undefined
+input, even when serializing a present value produces undefined.
+
+Turn lists and replies fetch directly; a valid detail records before fetch.
+Interaction classification and forwarding share the same plan. Forwarding
+records before reading the method again, then either fetches directly or
+awaits `text()` before posting. IDs and proxy segments use `safeDecode` once,
+preserving malformed escape refusal, UTF-8 replacement and leading BOM removal.
+IDs use `encode_uri_component` for forwarding. Proxy segments reject decoded
+dots and separators, retain empty strings and stop at the first refusal.

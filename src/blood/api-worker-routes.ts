@@ -1,0 +1,41 @@
+import { callOut, wasm, writePair } from "./runtime.js"
+
+type Failure = { status: 400 | 401 | 503; error: string }
+type Read = { effect: "fetch" | "recordFetch"; url: string }
+type Interaction = { effect: "recordForward"; url: string }
+
+interface WorkerSteps {
+  settings: { method: "explicit" | "GET" | "POST"; body: boolean }
+  token: Failure | "verify"
+  verified: Failure | null
+  alerts: "method" | null
+  alertRead: { path: string } | "method"
+  alertClear: { path: string; method: "DELETE" } | null
+  turn: "length" | null
+  turnLength: Read | "replyLength"
+  replyLength: "turnAction" | null
+  turnTarget: "detail" | "reply" | null
+  turnAction: "reply" | null
+  detail: Read | Failure
+  reply: Read | Failure
+  prefix: boolean
+  interaction: "length" | "decode" | null
+  questionLength: "kind" | null
+  questionList: Interaction | null
+  post: "questionSize" | "cancelSize" | null
+  questionSize: "answer" | null
+  cancelSize: "action" | null
+  cancelAction: "cancel" | null
+  answer: Interaction | null
+  cancel: Interaction | null
+  forward: "fetch" | { effect: "textFetch"; method: "POST"; headers: { "content-type": string } }
+  segment: boolean
+}
+
+export const workerRoutesBackend = {
+  workerRouteStep<K extends keyof WorkerSteps>(operation: K, value = "", count = 0): WorkerSteps[K] {
+    const { firstPointer, firstLength, secondPointer, secondLength } = writePair(operation, value)
+    return JSON.parse(callOut((out, size) =>
+      wasm.worker_route_step(firstPointer, firstLength, secondPointer, secondLength, count, out, size)))
+  },
+}

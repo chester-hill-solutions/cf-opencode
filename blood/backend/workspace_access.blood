@@ -547,9 +547,12 @@ pub fn valid_workspace_access_capability(text: str) -> bool {
     true
 }
 
+pub fn workspace_access_key_length(length: u64) -> bool {
+    length >= 8 && length <= 2048
+}
+
 pub fn valid_workspace_access_key(text: str) -> bool {
-    let length = utf16_length(text)
-    if length < 8 || length > 2048 { return false }
+    if !workspace_access_key_length(utf16_length(text)) { return false }
     for i in 0..text.len() {
         let c = text.byte(i)
         if c < 0x21 || c > 0x7E { return false }
