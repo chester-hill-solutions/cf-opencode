@@ -619,6 +619,8 @@ export interface BloodExports extends ChannelModelWasmExports, VaultAccessWasmEx
   turn_native_writer_pinned_unresolved(input: number, length: number, out: number, outLength: number): number
   turn_native_writer_stopped_decision(input: number, length: number, out: number, outLength: number): number
   turn_native_writer_observed(input: number, length: number, out: number, outLength: number): number
+  stow_workspace_id(input: number, length: number): number
+  stow_workspace_endpoint(input: number, length: number): number
   stow_native_writer_config_valid(input: number, length: number, out: number, outLength: number): number
   stow_native_writer_valid_nonce(input: number, length: number, out: number, outLength: number): number
   stow_native_writer_same_claim(input: number, length: number, out: number, outLength: number): number

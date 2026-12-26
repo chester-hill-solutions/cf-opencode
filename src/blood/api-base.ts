@@ -289,6 +289,14 @@ export const baseBackend = {
     const input = writeText(jsonForBlood(value))
     return wasm.validate_publication_boolean(input.pointer, input.length)
   },
+  stowWorkspaceId(value: string): boolean {
+    const { pointer, length } = writeText(value)
+    return bool(wasm.stow_workspace_id(pointer, length))
+  },
+  stowWorkspaceEndpoint(value: string): boolean {
+    const { pointer, length } = writeText(value)
+    return bool(wasm.stow_workspace_endpoint(pointer, length))
+  },
   stowNativeWriterConfigValid(input: unknown): boolean {
     const raw = callText((p, l, o, ol) =>
       wasm.stow_native_writer_config_valid(p, l, o, ol), jsonForBlood(input))

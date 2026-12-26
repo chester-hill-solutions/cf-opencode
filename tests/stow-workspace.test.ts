@@ -113,3 +113,27 @@ describe("Stow workspace readiness contract", () => {
     expect((parsed as WorkspaceIdentity & { access_key_id?: string }).access_key_id).toBeUndefined()
   })
 })
+
+test("rejects invalid public fields before reading later properties or serializing the payload", () => {
+  const fail = () => { throw new Error("unexpected property access") }
+  const badIdentity = { ...identityValue, workspace_id: "_invalid", get root() { return fail() }, toJSON: fail }
+  expect(() => parseWorkspaceIdentity(badIdentity, expected)).toThrow("invalid workspace identity")
+  const identity = parseWorkspaceIdentity({ ...identityValue, toJSON: fail }, expected)
+  expect(Object.isFrozen(identity)).toBe(true)
+  const badEndpoint = { ...readinessValue, endpoint: "http://[::1]:0", get region() { return fail() }, toJSON: fail }
+  expect(() => parseWorkspaceReadiness(badEndpoint, identity)).toThrow("invalid workspace readiness")
+  const badRegion = { ...readinessValue, region: "\x7f", get access_key_id() { return fail() } }
+  expect(() => parseWorkspaceReadiness(badRegion, identity)).toThrow("invalid workspace readiness")
+  const ready = parseWorkspaceReadiness({ ...readinessValue, toJSON: fail, extra: 1n }, identity)
+  expect(ready).toEqual({ ...identity, ...readinessValue })
+})
+
+test("preserves boundary IDs and explicit loopback port spelling", () => {
+  const workspace_id = "9" + "_".repeat(127)
+  const identity = parseWorkspaceIdentity({ ...identityValue, workspace_id }, expected)
+  expect(() => parseWorkspaceIdentity({ ...identityValue, workspace_id: workspace_id + "x" }, expected))
+    .toThrow(WorkspaceContractError)
+  for (const endpoint of ["http://127.0.0.1:80", "http://[::1]:00001/", "http://[::1]:65535"]) {
+    expect(parseWorkspaceReadiness({ ...readinessValue, workspace_id, endpoint }, identity).endpoint).toBe(endpoint)
+  }
+})

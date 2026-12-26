@@ -5768,3 +5768,31 @@ Median
 µs per mocked call across 11 alternating warm batches of 200: original 411.87,
 Blood 413.92. No live provider or storage calls. Zero-import Wasm: 18,340,831
 bytes, SHA-256 `4d27f1c80de5de5a3bd709026e73ae27508a13fb711af9238b54fa6443fe8375`.
+
+### Stow workspace identity and readiness
+
+`blood/backend/stow_workspace.blood` exposes `stow_workspace_id` and
+`stow_workspace_endpoint` as UTF-8 byte slices returning booleans through
+`src/blood/api-base.ts`. IDs use the shared ASCII word check with an
+alphanumeric first byte and a 128-byte limit. Readiness accepts literal
+HTTP loopback authorities, including bracketed IPv6, with one to five decimal
+port digits (1–65535) and at most one trailing slash. Explicit default ports
+and leading zeroes retain their spelling.
+
+`stow-workspace.ts` bounds strings before encoding. It keeps path resolution,
+strict equality against the expected identity, ordered property reads,
+credential checks, `WorkspaceContractError` and frozen field projection.
+Only the ID and endpoint cross the ABI. The host never serializes the input
+object or copies region, access key or secret fields into Wasm scratch memory.
+The controller image and isolated Stow verifiers load the committed binary
+at `/app/blood/backend/aboiteau_backend.wasm` or the equivalent repo-relative
+path. `tests/control-preflight.test.ts` stages the controller from Dockerfile
+COPY instructions and boots it under Bun with automatic installation disabled.
+
+Against `cc6ec51d`, 2,480 synthetic Bun comparisons matched for results,
+field order, frozen state, errors and property access traces. Cases included
+all byte values in ID and endpoint positions, length limits, malformed field
+types and loopback variants. Median warm time per valid identity/readiness
+pair across 11 alternating batches of 10,000: 0.54 µs original, 0.82 µs
+with Blood (local microbenchmark, no I/O). Wasm: 18,344,893 bytes, zero
+imports, SHA-256 `9a0f5f78b04e1fc8e2839fda83b99b1ecaa33bbd0a7448cdbc61be12b6644978`.
