@@ -5889,3 +5889,29 @@ Against f4539d3c, 671 local comparisons matched on errors, deep equality
 and serialized order. Bun 1.4.4, median of five 500-call batches after
 100 warmups: fixture preparation 80.09 → 62.15 µs; blank goal rejection
 3.99 → 6.61 µs. These timings include hashing and the Wasm boundary.
+
+### Objective integration
+
+`review_objective_integration` in `blood/backend/objective_integration.blood`
+validates nonzero Git IDs and lowercase SHA-256 digests with the repository
+and branch validators. It checks the full history (one to four observations,
+up to sixteen findings each) before checker drift, then compares the newest
+candidate. Each check yields ordered consumer and integration receipts for
+`assess_objective_evidence_value`. Only accepted checks without findings
+replace earlier contradictions on unchanged bytes.
+
+`src/blood/api-objective-integration.ts` keeps Zod's ordered reads of known
+properties, including inherited fields, and parses checks even after a bad
+candidate. Getter exceptions propagate. The JSON input is `null` for malformed
+shapes or `{current, checks}` with each check projected to `{candidate,
+consumerInputSHA256, accepted, findings}`. Only the finding count crosses
+the boundary. A fifth check signals overflow. Early decisions omit `cause`;
+assessed results own it even when null. A missing integration output returns
+the error string `objective_missing_integration`, thrown by the portal.
+
+Against a9684c74, 1,138 local comparisons matched on deep equality and JSON
+order, including malformed values and all four-check combinations of five
+receipt variants. Bun 1.4.4 median µs/call over five 500-call batches after
+100 warmups, including the Wasm boundary: one pass 38.99 → 7.15; four
+alternating contradictory and failed checks 64.74 → 17.52; empty history
+5.35 → 2.01.

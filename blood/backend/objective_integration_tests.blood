@@ -1,0 +1,20 @@
+namespace aboiteau.backend
+
+priv fn integration_example(findings: u64, stale: bool) -> str {
+    let sha = "a".repeat(64)
+    let git = "b".repeat(40)
+    let candidate = "{\"commit\":\"$git\",\"tree\":\"$git\",\"consumerTree\":\"$git\",\"contractSHA256\":\"$sha\",\"checkerSHA256\":\"$sha\"}"
+    let digest = if stale { "c".repeat(64) } else { sha.clone() }
+    let check = "{\"candidate\":$candidate,\"consumerInputSHA256\":\"$digest\",\"accepted\":true,\"findings\":$findings}"
+    objective_integration_result(std.bytes.of_str("{\"current\":$candidate,\"checks\":[$check]}"))
+}
+
+test "objective integration omits cause on invalid evidence and retains null on a match" {
+    assert integration_example(17, false) == r#"{"status":"unknown","reason":"missing_evidence","path":[]}"#
+    assert integration_example(0, false) == r#"{"status":"current","reason":"matched","path":[],"cause":null}"#
+}
+
+test "objective integration reports receipt paths and findings" {
+    assert integration_example(0, true) == r#"{"status":"stale","reason":"input_changed","path":["integration","consumer","contract"],"cause":"consumer-0"}"#
+    assert integration_example(16, false) == r#"{"status":"unknown","reason":"unverified","path":["integration"],"cause":"integration-0"}"#
+}
