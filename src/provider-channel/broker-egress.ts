@@ -38,19 +38,22 @@ export async function brokerRequest(env: Env, key: string, request: Request) {
         const authorized = await authorizeProviderRequest(request, proof.scope)
         if (authorized instanceof Response) return authorized
         body = authorized
+        return undefined
       },
       normalize: () => {
         const normalized = normalizeProviderRequest(plan.kind, body, { mode: plan.mode, alias: channelModel })
         if (normalized instanceof Response) return normalized
         input = normalized
+        return undefined
       },
-      requireUpstream: () => { if (!input.upstream) return denied() },
+      requireUpstream: () => input.upstream ? undefined : denied(),
       consume: async () => { access = await brokerAccess(env, key, true) },
       uuid: () => { id = crypto.randomUUID() },
       reserve: async () => {
         const reservation = await reserveModel(env, access.agent, id)
         if (typeof reservation === "number") return denied(providerBroker.refusal(reservation))
         hold = reservation
+        return undefined
       },
       infer: async () => {
         const { agent, revision } = access
