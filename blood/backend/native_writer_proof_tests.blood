@@ -29,3 +29,39 @@ test "native_writer_proof validates references and chunk sizes" {
     assert np_test_out("{\"requestID\":\"00000000-0000-4000-8000-000000000001\",\"value\":null}") == "{\"ok\":false,\"error\":\"Invalid native writer proof reference\"}"
     assert np_test_out("{\"requestID\":\"00000000-0000-4000-8000-000000000001\",\"value\":[]}") == "{\"ok\":false,\"error\":\"Invalid native writer proof reference\"}"
 }
+
+priv fn np_store_out(input: str) -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = native_writer_proof_store_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "native_writer_proof_store checks byte limits and ordered chunk lengths" {
+    assert np_store_out("{\"op\":\"size\"}").contains("not serializable")
+    assert np_store_out("{\"op\":\"size\",\"byteLength\":0}").contains("storage limit")
+    assert np_store_out("{\"op\":\"size\",\"byteLength\":6291456}") == "{\"ok\":true}"
+    assert np_store_out("{\"op\":\"size\",\"byteLength\":6291457}").contains("storage limit")
+    assert np_store_out("{\"op\":\"chunks\",\"byteLength\":49153,\"lengths\":[49152,1]}") == "{\"ok\":true}"
+    assert np_store_out("{\"op\":\"chunks\",\"byteLength\":49153,\"lengths\":[1,49152]}").contains("incomplete or corrupt")
+    assert np_store_out("{\"op\":\"chunks\",\"byteLength\":49153,\"lengths\":[49152,0]}").contains("incomplete or corrupt")
+    assert np_store_out("{\"op\":\"chunks\",\"byteLength\":49153,\"lengths\":[49152]}").contains("length mismatch")
+}
+
+test "native_writer_proof_store handles retries and native failures" {
+    assert np_store_out("{\"op\":\"existing\",\"passed\":null}") == "{\"ok\":true,\"put\":true}"
+    assert np_store_out("{\"op\":\"existing\",\"passed\":true}") == "{\"ok\":true,\"put\":false}"
+    assert np_store_out("{\"op\":\"existing\",\"passed\":false}").contains("Conflicting native writer proof chunk")
+    assert np_store_out("{\"op\":\"stored\",\"passed\":false}").contains("not durably stored")
+    assert np_store_out("{\"op\":\"digest\",\"passed\":false}").contains("digest mismatch")
+    assert np_store_out("{\"op\":\"decode\",\"passed\":false}").contains("not valid UTF-8")
+    assert np_store_out("{\"op\":\"parse\",\"passed\":false}").contains("not valid JSON")
+}
+
+test "native_writer_proof_store plans exact request keys and an exclusive final byte offset" {
+    let id = "00000000-0000-4000-8000-000000000001"
+    let sha = "a".repeat(64)
+    let plan = np_store_out("{\"op\":\"plan\",\"requestID\":\"${id}\",\"sha256\":\"${sha}\",\"byteLength\":49153}")
+    assert plan.contains("\"byteLength\":49153,\"chunkCount\":2")
+    assert plan.contains("[{\"key\":\"nativeWriterProof:v1:${id}:${sha}:0\",\"start\":0,\"end\":49152},{\"key\":\"nativeWriterProof:v1:${id}:${sha}:1\",\"start\":49152,\"end\":49153}]")
+}

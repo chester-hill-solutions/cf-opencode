@@ -1,8 +1,8 @@
 {
   "version": 1,
   "counts": {
-    "40/clones": 28,
-    "40/duplicatedLines": 244,
+    "40/clones": 27,
+    "40/duplicatedLines": 237,
     "50/clones": 23,
     "50/duplicatedLines": 213
   }

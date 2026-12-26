@@ -37,6 +37,49 @@ describe("pinned offline setup fixture contract", () => {
     expect(WORKSPACE_OFFLINE_SETUP_ARTIFACT).toBe("runtime/check/setup-fixture/setup-fixture-1.0.0.tgz")
   })
 
+  test("reads paths, mode, symlinks and content in order, stopping at the first refusal", async () => {
+    const reads: string[] = []
+    const files = workspaceOfflineSetupFixtureFiles().map((file, i) => ({
+      get path() { reads.push("path" + i); return file.path },
+      get mode() { reads.push("mode" + i); return file.mode },
+      get contentBase64() { reads.push("content" + i); return file.contentBase64 },
+    }))
+    const snapshot = {
+      get files() { reads.push("files"); return files },
+      get symlinks() { reads.push("links"); return [{ get path() { reads.push("link"); return "other" }, target: "" }] },
+    }
+    await workspaceOfflineSetupInputs(snapshot)
+    expect(reads).toEqual([
+      "files", "path0", "path1", "mode0", "links", "link", "content0",
+      "files", "path0", "path1", "mode1", "links", "link", "content1",
+    ])
+    reads.length = 0
+    const first = files[0]
+    if (!first) throw new Error("Missing fixture manifest")
+    files.push(first)
+    await expect(workspaceOfflineSetupInputs(snapshot)).rejects.toBeInstanceOf(WorkspaceOfflineSetupInputError)
+    expect(reads).toEqual(["files", "path0", "path1", "path0"])
+    files.pop()
+    reads.length = 0
+    Object.defineProperty(first, "mode", { value: "100755" })
+    await expect(workspaceOfflineSetupInputs(snapshot)).rejects.toBeInstanceOf(WorkspaceOfflineSetupInputError)
+    expect(reads).toEqual(["files", "path0", "path1"])
+  })
+
+  test("rejects nonstrings and noncanonical base64 before reading the lockfile mode", async () => {
+    for (const content of [null, { get length() { throw new Error("unexpected length") } }, "A".repeat(4097), fixture().files[0]?.contentBase64 + "\n"]) {
+      const snapshot = fixture()
+      const [manifest, lock] = snapshot.files
+      if (!manifest || !lock) throw new Error("Missing fixture pair")
+      Object.defineProperty(manifest, "contentBase64", { value: content })
+      Object.defineProperty(lock, "mode", { get() { throw new Error("unexpected lockfile") } })
+      await expect(workspaceOfflineSetupInputs(snapshot)).rejects.toMatchObject({
+        name: "WorkspaceOfflineSetupInputError", code: "INVALID_WORKSPACE_OFFLINE_SETUP_INPUT",
+        message: "Committed workspace does not match the pinned offline setup fixture.",
+      })
+    }
+  })
+
   test("rejects changed or nonregular inputs but ignores unrelated checkout configuration", async () => {
     const cases = [
       { ...fixture(), files: fixture().files.map(file => file.path === "package.json" ? { ...file, contentBase64: Buffer.from("{}\n").toString("base64") } : file) },

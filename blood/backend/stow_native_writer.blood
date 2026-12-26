@@ -437,3 +437,99 @@ pub fn wasm_stow_native_writer_cancellation_claim(input: [u8], mut out: [u8]) ->
 pub fn wasm_stow_native_writer_cancelled_post(input: [u8], mut out: [u8]) -> i32 {
     stow_native_writer_cancelled_post_abi(input, mut out)
 }
+
+// Host steps carry scalar facts only. Each async boundary gets a fresh decision.
+priv fn snw_flag(document: std.json.Value, key: str) -> bool {
+    match snw_field(document, key) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn snw_plan(document: std.json.Value) -> Option<str> {
+    let op = snw_string(document, "op") ?? ""
+    match op {
+        "guard" => {
+            let check = snw_string(document, "check") ?? ""
+            let message = match check {
+                "request" => "Invalid native writer request",
+                "config" => "Private writer collector is not configured",
+                "coordinator" => "Native writer coordinator is unavailable",
+                "row" => "Native writer job is unavailable",
+                "collector" => "Native writer claim belongs to another collector",
+                "machine" => "Native writer machine differs from the trusted profile",
+                "persist" => "Native writer claim is no longer available",
+                "active" => "Native writer handoff was cancelled",
+                "cancelJob" => "Native writer cancellation identity changed",
+                "cancelState" => "Native writer cancellation state changed",
+                "unissued" => "Native writer is no longer unissued",
+                "proof" => "Native writer proof belongs to another claim",
+                "issued" => "Native writer handoff was never issued",
+                "proofClaim" => "Native writer claim changed",
+                "observe" => "Native writer observation identity changed",
+                _ => { return .None },
+            }
+            if !snw_flag(document, "valid") { return .Some("{\"error\":${std.json.encode<str>(message)}}") }
+            .Some(r#"{"action":"continue"}"#)
+        },
+        "start" => {
+            if snw_flag(document, "exists") && !snw_flag(document, "sameJob") { return .Some(r#"{"error":"Native writer job identity changed"}"#) }
+            if snw_flag(document, "exists") { return .Some(r#"{"action":"skip"}"#) }
+            .Some(r#"{"action":"enqueue"}"#)
+        },
+        "snapshot" => {
+            if !snw_flag(document, "digest") || !snw_flag(document, "tree") || !snw_flag(document, "commit") { return .Some(r#"{"error":"Native writer snapshot changed"}"#) }
+            .Some(r#"{"action":"continue"}"#)
+        },
+        "profile" => {
+            if !snw_flag(document, "image") || !snw_flag(document, "hash") { return .Some(r#"{"error":"Native writer checker profile changed after admission"}"#) }
+            .Some(r#"{"action":"continue"}"#)
+        },
+        "handoff" => {
+            if snw_flag(document, "cancelled") { return .Some(r#"{"action":"decline"}"#) }
+            if snw_flag(document, "matchingBundle") && snw_flag(document, "accepted") { return .Some(r#"{"action":"issue"}"#) }
+            if snw_flag(document, "matchingBundle") { return .Some(r#"{"action":"check"}"#) }
+            if snw_flag(document, "accepted") { return .Some(r#"{"action":"decline"}"#) }
+            .Some(r#"{"action":"capture"}"#)
+        },
+        "prepare" => {
+            if !snw_flag(document, "sameJob") || snw_flag(document, "claimChanged") { return .Some(r#"{"error":"Native writer claim identity changed"}"#) }
+            if snw_flag(document, "bundled") { return .Some(r#"{"action":"skip"}"#) }
+            .Some(r#"{"action":"reserve"}"#)
+        },
+        "slot" => {
+            if snw_flag(document, "busy") { return .Some(r#"{"action":"queued"}"#) }
+            if snw_flag(document, "conflict") { return .Some(r#"{"action":"stale"}"#) }
+            .Some(r#"{"action":"owner"}"#)
+        },
+        "completion" => {
+            if snw_flag(document, "hasProof") && !snw_flag(document, "sameProof") { return .Some(r#"{"error":"Native writer completion changed"}"#) }
+            if snw_flag(document, "hasProof") { return .Some(r#"{"action":"skip"}"#) }
+            .Some(r#"{"action":"store"}"#)
+        },
+        "unverified" => {
+            if snw_flag(document, "cancelled") || snw_flag(document, "hasResult") || snw_flag(document, "hasProof") || snw_flag(document, "hasOutcome") { return .Some(r#"{"action":"skip"}"#) }
+            .Some(r#"{"action":"continue"}"#)
+        },
+        "settle" => {
+            if !snw_flag(document, "sameJob") || !snw_flag(document, "hasProof") { return .Some(r#"{"error":"Native writer has no matching completion"}"#) }
+            .Some(r#"{"action":"continue"}"#)
+        },
+        "capture" => {
+            if snw_flag(document, "queued") && !snw_flag(document, "hasResult") { return .Some(r#"{"action":"capture"}"#) }
+            .Some(r#"{"action":"skip"}"#)
+        },
+        _ => .None,
+    }
+}
+
+@export("stow_native_writer_plan")
+pub fn wasm_stow_native_writer_plan(input: [u8], mut out: [u8]) -> i32 {
+    wasm_stow_native_writer_plan_impl(input, mut out)
+}
+
+pub fn wasm_stow_native_writer_plan_impl(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = match snw_plan(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(plan, mut out)
+}

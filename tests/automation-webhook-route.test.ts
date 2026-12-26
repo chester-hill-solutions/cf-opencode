@@ -149,3 +149,29 @@ test("webhook credentials, stored paths and signed payloads stay out of shared W
   privateValue(marker)
   privateValue(path)
 })
+
+test("automation gates preserve getter order and keep private rule and receipt data host-side", () => {
+  const reads: string[] = []
+  const task = crypto.randomUUID()
+  const rule = { get task() { reads.push("task"); return task }, enabled: true, ruleID: "r", revision: 1 }
+  const expected = { get expectedRuleID() { reads.push("id"); return "r" }, expectedRevision: 1 }
+  const absent = (marker: string) => expect(Buffer.from(wasm.memory.buffer).includes(marker)).toBe(false)
+  expect(backend.automationsMatchesRule(rule, expected)).toBe(true)
+  expect(reads).toEqual(["task", "id"])
+  absent(task)
+  expect(backend.automationsRuleEnabled(rule)).toBe(true)
+  absent(task)
+  const deliveryText = crypto.randomUUID()
+  const run = { status: "queued", slackDelivery: "pending", deliveryText }
+  const path = crypto.randomUUID()
+  const url = crypto.randomUUID()
+  const stored = { rule, webhook: { path }, runs: [run], slackDestination: { url } }
+  expect(backend.automationsHasPendingDelivery(stored)).toBe(true)
+  for (const marker of [task, deliveryText, path, url]) absent(marker)
+  expect(backend.automationsDestinationCurrent(stored, { url })).toBe(true)
+  for (const marker of [task, deliveryText, path, url]) absent(marker)
+  expect(backend.automationsReadyGate(run).text).toBe(deliveryText)
+  absent(deliveryText)
+  backend.automationsAdmissionReceipt({ stored, rule, runID: "r", trigger: "manual", at: 1, outcome: { kind: "blocked" } })
+  for (const marker of [task, deliveryText, path, url]) absent(marker)
+})

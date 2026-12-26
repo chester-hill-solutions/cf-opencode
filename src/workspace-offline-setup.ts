@@ -47,13 +47,21 @@ export function isWorkspaceOfflineSetup(argv: readonly string[]): boolean {
   return backend.isWorkspaceOfflineSetup(argv)
 }
 
+function validEncoding(value: unknown): value is string {
+  return backend.workspaceOfflineFileGate("encoded", typeof value === "string", typeof value === "string" ? value.length : 0)
+}
+
 function exactFile(snapshot: Pick<VerifiedWorkspaceCheckSnapshot, "files" | "symlinks">, path: string, expected: string): Uint8Array {
   const entries = snapshot.files.filter(file => file.path === path)
-  if (entries.length !== 1 || entries[0]?.mode !== "100644" || snapshot.symlinks.some(link => link.path === path)) return invalid()
+  const gate = backend.workspaceOfflineFileGate
+  if (!gate("count", entries.length)) return invalid()
+  if (!gate("regular", entries[0]?.mode === "100644")) return invalid()
+  if (!gate("symlink", !!snapshot.symlinks.some(link => link.path === path))) return invalid()
   const encoded = entries[0]?.contentBase64
-  if (typeof encoded !== "string" || encoded.length > 4096) return invalid()
+  if (!validEncoding(encoded)) return invalid()
   const bytes = Buffer.from(encoded, "base64")
-  if (bytes.toString("base64") !== encoded || !bytes.equals(Buffer.from(expected, "utf8"))) return invalid()
+  if (!gate("canonical", bytes.toString("base64") === encoded)) return invalid()
+  if (!gate("pinned", bytes.equals(Buffer.from(expected, "utf8")))) return invalid()
   return new Uint8Array(bytes)
 }
 

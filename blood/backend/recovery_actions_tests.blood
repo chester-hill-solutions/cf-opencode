@@ -6,6 +6,8 @@ priv fn rca_test_out(kind: str, input: str) -> str {
     else if kind == "constants" { recovery_missing_session_constants_abi(std.bytes.of_str(input), mut out) }
     else if kind == "plan" { recovery_missing_session_plan_abi(std.bytes.of_str(input), mut out) }
     else if kind == "report" { recovery_missing_session_report_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "gate" { recovery_action_gate_impl(std.bytes.of_str(input), mut out) }
+    else if kind == "fence" { recovery_action_fence_impl(std.bytes.of_str(input), mut out) }
     else { return "UNKNOWN" }
     if n < 0 { return "REFUSED:${n}" }
     std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
@@ -27,4 +29,67 @@ test "recovery_actions plans missing-session settlement and reports" {
     assert rca_test_out("report", "{\"stopped\":true,\"released\":true}") == "{\"counter\":\"turn.session_missing\",\"message\":\"This turn's session no longer exists in the runtime, so it was closed. Send a follow-up to continue in a new session.\"}"
     assert rca_test_out("report", "{\"stopped\":true,\"released\":false}") == "{\"counter\":\"turn.session_missing.runtime_retained\",\"message\":\"This turn's session no longer exists in the runtime, and its container could not be stopped yet.\"}"
     assert rca_test_out("report", "{\"stopped\":false,\"released\":false}") == "{\"counter\":\"turn.session_missing.runtime_retained\",\"message\":\"This turn's session no longer exists in the runtime, and its container could not be stopped yet.\"}"
+}
+
+test "recovery action fences distinguish stale snapshots, blocked actions and owner drift" {
+    assert rca_test_out("fence", r#"{"stage":"entry","snapshot":false,"allowed":false}"#) == r#"{"status":409,"body":{"error":"recovery snapshot changed"}}"#
+    assert rca_test_out("fence", r#"{"stage":"entry","snapshot":true,"allowed":false}"#) == r#"{"status":409,"body":{"error":"recovery action is blocked"}}"#
+    assert rca_test_out("fence", r#"{"stage":"force","snapshot":true,"allowed":false}"#) == r#"{"status":409,"body":{"error":"recovery snapshot changed"}}"#
+    assert rca_test_out("fence", r#"{"stage":"sealed","snapshot":true,"allowed":false}"#) == r#"{"status":409,"body":{"error":"recovery snapshot changed"}}"#
+    assert rca_test_out("fence", r#"{"stage":"cancel","snapshot":false,"allowed":false}"#) == r#"{"status":409,"body":{"error":"recovery snapshot changed or action is blocked"}}"#
+    assert rca_test_out("fence", r#"{"stage":"retry","snapshot":true,"allowed":true,"owner":false}"#) == r#"{"status":409,"body":{"error":"recovery snapshot changed or retry owner is no longer current"}}"#
+    assert rca_test_out("fence", r#"{"stage":"retry","snapshot":true,"allowed":true,"owner":true}"#) == "null"
+    assert rca_test_out("fence", r#"{"stage":"retry","snapshot":true,"allowed":true}"#) == "REFUSED:-2"
+}
+
+test "recovery action gates retain status and retryability" {
+    assert rca_test_out("gate", r#"{"stage":"stop","fact":false}"#) == r#"{"status":503,"body":{"error":"container stop or lease release was not confirmed","retryable":true}}"#
+    assert rca_test_out("gate", r#"{"stage":"authority","digest":"bad"}"#) == r#"{"status":503,"body":{"error":"Settings authority snapshot is unavailable"}}"#
+    assert rca_test_out("gate", r#"{"stage":"authority","digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#) == "null"
+    assert rca_test_out("gate", r#"{"stage":"receipt","fact":false}"#) == r#"{"status":502,"body":{"error":"Settings returned an invalid cancellation receipt"}}"#
+    assert rca_test_out("gate", r#"{"stage":"scheduled"}"#) == r#"{"status":202,"body":{"ok":true,"scheduled":true}}"#
+    assert rca_test_out("gate", r#"{"stage":"busy","fact":false}"#) == "null"
+    assert rca_test_out("gate", r#"{"stage":"busy","fact":0}"#) == "REFUSED:-2"
+    assert recovery_response_status_impl(0, 409.0) == 1
+    assert recovery_response_status_impl(1, 202.0) == 2
+    assert recovery_response_status_impl(2, 399.0) == 3
+    assert recovery_response_status_impl(2, 400.0) == 4
+    assert recovery_response_status_impl(3, 200.0) == 1
+    assert recovery_response_status_impl(3, 202.0) == 0
+}
+
+
+test "recovery transaction refusal preserves the failed check" {
+    let out: [u8; 64] = [0; 64]
+    assert recovery_transaction_refusal_impl(true, true, mut out) == 0
+    assert recovery_transaction_refusal_impl(false, true, mut out) == 0
+    let epoch = recovery_transaction_refusal_impl(true, false, mut out)
+    assert epoch > 0
+    assert bytes_equal_text(out[0..epoch.to_u64()], "recovery epoch changed")
+    let owner = recovery_transaction_refusal_impl(false, false, mut out)
+    assert owner > 0
+    assert bytes_equal_text(out[0..owner.to_u64()], "recovery owner changed")
+}
+
+
+priv fn rca_probe(key: str, receipt: bool, fact: bool, text: str) -> str {
+    let out: [u8; 32] = [0; 32]
+    let n = recovery_retirement_next_impl(std.bytes.of_str(key), std.bytes.of_str(text), receipt, fact, mut out)
+    if n < 0 { return "REFUSED" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "recovery retirement probes short circuit reasons, time and date" {
+    assert rca_probe("conversation", false, false, "") == "reject"
+    assert rca_probe("cancelReason", false, false, "cancelled_before_dispatch") == "accept"
+    assert rca_probe("cancelReason", true, false, "released") == "releaseReason"
+    assert rca_probe("releaseReason", true, false, "released") == "numericTime"
+    assert rca_probe("finiteTime", true, false, "") == "reject"
+    assert rca_probe("hasDate", true, false, "") == "capturedDate"
+    assert rca_probe("day", true, false, "2026-99-88") == "capturedDate"
+    assert rca_probe("day", true, false, "2026-01-1a") == "reject"
+    assert rca_probe("day", true, false, "2026/01/12") == "reject"
+    assert rca_probe("capturedDate", true, false, "") == "accept"
+    assert rca_probe("comparable", true, false, "") == "accept"
+    assert rca_probe("sameDate", true, false, "") == "reject"
 }

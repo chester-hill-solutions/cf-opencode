@@ -94,3 +94,24 @@ test "turn_native_writer validates pinned rows and classifies observations" {
     assert tnw_test_out("observed", "{\"row\":{\"job\":{\"requestID\":\"req_1\",\"inputRevision\":\"in_1\",\"candidateRevision\":\"cand_1\",\"owner\":{\"turnID\":\"turn_1\",\"sessionID\":\"ses_1\",\"operationID\":\"op_1\"}},\"claimed\":true,\"enqueued\":false,\"decision\":\"publish\"},\"seen\":{\"status\":\"settling\"}}") == "{\"result\":{\"requestID\":\"req_1\",\"inputRevision\":\"in_1\",\"status\":\"unknown\"},\"terminal\":false}"
     assert tnw_test_out("observed", "{\"row\":{\"job\":{\"requestID\":\"req_1\",\"inputRevision\":\"in_1\",\"candidateRevision\":\"cand_1\",\"owner\":{\"turnID\":\"turn_1\",\"sessionID\":\"ses_1\",\"operationID\":\"op_1\"}},\"claimed\":true,\"enqueued\":false,\"decision\":\"failed\"},\"seen\":{\"status\":\"published\",\"revisionID\":\"cand_1\"}}") == "{\"result\":{\"requestID\":\"req_1\",\"inputRevision\":\"in_1\",\"status\":\"unknown\"},\"terminal\":false}"
 }
+test "turn_native_writer requires every intent and ownership fact" {
+    let out: [u8; 128] = [0; 128]
+    assert wasm_turn_native_writer_gate(std.bytes.of_str("intent"), 31, mut out) == 0
+    assert wasm_turn_native_writer_gate(std.bytes.of_str("intent"), 15, mut out) > 0
+    assert wasm_turn_native_writer_gate(std.bytes.of_str("owner"), 15, mut out) == 0
+    assert wasm_turn_native_writer_gate(std.bytes.of_str("owner"), 13, mut out) > 0
+    assert wasm_turn_native_writer_gate(std.bytes.of_str("unknown"), 1, mut out) == -2
+}
+
+test "turn_native_writer preserves uncertain claims and durable decisions" {
+    assert wasm_turn_native_writer_uncertain(1, 0, 0, 0, 0)
+    assert !wasm_turn_native_writer_uncertain(1, 0, 0, 1, 0)
+    assert !wasm_turn_native_writer_uncertain(1, 0, 0, 0, 1)
+    assert !wasm_turn_native_writer_accepted(0, 0, 0)
+    assert !wasm_turn_native_writer_accepted(1, 1, 0)
+    assert wasm_turn_native_writer_accepted(1, 0, 0)
+    assert wasm_turn_native_writer_cancel(1, 0, 0)
+    assert !wasm_turn_native_writer_cancel(1, 0, 1)
+    assert !wasm_turn_native_writer_enqueue(0, 1)
+    assert !wasm_turn_native_writer_revoke(1, 0)
+}

@@ -14,9 +14,11 @@ import type {
 import {
   BloodRefusalError,
   bool,
+  callJson,
   callOut,
   callText,
   encodeText,
+  isolatedJson,
   jsonForBlood,
   wasm,
   writeBytes,
@@ -37,6 +39,53 @@ function comparePrivate(a: string, b: string, compare: typeof wasm.constant_time
 }
 
 const historyStages = { read: 0, identity: 1, bytes: 2, binding: 3, original: 4, file: 5, publication: 6, tree: 7 } as const
+
+interface RecoveryReply {
+  status: 200 | 202 | 409 | 502 | 503
+  body: Record<string, unknown>
+}
+
+type RecoveryTerminal =
+  | { stage: "scheduled" | "abandoned" | "sealed_failure" | "failure" }
+  | { stage: "stop"; fact: boolean }
+
+type RecoveryGate =
+  | { stage: "busy" | "release" | "reservation" | "dispatch" | "proposal" | "receipt" | "clear"; fact: boolean }
+  | { stage: "authority"; digest: string }
+
+type RetirementFacts = Record<"conversation" | "reservation", () => boolean> &
+  Record<"cancelReason" | "releaseReason", () => unknown>
+
+type ReceiptFacts = RetirementFacts & Record<
+  "record" | "ok" | "releasedFlag" | "retirementRecord" | "numericTime" | "finiteTime" |
+  "hasDate" | "stringDate" | "capturedDate" | "comparable" | "sameDate", () => boolean
+> & { day: () => string }
+
+type RetirementProbe = keyof ReceiptFacts | "accept" | "reject"
+
+function recoveryRetirement(input: { receipt: false; facts: RetirementFacts } | { receipt: true; facts: ReceiptFacts }): boolean {
+  let probe: RetirementProbe = input.receipt ? "record" : "conversation"
+  const facts: Partial<ReceiptFacts> = input.facts
+  while (probe !== "accept" && probe !== "reject") {
+    const observe = facts[probe]
+    if (!observe) throw new Error(`Unexpected retirement probe: ${probe}`)
+    const value = observe()
+    const pair = writePair(probe, typeof value === "string" ? value : "")
+    probe = callOut((o, ol) => wasm.recovery_retirement_next(
+      pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength,
+      Number(input.receipt), Number(value === true), o, ol,
+    )) as RetirementProbe
+  }
+  return probe === "accept"
+}
+
+function recoveryActionGate<T extends RecoveryTerminal | RecoveryGate>(input: T): T extends RecoveryTerminal ? RecoveryReply : RecoveryReply | null {
+  return callJson<T extends RecoveryTerminal ? RecoveryReply : RecoveryReply | null>(input, wasm.recovery_action_gate)
+}
+
+function strictStatus(status: number): number {
+  return typeof status === "number" ? status : NaN
+}
 
 export const baseBackend = {
   projectTurnObservation<T>(state: unknown, now: number, timeout: unknown): T {
@@ -319,24 +368,16 @@ export const baseBackend = {
     return JSON.parse(raw) === true
   },
   stowNativeWriterValidNonce(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.stow_native_writer_valid_nonce(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return isolatedJson(input, local => local.stow_native_writer_valid_nonce) === true
   },
   stowNativeWriterSameClaim(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.stow_native_writer_same_claim(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return isolatedJson(input, local => local.stow_native_writer_same_claim) === true
   },
   stowNativeWriterPinnedMachine(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.stow_native_writer_pinned_machine(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return isolatedJson(input, local => local.stow_native_writer_pinned_machine) === true
   },
   stowNativeWriterReservation<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.stow_native_writer_reservation(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return isolatedJson(input, local => local.stow_native_writer_reservation)
   },
   stowNativeWriterParseOwner<T>(input: unknown): T {
     const raw = callText((p, l, o, ol) =>
@@ -344,9 +385,7 @@ export const baseBackend = {
     return JSON.parse(raw) as T
   },
   stowNativeWriterMatchesUnverifiedClaim(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.stow_native_writer_matches_unverified_claim(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return isolatedJson(input, local => local.stow_native_writer_matches_unverified_claim) === true
   },
   stowNativeWriterComplete(input: unknown): boolean {
     const raw = callText((p, l, o, ol) =>
@@ -354,14 +393,10 @@ export const baseBackend = {
     return JSON.parse(raw) === true
   },
   stowNativeWriterUnresolved<T>(input: unknown): T | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.stow_native_writer_unresolved(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T | null
+    return isolatedJson(input, local => local.stow_native_writer_unresolved)
   },
   stowNativeWriterMatchesMachineReceipt(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.stow_native_writer_matches_machine_receipt(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return isolatedJson(input, local => local.stow_native_writer_matches_machine_receipt) === true
   },
   stowNativeWriterCanSettle(input: unknown): boolean {
     const raw = callText((p, l, o, ol) =>
@@ -369,14 +404,10 @@ export const baseBackend = {
     return JSON.parse(raw) === true
   },
   stowNativeWriterCanCancelPrepared(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.stow_native_writer_can_cancel_prepared(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return isolatedJson(input, local => local.stow_native_writer_can_cancel_prepared) === true
   },
   stowNativeWriterCancellationClaim<T>(input: unknown): T | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.stow_native_writer_cancellation_claim(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T | null
+    return isolatedJson(input, local => local.stow_native_writer_cancellation_claim)
   },
   stowNativeWriterCancelledPost(input: unknown): boolean {
     const raw = callText((p, l, o, ol) =>
@@ -387,6 +418,28 @@ export const baseBackend = {
     const raw = callText((p, l, o, ol) =>
       wasm.native_writer_proof_parse_ref(p, l, o, ol), jsonForBlood(input))
     return JSON.parse(raw) as T
+  },
+  recoveryActionGate,
+  recoveryRetirement,
+  recoveryActionFence(input: { snapshot: boolean; allowed: boolean } & (
+    | { stage: "entry" | "force" | "sealed" | "cancel" }
+    | { stage: "retry"; owner: boolean }
+  )): RecoveryReply | null {
+    return callJson(input, wasm.recovery_action_fence)
+  },
+  recoveryTransactionRefusal(stage: "epoch" | "owner", current: boolean): string {
+    return callOut((o, ol) => wasm.recovery_transaction_refusal(Number(stage === "epoch"), Number(current), o, ol))
+  },
+  recoveryStopSucceeded(status: number): boolean {
+    return wasm.recovery_response_status(3, strictStatus(status)) === 1
+  },
+  recoveryResponseTelemetry(response: { readonly status: number }) {
+    const code = wasm.recovery_response_status(0, strictStatus(response.status)) ||
+      wasm.recovery_response_status(1, strictStatus(response.status)) ||
+      wasm.recovery_response_status(2, Number(response.status))
+    if (code === 1) return { event: "recovery.blocked", result: "blocked" } as const
+    if (code === 2) return { event: "recovery.scheduled", result: "scheduled" } as const
+    return { event: "recovery.settled", result: code === 3 ? "succeeded" : "failed" } as const
   },
   recoveryOrphanFreeState<T>(input: unknown): T {
     const raw = callText((p, l, o, ol) =>

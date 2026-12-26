@@ -50,6 +50,117 @@ function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
+type RecoveryReply = NonNullable<ReturnType<typeof backend.recoveryActionGate>>
+
+function reply(plan: RecoveryReply, recovery?: UnknownRecord): Response {
+  return Response.json(recovery ? { ...plan.body, recovery } : plan.body, { status: plan.status })
+}
+
+function actionEvidence(status: UnknownRecord, expectedSnapshotID: string, action: string) {
+  const snapshot = status.snapshotID === expectedSnapshotID
+  const allowed = snapshot && Array.isArray(status.actions) && Boolean(status.actions.includes(action))
+  return { snapshot, allowed }
+}
+
+function failure(error: unknown): Response {
+  const plan = backend.recoveryActionGate({ stage: "failure" })
+  return Response.json({ error: errorMessage(error), ...plan.body }, { status: plan.status })
+}
+
+function cancelled(cleared: boolean, retirement: () => unknown): Response {
+  const refusal = backend.recoveryActionGate({ stage: "clear", fact: Boolean(cleared) })
+  return refusal ? reply(refusal) : Response.json({ ok: true, cancelled: true, retirement: retirement() })
+}
+
+function sameReservation(candidate: BudgetReservation | undefined, captured: BudgetReservation): boolean {
+  return !!candidate?.dispatched && candidate.reservationID === captured.reservationID && candidate.date === captured.date
+}
+
+function retryFence(
+  refreshed: UnknownRecord,
+  state: ConversationState,
+  current: ConversationState,
+  expected: { reservation: BudgetReservation; snapshotID: string },
+) {
+  const reservation = state.budgetReservation
+  const evidence = actionEvidence(refreshed, expected.snapshotID, "retry")
+  const owner = evidence.allowed && state.sessionID === current.sessionID && sameReservation(reservation, expected.reservation)
+  return backend.recoveryActionFence({ stage: "retry", ...evidence, owner })
+}
+
+function settingsRejection(response: Response, result: unknown): Response {
+  const body = isRecord(result) ? result : { error: `Settings cancellation rejected: ${response.status}` }
+  return Response.json(body, { status: response.status })
+}
+
+function required<T>(value: T | undefined, refusal: RecoveryReply | null) {
+  if (refusal) return { ok: false as const, response: reply(refusal) }
+  if (!value) throw new Error("Recovery gate accepted missing evidence")
+  return { ok: true as const, value }
+}
+
+function retirementFacts(read: () => UnknownRecord, captured: BudgetReservation) {
+  return {
+    reservation: () => read().reservationID === captured.reservationID,
+    cancelReason: () => read().reason,
+    releaseReason: () => read().reason,
+  }
+}
+
+// Read through result on every probe, including the successful response body.
+// The first shape check must not cache or eagerly enumerate the receipt.
+function receiptGate(result: unknown, conversationID: () => string, captured: BudgetReservation) {
+  const record = result as UnknownRecord
+  const read = () => record.retirement as UnknownRecord
+  const valid = backend.recoveryRetirement({
+    receipt: true,
+    facts: {
+      record: () => isRecord(result),
+      ok: () => record.ok === true,
+      releasedFlag: () => typeof record.released === "boolean",
+      retirementRecord: () => isRecord(record.retirement),
+      conversation: () => read().conversationID === conversationID(),
+      ...retirementFacts(read, captured),
+      numericTime: () => typeof read().retiredAt === "number",
+      finiteTime: () => Number.isFinite(read().retiredAt),
+      hasDate: () => read().date !== undefined,
+      stringDate: () => typeof read().date === "string",
+      day: () => `${read().date}`,
+      capturedDate: () => captured.date !== undefined,
+      comparable: () => typeof read().date === "string",
+      sameDate: () => read().date === captured.date,
+    },
+  })
+  return backend.recoveryActionGate({ stage: "receipt", fact: valid })
+}
+
+function recordedRetirement(authority: UnknownRecord, conversationID: () => string, captured: BudgetReservation) {
+  const retirement = isRecord(authority.retirement) ? authority.retirement : undefined
+  const recorded = backend.recoveryRetirement({
+    receipt: false,
+    facts: {
+      conversation: () => retirement?.conversationID === conversationID(),
+      ...retirementFacts(() => retirement as UnknownRecord, captured),
+    },
+  })
+  return { recorded, retirement }
+}
+
+function cancellationEvidence(current: ConversationState, refreshed: UnknownRecord) {
+  const proposal = current.budgetReservation
+  const captured = required(proposal, backend.recoveryActionGate({
+    stage: "proposal", fact: Boolean(proposal && proposal.dispatched === false),
+  }))
+  if (!captured.ok) return captured
+  const authority = isRecord(refreshed.authority) ? refreshed.authority : undefined
+  const checked = required(authority, backend.recoveryActionGate({
+    stage: "authority",
+    digest: authority && typeof authority.snapshotID === "string" ? `${authority.snapshotID}` : "",
+  }))
+  if (!checked.ok) return checked
+  return { ok: true as const, captured: captured.value, authority: checked.value }
+}
+
 /** Drop the pending prompts and delivery records a dead turn can never consume. */
 export function orphanFreeState(state: ConversationState): Pick<ConversationState, "pending" | "permissionNotifications"> {
   return backend.recoveryOrphanFreeState<Pick<ConversationState, "pending" | "permissionNotifications">>({
@@ -142,7 +253,7 @@ export class ConversationRecoveryActions {
     try {
       return Response.json(await this.status())
     } catch (error) {
-      return Response.json({ error: errorMessage(error), retryable: true }, { status: 503 })
+      return failure(error)
     }
   }
 
@@ -156,18 +267,10 @@ export class ConversationRecoveryActions {
         return this.actOwned(action, expectedSnapshotID)
       })
       const durationMs = Date.now() - startedAt
-      if (response.status === 409) {
-        this.emitActionTelemetry("recovery.blocked", action, "blocked", durationMs)
-      } else if (response.status === 202) {
-        this.emitActionTelemetry("recovery.scheduled", action, "scheduled", durationMs)
-      } else {
-        this.emitActionTelemetry(
-          "recovery.settled",
-          action,
-          response.status < 400 ? "succeeded" : "failed",
-          durationMs,
-        )
-      }
+      const telemetry = backend.recoveryResponseTelemetry(response)
+      if (telemetry.event === "recovery.blocked") this.emitActionTelemetry("recovery.blocked", action, telemetry.result, durationMs)
+      else if (telemetry.event === "recovery.scheduled") this.emitActionTelemetry("recovery.scheduled", action, telemetry.result, durationMs)
+      else this.emitActionTelemetry("recovery.settled", action, telemetry.result, durationMs)
       return response
     } catch (error) {
       this.emitActionTelemetry("recovery.settled", action, "failed", Date.now() - startedAt)
@@ -178,20 +281,15 @@ export class ConversationRecoveryActions {
   /** Stop a wedged runtime and release its lease; accounting is left untouched. */
   private async forceStopOwned(expectedSnapshotID: string, action: "force_stop" | "abandon" = "force_stop"): Promise<Response> {
     const live = this.options.live()
-    if (live.pumping || this.recoveryAction) {
-      return Response.json({ error: "conversation has a live local operation" }, { status: 409 })
-    }
+    const busy = backend.recoveryActionGate({ stage: "busy", fact: Boolean(live.pumping || this.recoveryAction) })
+    if (busy) return reply(busy)
     const status = await this.status()
-    if (status.snapshotID !== expectedSnapshotID || !Array.isArray(status.actions) || !status.actions.includes(action)) {
-      return Response.json({ error: "recovery snapshot changed", recovery: status }, { status: 409 })
-    }
+    const refusal = backend.recoveryActionFence({ stage: "force", ...actionEvidence(status, expectedSnapshotID, action) })
+    if (refusal) return reply(refusal, status)
     this.recoveryAction = true
     try {
       const stopped = await this.options.forceStop()
-      if (!stopped.stopped || !stopped.released) {
-        return Response.json({ error: "container stop or lease release was not confirmed", retryable: true }, { status: 503 })
-      }
-      return Response.json({ ok: true, stopped: true, released: true }, { status: 200 })
+      return reply(backend.recoveryActionGate({ stage: "stop", fact: Boolean(stopped.stopped && stopped.released) }))
     } finally {
       this.recoveryAction = false
     }
@@ -204,10 +302,12 @@ export class ConversationRecoveryActions {
    */
   private async abandonOwned(expectedSnapshotID: string): Promise<Response> {
     const stopped = await this.forceStopOwned(expectedSnapshotID, "abandon")
-    if (stopped.status !== 200) return stopped
+    if (!backend.recoveryStopSucceeded(stopped.status)) return stopped
     const current = await this.options.store.get()
-    if (current.budgetReservation && !await this.options.abandonReservation(current.budgetReservation)) {
-      return Response.json({ error: "reservation could not be released", retryable: true }, { status: 503 })
+    if (current.budgetReservation) {
+      const released = await this.options.abandonReservation(current.budgetReservation)
+      const refusal = backend.recoveryActionGate({ stage: "release", fact: Boolean(released) })
+      if (refusal) return reply(refusal)
     }
     if (current.turnID) {
       await this.options.store.transitionTurn(current.turnID, {
@@ -225,7 +325,7 @@ export class ConversationRecoveryActions {
       turnID: undefined,
       ...orphanFreeState(current),
     })
-    return Response.json({ ok: true, abandoned: true }, { status: 200 })
+    return reply(backend.recoveryActionGate({ stage: "abandoned" }))
   }
 
   private emitActionTelemetry(
@@ -246,143 +346,115 @@ export class ConversationRecoveryActions {
   private actOwned(action: "retry" | "cancel_before_dispatch", expectedSnapshotID: string): Promise<Response> {
     const perform = async (): Promise<Response> => {
       const live = this.options.live()
-      if (live.admitting || live.pumping || this.recoveryAction || live.activeJobs > 0) {
-        return Response.json({ error: "conversation has a live local operation" }, { status: 409 })
-      }
+      const busy = backend.recoveryActionGate({
+        stage: "busy", fact: Boolean(live.admitting || live.pumping || this.recoveryAction || live.activeJobs > 0),
+      })
+      if (busy) return reply(busy)
       const status = await this.status()
-      if (status.snapshotID !== expectedSnapshotID) {
-        return Response.json({ error: "recovery snapshot changed", recovery: status }, { status: 409 })
-      }
-      if (!Array.isArray(status.actions) || !status.actions.includes(action)) {
-        return Response.json({ error: "recovery action is blocked", recovery: status }, { status: 409 })
-      }
+      const entry = backend.recoveryActionFence({ stage: "entry", ...actionEvidence(status, expectedSnapshotID, action) })
+      if (entry) return reply(entry, status)
       const current = await this.options.store.get()
-      if (action === "retry" && status.kind === "sealed_idle") {
-        return this.options.usage.serialize(async () => {
-          try {
-            this.recoveryAction = true
-            const refreshed = await this.status()
-            if (refreshed.snapshotID !== expectedSnapshotID || refreshed.kind !== "sealed_idle") {
-              return Response.json({ error: "recovery snapshot changed", recovery: refreshed }, { status: 409 })
-            }
-            const evidence = refreshed.scheduler as RecoverySchedulerEvidence
-            await this.options.jobs.resumeSealedIdle(evidence, current)
-            return Response.json({ ok: true, scheduled: true }, { status: 202 })
-          } catch {
-            return Response.json({ error: "sealed recovery evidence changed or jobs could not be restored", retryable: true }, { status: 503 })
-          } finally {
-            this.recoveryAction = false
-          }
-        })
-      }
-      const reservation = current.budgetReservation
-      if (!reservation) return Response.json({ error: "local reservation is unavailable" }, { status: 409 })
-      if (action === "retry") {
-        if (reservation.dispatched !== true) {
-          return Response.json({ error: "retry requires a dispatched reservation" }, { status: 409 })
-        }
-        try {
-          this.recoveryAction = true
-          const refreshed = await this.status()
-          const refreshedState = await this.options.store.get()
-          const refreshedReservation = refreshedState.budgetReservation
-          if (refreshed.snapshotID !== expectedSnapshotID ||
-            !Array.isArray(refreshed.actions) || !refreshed.actions.includes("retry") ||
-            refreshedState.sessionID !== current.sessionID || !refreshedReservation?.dispatched ||
-            refreshedReservation.reservationID !== reservation.reservationID ||
-            refreshedReservation.date !== reservation.date) {
-            return Response.json({ error: "recovery snapshot changed or retry owner is no longer current", recovery: refreshed }, { status: 409 })
-          }
-          const epoch = await this.options.jobs.epoch()
-          await this.options.storage.transaction(async (txn) => {
-            if (await txn.get<number>("conversationJobEpoch") !== epoch) throw new Error("recovery epoch changed")
-            const liveState = await txn.get<ConversationState>("state")
-            const liveReservation = liveState?.budgetReservation
-            if (!liveReservation?.dispatched || liveReservation.reservationID !== reservation.reservationID ||
-              liveReservation.date !== reservation.date || liveState?.sessionID !== current.sessionID) {
-              throw new Error("recovery owner changed")
-            }
-            await this.reopenClosedTurn(txn, liveState)
-            await this.options.jobs.scheduleRecovery(Date.now(), {
-              reservationID: reservation.reservationID,
-              reservationDate: reservation.date,
-              sessionID: current.sessionID,
-              reason: "operator-recovery-retry",
-            }, true)
-          })
-          return Response.json({ ok: true, scheduled: true }, { status: 202 })
-        } catch (error) {
-          return Response.json({ error: errorMessage(error), retryable: true }, { status: 503 })
-        } finally {
-          this.recoveryAction = false
-        }
-      }
+      if (action === "retry" && status.kind === "sealed_idle") return this.resumeSealed(current, expectedSnapshotID)
+      const local = current.budgetReservation
+      const reservation = required(local, backend.recoveryActionGate({ stage: "reservation", fact: Boolean(local) }))
+      if (!reservation.ok) return reservation.response
+      if (action === "retry") return this.retryOwned(current, reservation.value, expectedSnapshotID)
+      return this.cancelOwned(current, expectedSnapshotID)
+    }
+    return action === "cancel_before_dispatch" ? this.options.usage.serialize(perform) : perform()
+  }
 
-      if (this.options.live().admitting || this.options.live().pumping || this.recoveryAction) {
-        return Response.json({ error: "conversation has a live local operation" }, { status: 409 })
-      }
-      this.recoveryAction = true
+  private resumeSealed(current: ConversationState, expectedSnapshotID: string): Promise<Response> {
+    return this.options.usage.serialize(async () => {
       try {
+        this.recoveryAction = true
         const refreshed = await this.status()
-        if (refreshed.snapshotID !== expectedSnapshotID ||
-          !Array.isArray(refreshed.actions) || !refreshed.actions.includes(action)) {
-          return Response.json({ error: "recovery snapshot changed or action is blocked", recovery: refreshed }, { status: 409 })
-        }
-        const captured = current.budgetReservation
-        if (!captured || captured.dispatched !== false) {
-          return Response.json({ error: "cancellation requires a strictly undispatched proposal" }, { status: 409 })
-        }
-        const refreshedAuthority = isRecord(refreshed.authority) ? refreshed.authority : undefined
-        if (!refreshedAuthority || typeof refreshedAuthority.snapshotID !== "string" ||
-          !/^[a-f0-9]{64}$/.test(refreshedAuthority.snapshotID)) {
-          return Response.json({ error: "Settings authority snapshot is unavailable" }, { status: 503 })
-        }
-        const retirement = isRecord(refreshedAuthority.retirement) ? refreshedAuthority.retirement : undefined
-        if (retirement?.conversationID === this.options.conversationID &&
-          retirement.reservationID === captured.reservationID &&
-          (retirement.reason === "cancelled_before_dispatch" || retirement.reason === "released")) {
-          const cleared = await this.options.store.clearUndispatchedBudgetProposal(captured)
-          return cleared
-            ? Response.json({ ok: true, cancelled: true, retirement })
-            : Response.json({ error: "local proposal changed after cancellation was recorded" }, { status: 409 })
-        }
-        const response = await this.options.settings.fetch("https://settings/usage/cancel", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            conversationID: this.options.conversationID,
-            reservationID: captured.reservationID,
-            expectedSnapshotID: refreshedAuthority.snapshotID,
-          }),
-        })
-        const result: unknown = await response.json().catch(() => undefined)
-        if (!response.ok) {
-          return Response.json(isRecord(result) ? result : { error: `Settings cancellation rejected: ${response.status}` }, {
-            status: response.status,
-          })
-        }
-        if (!isRecord(result) || result.ok !== true || typeof result.released !== "boolean" ||
-          !isRecord(result.retirement) ||
-          result.retirement.conversationID !== this.options.conversationID ||
-          result.retirement.reservationID !== captured.reservationID ||
-          (result.retirement.reason !== "cancelled_before_dispatch" && result.retirement.reason !== "released") ||
-          typeof result.retirement.retiredAt !== "number" || !Number.isFinite(result.retirement.retiredAt) ||
-          (result.retirement.date !== undefined && (typeof result.retirement.date !== "string" ||
-            !/^\d{4}-\d{2}-\d{2}$/.test(result.retirement.date))) ||
-          (captured.date !== undefined && typeof result.retirement.date === "string" &&
-            result.retirement.date !== captured.date)) {
-          return Response.json({ error: "Settings returned an invalid cancellation receipt" }, { status: 502 })
-        }
-        const cleared = await this.options.store.clearUndispatchedBudgetProposal(captured)
-        if (!cleared) return Response.json({ error: "local proposal changed after cancellation was recorded" }, { status: 409 })
-        return Response.json({ ok: true, cancelled: true, retirement: result.retirement })
-      } catch (error) {
-        return Response.json({ error: errorMessage(error), retryable: true }, { status: 503 })
+        const snapshot = refreshed.snapshotID === expectedSnapshotID
+        const refusal = backend.recoveryActionFence({ stage: "sealed", snapshot, allowed: snapshot && refreshed.kind === "sealed_idle" })
+        if (refusal) return reply(refusal, refreshed)
+        const evidence = refreshed.scheduler as RecoverySchedulerEvidence
+        await this.options.jobs.resumeSealedIdle(evidence, current)
+        return reply(backend.recoveryActionGate({ stage: "scheduled" }))
+      } catch {
+        return reply(backend.recoveryActionGate({ stage: "sealed_failure" }))
       } finally {
         this.recoveryAction = false
       }
+    })
+  }
+
+  private async retryOwned(current: ConversationState, reservation: BudgetReservation, expectedSnapshotID: string): Promise<Response> {
+    const dispatch = backend.recoveryActionGate({ stage: "dispatch", fact: reservation.dispatched === true })
+    if (dispatch) return reply(dispatch)
+    try {
+      this.recoveryAction = true
+      const refreshed = await this.status()
+      // Re-read ownership only after the refreshed status has been observed.
+      const retry = retryFence(refreshed, await this.options.store.get(), current, { reservation, snapshotID: expectedSnapshotID })
+      if (retry) return reply(retry, refreshed)
+      const epoch = await this.options.jobs.epoch()
+      await this.options.storage.transaction(async (txn) => {
+        const epochError = backend.recoveryTransactionRefusal("epoch", await txn.get<number>("conversationJobEpoch") === epoch)
+        if (epochError) throw new Error(epochError)
+        const liveState = await txn.get<ConversationState>("state")
+        const liveReservation = liveState?.budgetReservation
+        const ownerError = backend.recoveryTransactionRefusal("owner",
+          sameReservation(liveReservation, reservation) && liveState?.sessionID === current.sessionID)
+        if (ownerError) throw new Error(ownerError)
+        await this.reopenClosedTurn(txn, liveState)
+        await this.options.jobs.scheduleRecovery(Date.now(), {
+          reservationID: reservation.reservationID,
+          reservationDate: reservation.date,
+          sessionID: current.sessionID,
+          reason: "operator-recovery-retry",
+        }, true)
+      })
+      return reply(backend.recoveryActionGate({ stage: "scheduled" }))
+    } catch (error) {
+      return failure(error)
+    } finally {
+      this.recoveryAction = false
     }
-    return action === "cancel_before_dispatch" ? this.options.usage.serialize(perform) : perform()
+  }
+
+  private async cancelOwned(current: ConversationState, expectedSnapshotID: string): Promise<Response> {
+    const occupied = backend.recoveryActionGate({
+      stage: "busy", fact: Boolean(this.options.live().admitting || this.options.live().pumping || this.recoveryAction),
+    })
+    if (occupied) return reply(occupied)
+    this.recoveryAction = true
+    try {
+      const refreshed = await this.status()
+      const cancel = backend.recoveryActionFence({ stage: "cancel", ...actionEvidence(refreshed, expectedSnapshotID, "cancel_before_dispatch") })
+      if (cancel) return reply(cancel, refreshed)
+      const checked = cancellationEvidence(current, refreshed)
+      if (!checked.ok) return checked.response
+      const { captured, authority } = checked
+      const { recorded, retirement } = recordedRetirement(authority, () => this.options.conversationID, captured)
+      if (recorded) {
+        const cleared = await this.options.store.clearUndispatchedBudgetProposal(captured)
+        return cancelled(cleared, () => retirement)
+      }
+      const response = await this.options.settings.fetch("https://settings/usage/cancel", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          conversationID: this.options.conversationID,
+          reservationID: captured.reservationID,
+          expectedSnapshotID: authority.snapshotID,
+        }),
+      })
+      const result: unknown = await response.json().catch(() => undefined)
+      if (!response.ok) return settingsRejection(response, result)
+      const receipt = receiptGate(result, () => this.options.conversationID, captured)
+      if (receipt) return reply(receipt)
+      const cleared = await this.options.store.clearUndispatchedBudgetProposal(captured)
+      return cancelled(cleared, () => (result as UnknownRecord).retirement)
+    } catch (error) {
+      return failure(error)
+    } finally {
+      this.recoveryAction = false
+    }
   }
 
   /** Lift the seals an operator retry must lift before it re-observes the turn. */

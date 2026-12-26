@@ -3,7 +3,8 @@ namespace aboiteau.backend
 
 priv fn snw_test_out(kind: str, input: str) -> str {
     let out: [u8; 65536] = [0; 65536]
-    let n = if kind == "config" { stow_native_writer_config_valid_abi(std.bytes.of_str(input), mut out) }
+    let n = if kind == "plan" { wasm_stow_native_writer_plan_impl(std.bytes.of_str(input), mut out) }
+    else if kind == "config" { stow_native_writer_config_valid_abi(std.bytes.of_str(input), mut out) }
     else if kind == "nonce" { stow_native_writer_valid_nonce_abi(std.bytes.of_str(input), mut out) }
     else if kind == "sameclaim" { stow_native_writer_same_claim_abi(std.bytes.of_str(input), mut out) }
     else if kind == "machine" { stow_native_writer_pinned_machine_abi(std.bytes.of_str(input), mut out) }
@@ -112,3 +113,46 @@ test "stow_native_writer classifies proof rows and cancellation fence" {
     assert snw_test_out("cancelpost", "{\"response\":{\"status\":\"cancelled\",\"extra\":1}}") == "false"
     assert snw_test_out("cancelpost", "{\"response\":{\"status\":\"failed\"}}") == "false"
     assert snw_test_out("cancelpost", "{\"response\":null}") == "false"}
+
+test "Stow host guards report the original errors" {
+    assert snw_test_out("plan", r#"{"op":"guard","check":"request","valid":false}"#) == r#"{"error":"Invalid native writer request"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"config","valid":false}"#) == r#"{"error":"Private writer collector is not configured"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"coordinator","valid":false}"#) == r#"{"error":"Native writer coordinator is unavailable"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"row","valid":false}"#) == r#"{"error":"Native writer job is unavailable"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"collector","valid":false}"#) == r#"{"error":"Native writer claim belongs to another collector"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"machine","valid":false}"#) == r#"{"error":"Native writer machine differs from the trusted profile"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"persist","valid":false}"#) == r#"{"error":"Native writer claim is no longer available"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"active","valid":false}"#) == r#"{"error":"Native writer handoff was cancelled"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"cancelJob","valid":false}"#) == r#"{"error":"Native writer cancellation identity changed"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"cancelState","valid":false}"#) == r#"{"error":"Native writer cancellation state changed"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"unissued","valid":false}"#) == r#"{"error":"Native writer is no longer unissued"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"proof","valid":false}"#) == r#"{"error":"Native writer proof belongs to another claim"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"issued","valid":false}"#) == r#"{"error":"Native writer handoff was never issued"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"proofClaim","valid":false}"#) == r#"{"error":"Native writer claim changed"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"observe","valid":false}"#) == r#"{"error":"Native writer observation identity changed"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"row","valid":true}"#) == r#"{"action":"continue"}"#
+    assert snw_test_out("plan", r#"{"op":"guard","check":"invalid","valid":true}"#) == "REFUSED:-2"
+}
+
+test "Stow host admission, handoff and proof transitions" {
+    assert snw_test_out("plan", r#"{"op":"start","exists":true,"sameJob":false}"#) == r#"{"error":"Native writer job identity changed"}"#
+    assert snw_test_out("plan", r#"{"op":"snapshot","digest":false,"tree":false,"commit":false}"#) == r#"{"error":"Native writer snapshot changed"}"#
+    assert snw_test_out("plan", r#"{"op":"profile","image":false,"hash":false}"#) == r#"{"error":"Native writer checker profile changed after admission"}"#
+    assert snw_test_out("plan", r#"{"op":"prepare","sameJob":false,"claimChanged":true,"bundled":true}"#) == r#"{"error":"Native writer claim identity changed"}"#
+    assert snw_test_out("plan", r#"{"op":"completion","hasProof":true,"sameProof":false}"#) == r#"{"error":"Native writer completion changed"}"#
+    assert snw_test_out("plan", r#"{"op":"settle","sameJob":false,"hasProof":false}"#) == r#"{"error":"Native writer has no matching completion"}"#
+    assert snw_test_out("plan", r#"{"op":"start","exists":false,"sameJob":false}"#) == r#"{"action":"enqueue"}"#
+    assert snw_test_out("plan", r#"{"op":"start","exists":true,"sameJob":true}"#) == r#"{"action":"skip"}"#
+    assert snw_test_out("plan", r#"{"op":"prepare","sameJob":true,"claimChanged":false,"bundled":true}"#) == r#"{"action":"skip"}"#
+    assert snw_test_out("plan", r#"{"op":"slot","busy":true,"conflict":true}"#) == r#"{"action":"queued"}"#
+    assert snw_test_out("plan", r#"{"op":"slot","busy":false,"conflict":true}"#) == r#"{"action":"stale"}"#
+    assert snw_test_out("plan", r#"{"op":"slot","busy":false,"conflict":false}"#) == r#"{"action":"owner"}"#
+    assert snw_test_out("plan", r#"{"op":"handoff","cancelled":true,"matchingBundle":true,"accepted":true}"#) == r#"{"action":"decline"}"#
+    assert snw_test_out("plan", r#"{"op":"handoff","cancelled":false,"matchingBundle":true,"accepted":true}"#) == r#"{"action":"issue"}"#
+    assert snw_test_out("plan", r#"{"op":"handoff","cancelled":false,"matchingBundle":false,"accepted":true}"#) == r#"{"action":"decline"}"#
+    assert snw_test_out("plan", r#"{"op":"handoff","cancelled":false,"matchingBundle":true,"accepted":false}"#) == r#"{"action":"check"}"#
+    assert snw_test_out("plan", r#"{"op":"capture","queued":true,"hasResult":true}"#) == r#"{"action":"skip"}"#
+    assert snw_test_out("plan", r#"{"op":"completion","hasProof":true,"sameProof":true}"#) == r#"{"action":"skip"}"#
+    assert snw_test_out("plan", r#"{"op":"completion","hasProof":false,"sameProof":false}"#) == r#"{"action":"store"}"#
+    assert snw_test_out("plan", r#"{"op":"unverified","cancelled":false,"hasResult":false,"hasProof":false,"hasOutcome":true}"#) == r#"{"action":"skip"}"#
+}

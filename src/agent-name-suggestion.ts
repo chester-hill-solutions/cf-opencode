@@ -1,3 +1,4 @@
+import { validProviderKeyShape } from "./blood/api-provider-keys"
 import { Outcome, Reservation, Submission, SuggestMethod, suggestion, type SuggestError } from "./blood/api-agent-name-suggestion"
 import { AgentProviderStore } from "./agent-provider-store"
 import type { Env } from "./env"
@@ -18,7 +19,7 @@ async function credential(env: Env, agent: AgentRef) {
   const active = managed ? snapshot.credentials.filter(item => item.integrationID === "openai" && item.active) : []
   if (!suggestion.credential(managed, active.length)) return
   const value = active[0]?.value
-  if (value?.type === "key" && /^[!-~]{1,4096}$/.test(value.key)) return { key: value.key, revision: snapshot.revision }
+  if (value?.type === "key" && validProviderKeyShape(`${value.key}`)) return { key: value.key, revision: snapshot.revision }
   return undefined
 }
 

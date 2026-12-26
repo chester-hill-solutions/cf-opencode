@@ -1,13 +1,11 @@
 import { backend } from "../blood/backend"
-import { chunkText } from "../adapters/slack"
 import { sha256Hex } from "../control-auth"
 import type { ConversationEvent } from "../events"
 import type { ConversationStore, ConversationState, SlackTarget } from "../state"
-import { hasVerifiedStop, isTerminalTurn, turnByID, type TurnRecord } from "../turns"
+import type { TurnRecord } from "../turns"
 
 const PREFIX = "finalReply:"
 const BACKLOG_REFUSAL = "finalReplyBacklog"
-const MAX_PENDING_REPLIES = 20
 interface FinalReplyBase {
   id: string; sessionID: string; runStartedAt: number | null; turnBaseline: string | null
   turnID?: string
@@ -81,19 +79,32 @@ function sourceMatches(row: FinalReply, sourceText: string, sourceDigest: string
 }
 
 function replyTurn(state: ConversationState, row: FinalReply): TurnRecord | undefined {
-  if (row.turnID) return turnByID(state, row.turnID)
+  if (row.turnID) return backend.finalReplyTurn<TurnRecord>(state, row.turnID) ?? undefined
   // Older outbox rows used the original reservation and session as their fence.
   if (!row.reservationID) return undefined
   return state.turns?.find(turn => turn.reservationID === row.reservationID && turn.sessionID === row.sessionID)
 }
 
-function stopStillPending(turn: TurnRecord | undefined): boolean {
-  return turn?.cancellation?.requested === true && !isTerminalTurn(turn.state)
+function atIndex(rows: FinalReply[], index: number): FinalReply {
+  const row = rows[index]
+  if (!row) throw new Error("Unknown final reply position")
+  return row
+}
+
+function timing({ status, createdAt }: FinalReply) { return { status, createdAt } }
+
+function allowance(state: ConversationState, turn: TurnRecord | undefined, row: FinalReply, sent: number): number {
+  const hold = state.budgetReservation
+  const matching = row.reservationID && hold?.reservationID === row.reservationID
+    ? { holdDate: hold.date, reservationDate: row.reservationDate } : {}
+  if (backend.finalReplyPlan("hold", matching) === "wait") return 0
+  if (turn?.cancellation?.requested === true && backend.finalReplyPlan("cancel", { state: turn.state }) === "wait") return 0
+  return backend.finalReplyPlan("due", { nextAttemptAt: row.nextAttemptAt, now: Date.now(), sent })
 }
 
 function segmentsFor(row: FinalReply): { segments: string[]; format: "markdown" | "text" } {
   return row.schemaVersion === 1
-    ? { segments: chunkText(row.text), format: "text" }
+    ? { segments: backend.finalReplyPlan("segments", { text: row.text }), format: "text" }
     : { segments: row.segments, format: "markdown" }
 }
 
@@ -101,17 +112,26 @@ function segmentsFor(row: FinalReply): { segments: string[]; format: "markdown" 
 export class ConversationFinalReplies {
   constructor(private readonly options: Options) {}
   private async rows(): Promise<FinalReply[]> { return [...(await this.options.storage.list({ prefix: PREFIX })).values()].map(parse) }
-  async hasPending(): Promise<boolean> { return (await this.rows()).some(row => row.status === "pending") }
+  async hasPending(): Promise<boolean> {
+    const rows = (await this.rows()).map(({ status }) => ({ status }))
+    return backend.finalReplyPlan("pending", { rows })
+  }
   async nextAt(): Promise<number | undefined> {
-    const times = (await this.rows()).filter(row => row.status === "pending").map(row => row.nextAttemptAt)
-    return times.length ? Math.min(...times) : undefined
+    const rows = (await this.rows()).map(row => {
+      const status = row.status
+      return { status, nextAttemptAt: status === "pending" ? row.nextAttemptAt : undefined }
+    })
+    return backend.finalReplyPlan("next", { rows }) ?? undefined
   }
 
   private async resumePrepared(row: FinalReply, sourceText: string, target: SlackTarget, sourceDigest: string): Promise<void> {
-    if (!sourceMatches(row, sourceText, sourceDigest) || JSON.stringify(row.target) !== JSON.stringify(target)) {
-      throw new Error("Final reply identity changed")
-    }
-    if (row.status === "pending") await this.options.schedule(row.nextAttemptAt)
+    const source = sourceMatches(row, sourceText, sourceDigest)
+    const targetMatches = source && JSON.stringify(row.target) === JSON.stringify(target)
+    const action = backend.finalReplyPlan("resume", {
+      source, target: targetMatches, status: targetMatches ? row.status : undefined,
+    })
+    if (action === "conflict") throw new Error("Final reply identity changed")
+    if (action === "schedule") await this.options.schedule(row.nextAttemptAt)
   }
 
   private async acknowledge(row: FinalReply, index: number, segmentCount: number): Promise<FinalReply | undefined> {
@@ -119,9 +139,12 @@ export class ConversationFinalReplies {
       const raw = await txn.get(PREFIX + row.id)
       if (!raw) return undefined // Never resurrect state after authorized cleanup.
       const current = parse(raw)
-      if (current.status !== "pending" || current.nextChunk !== index) return current
-      const next: FinalReply = { ...current, nextChunk: current.nextChunk + 1, attempts: 0, nextAttemptAt: Date.now(),
-        status: current.nextChunk + 1 === segmentCount ? "delivered" : "pending" }
+      const status = current.status
+      const patch = backend.finalReplyPlan("ack", {
+        status, nextChunk: status === "pending" ? current.nextChunk : undefined, index, segmentCount,
+      })
+      if (!patch) return current
+      const next: FinalReply = { ...current, ...patch, nextAttemptAt: Date.now() }
       await txn.put(PREFIX + next.id, next)
       if (next.status === "delivered" && sameOwner(await this.options.store.get(), next)) await this.options.store.patch({ lastSlackReply: next.text })
       return next
@@ -146,58 +169,63 @@ export class ConversationFinalReplies {
       // Only the active settlement can retry this refusal. Older outcomes remain in the event log.
       if (await txn.get<string>(BACKLOG_REFUSAL) === id) return
       const rows = await this.rows()
-      if (rows.filter(row => row.status === "pending").length >= MAX_PENDING_REPLIES) {
+      const plan = backend.finalReplyPlan("prepare", { rows: rows.map(timing) })
+      if (plan.action === "refuse") {
         await this.options.reportBacklog({
           type: "error", turnID: state.turnID,
-          message: "The Slack delivery backlog is full. Open this turn in Work to read the retained reply.",
+          message: plan.message,
         })
         await txn.put(BACKLOG_REFUSAL, id)
         return
       }
       // Keep bounded recent acknowledgements; never prune unacknowledged replies.
-      for (const old of rows.filter(row => row.status === "delivered").sort((a, b) => b.createdAt - a.createdAt).slice(19)) await txn.delete(PREFIX + old.id)
+      for (const index of plan.remove) await txn.delete(PREFIX + atIndex(rows, index).id)
       const payload = preparePayload(text, sourceDigest, this.options.replyFormat, target.channel)
       const row: FinalReply = { ...payload, id, ...owner, turnID: state.turnID,
         reservationID: state.budgetReservation?.reservationID ?? null, reservationDate: state.budgetReservation?.date ?? null,
-        target, status: "pending", nextChunk: 0,
-        attempts: 0, createdAt: Date.now(), nextAttemptAt: Date.now() }
+        target, ...plan.initial, createdAt: Date.now(), nextAttemptAt: Date.now() }
       await txn.put(PREFIX + id, row)
       // The wake is durable before releasing accounting ownership. It waits for
       // the matching hold to clear, including a crash immediately after release.
       await this.options.schedule(row.nextAttemptAt)
     })
   }
+  private async sendChunk(row: FinalReply, segments: string[], format: "text" | "markdown") {
+    const index = row.nextChunk
+    try {
+      await this.options.send(row.target, segments[index] as string, format)
+      const updated = await this.acknowledge(row, index, segments.length)
+      return { row: updated ?? row, stop: !updated }
+    } catch {
+      return { row: await this.retry(row), stop: true }
+    }
+  }
+
   async deliver(): Promise<{ rescheduleAt: number } | undefined> {
-    let earliest = Infinity, sent = 0
-    for (let row of (await this.rows()).sort((a, b) => a.createdAt - b.createdAt)) {
-      if (row.status !== "pending") continue
+    const rows = await this.rows()
+    let sent = 0
+    let earliest: number | null = null
+    for (const index of backend.finalReplyPlan("order", { rows: rows.map(timing) })) {
+      let row = atIndex(rows, index)
       const state = await this.options.store.get()
       const turn = replyTurn(state, row)
-      if (hasVerifiedStop(turn)) {
+      if (backend.finalReplyPlan("stop", { turn }) === "delete") {
         await this.options.storage.delete(PREFIX + row.id)
         continue
       }
-      const hold = state.budgetReservation
-      if ((row.reservationID && hold?.reservationID === row.reservationID && hold.date === row.reservationDate) ||
-        stopStillPending(turn) || row.nextAttemptAt > Date.now() || sent >= 4) {
-        earliest = Math.min(earliest, Math.max(Date.now() + 1000, row.nextAttemptAt)); continue
+      let remaining = allowance(state, turn, row, sent)
+      const delivery = remaining ? segmentsFor(row) : undefined
+      while (delivery && remaining > 0 && row.nextChunk < delivery.segments.length) {
+        sent++
+        const result = await this.sendChunk(row, delivery.segments, delivery.format)
+        row = result.row
+        remaining = result.stop ? 0 : remaining - 1
       }
-      const { segments, format } = segmentsFor(row)
-      try {
-        while (row.nextChunk < segments.length && sent < 4) {
-          const index = row.nextChunk
-          sent++
-          await this.options.send(row.target, segments[index]!, format)
-          const updated = await this.acknowledge(row, index, segments.length)
-          if (!updated) break
-          row = updated
-        }
-      } catch {
-        row = await this.retry(row)
+      if (row.status === "pending") {
+        earliest = backend.finalReplyPlan("wake", { earliest, now: Date.now(), nextAttemptAt: row.nextAttemptAt })
       }
-      if (row.status === "pending") earliest = Math.min(earliest, Math.max(Date.now() + 1000, row.nextAttemptAt))
     }
-    return Number.isFinite(earliest) ? { rescheduleAt: earliest } : undefined
+    return earliest === null ? undefined : { rescheduleAt: earliest }
   }
 
   /** Retry only an unacknowledged chunk; its durable position survives. */

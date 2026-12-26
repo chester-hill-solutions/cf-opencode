@@ -64,12 +64,15 @@ function fields(source: unknown) {
 
 type Draft = { expectedRevision: string; mode: "model" | "agent"; name: string; expiresDays: number; dailyRequests: number }
 
+export function validProviderKeyShape(key: string | undefined) {
+  return providerKeyPlan({ stage: "keyShape", keyType: key !== undefined,
+    printable: key !== undefined && !/[^!-~]/.test(key), keyLength: key?.length ?? 0 }).action === "use"
+}
+
 function usableKey(value: CredentialEntry["value"] | undefined) {
   // Preserve RegExp.test's string coercion. Never serialize the value or key.
   const key = value?.type === "key" ? `${value.key}` : undefined
-  const plan = providerKeyPlan({ stage: "keyShape", keyType: key !== undefined,
-    printable: key !== undefined && !/[^!-~]/.test(key), keyLength: key?.length ?? 0 })
-  return plan.action === "use" && value?.type === "key" ? value.key : undefined
+  return validProviderKeyShape(key) && value?.type === "key" ? value.key : undefined
 }
 
 function activeOpenAI(entry: CredentialEntry) {

@@ -73,3 +73,32 @@ it("rejects oversized and non-serializable submissions before writing", async ()
     expect((await runtime.storage.list({ prefix: "nativeWriterProof:v1:" })).size).toBe(0)
   })
 })
+
+it("validates the request before serialization and verifies every write", async () => {
+  const requestID = crypto.randomUUID()
+  const storage = {
+    async get() { return undefined },
+    async put() {},
+    async delete() { return false },
+  }
+  let serialized = false
+  const proof = { toJSON() { serialized = true; return 1 } }
+  await expect(saveNativeWriterProof(storage, "invalid", proof)).rejects.toThrow("Invalid native writer proof request")
+  expect(serialized).toBe(false)
+  await expect(saveNativeWriterProof(storage, requestID, undefined)).rejects.toThrow("not serializable")
+  await expect(saveNativeWriterProof(storage, requestID, proof)).rejects.toThrow("not durably stored")
+})
+
+it("splits encoded bytes at the exact boundary and reassembles a split UTF-8 character", async () => {
+  await runInDurableObject(env.CONVERSATION.getByName("native-writer-proof-boundary"), async (_, runtime) => {
+    const requestID = crypto.randomUUID()
+    const prefix = "a".repeat(49150)
+    const exact = await saveNativeWriterProof(runtime.storage, requestID, prefix)
+    expect(exact).toMatchObject({ byteLength: 49152, chunkCount: 1 })
+    const proof = prefix + "é"
+    const split = await saveNativeWriterProof(runtime.storage, requestID, proof)
+    expect(split).toMatchObject({ byteLength: 49154, chunkCount: 2 })
+    expect(await runtime.storage.get(key(requestID, split, 1))).toBe(btoa("\xa9\""))
+    expect(await readNativeWriterProof(runtime.storage, requestID, split)).toBe(proof)
+  })
+})

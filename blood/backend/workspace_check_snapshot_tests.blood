@@ -843,3 +843,28 @@ test "workspace_check_snapshot ABI refuses malformed JSON, invalid UTF-8 and sma
     let failure_text = std.text.from_utf8_slice(failure_out[0..n.to_u64()]) ?? ""
     assert failure_text == snap_failure()
 }
+
+test "workspace_check_snapshot streaming gates accept inclusive bounds and reject overflow" {
+    assert snapshot_graph_encoded(5592408.0)
+    assert !snapshot_graph_encoded(5592409.0)
+    assert snapshot_graph_decoded(4194304.0)
+    assert !snapshot_graph_decoded(4194305.0)
+    assert snapshot_graph_object(33554432.0, false, 4095.0)
+    assert !snapshot_graph_object(33554433.0, false, 0.0)
+    assert !snapshot_graph_object(0.0, true, 1.0)
+    assert !snapshot_graph_object(0.0, false, 4096.0)
+    assert snapshot_graph_path(false, true, 240.0, false)
+    assert !snapshot_graph_path(true, true, 5.0, false)
+    assert !snapshot_graph_path(false, false, 241.0, false)
+    assert !snapshot_graph_path(false, false, 1.0, true)
+    assert snapshot_graph_blob(2047.0, 33554432.0)
+    assert !snapshot_graph_blob(2048.0, 0.0)
+    assert !snapshot_graph_blob(1.0, 33554433.0)
+    assert snapshot_graph_walk(32.0, false)
+    assert !snapshot_graph_walk(33.0, false)
+    assert !snapshot_graph_walk(1.0, true)
+    assert snapshot_graph_entries(6144.0)
+    assert !snapshot_graph_entries(6145.0)
+    assert snapshot_graph_complete(3.0, 3.0)
+    assert !snapshot_graph_complete(3.0, 4.0)
+}

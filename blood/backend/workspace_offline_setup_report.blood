@@ -2,7 +2,7 @@ namespace aboiteau.backend
 
 // Pure decision logic of src/workspace-offline-setup-report.ts.
 //
-// Every ABI export receives one UTF-8 JSON document and writes one JSON result
+// Document ABI exports receive one UTF-8 JSON document and write one JSON result
 // envelope into the caller's output buffer:
 //     success: {"ok":true,"error":"","value":<value>}
 //     failure: {"ok":false,"error":"<exact TypeScript error message>","value":null}
@@ -588,6 +588,18 @@ pub fn workspace_offline_setup_review_abi(input: [u8], mut out: [u8]) -> i32 {
 @export("workspace_offline_setup_evidence")
 pub fn wasm_workspace_offline_setup_evidence(input: [u8], mut out: [u8]) -> i32 {
     workspace_offline_setup_evidence_abi(input, mut out)
+}
+
+// Host observes each fact only after the prior gate passes. No checkout
+// strings cross this scalar ABI. Sizes are JS numbers, not wrapping i32s.
+@export("workspace_offline_file_gate")
+pub fn workspace_offline_file_gate(stage: i32, yes: bool, size: f64) -> bool {
+    if stage == 0 { return size == 1.0 } // matching entries
+    if stage == 1 { return yes } // regular mode
+    if stage == 2 { return !yes } // conflicting symlink
+    if stage == 3 { return yes && size >= 0.0 && size <= 4096.0 } // string, UTF-16 length
+    if stage == 4 || stage == 5 { return yes } // canonical base64, pinned bytes
+    false
 }
 
 @export("is_workspace_offline_setup")

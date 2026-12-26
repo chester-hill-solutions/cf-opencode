@@ -405,3 +405,57 @@ pub fn wasm_turn_native_writer_stopped_decision(input: [u8], mut out: [u8]) -> i
 pub fn wasm_turn_native_writer_observed(input: [u8], mut out: [u8]) -> i32 {
     turn_native_writer_observed_abi(input, mut out)
 }
+
+// Only the public gate name and scalar facts cross the boundary. Bits follow
+// the typed portal's tuple order; skipped reads leave their bits clear.
+@export("turn_native_writer_gate")
+pub fn wasm_turn_native_writer_gate(input: [u8], mask: i32, mut out: [u8]) -> i32 {
+    let gate = read_text(input) ?? ""
+    let message = match gate {
+        "identity" => if mask == 1 { "" } else { "Invalid native writer identity" },
+        "call" => if mask == 1 { "" } else { "Invalid native writer call" },
+        "active" => if mask == 7 { "" } else { "Native writer has no active turn" },
+        "intent" => if mask == 31 { "" } else { "Native writer intent changed" },
+        "snapshot" => if mask == 1 { "" } else { "Native writer snapshot belongs to another repository" },
+        "owner" => if mask == 15 { "" } else { "Native writer belongs to another operation" },
+        "usage" => if mask == 1 { "" } else { "Native writer usage request changed" },
+        "load" => if mask == 3 { "" } else { "Native writer job unavailable" },
+        _ => { return -2 }
+    }
+    write_text(message, mut out)
+}
+
+@export("turn_native_writer_enqueue")
+pub fn wasm_turn_native_writer_enqueue(enqueued: i32, claimed: i32) -> bool {
+    enqueued == 0 && claimed == 0
+}
+
+@export("turn_native_writer_revoke")
+pub fn wasm_turn_native_writer_revoke(claimed: i32, authorized: i32) -> bool {
+    claimed == 0 && authorized == 0
+}
+
+@export("turn_native_writer_cancel")
+pub fn wasm_turn_native_writer_cancel(preparing: i32, authorized: i32, decided: i32) -> bool {
+    preparing != 0 && authorized == 0 && decided == 0
+}
+
+@export("turn_native_writer_uncertain")
+pub fn wasm_turn_native_writer_uncertain(claimed: i32, handoff: i32, legacy: i32, stopped: i32, settling: i32) -> bool {
+    claimed != 0 && handoff == 0 && legacy == 0 && stopped == 0 && settling == 0
+}
+
+@export("turn_native_writer_accepted")
+pub fn wasm_turn_native_writer_accepted(decided: i32, publish: i32, accepted: i32) -> bool {
+    decided != 0 && publish == accepted
+}
+
+@export("turn_native_writer_denied")
+pub fn wasm_turn_native_writer_denied(denied: i32, conflict: i32) -> bool {
+    denied != 0 || conflict != 0
+}
+
+@export("turn_native_writer_pending")
+pub fn wasm_turn_native_writer_pending(queued: i32, running: i32) -> bool {
+    queued != 0 || running != 0
+}

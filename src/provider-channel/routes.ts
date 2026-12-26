@@ -9,21 +9,20 @@ import { normalizeProviderRequest, serializeProviderReply } from "./protocol"
 import { providerError, type ProviderInput, type ProviderKind, type ProviderRecord } from "./types"
 
 const noStore = { "cache-control": "no-store" }
-const { errors, methods, limit, emptyLimit, bodyMs, pollMs, waitMs, maxKey, prefix } = policy.defaults
+const { errors, limit, emptyLimit, bodyMs, pollMs, waitMs, prefix } = policy.defaults
 const refusal = (name: keyof typeof errors) => providerError(...errors[name])
-export const providerPath = /^\/v1(?:\/|$)/
+export const providerPath = new RegExp(policy.defaults.pathPattern)
 
 export function providerIngressError(url: URL, response: Response) {
   if (!providerPath.test(url.pathname)) return response
-  const failure = policy.ingress(response.status)
-  if (failure === "tooLarge") return refusal(failure)
-  return refusal(policy.ingress(response.status) === "timeout" ? "timeout" : "body")
+  return refusal(policy.ingressFailure(response))
 }
 
 function models(grant: ProviderGrant, path: string) {
-  const model = { id: grant.alias, object: "model", created: Math.floor(grant.createdAt / 1000), owned_by: "aboiteau" }
-  if (path === "/v1/models") return Response.json({ object: "list", data: [model] }, { headers: noStore })
-  return path === "/v1/models/" + grant.alias ? Response.json(model, { headers: noStore }) : refusal("missing")
+  const model = { id: grant.alias, object: policy.defaults.modelObject, created: Math.floor(grant.createdAt / 1000), owned_by: policy.defaults.owner }
+  const route = policy.modelRoute(path, grant)
+  if (route === "list") return Response.json({ object: policy.defaults.listObject, data: [model] }, { headers: noStore })
+  return route === "model" ? Response.json(model, { headers: noStore }) : refusal("missing")
 }
 
 async function command(env: Env, id: string, body: Command): Promise<ProviderRecord | Response> {
@@ -32,15 +31,15 @@ async function command(env: Env, id: string, body: Command): Promise<ProviderRec
   })
   if (!response.ok) return response
   const record = await response.json<ProviderRecord>()
-  if (record.id !== id || record.alias !== body.grant.alias) throw new Error("Invalid response scope")
+  if (record.id !== id || record.alias !== body.grant.alias) throw new Error(policy.defaults.scopeError)
   return record
 }
 
 function deliveryFailure(record: ProviderRecord) {
-  const budget = record.error?.code === "budget_exceeded"
+  const budget = record.error?.code === policy.defaults.budgetCode
   const quota = policy.delivery(budget, budget && record.background, false)
   if (quota) return quota
-  return policy.delivery(false, false, record.kind === "chat" && record.error?.code === "requires_action")
+  return policy.delivery(false, false, record.kind === "chat" && record.error?.code === policy.defaults.actionCode)
 }
 
 async function deliver(env: Env, grant: ProviderGrant, record: ProviderRecord, stream: boolean) {
@@ -53,33 +52,34 @@ async function deliver(env: Env, grant: ProviderGrant, record: ProviderRecord, s
 
 async function waitForResult(env: Env, grant: ProviderGrant, value: ProviderRecord,
   wait: { input: ProviderInput; signal: AbortSignal; deadline: number; keyed: boolean }): Promise<Response> {
-  if (wait.input.background || !policy.pending(value.status)) return deliver(env, grant, value, wait.input.stream)
-  if (wait.signal.aborted || Date.now() >= wait.deadline) return refusal(wait.keyed ? "retry" : "duplicate")
+  const action = policy.waitAction(value, wait)
+  if (action === "deliver") return deliver(env, grant, value, wait.input.stream)
+  if (action !== "poll") return refusal(action)
   await new Promise(resolve => setTimeout(resolve, pollMs))
   const updated = await command(env, value.id, { grant, action: "poll" })
   return updated instanceof Response ? updated : waitForResult(env, grant, updated, wait)
 }
 
 async function parse(request: Request, kind: ProviderKind, grant: ProviderGrant) {
-  if (!policy.jsonMedia(request.headers.get("content-type") ?? "")) return refusal("media")
-  if (Number(request.headers.get("content-length")) > limit) return refusal("tooLarge")
+  const failure = policy.parseGate(request)
+  if (failure) return refusal(failure)
   try {
     const body = await readBoundedJsonResponse(new Response(request.body), limit, bodyMs)
     return normalizeProviderRequest(kind, body, grant)
   } catch (error) {
-    return error instanceof Error && error.message.includes("size limit") ? refusal("tooLarge") : refusal("json")
+    return refusal(policy.parseError(error))
   }
 }
 
 async function submit(request: Request, env: Env, grant: ProviderGrant, kind: ProviderKind) {
   const key = request.headers.get("idempotency-key") ?? crypto.randomUUID()
-  if (key.length > maxKey || !/^[!-~]+$/.test(key)) return refusal("key")
+  if (!policy.validKey(key)) return refusal("key")
   const input = await parse(request, kind, grant)
   if (input instanceof Response) return input
   const [scoped, digest] = await Promise.all([sha256Hex(JSON.stringify([grant.hash, kind, key])), sha256Hex(JSON.stringify(input))])
   const id = prefix[kind] + scoped
   const record: ProviderRecord = {
-    id, kind, alias: grant.alias, created: Math.floor(Date.now() / 1000), status: "queued",
+    id, kind, alias: grant.alias, created: Math.floor(Date.now() / 1000), status: policy.defaults.initialStatus,
     background: input.background, store: input.store, includeUsage: input.includeUsage,
   }
   const result = await command(env, id, { grant, action: "submit", submission: { digest, record, input } })
@@ -89,14 +89,14 @@ async function submit(request: Request, env: Env, grant: ProviderGrant, kind: Pr
 async function empty(request: Request) {
   if (!request.body) return true
   const value = await readBoundedJsonResponse(new Response(request.body), emptyLimit, bodyMs).catch(() => null)
-  return value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0
+  return policy.emptyArguments(value)
 }
 
 async function retained(request: Request, env: Env, grant: ProviderGrant, path: string) {
-  const action = policy.retained(path)
-  if (!action || request.method !== methods[action]) return refusal("missing")
+  const action = policy.retainedRequest(path, request)
+  if (!action) return refusal("missing")
   if (!await empty(request)) return refusal("arguments")
-  const result = await command(env, path.slice("/v1/responses/".length, action === "cancel" ? -"/cancel".length : undefined), { grant, action })
+  const result = await command(env, policy.retainedId(path, action), { grant, action })
   return result instanceof Response ? result : deliver(env, grant, result, false)
 }
 
@@ -104,10 +104,12 @@ async function retained(request: Request, env: Env, grant: ProviderGrant, path: 
 export async function providerChannel(request: Request, env: Env, url: URL) {
   try {
     const limited = await enforceRateLimit(env.API_RATE_LIMIT, request, "provider")
-    if (limited) return refusal("limit")
+    const rateFailure = policy.requestGate(!!limited, false)
+    if (rateFailure) return refusal(rateFailure)
     const grant = await authenticateProvider(env, request)
     if (grant instanceof Response) return grant
-    if (url.search) return refusal("query")
+    const queryFailure = policy.requestGate(false, !!url.search)
+    if (queryFailure) return refusal(queryFailure)
     const route = policy.route(request.method + " " + url.pathname)
     if (route === "models") return models(grant, url.pathname)
     if (route !== "retained") return await submit(request, env, grant, route)

@@ -1,3 +1,4 @@
+import type { NativeWriterWasmExports } from "./wasm-native-writer.js"
 import type { ConversationClientWasmExports } from "./wasm-conversation-client.js"
 import type { SettingsValidationWasmExports } from "./wasm-settings-validation.js"
 import type { StateQueueWasmExports } from "./wasm-state-queue.js"
@@ -150,7 +151,7 @@ import type { AutomationScheduleWasmExports } from "./wasm-automation-schedule.j
 import type { AutomationTimingWasmExports } from "./wasm-automation-timing.js"
 import type { AutomationWebhookRouteWasmExports } from "./wasm-automation-webhook-route.js"
 import type { SlackIntakeWasmExports } from "./wasm-slack-intake.js"
-export interface BloodExports extends ConversationClientWasmExports, ProviderEgressWasmExports, CredentialBrokerWasmExports, ChannelRoutesWasmExports, ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports, ConversationLeaseWasmExports, ConversationAdmissionsWasmExports, WorkspaceReviewWasmExports, WorkspaceChecksWasmExports, WorkspaceAccessWasmExports, WorkspacePublishWasmExports, WorkspaceCheckDispatcherWasmExports, WorkspaceCheckCollectorWasmExports, WorkspaceOfflineSetupReportsWasmExports, WorkspaceOfflineSetupReportStoreWasmExports, WorkspaceCheckStreamWasmExports, WorkspaceFileToolsWasmExports, MessagePipelineWasmExports, CheckpointsWasmExports, SourceCheckpointWasmExports, SlackAdapterWasmExports, AutomationsWasmExports, WebhookSettingsWasmExports, ControlPlaneWasmExports, ReconciliationWasmExports, ImagesWasmExports, ReadinessWasmExports, WorkspaceSourceCheckpointWasmExports, WorkspaceRepositoryRouteWasmExports, AgentToolsWasmExports, WorkspacePreflightWasmExports, GitHubReviewJournalWasmExports, GitHubReviewRunnerWasmExports, WebhookDeliveryWasmExports, GitHubReviewAutomationWasmExports, TurnNativeCheckWasmExports, StartupContextWasmExports, WorkspaceCheckRegistrationWasmExports, WorkspaceProjectSetupRoutesWasmExports, WorkspaceProjectSetupReportStoreWasmExports, WorkspacePreflightRouteWasmExports, ProviderRepairWasmExports, WorkspaceProjectSetupSourceWasmExports, WorkspaceProjectSetupWasmExports, WorkspaceCheckSourceWasmExports, ArchiveKeysWasmExports, RepositoryImportWasmExports, BranchReceiptWasmExports, ProviderOnboardingWasmExports, TurnExecutionWasmExports, ConversationRuntimeWasmExports, AgentProvidersWasmExports, ConversationTelemetryWasmExports, NativeCheckRegistrationWasmExports, NativeCheckToolsWasmExports, EventStreamWasmExports, HarnessFeedbackWorkWasmExports, HarnessFeedbackIntakeWasmExports, WorkspaceGitHubCIWasmExports, ConversationInternetWasmExports, TicketIntakeWorkWasmExports, ConversationJobsWasmExports, MemoryShadowWasmExports, RuntimeGateWasmExports, RuntimeAccessWasmExports, RepositoryInspectionWasmExports, WorkspaceRevisionWasmExports, MemoryPortWasmExports, SessionHostWasmExports, LeaseRenewalWasmExports, OpencodeDeviceWasmExports, RecycleRouteWasmExports, WorkRunTransferStoreWasmExports, WorkspaceTeamStoreWasmExports, GitHubReviewSourceWasmExports, WorkRunTransferRouteWasmExports, WorkspaceAccessIngressWasmExports, GitHubReviewReportWasmExports, GitHubReviewWebhookWasmExports, AlertAggregationWasmExports, GitHubWorkflowRunsWasmExports, WorkspaceAccessRootWasmExports, AlertSchedulingWasmExports, GitHubReviewPreviewWasmExports, AlertDeliveryWasmExports, SlackIngressWasmExports, SlackCommandWasmExports, AutomationTimingWasmExports, AutomationWebhookRouteWasmExports, SlackIntakeWasmExports, TicketIntakeWasmExports, SlackWorkspaceReviewWasmExports, SlackInteractivityWasmExports, SlackAccessWasmExports, SlackDestinationWasmExports, SlackPolicyStoreWasmExports, AutomationScheduleWasmExports, AgentAutomationsWasmExports, WorkspaceProjectSetupIngressWasmExports, AgentNameRouteWasmExports, AgentNameSuggestionWasmExports, WorkspaceTeamRouteWasmExports, BrowserAgentAccessWasmExports, AgentProviderRouteWasmExports, AgentProviderStoreWasmExports, AccessGrantWasmExports, AccessStoreWasmExports, AgentAccessWasmExports, ConversationRegistryWasmExports, IdentityHealthWasmExports, BrowserWorkScopeWasmExports, TenantProvisioningWasmExports, AuthEmailWasmExports, AuthFactoryWasmExports, SlackSignInWasmExports, AuthSessionWasmExports, VaultRecordsWasmExports, WorkerRoutesWasmExports, WorkspaceCredentialVaultWasmExports, ChannelModelWasmExports, VaultAccessWasmExports, BrowserAttachmentWasmExports, ProviderKeysWasmExports, ProviderBrokerWasmExports, BrowserTunnelWasmExports, ChannelJobsWasmExports, ProviderAgentWasmExports, BranchMcpWasmExports, ObjectiveIntegrationWasmExports, FeedbackConfigWasmExports, HarnessFeedbackRoutesWasmExports, FeedbackGithubWasmExports, RepositoryBrokerCallsWasmExports, SettingsRetentionWasmExports, SettingsBudgetWasmExports, SettingsRoutingWasmExports, SettingsSourcesWasmExports, SettingsCutoverWasmExports, ConversationRouteWasmExports, StateEventsWasmExports, StateHoldsWasmExports, StatePermissionsWasmExports, WorkerOnboardingWasmExports, StateRepositoryWasmExports, StateQueueWasmExports, SettingsOperatorWasmExports, ConversationWakesWasmExports, SettingsValidationWasmExports {
+export interface BloodExports extends NativeWriterWasmExports, ConversationClientWasmExports, ProviderEgressWasmExports, CredentialBrokerWasmExports, ChannelRoutesWasmExports, ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports, ConversationLeaseWasmExports, ConversationAdmissionsWasmExports, WorkspaceReviewWasmExports, WorkspaceChecksWasmExports, WorkspaceAccessWasmExports, WorkspacePublishWasmExports, WorkspaceCheckDispatcherWasmExports, WorkspaceCheckCollectorWasmExports, WorkspaceOfflineSetupReportsWasmExports, WorkspaceOfflineSetupReportStoreWasmExports, WorkspaceCheckStreamWasmExports, WorkspaceFileToolsWasmExports, MessagePipelineWasmExports, CheckpointsWasmExports, SourceCheckpointWasmExports, SlackAdapterWasmExports, AutomationsWasmExports, WebhookSettingsWasmExports, ControlPlaneWasmExports, ReconciliationWasmExports, ImagesWasmExports, ReadinessWasmExports, WorkspaceSourceCheckpointWasmExports, WorkspaceRepositoryRouteWasmExports, AgentToolsWasmExports, WorkspacePreflightWasmExports, GitHubReviewJournalWasmExports, GitHubReviewRunnerWasmExports, WebhookDeliveryWasmExports, GitHubReviewAutomationWasmExports, TurnNativeCheckWasmExports, StartupContextWasmExports, WorkspaceCheckRegistrationWasmExports, WorkspaceProjectSetupRoutesWasmExports, WorkspaceProjectSetupReportStoreWasmExports, WorkspacePreflightRouteWasmExports, ProviderRepairWasmExports, WorkspaceProjectSetupSourceWasmExports, WorkspaceProjectSetupWasmExports, WorkspaceCheckSourceWasmExports, ArchiveKeysWasmExports, RepositoryImportWasmExports, BranchReceiptWasmExports, ProviderOnboardingWasmExports, TurnExecutionWasmExports, ConversationRuntimeWasmExports, AgentProvidersWasmExports, ConversationTelemetryWasmExports, NativeCheckRegistrationWasmExports, NativeCheckToolsWasmExports, EventStreamWasmExports, HarnessFeedbackWorkWasmExports, HarnessFeedbackIntakeWasmExports, WorkspaceGitHubCIWasmExports, ConversationInternetWasmExports, TicketIntakeWorkWasmExports, ConversationJobsWasmExports, MemoryShadowWasmExports, RuntimeGateWasmExports, RuntimeAccessWasmExports, RepositoryInspectionWasmExports, WorkspaceRevisionWasmExports, MemoryPortWasmExports, SessionHostWasmExports, LeaseRenewalWasmExports, OpencodeDeviceWasmExports, RecycleRouteWasmExports, WorkRunTransferStoreWasmExports, WorkspaceTeamStoreWasmExports, GitHubReviewSourceWasmExports, WorkRunTransferRouteWasmExports, WorkspaceAccessIngressWasmExports, GitHubReviewReportWasmExports, GitHubReviewWebhookWasmExports, AlertAggregationWasmExports, GitHubWorkflowRunsWasmExports, WorkspaceAccessRootWasmExports, AlertSchedulingWasmExports, GitHubReviewPreviewWasmExports, AlertDeliveryWasmExports, SlackIngressWasmExports, SlackCommandWasmExports, AutomationTimingWasmExports, AutomationWebhookRouteWasmExports, SlackIntakeWasmExports, TicketIntakeWasmExports, SlackWorkspaceReviewWasmExports, SlackInteractivityWasmExports, SlackAccessWasmExports, SlackDestinationWasmExports, SlackPolicyStoreWasmExports, AutomationScheduleWasmExports, AgentAutomationsWasmExports, WorkspaceProjectSetupIngressWasmExports, AgentNameRouteWasmExports, AgentNameSuggestionWasmExports, WorkspaceTeamRouteWasmExports, BrowserAgentAccessWasmExports, AgentProviderRouteWasmExports, AgentProviderStoreWasmExports, AccessGrantWasmExports, AccessStoreWasmExports, AgentAccessWasmExports, ConversationRegistryWasmExports, IdentityHealthWasmExports, BrowserWorkScopeWasmExports, TenantProvisioningWasmExports, AuthEmailWasmExports, AuthFactoryWasmExports, SlackSignInWasmExports, AuthSessionWasmExports, VaultRecordsWasmExports, WorkerRoutesWasmExports, WorkspaceCredentialVaultWasmExports, ChannelModelWasmExports, VaultAccessWasmExports, BrowserAttachmentWasmExports, ProviderKeysWasmExports, ProviderBrokerWasmExports, BrowserTunnelWasmExports, ChannelJobsWasmExports, ProviderAgentWasmExports, BranchMcpWasmExports, ObjectiveIntegrationWasmExports, FeedbackConfigWasmExports, HarnessFeedbackRoutesWasmExports, FeedbackGithubWasmExports, RepositoryBrokerCallsWasmExports, SettingsRetentionWasmExports, SettingsBudgetWasmExports, SettingsRoutingWasmExports, SettingsSourcesWasmExports, SettingsCutoverWasmExports, ConversationRouteWasmExports, StateEventsWasmExports, StateHoldsWasmExports, StatePermissionsWasmExports, WorkerOnboardingWasmExports, StateRepositoryWasmExports, StateQueueWasmExports, SettingsOperatorWasmExports, ConversationWakesWasmExports, SettingsValidationWasmExports {
   agent_internet_route(input: number, length: number, out: number, outLength: number): number
   agent_preferences(input: number, length: number, out: number, outLength: number): number
   [name: string]: unknown
@@ -356,6 +357,8 @@ export interface BloodExports extends ConversationClientWasmExports, ProviderEgr
   rate_limit_client_key(direct: number, directLength: number, real: number, realLength: number, forwarded: number, forwardedLength: number, out: number, outLength: number): number
   parse_thread_request(input: number, length: number, out: number, outLength: number): number
   valid_thread_row(input: number, length: number): number
+  opencode_catalogue_result(input: number, length: number, out: number, outLength: number): number
+  opencode_issuer_policy(out: number, outLength: number): number
   valid_opencode_catalogue(input: number, length: number): number
   comparison_profile(input: number, length: number, out: number, outLength: number): number
   compare_retained_checks(input: number, length: number, out: number, outLength: number): number
@@ -510,6 +513,16 @@ export interface BloodExports extends ConversationClientWasmExports, ProviderEgr
   parse_workspace_check_collector_claim(input: number, length: number, out: number, outLength: number): number
   parse_workspace_check_collector_completion(input: number, length: number, out: number, outLength: number): number
   parse_workspace_check_execution(input: number, length: number, out: number, outLength: number): number
+  workspace_check_graph_policy(out: number, outLength: number): number
+  workspace_check_graph_encoded(size: number): number
+  workspace_check_graph_decoded(size: number): number
+  workspace_check_graph_object(total: number, duplicate: number, count: number): number
+  workspace_check_graph_link(size: number): number
+  workspace_check_graph_path(root: number, reserved: number, size: number, duplicate: number): number
+  workspace_check_graph_blob(count: number, expanded: number): number
+  workspace_check_graph_walk(depth: number, active: number): number
+  workspace_check_graph_entries(count: number): number
+  workspace_check_graph_complete(used: number, count: number): number
   workspace_check_tree_entries(input: number, length: number, out: number, outLength: number): number
   parse_workspace_check_snapshot_header(input: number, length: number, out: number, outLength: number): number
   verify_workspace_check_snapshot(input: number, length: number, out: number, outLength: number): number
@@ -583,6 +596,7 @@ export interface BloodExports extends ConversationClientWasmExports, ProviderEgr
   workspace_project_setup_report_sha256_input(input: number, length: number, out: number, outLength: number): number
   workspace_project_setup_review(input: number, length: number, out: number, outLength: number): number
   workspace_offline_setup_evidence(input: number, length: number, out: number, outLength: number): number
+  workspace_offline_file_gate(stage: 0 | 1 | 2 | 3 | 4 | 5, yes: boolean, size: number): 0 | 1
   is_workspace_offline_setup(input: number, length: number): number
   parse_workspace_offline_setup_report(input: number, length: number, out: number, outLength: number): number
   workspace_offline_setup_report_sha256_input(input: number, length: number, out: number, outLength: number): number
@@ -683,6 +697,7 @@ export interface BloodExports extends ConversationClientWasmExports, ProviderEgr
   idle_close_parse_ms(input: number, length: number, out: number, outLength: number): number
   idle_close_ineligible_reason(input: number, length: number, out: number, outLength: number): number
   idle_close_deadline(input: number, length: number, out: number, outLength: number): number
+  final_reply_plan(input: number, length: number, out: number, outLength: number): number
   final_reply_parse(input: number, length: number, out: number, outLength: number): number
   final_reply_payload(input: number, length: number, out: number, outLength: number): number
   final_reply_source_matches(input: number, length: number, out: number, outLength: number): number
@@ -702,34 +717,15 @@ export interface BloodExports extends ConversationClientWasmExports, ProviderEgr
   native_writer_settle_setup(input: number, length: number, out: number, outLength: number): number
   native_writer_published(input: number, length: number, out: number, outLength: number): number
   native_writer_discarded(input: number, length: number, out: number, outLength: number): number
-  turn_native_writer_call_valid(input: number, length: number, out: number, outLength: number): number
-  turn_native_writer_request_id_valid(input: number, length: number, out: number, outLength: number): number
-  turn_native_writer_reduce_handoff(input: number, length: number, out: number, outLength: number): number
-  turn_native_writer_claim_decision(input: number, length: number, out: number, outLength: number): number
-  turn_native_writer_handoff_ready(input: number, length: number, out: number, outLength: number): number
-  turn_native_writer_cancellation_fenced(input: number, length: number, out: number, outLength: number): number
-  turn_native_writer_pinned_unresolved(input: number, length: number, out: number, outLength: number): number
-  turn_native_writer_stopped_decision(input: number, length: number, out: number, outLength: number): number
-  turn_native_writer_observed(input: number, length: number, out: number, outLength: number): number
   stow_history_step(stage: number, yes: boolean, size: number): number
   stow_history_error(code: number, out: number, length: number): number
   stow_workspace_id(input: number, length: number): number
   stow_workspace_endpoint(input: number, length: number): number
-  stow_native_writer_config_valid(input: number, length: number, out: number, outLength: number): number
-  stow_native_writer_valid_nonce(input: number, length: number, out: number, outLength: number): number
-  stow_native_writer_same_claim(input: number, length: number, out: number, outLength: number): number
-  stow_native_writer_pinned_machine(input: number, length: number, out: number, outLength: number): number
-  stow_native_writer_reservation(input: number, length: number, out: number, outLength: number): number
-  stow_native_writer_parse_owner(input: number, length: number, out: number, outLength: number): number
-  stow_native_writer_matches_unverified_claim(input: number, length: number, out: number, outLength: number): number
-  stow_native_writer_complete(input: number, length: number, out: number, outLength: number): number
-  stow_native_writer_unresolved(input: number, length: number, out: number, outLength: number): number
-  stow_native_writer_matches_machine_receipt(input: number, length: number, out: number, outLength: number): number
-  stow_native_writer_can_settle(input: number, length: number, out: number, outLength: number): number
-  stow_native_writer_can_cancel_prepared(input: number, length: number, out: number, outLength: number): number
-  stow_native_writer_cancellation_claim(input: number, length: number, out: number, outLength: number): number
-  stow_native_writer_cancelled_post(input: number, length: number, out: number, outLength: number): number
-  native_writer_proof_parse_ref(input: number, length: number, out: number, outLength: number): number
+  recovery_retirement_next(key: number, keyLength: number, text: number, textLength: number, receipt: number, fact: number, out: number, outLength: number): number
+  recovery_action_gate(input: number, length: number, out: number, outLength: number): number
+  recovery_action_fence(input: number, length: number, out: number, outLength: number): number
+  recovery_transaction_refusal(epoch: number, current: number, out: number, outLength: number): number
+  recovery_response_status(probe: number, status: number): number
   recovery_orphan_free_state(input: number, length: number, out: number, outLength: number): number
   recovery_missing_session_constants(input: number, length: number, out: number, outLength: number): number
   recovery_missing_session_plan(input: number, length: number, out: number, outLength: number): number

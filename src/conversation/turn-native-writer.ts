@@ -1,6 +1,5 @@
 import { backend } from "../blood/backend"
 import type { ConversationStore, KeyValueStorage } from "../state"
-import { CHECK_UUID } from "../workspace-check-dispatch"
 import { parseWorkspaceCheckRequest, type WorkspaceCheckRequest } from "../workspace-check"
 import { verifyWorkspaceCheckSnapshot } from "../workspace-check-snapshot"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../workspace-repository"
@@ -84,7 +83,7 @@ export interface NativeWriterHandoffIdentity {
 }
 
 function rowKey(id: string) {
-  if (!CHECK_UUID.test(id)) throw new Error("Invalid native writer identity")
+  backend.turnNativeWriterAssert("identity", backend.turnNativeWriterRequestIdValid({ id: `${id}` }))
   return "nativeWriterJob:v1:" + id
 }
 
@@ -104,12 +103,13 @@ export class TurnNativeWriter {
   constructor(private readonly options: Options) {}
 
   async start(revisionID: string, call: NativeToolCall): Promise<Result> {
-    if (!backend.turnNativeWriterCallValid({ revisionID, call })) throw new Error("Invalid native writer call")
+    backend.turnNativeWriterAssert("call", backend.turnNativeWriterCallValid({ revisionID, call }))
     return this.options.admission(async () => {
       const state = await this.options.store.get()
       const operationID = state.budgetReservation?.reservationID
-      if (!state.turnID || !operationID || state.sessionID !== call.sessionID) throw new Error("Native writer has no active turn")
-      const owner = { sessionID: call.sessionID, turnID: state.turnID, operationID, revisionID }
+      const turn = Boolean(state.turnID)
+      backend.turnNativeWriterAssert("active", turn, Boolean(operationID), turn && !!operationID && state.sessionID === call.sessionID)
+      const owner = { sessionID: call.sessionID, turnID: state.turnID as string, operationID: operationID as string, revisionID }
       const requestID = await workspaceCheckRequestID("embedded-native-writer-v1", JSON.stringify([owner.turnID, operationID, call.sessionID, call.messageID, call.callID]))
       const binding = parseWorkspaceRepositoryReceipt(state.workspaceRepository)
       const paths = await this.options.grants.writeGrant(owner, requestID, binding)
@@ -121,14 +121,18 @@ export class TurnNativeWriter {
   }
 
   private assertIntent(job: NativeWriterJob, owner: WorkspaceCheckTurnOwner, paths: readonly string[]): void {
-    if (job.inputRevision !== owner.revisionID || job.owner.operationID !== owner.operationID ||
-      job.owner.sessionID !== owner.sessionID || job.owner.turnID !== owner.turnID ||
-      JSON.stringify(job.paths) !== JSON.stringify(paths)) throw new Error("Native writer intent changed")
+    const revision = job.inputRevision === owner.revisionID
+    const operation = revision && job.owner.operationID === owner.operationID
+    const session = operation && job.owner.sessionID === owner.sessionID
+    const turn = session && job.owner.turnID === owner.turnID
+    backend.turnNativeWriterAssert("intent", revision, operation, session, turn,
+      turn && JSON.stringify(job.paths) === JSON.stringify(paths))
   }
 
   private async enqueue(row: Row): Promise<Result> {
     if (row.result) return row.result
-    if (!row.enqueued && !row.claimed) {
+    const enqueued = !!row.enqueued
+    if (backend.turnNativeWriterEnqueue(enqueued, !enqueued && !!row.claimed)) {
       try {
         await this.recordUsage(row.job, { state: "pending" })
         await this.options.host.start(row.job)
@@ -142,7 +146,7 @@ export class TurnNativeWriter {
 
   private async prepare(requestID: string, owner: WorkspaceCheckTurnOwner, binding: WorkspaceRepositoryReceipt, paths: readonly string[]) {
     const verified = await verifyWorkspaceCheckSnapshot(await this.options.source.snapshot(owner.revisionID, binding))
-    if (JSON.stringify(verified.workspaceRepository) !== JSON.stringify(binding)) throw new Error("Native writer snapshot belongs to another repository")
+    backend.turnNativeWriterAssert("snapshot", JSON.stringify(verified.workspaceRepository) === JSON.stringify(binding))
     const request = parseWorkspaceCheckRequest({ requestID, expectedBindingID: binding.bindingID, commitOID: verified.commit,
       ...this.machineConfig(), argv: ["bun", "test"] })
     const job = { requestID, inputRevision: owner.revisionID, candidateRevision: crypto.randomUUID(), owner, binding,
@@ -262,8 +266,11 @@ export class TurnNativeWriter {
   async observe(requestID: string, sessionID: string): Promise<Result> {
     return this.options.admission(async () => {
       const [row, state] = await Promise.all([this.load(requestID), this.options.store.get()])
-      if (row.job.owner.sessionID !== sessionID || state.sessionID !== sessionID || row.job.owner.turnID !== state.turnID ||
-        row.job.owner.operationID !== state.budgetReservation?.reservationID) throw new Error("Native writer belongs to another operation")
+      const session = row.job.owner.sessionID === sessionID
+      const active = session && state.sessionID === sessionID
+      const turn = active && row.job.owner.turnID === state.turnID
+      backend.turnNativeWriterAssert("owner", session, active, turn,
+        turn && row.job.owner.operationID === state.budgetReservation?.reservationID)
       return this.reconcileOwned(row)
     })
   }
@@ -285,7 +292,7 @@ export class TurnNativeWriter {
   /** Called only by the trusted Stow host after storing a validated immutable collector proof. */
   async recordMachineUsage(requestID: string, proof: unknown, machineIdentitySHA256: string): Promise<void> {
     const row = await this.load(requestID)
-    if (row.job.requestID !== requestID) throw new Error("Native writer usage request changed")
+    backend.turnNativeWriterAssert("usage", row.job.requestID === requestID)
     const sample = nativeWriterUsageSample(row.job, proof, machineIdentitySHA256)
     if (sample) await this.recordUsage(row.job, sample)
   }
@@ -299,7 +306,8 @@ export class TurnNativeWriter {
     const until = Date.now() + 25_000
     const poll = async (): Promise<Result> => {
       const current = await this.observe(requestID, sessionID)
-      if (current.status !== "queued" && current.status !== "running" || Date.now() >= until) return current
+      const queued = current.status === "queued"
+      if (!backend.turnNativeWriterPending(queued, !queued && current.status === "running") || Date.now() >= until) return current
       await new Promise(resolve => setTimeout(resolve, 250))
       return poll()
     }
@@ -312,7 +320,7 @@ export class TurnNativeWriter {
     const terminal = await this.reconcileHandoffFence(row)
     if (terminal) return terminal
     const isAuthorized = await this.authorized(row.job)
-    if (!row.claimed && !isAuthorized) return this.finishNotStarted(row, result(row.job, "finished", { nativeOutcome: "revoked" }))
+    if (backend.turnNativeWriterRevoke(!!row.claimed, isAuthorized)) return this.finishNotStarted(row, result(row.job, "finished", { nativeOutcome: "revoked" }))
     if (await this.reconcileRevokedPreparing(row, isAuthorized)) return row.result ?? result(row.job, "unknown")
     return this.reconcileObservation(row)
   }
@@ -325,7 +333,8 @@ export class TurnNativeWriter {
   }
 
   private async reconcileRevokedPreparing(row: Row, isAuthorized: boolean): Promise<boolean> {
-    if (row.handoff?.phase !== "preparing" || isAuthorized || row.decision) return false
+    const preparing = row.handoff?.phase === "preparing"
+    if (!backend.turnNativeWriterCancel(preparing, isAuthorized, preparing && !isAuthorized && !!row.decision)) return false
     await this.cancelPreparingHandoff(row)
     return true
   }
@@ -341,7 +350,13 @@ export class TurnNativeWriter {
   }
 
   private hasUnidentifiedUncertainClaim(row: Row, seen: NativeWriterObservation): boolean {
-    return row.claimed && !row.handoff && !row.legacyHandoffReady && seen.status !== "stopped" && seen.status !== "settling"
+    const claimed = !!row.claimed
+    const handoff = claimed && !!row.handoff
+    const legacy = claimed && !handoff && !!row.legacyHandoffReady
+    const inspect = claimed && !handoff && !legacy
+    const stopped = inspect && seen.status === "stopped"
+    return backend.turnNativeWriterUncertain([claimed, handoff, legacy, stopped,
+      inspect && !stopped && seen.status === "settling"])
   }
 
   private async settleStopped(row: Row, outcome: "passed" | "failed") {
@@ -356,7 +371,10 @@ export class TurnNativeWriter {
   private async finishAcceptedDecision(row: Row, decision: "publish" | "discard") {
     // The storage authority has accepted the exact fenced stop/output witness already.
     // Recovery may finish only that durable decision, including after a later revocation.
-    if (!row.decision || (row.decision === "publish") !== (decision === "publish")) return result(row.job, "unknown")
+    const decided = !!row.decision
+    if (!backend.turnNativeWriterAccepted(decided, decided && row.decision === "publish", decision === "publish")) {
+      return result(row.job, "unknown")
+    }
     return this.settle(row, decision)
   }
 
@@ -384,16 +402,17 @@ export class TurnNativeWriter {
   private async authorized(job: NativeWriterJob): Promise<boolean> {
     try { await this.options.grants.assertWritePublication(job.owner, job.requestID, job.binding, job.paths); return true }
     catch (error) {
-      if (error instanceof OperatorNativeCheckGrantDenied) return false
-      if (error instanceof Error && error.message === "WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT") return false
+      const denied = error instanceof OperatorNativeCheckGrantDenied
+      if (backend.turnNativeWriterDenied(denied,
+        !denied && error instanceof Error && error.message === "WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT")) return false
       throw error
     }
   }
 
   private async load(id: string) {
     const row = await this.options.storage.get<Row>(rowKey(id))
-    if (!row || row.job.requestID !== id) throw new Error("Native writer job unavailable")
-    return row
+    backend.turnNativeWriterAssert("load", !!row, !!row && row.job.requestID === id)
+    return row as Row
   }
 
   private save(row: Row) { return this.options.storage.put(rowKey(row.job.requestID), row) }

@@ -1,3 +1,5 @@
+import { backend } from "../src/blood/backend"
+import { wasm } from "../src/blood/runtime"
 import { beforeEach, describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { ConversationStore } from "../src/state"
@@ -23,7 +25,7 @@ async function fixture(instance: Conversation, runtime: DurableObjectState, fail
       tokens: { input: 1, output: 1 }, time: { created: now - 5, completed: now } },
   ]
   let contextReads = 0, attempts = 0, checkpointCaptures = 0, prompts = 0
-  const delivered: { text: string; channel: string; thread: string }[] = [], formats: ("markdown" | "text" | undefined)[] = []
+  const delivered: { text: string; channel: string; thread: string | undefined }[] = [], formats: ("markdown" | "text" | undefined)[] = []
   const sessionPath = `/api/session/${sessionID}`
   const runtimeResponses = new Map([
     ["/api/config", () => Response.json(accountingPolicyConfig)],
@@ -64,7 +66,7 @@ async function fixture(instance: Conversation, runtime: DurableObjectState, fail
     attempts++
     if (failFirst && attempts === 1) throw new Error("Synthetic transient Slack response failure")
     formats.push(format)
-    delivered.push({ text, channel: target.channel, thread: target.replyTs! })
+    delivered.push({ text, channel: target.channel, thread: target.replyTs })
   }
   const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
   await scheduler.schedule("turn:observe", Date.now(), { reservationID, reservationDate: date, sessionID, reason: "reply-regression" })
@@ -101,6 +103,40 @@ beforeEach(async () => {
 })
 
 describe("final Slack response acknowledgement", () => {
+  it("keeps reply text, targets and turn context out of reusable Blood memory", () => {
+    const channel = crypto.randomUUID(), text = crypto.randomUUID()
+    const before = new Uint8Array(wasm.memory.buffer).slice()
+    const payload = backend.finalReplyPayload({ text, channel, sourceDigest: "d", replyFormat: null })
+    expect(payload).toEqual({ schemaVersion: 1, text })
+    expect(backend.finalReplyParse({ value: { target: { channel }, text } })).toEqual({ ok: false, error: "state" })
+    expect(backend.finalReplySourceMatches({ schemaVersion: 1, rowText: text, sourceText: text })).toBe(true)
+    expect(backend.finalReplyPlan("segments", { text })).toEqual([text])
+    expect(backend.finalReplyTurn({ seen: [], pending: {}, slack: { channel } }, "missing")).toBeNull()
+    const after = new Uint8Array(wasm.memory.buffer)
+    expect(after.length).toBe(before.length)
+    expect(after.every((byte, index) => byte === before[index])).toBe(true)
+  })
+
+  it("skips hold getters on verified stops and cancellation checks while held", async () => {
+    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:reply-stages"), async (instance, runtime) => {
+      const f = await fixture(instance, runtime, false)
+      const state = await f.store.get()
+      const turn = newTurn({ delivery: "queue", digest: "legacy", state: "running" })
+      const legacy = { ...turn, sessionID: state.sessionID, reservationID: state.budgetReservation?.reservationID }
+      await f.finalReplies.prepare({ ...state, turnID: undefined }, "held", "held")
+      const store = Object.create(f.store) as ConversationStore
+      const replies = new ConversationFinalReplies({ ...f.replyOptions, store })
+      Object.defineProperty(legacy, "cancellation", { configurable: true, get() { throw new Error("read cancellation while held") } })
+      store.get = async () => ({ ...state, turns: [legacy] })
+      expect(await replies.deliver()).toHaveProperty("rescheduleAt")
+      Object.defineProperty(legacy, "cancellation", { enumerable: true, value: { verified: true, observedStop: true } })
+      store.get = async () => ({ ...state, turns: [legacy], get budgetReservation(): never { throw new Error("read hold after stop") } })
+      expect(await replies.deliver()).toBeUndefined()
+      expect(await replies.hasPending()).toBe(false)
+      expect(f.attempts()).toBe(0)
+    })
+  })
+
   it("delivers a terminal text reply through normal settlement without an outage", async () => {
     await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:delivery-control"), async (instance, runtime) => {
       const f = await fixture(instance, runtime, false)

@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
-  verifyWorkspaceCheckSnapshot, workspaceCheckObjectOID, WorkspaceCheckSnapshotError, WORKSPACE_CHECK_SNAPSHOT_LIMITS as limits,
+  verifyWorkspaceCheckSnapshot, WorkspaceCheckGraph, workspaceCheckObjectOID, WorkspaceCheckSnapshotError, WORKSPACE_CHECK_SNAPSHOT_LIMITS as limits,
   type WorkspaceCheckSnapshot, type WorkspaceCheckGitObject,
 } from "../src/workspace-check-snapshot"
 import { StowWorkspaceCheckSource } from "../src/stow-workspace-check-source"
@@ -61,6 +61,34 @@ function repository() {
 }
 
 describe("cryptographic committed snapshot graph", () => {
+  test("stream graph validates metadata before reading bytes and preserves entry order", async () => {
+    const input = await graph([{ name: "z", content: "same" }, { name: "a", content: "same", mode: "100755" }], "SHA-256")
+    const reader = new WorkspaceCheckGraph(input)
+    const unread = { get contentBase64(): string { throw new Error("unexpected content read") } }
+    for (const oid of ["a".repeat(40), "A".repeat(64), "a".repeat(65)]) {
+      expect(() => reader.add({ oid, type: "blob", get contentBase64() { return unread.contentBase64 } })).toThrow(WorkspaceCheckSnapshotError)
+    }
+    expect(() => reader.add({ oid: input.commit, type: "tag", get contentBase64() { return unread.contentBase64 } })).toThrow(WorkspaceCheckSnapshotError)
+    for (const object of input.objects) expect(reader.add(object)).toEqual(object)
+    expect(() => reader.add(input.objects[0])).toThrow(WorkspaceCheckSnapshotError)
+    expect(reader.finish().files.map(file => file.path)).toEqual(["z", "a"])
+  })
+
+  test("stream graph distinguishes malformed commit UTF-8 from invalid links", async () => {
+    const input = await graph([])
+    const data = Uint8Array.of(255, 10)
+    const commit = await workspaceCheckObjectOID("commit", data, "SHA-1")
+    const reader = new WorkspaceCheckGraph({ ...input, commit })
+    reader.add({ oid: commit, type: "commit", contentBase64: Buffer.from(data).toString("base64") })
+    expect(() => reader.finish()).toThrow(TypeError)
+    for (const target of ["../file", "file/..", ".git", "missing/../file", Uint8Array.of(255)]) {
+      const linked = await graph([{ name: "file", content: "" }, { name: "link", mode: "120000", content: target }])
+      const links = new WorkspaceCheckGraph(linked)
+      for (const object of linked.objects) links.add(object)
+      expect(() => links.finish()).toThrow(WorkspaceCheckSnapshotError)
+    }
+  })
+
   test("streams a blob above the old limit and preserves the canonical digest across split frames", async () => {
     const input = await graph([{ name: "large.bin", content: new Uint8Array(3 * 1024 * 1024).fill(173) }])
     const snapshot = await verifyWorkspaceCheckSnapshot(input)
@@ -98,10 +126,12 @@ describe("cryptographic committed snapshot graph", () => {
 
   test("rejects substituted object bytes, missing objects and unreachable history/data", async () => {
     const input = await graph([{ name: "test.ts", content: "source" }])
-    const blob = input.objects.find(item => item.type === "blob")!
+    const blob = input.objects.find(item => item.type === "blob")
+    if (!blob) throw new Error("missing fixture blob")
     await expect(verifyWorkspaceCheckSnapshot({ ...input, objects: input.objects.map(item => item === blob ? { ...item, contentBase64: "dGFtcGVy" } : item) })).rejects.toThrow()
     await expect(verifyWorkspaceCheckSnapshot({ ...input, objects: input.objects.filter(item => item !== blob) })).rejects.toThrow()
-    const extra = (await graph([{ name: "unreachable", content: "not in selected commit" }])).objects.find(item => item.type === "blob")!
+    const extra = (await graph([{ name: "unreachable", content: "not in selected commit" }])).objects.find(item => item.type === "blob")
+    if (!extra) throw new Error("missing unreachable fixture blob")
     await expect(verifyWorkspaceCheckSnapshot({ ...input, objects: [...input.objects, extra] })).rejects.toThrow()
   })
 

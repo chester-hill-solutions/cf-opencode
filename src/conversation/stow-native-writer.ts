@@ -1,3 +1,4 @@
+import { requireStow, stowPlan } from "../blood/api-stow-native-writer"
 import { backend } from "../blood/backend"
 import { CHECK_UUID } from "../workspace-check-dispatch"
 import { WorkspaceCheckValidationError } from "../workspace-check"
@@ -47,8 +48,12 @@ export interface StowNativeWriterOptions {
 
 const PREFIX = "nativeWriterHost:v1:"
 function key(id: string) {
-  if (!CHECK_UUID.test(id)) throw new Error("Invalid native writer request")
+  requireStow("request", CHECK_UUID.test(id))
   return PREFIX + id
+}
+function checkedRow(row: JobRow | undefined, id: string): JobRow {
+  requireStow("row", row && row.job.requestID === id)
+  return row
 }
 function record(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value) }
 function sameJob(a: NativeWriterJob, b: NativeWriterJob) { return JSON.stringify(a) === JSON.stringify(b) }
@@ -75,27 +80,25 @@ function parseOwner(slot: unknown, expected: Reservation): Owner {
 export class StowNativeWriterHost implements EmbeddedNativeWriter {
   private port?: TurnNativeWriter
   constructor(private readonly options: StowNativeWriterOptions) {
-    if (!backend.stowNativeWriterConfigValid({
+    requireStow("config", backend.stowNativeWriterConfigValid({
       collectorID: options.collectorID, machineIdentityHash: options.machineIdentityHash,
-    })) throw new Error("Private writer collector is not configured")
+    }))
   }
   connect(port: TurnNativeWriter) { this.port = port }
   private coordinator() {
-    if (!this.port) throw new Error("Native writer coordinator is unavailable")
+    requireStow("coordinator", this.port)
     return this.port
   }
   tools() { return nativeWriterTools(() => this.coordinator(), this.options.onToolError) }
   listJobs(limit = 64) { return this.options.storage.list<JobRow>({ prefix: PREFIX, limit }) }
   private async row(id: string) {
-    const row = await this.options.storage.get<JobRow>(key(id))
-    if (!row || row.job.requestID !== id) throw new Error("Native writer job is unavailable")
-    return row
+    return checkedRow(await this.options.storage.get<JobRow>(key(id)), id)
   }
   async start(job: NativeWriterJob) {
     await this.options.storage.transaction(async tx => {
       const prior = await tx.get<JobRow>(key(job.requestID))
-      if (prior && !sameJob(prior.job, job)) throw new Error("Native writer job identity changed")
-      if (!prior) await tx.put(key(job.requestID), { job, machineIdentityHash: this.options.machineIdentityHash, status: "queued" })
+      const action = stowPlan("start", { exists: !!prior, sameJob: !!prior && sameJob(prior.job, job) })
+      if (action === "enqueue") await tx.put(key(job.requestID), { job, machineIdentityHash: this.options.machineIdentityHash, status: "queued" })
     })
   }
 
@@ -103,23 +106,21 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     const { job } = await this.row(id)
     const snapshot = await this.options.snapshot(job.inputRevision, job.binding)
     const verified = await verifyWorkspaceCheckSnapshot(snapshot)
-    if (verified.snapshotSHA256 !== job.snapshotSHA256 || verified.tree !== job.treeOID || verified.commit !== job.request.commitOID) {
-      throw new Error("Native writer snapshot changed")
-    }
+    const digest = verified.snapshotSHA256 === job.snapshotSHA256
+    const tree = digest && verified.tree === job.treeOID
+    stowPlan("snapshot", { digest, tree, commit: tree && verified.commit === job.request.commitOID })
     return { job, snapshot }
   }
 
   async claim(id: string, identity: unknown, collectorID: unknown, claimNonce: unknown): Promise<ClaimResult> {
-    if (collectorID !== this.options.collectorID || typeof claimNonce !== "string" ||
-      !backend.stowNativeWriterValidNonce({ value: claimNonce })) {
-      throw new Error("Native writer claim belongs to another collector")
-    }
-    if (!pinnedMachine(identity, this.options.machineIdentityHash)) throw new Error("Native writer machine differs from the trusted profile")
+    requireStow("collector", collectorID === this.options.collectorID && typeof claimNonce === "string" &&
+      backend.stowNativeWriterValidNonce({ value: claimNonce }))
+    requireStow("machine", pinnedMachine(identity, this.options.machineIdentityHash))
     const claim = { collectorID: this.options.collectorID, claimNonce, identityHash: identity.identityHash }
     const row = await this.row(id)
     if (row.cancelled) return { claimed: false }
     this.assertPinnedProfile(row, identity)
-    if (row.claimIdentity && !sameClaim(row.claimIdentity, claim)) throw new Error("Native writer claim belongs to another collector")
+    requireStow("collector", !row.claimIdentity || sameClaim(row.claimIdentity, claim))
     const accepted = await this.coordinator().claim(id, job => this.prepareClaim(job, identity, claim), claim)
     return this.handoffResponse(id, claim, accepted)
   }
@@ -128,40 +129,43 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     if (row.claimIdentity) return
     await this.options.storage.transaction(async tx => {
       const current = await tx.get<JobRow>(key(row.job.requestID))
-      if (!current || !sameJob(current.job, row.job) || current.cancelled || current.bundle) {
-        throw new Error("Native writer claim is no longer available")
-      }
-      if (current.claimIdentity && !sameClaim(current.claimIdentity, claim)) throw new Error("Native writer claim belongs to another collector")
+      requireStow("persist", current && sameJob(current.job, row.job) && !current.cancelled && !current.bundle)
+      requireStow("collector", !current.claimIdentity || sameClaim(current.claimIdentity, claim))
       if (!current.claimIdentity) await tx.put(key(row.job.requestID), { ...current, claimIdentity: claim })
     })
   }
 
   private assertPinnedProfile(row: JobRow, identity: Machine) {
-    if (identity.imageID !== row.job.request.imageID || identity.identityHash !== row.machineIdentityHash) {
-      throw new Error("Native writer checker profile changed after admission")
-    }
+    const image = identity.imageID === row.job.request.imageID
+    stowPlan("profile", { image, hash: image && identity.identityHash === row.machineIdentityHash })
   }
 
   private async handoffResponse(id: string, claim: ClaimID, accepted: boolean): Promise<ClaimResult> {
     const saved = await this.row(id)
-    if (saved.cancelled) return { claimed: false }
-    if (saved.bundle && sameClaim(saved.bundle.claimIdentity, claim)) {
-      const issued = accepted || await this.coordinator().handoffReady(id, claim)
-      if (issued) return { claimed: true, replayed: !accepted, bundle: saved.bundle }
+    const cancelled = !!saved.cancelled
+    const matchingBundle = !cancelled && !!saved.bundle && sameClaim(saved.bundle.claimIdentity, claim)
+    const action = stowPlan("handoff", { cancelled, matchingBundle, accepted })
+    if (action === "issue") return { claimed: true, replayed: false, bundle: saved.bundle }
+    if (action === "check" && await this.coordinator().handoffReady(id, claim)) {
+      return { claimed: true, replayed: true, bundle: saved.bundle }
     }
-    if (!accepted) await this.captureUnstarted(saved)
+    if (action !== "decline") await this.captureUnstarted(saved)
     return { claimed: false }
   }
 
   private async prepareClaim(job: NativeWriterJob, identity: Machine, claim: ClaimID): Promise<void | "queued" | "stale"> {
     const row = await this.row(job.requestID)
-    if (row.cancelled) throw new Error("Native writer handoff was cancelled")
-    if (!sameJob(row.job, job) || row.claimIdentity && !sameClaim(row.claimIdentity, claim)) throw new Error("Native writer claim identity changed")
-    if (row.bundle) return
+    requireStow("active", !row.cancelled)
+    const matches = sameJob(row.job, job)
+    const claimChanged = matches && !!row.claimIdentity && !sameClaim(row.claimIdentity, claim)
+    if (stowPlan("prepare", {
+      sameJob: matches, claimChanged, bundled: matches && !claimChanged && !!row.bundle,
+    }) === "skip") return
     const reservation = reservationFor(job, identity.identityHash)
     const slot = await this.options.post("workspace-try-native-writer", reservation)
-    if (record(slot) && slot.status === "busy") return "queued"
-    if (record(slot) && slot.status === "conflict") return "stale"
+    const busy = record(slot) && slot.status === "busy"
+    const action = stowPlan("slot", { busy, conflict: !busy && record(slot) && slot.status === "conflict" })
+    if (action !== "owner") return action
     const owner = parseOwner(slot, reservation)
     const bundle = { job, identity, claimIdentity: claim, reservation, owner }
     // One atomic row commits the handoff. A repeated nonce recovers these exact instructions.
@@ -170,7 +174,7 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
 
   async cancelUnissued(job: NativeWriterJob, handoff: NativeWriterHandoffIdentity): Promise<boolean> {
     const row = await this.row(job.requestID)
-    if (!sameJob(row.job, job)) throw new Error("Native writer cancellation identity changed")
+    requireStow("cancelJob", sameJob(row.job, job))
     const claim = this.cancellationClaim(row, handoff)
     if (!claim) return false
     if (row.cancelled) return true
@@ -205,11 +209,10 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
   private async recordCancellation(job: NativeWriterJob, claim: ClaimID): Promise<boolean> {
     await this.options.storage.transaction(async tx => {
       const current = await tx.get<JobRow>(key(job.requestID))
-      if (!current || !sameJob(current.job, job) || !current.claimIdentity || !sameClaim(current.claimIdentity, claim)) {
-        throw new Error("Native writer cancellation state changed")
-      }
+      requireStow("cancelState", current && sameJob(current.job, job) &&
+        current.claimIdentity && sameClaim(current.claimIdentity, claim))
       if (current.cancelled) return
-      if (!this.canCancelPreparedRow(current, claim)) throw new Error("Native writer is no longer unissued")
+      requireStow("unissued", this.canCancelPreparedRow(current, claim))
       delete current.bundle
       await tx.put(key(job.requestID), { ...current, cancelled: true, status: "settled", result: { status: "discarded" } })
     })
@@ -222,7 +225,8 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     if (observed.status !== "finished") return
     await this.options.storage.transaction(async tx => {
       const current = await tx.get<JobRow>(key(row.job.requestID))
-      if (current?.status === "queued" && !current.result) {
+      const queued = current?.status === "queued"
+      if (stowPlan("capture", { queued, hasResult: queued && !!current.result }) === "capture") {
         await tx.put(key(row.job.requestID), { ...current, status: "settled", result: { status: "discarded" } })
       }
     })
@@ -231,23 +235,19 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
   async submitProof(id: string, nonce: string, proof: unknown) {
     const row = await this.row(id)
     const bundle = row.bundle
-    if (row.cancelled) throw new Error("Native writer handoff was cancelled")
-    if (!bundle || bundle.claimIdentity.claimNonce !== nonce || !this.matchesMachineReceipt(proof, bundle)) {
-      throw new Error("Native writer proof belongs to another claim")
-    }
-    if (!row.proof && !await this.coordinator().handoffReady(id, bundle.claimIdentity)) {
-      throw new Error("Native writer handoff was never issued")
-    }
+    requireStow("active", !row.cancelled)
+    requireStow("proof", bundle && bundle.claimIdentity.claimNonce === nonce && this.matchesMachineReceipt(proof, bundle))
+    if (!row.proof) requireStow("issued", await this.coordinator().handoffReady(id, bundle.claimIdentity))
     const outcome = validateNativeWriterProof(row.job, proof)
     nativeWriterUsageSample(row.job, proof, bundle.claimIdentity.identityHash)
     const ref = await saveNativeWriterProof(this.options.storage, id, proof)
     await this.options.storage.transaction(async tx => {
       const current = await tx.get<JobRow>(key(id))
-      if (!current?.bundle || !sameClaim(current.bundle.claimIdentity, bundle.claimIdentity)) throw new Error("Native writer claim changed")
-      if (current.proof) {
-        if (JSON.stringify(current.proof) !== JSON.stringify(ref)) throw new Error("Native writer completion changed")
-        return
-      }
+      requireStow("proofClaim", current?.bundle && sameClaim(current.bundle.claimIdentity, bundle.claimIdentity))
+      const hasProof = !!current.proof
+      if (stowPlan("completion", {
+        hasProof, sameProof: hasProof && JSON.stringify(current.proof) === JSON.stringify(ref),
+      }) === "skip") return
       const completed = { ...current, proof: ref, outcome, status: "stopped" as const }
       delete completed.outcomeUnknown
       await tx.put(key(id), completed)
@@ -257,24 +257,24 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
 
   /** Persist an issued claim as unverified when its private collector cannot recover a result. */
   async markUnverified(id: string, claimNonce: string): Promise<boolean> {
-    if (!backend.stowNativeWriterValidNonce({ value: claimNonce })) {
-      throw new Error("Native writer claim belongs to another collector")
-    }
+    requireStow("collector", backend.stowNativeWriterValidNonce({ value: claimNonce }))
     return this.options.storage.transaction(tx => this.markUnverifiedRow(tx, id, claimNonce))
   }
 
   private async markUnverifiedRow(tx: KeyValueStorage, id: string, claimNonce: string): Promise<boolean> {
-    const row = await tx.get<JobRow>(key(id))
-    if (!row || row.job.requestID !== id) throw new Error("Native writer job is unavailable")
-    if (row.cancelled || row.result || row.proof || row.outcome) return false
+    const row = checkedRow(await tx.get<JobRow>(key(id)), id)
+    const cancelled = !!row.cancelled
+    const hasResult = !cancelled && !!row.result
+    const hasProof = !cancelled && !hasResult && !!row.proof
+    if (stowPlan("unverified", {
+      cancelled, hasResult, hasProof, hasOutcome: !cancelled && !hasResult && !hasProof && !!row.outcome,
+    }) === "skip") return false
     const claim = row.bundle?.claimIdentity
     const matches = backend.stowNativeWriterMatchesUnverifiedClaim({
       row: { machineIdentityHash: row.machineIdentityHash, claimIdentity: row.claimIdentity },
       claim, nonce: claimNonce, collectorID: this.options.collectorID,
     })
-    if (!matches) {
-      throw new Error("Native writer claim belongs to another collector")
-    }
+    requireStow("collector", matches)
     if (!row.outcomeUnknown) await tx.put(key(id), { ...row, outcomeUnknown: true })
     return true
   }
@@ -285,7 +285,7 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
 
   async observe(job: NativeWriterJob): Promise<NativeWriterObservation> {
     const row = await this.row(job.requestID)
-    if (!sameJob(row.job, job)) throw new Error("Native writer observation identity changed")
+    requireStow("observe", sameJob(row.job, job))
     if (row.proof) await this.recordProofUsage(job, row)
     const unresolved = backend.stowNativeWriterUnresolved<NativeWriterObservation>({ row })
     if (unresolved) return unresolved
@@ -298,8 +298,9 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
 
   async settle(job: NativeWriterJob, decision: Decision): Promise<NativeWriterObservation> {
     const row = await this.row(job.requestID)
-    if (row.cancelled) throw new Error("Native writer handoff was cancelled")
-    if (!sameJob(row.job, job) || !row.proof) throw new Error("Native writer has no matching completion")
+    requireStow("active", !row.cancelled)
+    const matches = sameJob(row.job, job)
+    stowPlan("settle", { sameJob: matches, hasProof: matches && !!row.proof })
     await this.recordProofUsage(job, row)
     if (row.result) return row.result
     const proof = await readNativeWriterProof(this.options.storage, job.requestID, row.proof)

@@ -44,3 +44,29 @@ test "provider broker suffix validates both IDs and the exact execution alphabet
     assert channel_broker_id(std.bytes.of_str("resp_$digest.${execution}a")) == 0
     assert channel_broker_id(std.bytes.of_str("resp_$digest.${execution.replace("-", "G")}")) == 0
 }
+
+test "provider request gates, private key shape and parse failures" {
+    assert channel_request_gate(1, 1) == 1
+    assert channel_request_gate(0, 1) == 2
+    assert channel_request_gate(0, 0) == 0
+    assert channel_parse_gate(0, 65537.0, 65536.0) == 1
+    assert channel_parse_gate(1, 65536.0, 65536.0) == 0
+    assert channel_parse_gate(1, 65537.0, 65536.0) == 2
+    assert channel_parse_error(0) == 3 && channel_parse_error(1) == 2
+    assert !channel_key_shape(0.0, 128.0, 1)
+    assert channel_key_shape(128.0, 128.0, 1)
+    assert !channel_key_shape(129.0, 128.0, 1)
+    assert !channel_key_shape(1.0, 128.0, 0)
+    assert channel_empty_arguments(1, 0.0)
+    assert !channel_empty_arguments(0, 0.0) && !channel_empty_arguments(1, 1.0)
+}
+
+test "provider foreground polling ends at the deadline or on abort" {
+    assert !channel_should_wait(1, 1)
+    assert !channel_should_wait(0, 0)
+    assert channel_should_wait(0, 1)
+    assert channel_poll(0, 9.0, 10.0)
+    assert !channel_poll(0, 10.0, 10.0)
+    assert !channel_poll(1, 9.0, 10.0)
+    assert channel_timeout(1) == 1 && channel_timeout(0) == 2
+}

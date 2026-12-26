@@ -426,3 +426,20 @@ it("cancels a privately prepared bundle only when the coordinator never issued i
     expect(operations).toEqual(["workspace-try-native-writer", "workspace-cancel-unissued-native-writer"])
   })
 })
+
+it("checks ownership before reading the reservation or observing the host", async () => {
+  await runInDurableObject(env.CONVERSATION.getByName("native-writer-owner-order"), async (_, runtime) => {
+    const f = await fixture(runtime.storage)
+    const writer = f.connect()
+    const { requestID } = await writer.start(f.revision, f.call)
+    let observes = 0
+    f.host.observe = async () => { observes++; return { status: "unknown" } }
+    const failure = new TypeError("reservation getter")
+    Object.defineProperty(f.state, "budgetReservation", { get() { throw failure } })
+    await expect(writer.observe(requestID, "other")).rejects.toThrow("Native writer belongs to another operation")
+    await expect(writer.observe(requestID, f.call.sessionID)).rejects.toBe(failure)
+    expect(observes).toBe(0)
+    await expect(writer.reconcile("bad")).rejects.toThrow("Invalid native writer identity")
+    await expect(writer.reconcile(crypto.randomUUID())).rejects.toThrow("Native writer job unavailable")
+  })
+})

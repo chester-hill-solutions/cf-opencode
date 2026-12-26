@@ -401,3 +401,125 @@ pub fn wasm_final_reply_same_owner(input: [u8], mut out: [u8]) -> i32 {
 pub fn wasm_final_reply_retry_plan(input: [u8], mut out: [u8]) -> i32 {
     final_reply_retry_plan_abi(input, mut out)
 }
+
+// The host keeps the actual rows and executes these indices in order. Equal
+// timestamps retain storage order even when selecting newest acknowledgements.
+@derive(Copy)
+priv struct FrePosition {
+    index: u64,
+    at: f64,
+}
+
+priv fn fre_queue(document: std.json.Value, stage: str) -> Option<str> {
+    let rows = match fre_field(document, "rows") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let positions: Vec<FrePosition> = []
+    let pending: u64 = 0
+    let earliest: f64 = 0.0
+    let prune = stage == "prepare"
+    for i in 0..rows.len() {
+        let status = fre_string(rows[i], "status") ?? ""
+        if status != "pending" && status != "delivered" { return .None }
+        if status == "pending" {
+            if stage == "pending" { return .Some("true") }
+            pending += 1
+            if stage == "next" {
+                let at = match fre_number(rows[i], "nextAttemptAt") { .Some(v) => v, .None => { return .None } }
+                if pending == 1 || at < earliest { earliest = at }
+            }
+        }
+        if (prune && status == "delivered") || (stage == "order" && status == "pending") {
+            let at = match fre_number(rows[i], "createdAt") { .Some(v) => v, .None => { return .None } }
+            positions.push(FrePosition { index: i, at: if prune { -at } else { at } })
+        }
+    }
+    if stage == "pending" { return .Some("false") }
+    if stage == "next" {
+        return .Some(if pending == 0 { "null" } else { js_number_to_string(earliest) })
+    }
+    if prune && pending >= 20 {
+        return .Some(r#"{"action":"refuse","message":"The Slack delivery backlog is full. Open this turn in Work to read the retained reply."}"#)
+    }
+    positions.sort_by { a, b =>
+        if a.at < b.at { .Less }
+        else if a.at > b.at { .Greater }
+        else if a.index < b.index { .Less }
+        else if a.index > b.index { .Greater }
+        else { .Equal }
+    }
+    let indices: Vec<u64> = []
+    for i in 0..positions.len() {
+        if !prune || i >= 19 { indices.push(positions[i].index) }
+    }
+    let order = std.json.encode<Vec<u64>>(indices)
+    if prune { return .Some("{\"action\":\"enqueue\",\"remove\":${order},\"initial\":{\"status\":\"pending\",\"nextChunk\":0,\"attempts\":0}}") }
+    .Some(order)
+}
+
+priv fn fre_ack(document: std.json.Value) -> Option<str> {
+    if (fre_string(document, "status") ?? "") != "pending" { return .Some("null") }
+    let cursor = match fre_number(document, "nextChunk") { .Some(v) => v, .None => { return .None } }
+    let index = match fre_number(document, "index") { .Some(v) => v, .None => { return .None } }
+    if cursor != index { return .Some("null") }
+    let count = match fre_number(document, "segmentCount") { .Some(v) => v, .None => { return .None } }
+    let next = cursor + 1.0
+    let status = if next == count { "delivered" } else { "pending" }
+    .Some("{\"nextChunk\":${js_number_to_string(next)},\"attempts\":0,\"status\":\"${status}\"}")
+}
+
+priv fn fre_plan(document: std.json.Value) -> Option<str> {
+    let stage = fre_string(document, "stage") ?? ""
+    if stage == "pending" || stage == "next" || stage == "prepare" || stage == "order" { return fre_queue(document, stage) }
+    if stage == "resume" {
+        if !json_truthy(fre_field(document, "source") ?? .Null) ||
+            !json_truthy(fre_field(document, "target") ?? .Null) { return .Some("\"conflict\"") }
+        let status = fre_string(document, "status") ?? ""
+        return .Some(if status == "pending" { "\"schedule\"" } else { "\"done\"" })
+    }
+    if stage == "ack" { return fre_ack(document) }
+    if stage == "segments" {
+        let text = match fre_string(document, "text") { .Some(v) => v, .None => { return .None } }
+        let chunks = chunk_text_units(std.utf16.utf8_to_utf16(text), FRE_CHUNK_CHARS)
+        return .Some(std.json.encode<Vec<str>>(chunks))
+    }
+    if stage == "stop" {
+        let turn = fre_field(document, "turn") ?? .Null
+        return .Some(if has_verified_stop(turn) { "\"delete\"" } else { "\"checkHold\"" })
+    }
+    if stage == "hold" {
+        let held = match fre_string(document, "holdDate") {
+            .Some(date) => fre_same_option_string(.Some(date), fre_string(document, "reservationDate")),
+            .None => false,
+        }
+        return .Some(if held { "\"wait\"" } else { "\"checkStop\"" })
+    }
+    if stage == "cancel" {
+        let state = fre_string(document, "state") ?? ""
+        return .Some(if is_terminal_turn(state) { "\"checkDue\"" } else { "\"wait\"" })
+    }
+    let at = match fre_number(document, "nextAttemptAt") { .Some(v) => v, .None => { return .None } }
+    let now = match fre_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    if stage == "due" {
+        let sent = match fre_number(document, "sent") { .Some(v) => v, .None => { return .None } }
+        return .Some(if at > now || sent >= 4.0 { "0" } else { js_number_to_string(4.0 - sent) })
+    }
+    if stage == "wake" {
+        let wake = if now + 1000.0 > at { now + 1000.0 } else { at }
+        let earliest = fre_number(document, "earliest") ?? wake
+        return .Some(js_number_to_string(if earliest < wake { earliest } else { wake }))
+    }
+    .None
+}
+
+@export("final_reply_plan")
+pub fn wasm_final_reply_plan(input: [u8], mut out: [u8]) -> i32 {
+    final_reply_plan_abi(input, mut out)
+}
+
+pub fn final_reply_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = match fre_plan(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(plan, mut out)
+}

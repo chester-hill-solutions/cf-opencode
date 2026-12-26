@@ -1,9 +1,6 @@
-import { backend } from "../blood/backend"
+import { baseBackend } from "../blood/api-base.js"
+import { nativeWriterProofStore as policy } from "../blood/api-native-writer-proof-store.js"
 import type { KeyValueStorage } from "../state"
-
-const PREFIX = "nativeWriterProof:v1:"
-const CHUNK_BYTES = 48 * 1024
-const MAX_PROOF_BYTES = 6 * 1024 * 1024
 
 export interface NativeWriterProofRef {
   schemaVersion: 1
@@ -21,16 +18,12 @@ async function digest(bytes: Uint8Array): Promise<string> {
   return hex(await crypto.subtle.digest("SHA-256", bytes))
 }
 
-function chunkKey(requestID: string, sha256: string, index: number): string {
-  return `${PREFIX}${requestID}:${sha256}:${index}`
-}
-
 type ParseRefResult =
   | { ok: true; ref: NativeWriterProofRef }
   | { ok: false; error: string }
 
 function parseRef(requestID: string, value: unknown): NativeWriterProofRef {
-  const result = backend.nativeWriterProofParseRef<ParseRefResult>({ requestID, value: value ?? null })
+  const result = baseBackend.nativeWriterProofParseRef<ParseRefResult>({ requestID, value: value ?? null })
   if (!result.ok) throw new Error(result.error)
   return result.ref
 }
@@ -62,37 +55,19 @@ function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
 
 function serializeProof(proof: unknown): Uint8Array {
   let serialized: string | undefined
-  try { serialized = JSON.stringify(proof) } catch { throw new Error("Native writer proof is not serializable") }
-  if (typeof serialized !== "string") throw new Error("Native writer proof is not serializable")
+  try { serialized = JSON.stringify(proof) } catch { serialized = undefined }
   const bytes = new TextEncoder().encode(serialized)
-  if (bytes.byteLength < 1 || bytes.byteLength > MAX_PROOF_BYTES) throw new Error("Native writer proof exceeds its storage limit")
+  policy({ op: "size", byteLength: serialized === undefined ? undefined : bytes.byteLength })
   return bytes
 }
 
-async function storeChunk(storage: KeyValueStorage, input: {
-  requestID: string; sha256: string; index: number; chunk: Uint8Array
-}): Promise<void> {
-  const { requestID, sha256, index, chunk } = input
-  const key = chunkKey(requestID, sha256, index)
+async function storeChunk(storage: KeyValueStorage, key: string, chunk: Uint8Array): Promise<void> {
   const existing = bytesValue(await storage.get(key))
-  if (existing) {
-    if (!sameBytes(existing, chunk)) throw new Error("Conflicting native writer proof chunk")
-    return
-  }
+  const { put } = policy({ op: "existing", passed: existing ? sameBytes(existing, chunk) : null })
+  if (!put) return
   await storage.put(key, base64(chunk))
   const stored = bytesValue(await storage.get(key))
-  if (!stored || !sameBytes(stored, chunk)) throw new Error("Native writer proof chunk was not durably stored")
-}
-
-async function storeChunks(storage: KeyValueStorage, requestID: string, sha256: string, bytes: Uint8Array): Promise<number> {
-  const chunkCount = Math.ceil(bytes.byteLength / CHUNK_BYTES)
-  const writes = Array.from({ length: chunkCount }, (_, index) => {
-    const start = index * CHUNK_BYTES
-    const chunk = bytes.slice(start, Math.min(start + CHUNK_BYTES, bytes.byteLength))
-    return storeChunk(storage, { requestID, sha256, index, chunk })
-  })
-  await Promise.all(writes)
-  return chunkCount
+  policy({ op: "stored", passed: !!stored && sameBytes(stored, chunk) })
 }
 
 /** Save serialized verified proof bytes in immutable, content-addressed per-request chunks. */
@@ -101,22 +76,12 @@ export async function saveNativeWriterProof(
   requestID: string,
   proof: unknown,
 ): Promise<NativeWriterProofRef> {
-  if (!backend.turnNativeWriterRequestIdValid({ id: requestID })) throw new Error("Invalid native writer proof request")
+  policy({ op: "request", id: requestID })
   const bytes = serializeProof(proof)
   const sha256 = await digest(bytes)
-  const chunkCount = await storeChunks(storage, requestID, sha256, bytes)
-  return { schemaVersion: 1, requestID, sha256, byteLength: bytes.byteLength, chunkCount }
-}
-
-async function readChunks(storage: KeyValueStorage, ref: NativeWriterProofRef): Promise<Uint8Array[]> {
-  const reads = Array.from({ length: ref.chunkCount }, (_, index) => storage.get(chunkKey(ref.requestID, ref.sha256, index)))
-  const values = await Promise.all(reads)
-  return values.map((value, index) => {
-    const chunk = bytesValue(value)
-    const expectedLength = Math.min(CHUNK_BYTES, ref.byteLength - index * CHUNK_BYTES)
-    if (!chunk || chunk.byteLength !== expectedLength) throw new Error("Native writer proof is incomplete or corrupt")
-    return chunk
-  })
+  const { ref, chunks } = policy({ op: "plan", requestID, sha256, byteLength: bytes.byteLength })
+  await Promise.all(chunks.map(({ key, start, end }) => storeChunk(storage, key, bytes.slice(start, end))))
+  return ref
 }
 
 /** Read only complete content matching the exact request-scoped reference and digest. */
@@ -126,14 +91,24 @@ export async function readNativeWriterProof(
   value: unknown,
 ): Promise<unknown> {
   const ref = parseRef(requestID, value)
-  const chunks = await readChunks(storage, ref)
-  const length = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0)
-  if (length !== ref.byteLength) throw new Error("Native writer proof length mismatch")
-  const bytes = new Uint8Array(ref.byteLength)
+  const { byteLength, sha256 } = ref
+  const { chunks } = policy({ op: "plan", requestID: ref.requestID, sha256, byteLength })
+  const values = await Promise.all(chunks.map(({ key }) => storage.get(key)))
+  const parts: Uint8Array[] = []
+  for (const [index, { start, end }] of chunks.entries()) {
+    const chunk = bytesValue(values[index])
+    // Stop decoding at the first mismatch against the planned byte range.
+    parts.push(chunk ?? new Uint8Array())
+    if (!chunk || chunk.byteLength !== end - start) break
+  }
+  policy({ op: "chunks", byteLength, lengths: parts.map(part => part.byteLength) })
+  const bytes = new Uint8Array(byteLength)
   let offset = 0
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength }
-  if (await digest(bytes) !== ref.sha256) throw new Error("Native writer proof digest mismatch")
+  for (const part of parts) { bytes.set(part, offset); offset += part.byteLength }
+  policy({ op: "digest", passed: await digest(bytes) === sha256 })
   let text: string
-  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes) } catch { throw new Error("Native writer proof is not valid UTF-8") }
-  try { return JSON.parse(text) } catch { throw new Error("Native writer proof is not valid JSON") }
+  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes) }
+  catch (error) { policy({ op: "decode", passed: false }); throw error }
+  try { return JSON.parse(text) }
+  catch (error) { policy({ op: "parse", passed: false }); throw error }
 }

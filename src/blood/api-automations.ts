@@ -89,8 +89,19 @@ export interface AutomationsDeliveryStatePlan<T> {
   runs: T[]
 }
 
-function invoke<T>(input: unknown, fn: (p: number, l: number, o: number, ol: number) => number): T {
-  return callJson<T>(input, fn)
+// Snapshot once so getters and toJSON run in wire order. Scheduling checks
+// read rule identity and enabled state; delivery gates only need statuses
+// and the truthiness of the destination.
+function scheduleFacts(input: { rule: unknown; expected?: unknown; plan?: unknown; at?: number | null }) {
+  const snapshot = credentialSnapshot(input)
+  delete fields(snapshot.rule).task
+  return snapshot
+}
+
+function deliveryFacts(stored: unknown) {
+  const snapshot = fields(credentialSnapshot({ stored }).stored)
+  const runs = Array.isArray(snapshot.runs) ? snapshot.runs.map(run => ({ slackDelivery: fields(run).slackDelivery })) : []
+  return { stored: { runs, slackDestination: Boolean(snapshot.slackDestination) } }
 }
 
 interface AutomationIndexConfig {
@@ -108,76 +119,76 @@ interface AutomationIndexConfig {
 
 export const automationsBackend = {
   automationIndexConfig(): AutomationIndexConfig {
-    return invoke({ op: "config" }, wasm.automation_index)
+    return callJson({ op: "config" }, wasm.automation_index)
   },
   automationSource(key: string, agent?: { tenantID: string; agentID: string }): boolean {
-    return typeof key === "string" && invoke<boolean>({ op: "source", key, agent }, wasm.automation_index)
+    return typeof key === "string" && callJson<boolean>({ op: "source", key, agent }, wasm.automation_index)
   },
   automationIndexRoute(method: string, prefix: string | null): "delete" | "pin" | "read" | "invalid" {
-    return invoke({ op: "route", method, prefix }, wasm.automation_index)
+    return callJson({ op: "route", method, prefix }, wasm.automation_index)
   },
   automationIndexScan(started: boolean): { namespace: string; archive: boolean } {
-    return invoke({ op: "scan", started }, wasm.automation_index)
+    return callJson({ op: "scan", started }, wasm.automation_index)
   },
   automationIndexPage(current: string[], candidates: string[], started: boolean) {
-    return invoke<{ sources: string[]; provisional: string[]; nextCursor: string | null }>(
+    return callJson<{ sources: string[]; provisional: string[]; nextCursor: string | null }>(
       { op: "page", current, candidates, started }, wasm.automation_index)
   },
   automationIndexPreserve(current: string[]): string[] {
-    return invoke({ op: "preserve", current }, wasm.automation_index)
+    return callJson({ op: "preserve", current }, wasm.automation_index)
   },
   automationIndexExpired(seen: number, cutoff: number): boolean {
     return wasm.automation_index_expired(seen, cutoff) !== 0
   },
   automationsConstants(): AutomationsConstants {
-    return invoke({}, (p, l, o, ol) => wasm.automations_constants(p, l, o, ol))
+    return callJson({}, wasm.automations_constants)
   },
   automationsIsControl(method: string, path: string): boolean {
-    return invoke({ method, path }, (p, l, o, ol) => wasm.automations_is_control(p, l, o, ol))
+    return callJson({ method, path }, wasm.automations_is_control)
   },
   automationsRoute(method: string, path: string): AutomationsRoute {
-    return invoke({ method, path }, (p, l, o, ol) => wasm.automations_route(p, l, o, ol))
+    return callJson({ method, path }, wasm.automations_route)
   },
   automationsSameScope(left: unknown, right: unknown): boolean {
-    return invoke({ left: left ?? null, right: right ?? null }, (p, l, o, ol) => wasm.automations_same_scope(p, l, o, ol))
+    return callJson({ left: left ?? null, right: right ?? null }, wasm.automations_same_scope)
   },
   automationsWorkScope<T>(profile: unknown, state: unknown, onboarding: boolean): T | null {
-    return invoke({ profile, state, onboarding }, (p, l, o, ol) => wasm.automations_work_scope(p, l, o, ol))
+    return callJson({ profile, state, onboarding }, wasm.automations_work_scope)
   },
   automationsVerifyScopeGate(currentScope: unknown, ownerScope: unknown): "scope_changed" | "done" | "check_binding" {
-    return invoke({ currentScope: currentScope ?? null, ownerScope },
-      (p, l, o, ol) => wasm.automations_verify_scope_gate(p, l, o, ol))
+    return callJson({ currentScope: currentScope ?? null, ownerScope },
+      wasm.automations_verify_scope_gate)
   },
   automationsVerifyBinding(binding: unknown, expectedBindingID: unknown): boolean {
-    return invoke({ binding: binding ?? null, expectedBindingID }, (p, l, o, ol) => wasm.automations_verify_binding(p, l, o, ol))
+    return callJson({ binding: binding ?? null, expectedBindingID }, wasm.automations_verify_binding)
   },
   automationsVerifyHead(head: string | null, failed: boolean): string | null {
-    return invoke({ head, failed }, (p, l, o, ol) => wasm.automations_verify_head(p, l, o, ol))
+    return callJson({ head, failed }, wasm.automations_verify_head)
   },
   automationsReviewScopeReady(scope: unknown): boolean {
-    return invoke({ scope: scope ?? null }, (p, l, o, ol) => wasm.automations_review_scope_ready(p, l, o, ol))
+    return callJson({ scope: scope ?? null }, wasm.automations_review_scope_ready)
   },
   automationsReviewBindingMatches(scope: unknown, binding: unknown): boolean {
-    return invoke({ scope: scope ?? null, binding: binding ?? null },
-      (p, l, o, ol) => wasm.automations_review_binding_matches(p, l, o, ol))
+    return callJson({ scope: scope ?? null, binding: binding ?? null },
+      wasm.automations_review_binding_matches)
   },
   automationsParseRuleFence(value: unknown): AutomationsRuleFence {
-    return invoke(value, (p, l, o, ol) => wasm.automations_parse_rule_fence(p, l, o, ol))
+    return callJson(value, wasm.automations_parse_rule_fence)
   },
   automationsParseRun(value: unknown): AutomationsRunRequest {
-    return invoke(value, (p, l, o, ol) => wasm.automations_parse_run(p, l, o, ol))
+    return callJson(value, wasm.automations_parse_run)
   },
   automationsMatchesRule(rule: unknown, expected: unknown): boolean {
-    return invoke({ rule, expected }, (p, l, o, ol) => wasm.automations_matches_rule(p, l, o, ol))
+    return callJson(scheduleFacts({ rule, expected }), wasm.automations_matches_rule)
   },
   automationsRuleEnabled(rule: unknown): boolean {
-    return invoke({ rule }, (p, l, o, ol) => wasm.automations_rule_enabled(p, l, o, ol))
+    return callJson(scheduleFacts({ rule }), wasm.automations_rule_enabled)
   },
   automationsStaleSchedule(rule: unknown, input: unknown): boolean {
     return isolatedJson({ rule: rule ?? null, input }, local => local.automations_stale_schedule)
   },
   automationsSaveRemovedGate(removed: unknown): boolean {
-    return invoke({ removed: removed ?? null }, (p, l, o, ol) => wasm.automations_save_removed_gate(p, l, o, ol))
+    return callJson({ removed: removed ?? null }, wasm.automations_save_removed_gate)
   },
   automationsSlackOptIn(input: unknown): boolean {
     return isolatedJson({ input }, local => local.automations_slack_opt_in)
@@ -192,64 +203,64 @@ export const automationsBackend = {
     return isolatedJson({ input, currentScope, prior: prior ?? null }, local => local.automations_save_fence)
   },
   automationsSaveEffects(rule: unknown): AutomationsSaveEffects {
-    return invoke({ rule }, (p, l, o, ol) => wasm.automations_save_effects(p, l, o, ol))
+    return callJson(scheduleFacts({ rule }), wasm.automations_save_effects)
   },
   automationsPriorRuns<T>(previous: unknown, stored: unknown): T[] {
     return isolatedJson({ previous, stored }, local => local.automations_prior_runs)
   },
   automationsPublicRun<T>(run: unknown): T {
-    return invoke({ run }, (p, l, o, ol) => wasm.automations_public_run(p, l, o, ol))
+    return isolatedJson({ run }, local => local.automations_public_run)
   },
   automationsManualReplay<T>(stored: unknown, requestID: string): T | null {
     return isolatedJson({ stored, requestID }, local => local.automations_manual_replay)
   },
   automationsLiveReceipts<T>(runs: unknown[], activeRunIDs: readonly string[], states: ReadonlyArray<readonly [string, unknown]>): T[] {
-    return invoke({ runs, activeRunIDs, states }, (p, l, o, ol) => wasm.automations_live_receipts(p, l, o, ol))
+    return isolatedJson({ runs, activeRunIDs, states }, local => local.automations_live_receipts)
   },
   automationsBoundedNeedsLive(runs: unknown[]): boolean {
-    return invoke({ runs }, (p, l, o, ol) => wasm.automations_bounded_needs_live(p, l, o, ol))
+    return isolatedJson({ runs }, local => local.automations_bounded_needs_live)
   },
   automationsBoundedRuns<T>(runs: unknown[], live: unknown[]): T[] {
-    return invoke({ runs, live }, (p, l, o, ol) => wasm.automations_bounded_runs(p, l, o, ol))
+    return isolatedJson({ runs, live }, local => local.automations_bounded_runs)
   },
   automationsDeliveryFull(stored: unknown): boolean {
-    return isolatedJson({ stored: stored ?? null }, local => local.automations_delivery_full)
+    return callJson(deliveryFacts(stored), wasm.automations_delivery_full)
   },
   automationsPendingReceipts<T>(stored: unknown): T[] {
     return isolatedJson({ stored: stored ?? null }, local => local.automations_pending_receipts)
   },
   automationsDeliveryEnabled(stored: unknown): boolean {
-    return isolatedJson({ stored: stored ?? null }, local => local.automations_delivery_enabled)
+    return callJson(deliveryFacts(stored), wasm.automations_delivery_enabled)
   },
   automationsDeliveryStatePlan<T>(stored: unknown): AutomationsDeliveryStatePlan<T> {
     return isolatedJson({ stored: stored ?? null }, local => local.automations_delivery_state_plan)
   },
   automationsReplyPlan(kind: string): AutomationsReplyPlan {
-    return invoke({ kind }, (p, l, o, ol) => wasm.automations_reply_plan(p, l, o, ol))
+    return callJson({ kind }, wasm.automations_reply_plan)
   },
   automationsNextOccurrence<T>(rule: unknown, plan: unknown): T | null {
-    return invoke({ rule, plan }, (p, l, o, ol) => wasm.automations_next_occurrence(p, l, o, ol))
+    return callJson(scheduleFacts({ rule, plan }), wasm.automations_next_occurrence)
   },
   automationsNextWakeProject(rule: unknown, plan: unknown): AutomationsNextWake | null {
-    return invoke({ rule, plan }, (p, l, o, ol) => wasm.automations_next_wake_project(p, l, o, ol))
+    return callJson(scheduleFacts({ rule, plan }), wasm.automations_next_wake_project)
   },
   automationsWakeGate(stored: unknown, wake: unknown): "none" | "arm" | "cancel" | "plan" {
     return isolatedJson({ stored: stored ?? null, wake }, local => local.automations_wake_gate)
   },
   automationsArmPlan(rule: unknown, at: number | undefined, plan: unknown): AutomationsArmPlan {
-    return invoke({ rule, at: at ?? null, plan }, (p, l, o, ol) => wasm.automations_arm_plan(p, l, o, ol))
+    return callJson(scheduleFacts({ rule, at: at ?? null, plan }), wasm.automations_arm_plan)
   },
   automationsReceiptPending(receipt: unknown): boolean {
-    return invoke({ receipt }, (p, l, o, ol) => wasm.automations_receipt_pending(p, l, o, ol))
+    return isolatedJson({ receipt }, local => local.automations_receipt_pending)
   },
   automationsHasPendingDelivery(stored: unknown): boolean {
-    return isolatedJson({ stored: stored ?? null }, local => local.automations_has_pending_delivery)
+    return callJson(deliveryFacts(stored), wasm.automations_has_pending_delivery)
   },
   automationsOccurrenceDecision(stored: unknown, scope: unknown, occurrence: unknown): "blocked_scope" | "skipped_missed" | "enqueue" {
     return isolatedJson({ stored, scope: scope ?? null, occurrence }, local => local.automations_occurrence_decision)
   },
   automationsExplicitGate(stored: unknown): "blocked_full" | "check_scope" {
-    return isolatedJson({ stored }, local => local.automations_explicit_gate)
+    return callJson(deliveryFacts(stored), wasm.automations_explicit_gate)
   },
   automationsExplicitScopeGate(stored: unknown, scope: unknown): "blocked_scope" | "enqueue" {
     return isolatedJson({ stored, scope: scope ?? null }, local => local.automations_explicit_scope_gate)
@@ -271,20 +282,19 @@ export const automationsBackend = {
     return isolatedJson({ stored, runID, occurrence, at }, local => local.automations_occurrence_blocked_full)
   },
   automationsAdmissionReceipt<T>(input: unknown): T {
-    return invoke(input, (p, l, o, ol) => wasm.automations_admission_receipt(p, l, o, ol))
+    return isolatedJson(input, local => local.automations_admission_receipt)
   },
   automationsDestinationFence(input: unknown, scope: unknown, stored: unknown, url: string): boolean {
     return isolatedJson({ input, scope: scope ?? null, stored: stored ?? null, url }, local => local.automations_destination_fence)
   },
   automationsDestinationCurrent(current: unknown, destination: unknown): boolean {
-    return invoke({ current: current ?? null, destination }, (p, l, o, ol) => wasm.automations_destination_current(p, l, o, ol))
+    return isolatedJson({ current: current ?? null, destination }, local => local.automations_destination_current)
   },
   automationsDestinationConfigured(configuredURL: string, destination: unknown, scope: unknown, storedScope: unknown): boolean {
-    return invoke({ configuredURL, destination, scope: scope ?? null, storedScope: storedScope ?? null },
-      (p, l, o, ol) => wasm.automations_destination_configured(p, l, o, ol))
+    return isolatedJson({ configuredURL, destination, scope: scope ?? null, storedScope: storedScope ?? null }, local => local.automations_destination_configured)
   },
   automationsDestinationResult(verified: boolean): "ok" | "slack_unverified" {
-    return invoke({ verified }, (p, l, o, ol) => wasm.automations_destination_result(p, l, o, ol))
+    return callJson({ verified }, wasm.automations_destination_result)
   },
   automationsDestinationSame(before: unknown, after: unknown): boolean {
     const pair = credentialSnapshot({ before, after })
@@ -297,14 +307,14 @@ export const automationsBackend = {
     // detached snapshot, leaving the caller's records untouched.
     right.token = left.token === right.token ? "a" : "b"
     left.token = "a"
-    return invoke(pair, wasm.automations_destination_same)
+    return callJson(pair, wasm.automations_destination_same)
   },
   automationsReadyGate(run: unknown): AutomationsReadyGate {
-    return invoke({ run }, (p, l, o, ol) => wasm.automations_ready_gate(p, l, o, ol))
+    return isolatedJson({ run }, local => local.automations_ready_gate)
   },
   automationsOutcomeGate(hasOutcome: boolean, outcome: unknown, hasTurnID: boolean): AutomationsOutcomeGate {
-    return invoke({ hasOutcome, outcome: outcome ?? null, hasTurnID },
-      (p, l, o, ol) => wasm.automations_outcome_gate(p, l, o, ol))
+    return callJson({ hasOutcome, outcome: outcome ?? null, hasTurnID },
+      wasm.automations_outcome_gate)
   },
   automationsRunPending(stored: unknown, runID: string): boolean {
     return isolatedJson({ stored: stored ?? null, runID }, local => local.automations_run_pending)
@@ -325,8 +335,7 @@ export const automationsBackend = {
     return isolatedJson({ stored: stored ?? null, runID }, local => local.automations_delivery_failure_plan)
   },
   automationsEmptyView<T>(scope: unknown, destination: unknown): T {
-    return invoke({ scope: scope ?? null, destination: destination ?? null },
-      (p, l, o, ol) => wasm.automations_empty_view(p, l, o, ol))
+    return isolatedJson({ scope: scope ?? null, destination: destination ?? null }, local => local.automations_empty_view)
   },
   automationsViewStatus<T>(input: {
     stored: unknown; destination: unknown; index: boolean; nextRun: unknown

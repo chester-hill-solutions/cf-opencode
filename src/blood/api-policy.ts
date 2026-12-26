@@ -1,3 +1,4 @@
+import { finalReplies } from "./api-final-replies.js"
 import type {
   AlertJson,
   AutomationAdviceEntryJson,
@@ -634,31 +635,7 @@ export const policyBackend = {
       wasm.assert_accounting_policy(pointer, length, out, outLength), jsonForBlood(input))
     return JSON.parse(raw) as { ok: boolean; error: string }
   },
-  finalReplyParse<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.final_reply_parse(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
-  },
-  finalReplyPayload<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.final_reply_payload(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
-  },
-  finalReplySourceMatches(input: unknown): boolean {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.final_reply_source_matches(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) === true
-  },
-  finalReplySameOwner(input: unknown): boolean {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.final_reply_same_owner(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) === true
-  },
-  finalReplyRetryPlan<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.final_reply_retry_plan(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
-  },
+  ...finalReplies,
   nativeExecutionInputs<T>(input: unknown): T {
     const raw = callText((pointer, length, out, outLength) =>
       wasm.native_execution_inputs(pointer, length, out, outLength), jsonForBlood(input))
@@ -728,6 +705,41 @@ export const policyBackend = {
     const raw = callText((pointer, length, out, outLength) =>
       wasm.native_writer_discarded(pointer, length, out, outLength), jsonForBlood(input))
     return JSON.parse(raw) as T
+  },
+  turnNativeWriterAssert(...[gate, ...facts]:
+    | [gate: "identity", valid: boolean]
+    | [gate: "call", valid: boolean]
+    | [gate: "active", turn: boolean, operation: boolean, session: boolean]
+    | [gate: "intent", revision: boolean, operation: boolean, session: boolean, turn: boolean, paths: boolean]
+    | [gate: "snapshot", binding: boolean]
+    | [gate: "owner", session: boolean, active: boolean, turn: boolean, operation: boolean]
+    | [gate: "usage", request: boolean]
+    | [gate: "load", present: boolean, request: boolean]
+  ): void {
+    const mask = facts.reduce<number>((bits, fact, index) => bits | (Number(fact) << index), 0)
+    const message = callText((p, n, out, length) => wasm.turn_native_writer_gate(p, n, mask, out, length), gate)
+    if (message) throw new Error(message)
+  },
+  turnNativeWriterEnqueue(enqueued: boolean, claimed: boolean): boolean {
+    return bool(wasm.turn_native_writer_enqueue(Number(enqueued), Number(claimed)))
+  },
+  turnNativeWriterRevoke(claimed: boolean, authorized: boolean): boolean {
+    return bool(wasm.turn_native_writer_revoke(Number(claimed), Number(authorized)))
+  },
+  turnNativeWriterCancel(preparing: boolean, authorized: boolean, decided: boolean): boolean {
+    return bool(wasm.turn_native_writer_cancel(Number(preparing), Number(authorized), Number(decided)))
+  },
+  turnNativeWriterUncertain([claimed, handoff, legacy, stopped, settling]: [boolean, boolean, boolean, boolean, boolean]): boolean {
+    return bool(wasm.turn_native_writer_uncertain(Number(claimed), Number(handoff), Number(legacy), Number(stopped), Number(settling)))
+  },
+  turnNativeWriterAccepted(decided: boolean, publish: boolean, accepted: boolean): boolean {
+    return bool(wasm.turn_native_writer_accepted(Number(decided), Number(publish), Number(accepted)))
+  },
+  turnNativeWriterDenied(denied: boolean, conflict: boolean): boolean {
+    return bool(wasm.turn_native_writer_denied(Number(denied), Number(conflict)))
+  },
+  turnNativeWriterPending(queued: boolean, running: boolean): boolean {
+    return bool(wasm.turn_native_writer_pending(Number(queued), Number(running)))
   },
   turnNativeWriterCallValid(input: unknown): boolean {
     const raw = callText((pointer, length, out, outLength) =>

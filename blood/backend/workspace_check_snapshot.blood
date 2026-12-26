@@ -156,12 +156,16 @@ priv fn snapshot_ascii_lower_equals(name: str, expected: str) -> bool {
     true
 }
 
+priv fn snapshot_forbidden_byte(c: u8) -> bool {
+    c <= 31u8 || c == 127u8 || c == '\\' || c == '/' || c == ':'
+}
+
 pub fn workspace_check_tree_name_valid(name: str) -> bool {
     if name.len() == 0u64 { return false }
     if name == "." || name == ".." { return false }
     for i in 0..name.len() {
         let c = name.byte(i)
-        if c <= 31u8 || c == 127u8 || c == '\\' || c == '/' || c == ':' { return false }
+        if snapshot_forbidden_byte(c) { return false }
     }
     if snapshot_ascii_lower_equals(name, ".git") { return false }
     true
@@ -216,7 +220,7 @@ pub fn workspace_check_tree_entries(data: [u8], oid_length: u64) -> Option<Vec<W
             name,
             oid,
         })
-        if result.len() > WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECTS + WORKSPACE_CHECK_SNAPSHOT_LIMIT_FILES {
+        if !snapshot_graph_entries(result.len().to_f64()) {
             return .None
         }
         offset = oid_start + oid_bytes
@@ -352,17 +356,161 @@ priv fn workspace_check_snapshot_bytes(cursor: std.json.Cursor) -> Option<Worksp
         .Some(v) => v,
         .None => { return .None }
     }
-    if utf16_length(text) > WORKSPACE_CHECK_SNAPSHOT_MAX_BASE64_LENGTH { return .None }
+    if !snapshot_graph_encoded(utf16_length(text).to_f64()) { return .None }
     let data: Vec<u8> = try {
         std.enc.base64_decode_vec(std.bytes.of_str(text), std.enc.Base64.Standard)?
     } catch { std.Malformed { .. } => { return .None } }
-    if data.len() > WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECT_BYTES { return .None }
+    if !snapshot_graph_decoded(data.len().to_f64()) { return .None }
     if std.enc.base64_str(data.view_of(), std.enc.Base64.Standard) != text { return .None }
     .Some(WorkspaceCheckSnapshotBytes { text, data })
 }
 
 // ---------------------------------------------------------------------------
 // Graph construction
+
+// Scalar checks shared with the stream reader. Only the OID crosses as text;
+// comparisons against private bytes and paths are performed on the host.
+@derive(std.Json)
+priv struct SnapshotGraphPolicy {
+    objects: u64
+    files: u64
+    objectBytes: u64
+    totalBytes: u64
+    wireBytes: u64
+    depth: u64
+    pathBytes: u64
+    fields: Vec<str>
+    commit: str
+    tree: str
+    blob: str
+    directory: str
+    symlink: str
+    regular: Vec<str>
+    reserved: str
+    treePrefix: str
+    oidMax: u64
+    newline: u64
+    current: str
+    parent: str
+    metadata: str
+    forbidden: Vec<u64>
+}
+
+@export("workspace_check_graph_policy")
+pub fn wasm_workspace_check_graph_policy(mut out: [u8]) -> i32 {
+    let forbidden: Vec<u64> = []
+    for i in 0..128u64 {
+        if snapshot_forbidden_byte(i.to_u8()) { forbidden.push(i) }
+    }
+    let policy = SnapshotGraphPolicy {
+        objects: WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECTS,
+        files: WORKSPACE_CHECK_SNAPSHOT_LIMIT_FILES,
+        objectBytes: WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECT_BYTES,
+        totalBytes: WORKSPACE_CHECK_SNAPSHOT_LIMIT_TOTAL_BYTES,
+        wireBytes: WORKSPACE_CHECK_SNAPSHOT_LIMIT_WIRE_BYTES,
+        depth: WORKSPACE_CHECK_SNAPSHOT_LIMIT_DEPTH,
+        pathBytes: WORKSPACE_CHECK_SNAPSHOT_LIMIT_PATH_BYTES,
+        fields: ["oid", "type", "contentBase64"],
+        commit: "commit",
+        tree: "tree",
+        blob: "blob",
+        directory: "40000",
+        symlink: "120000",
+        regular: ["100644", "100755"],
+        reserved: ".stow",
+        treePrefix: "tree ",
+        oidMax: 64,
+        newline: 10,
+        current: ".",
+        parent: "..",
+        metadata: ".git",
+        forbidden,
+    }
+    write_text(std.json.encode<SnapshotGraphPolicy>(policy), mut out)
+}
+
+@export("workspace_check_graph_encoded")
+priv fn wasm_snapshot_graph_encoded(size: f64) -> bool {
+    snapshot_graph_encoded(size)
+}
+
+priv fn snapshot_graph_encoded(size: f64) -> bool {
+    size <= WORKSPACE_CHECK_SNAPSHOT_MAX_BASE64_LENGTH.to_f64()
+}
+
+@export("workspace_check_graph_decoded")
+priv fn wasm_snapshot_graph_decoded(size: f64) -> bool {
+    snapshot_graph_decoded(size)
+}
+
+priv fn snapshot_graph_decoded(size: f64) -> bool {
+    size <= WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECT_BYTES.to_f64()
+}
+
+@export("workspace_check_graph_object")
+priv fn wasm_snapshot_graph_object(total: f64, duplicate: bool, count: f64) -> bool {
+    snapshot_graph_object(total, duplicate, count)
+}
+
+priv fn snapshot_graph_object(total: f64, duplicate: bool, count: f64) -> bool {
+    total <= WORKSPACE_CHECK_SNAPSHOT_LIMIT_TOTAL_BYTES.to_f64() &&
+        !duplicate && count < WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECTS.to_f64()
+}
+
+@export("workspace_check_graph_link")
+priv fn wasm_snapshot_graph_link(size: f64) -> bool {
+    snapshot_graph_link(size)
+}
+
+priv fn snapshot_graph_link(size: f64) -> bool {
+    size <= WORKSPACE_CHECK_SNAPSHOT_LIMIT_PATH_BYTES.to_f64()
+}
+
+@export("workspace_check_graph_path")
+priv fn wasm_snapshot_graph_path(root: bool, reserved: bool, size: f64, duplicate: bool) -> bool {
+    snapshot_graph_path(root, reserved, size, duplicate)
+}
+
+priv fn snapshot_graph_path(root: bool, reserved: bool, size: f64, duplicate: bool) -> bool {
+    !(root && reserved) && snapshot_graph_link(size) && !duplicate
+}
+
+@export("workspace_check_graph_blob")
+priv fn wasm_snapshot_graph_blob(count: f64, expanded: f64) -> bool {
+    snapshot_graph_blob(count, expanded)
+}
+
+priv fn snapshot_graph_blob(count: f64, expanded: f64) -> bool {
+    count < WORKSPACE_CHECK_SNAPSHOT_LIMIT_FILES.to_f64() &&
+        expanded <= WORKSPACE_CHECK_SNAPSHOT_LIMIT_TOTAL_BYTES.to_f64()
+}
+
+@export("workspace_check_graph_walk")
+priv fn wasm_snapshot_graph_walk(depth: f64, active: bool) -> bool {
+    snapshot_graph_walk(depth, active)
+}
+
+priv fn snapshot_graph_walk(depth: f64, active: bool) -> bool {
+    depth <= WORKSPACE_CHECK_SNAPSHOT_LIMIT_DEPTH.to_f64() && !active
+}
+
+@export("workspace_check_graph_entries")
+priv fn wasm_snapshot_graph_entries(count: f64) -> bool {
+    snapshot_graph_entries(count)
+}
+
+priv fn snapshot_graph_entries(count: f64) -> bool {
+    count <= (WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECTS + WORKSPACE_CHECK_SNAPSHOT_LIMIT_FILES).to_f64()
+}
+
+@export("workspace_check_graph_complete")
+priv fn wasm_snapshot_graph_complete(used: f64, count: f64) -> bool {
+    snapshot_graph_complete(used, count)
+}
+
+priv fn snapshot_graph_complete(used: f64, count: f64) -> bool {
+    used == count
+}
 
 pub fn workspace_check_graph_new(header: WorkspaceCheckSnapshotHeaderOut) -> WorkspaceCheckGraphState {
     WorkspaceCheckGraphState {
@@ -402,9 +550,7 @@ pub fn workspace_check_graph_add(
     }
     let content_size = content.data.len()
     graph.total += content_size
-    if graph.total > WORKSPACE_CHECK_SNAPSHOT_LIMIT_TOTAL_BYTES ||
-        graph.nodes.contains(oid) ||
-        graph.nodes.len() >= WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECTS {
+    if !snapshot_graph_object(graph.total.to_f64(), graph.nodes.contains(oid), graph.nodes.len().to_f64()) {
         return .None
     }
     let digest = match workspace_check_object_digest(
@@ -422,7 +568,7 @@ pub fn workspace_check_graph_add(
         contentBase64: content.text.clone(),
     }
     let node: WorkspaceCheckGraphNode = if type_text == "blob" {
-        let link: Option<Vec<u8>> = if content.data.len() <= WORKSPACE_CHECK_SNAPSHOT_LIMIT_PATH_BYTES {
+        let link: Option<Vec<u8>> = if snapshot_graph_link(content.data.len().to_f64()) {
             .Some(content.data)
         } else {
             .None
@@ -471,11 +617,8 @@ priv fn snapshot_record_path(
         path.push("/")
     }
     path.push(entry.name)
-    if prefix.len() == 0u64 && snapshot_ascii_lower_equals(entry.name, ".stow") {
-        return .None
-    }
-    if path.len() > WORKSPACE_CHECK_SNAPSHOT_LIMIT_PATH_BYTES { return .None }
-    if state.paths.contains(path.clone()) { return .None }
+    if !snapshot_graph_path(prefix.is_empty(), snapshot_ascii_lower_equals(entry.name, ".stow"),
+        path.len().to_f64(), state.paths.contains(path)) { return .None }
     state.paths.insert(path.clone(), entry.mode.clone())
     .Some(path)
 }
@@ -524,11 +667,9 @@ priv fn snapshot_add_blob(
         .None => { return false }
     }
     if child.kind != "blob" { return false }
-    if state.files.len() + state.symlinks.len() >= WORKSPACE_CHECK_SNAPSHOT_LIMIT_FILES {
-        return false
-    }
-    state.expandedBytes += child.size
-    if state.expandedBytes > WORKSPACE_CHECK_SNAPSHOT_LIMIT_TOTAL_BYTES { return false }
+    let expanded = state.expandedBytes + child.size
+    if !snapshot_graph_blob((state.files.len() + state.symlinks.len()).to_f64(), expanded.to_f64()) { return false }
+    state.expandedBytes = expanded
     state.used.insert(id.clone())
     if mode == "120000" {
         let target = match snapshot_link_target(child.linkBytes) {
@@ -552,7 +693,7 @@ priv fn snapshot_walk(
     prefix: str,
     depth: u64,
 ) -> bool {
-    if depth > WORKSPACE_CHECK_SNAPSHOT_LIMIT_DEPTH || state.active.contains(id) {
+    if !snapshot_graph_walk(depth.to_f64(), state.active.contains(id)) {
         return false
     }
     let node = match nodes.get_cloned(id) {
@@ -568,7 +709,7 @@ priv fn snapshot_walk(
     }
     for i in 0..entries.len() {
         state.entries += 1u64
-        if state.entries > WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECTS + WORKSPACE_CHECK_SNAPSHOT_LIMIT_FILES {
+        if !snapshot_graph_entries(state.entries.to_f64()) {
             return false
         }
         let entry = entries[i].clone()
@@ -620,7 +761,7 @@ pub fn workspace_check_graph_finish(
     if !snapshot_walk(graph.nodes, mut state, graph.header.tree, "", 0u64) {
         return .None
     }
-    if state.used.len() != graph.nodes.len() { return .None }
+    if !snapshot_graph_complete(state.used.len().to_f64(), graph.nodes.len().to_f64()) { return .None }
     for i in 0..state.symlinks.len() {
         if !snapshot_verify_link(state.symlinks[i].clone(), state.paths) {
             return .None
