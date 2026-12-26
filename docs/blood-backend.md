@@ -936,7 +936,25 @@ signed import, restart, secret rotation, retry, conflicting root refusal
 and shutdown on isolated tmpfs. The AMD64 executable ran under emulation.
 Emulated AMD64 Bun rejected both `ca1717a5` and `c0fcdaf8` at the same
 `v128` local in function 50. A minimal SIMD probe crashed Bun 1.4.5 under
-QEMU, which reported no AVX support. Native AMD64 remains unverified.
+QEMU, which reported no AVX support.
+
+Native Linux x86-64 (AVX2, Docker 29.7.2) passed at `dd03d10e`. Bun
+1.4.5 imported the committed backend, ran the 4 MiB graph predicate and
+reported zero imports and 2,581 exports. The Dockerfile build used the
+tracked source tree with the optional Crab binary absent. Both images
+passed the same 28 checks in `scripts/smoke-container.sh --existing-image`,
+including native readiness, S3/file round trips, checkpoint and cold restore,
+identity preservation, account seeding and startup serialization.
+
+| Stow | Image bytes | Local Docker image ID (SHA-256) |
+| --- | ---: | --- |
+| 0.4.4 | 213,839,684 | `2dd4924f1170a057b3e6ed06ce116d87da5dec58a4b858425f7ec526b4916a69` |
+| RC5 | 216,825,986 | `153c7027d87fc53cbf3225e8cd4ff74f3af1191f1dcc8fd5b1b1707f0263f217` |
+
+The RC5 image replaced only the Stow executable in the stable image.
+The temporary smoke script changed only the expected executable digest.
+Each run used its own disposable stores and restored its own archives.
+Cross-version controller restore and production migration remain unqualified.
 
 On Linux ARM64, a disposable 0.4.4 filesystem store held one binary
 object with custom metadata and one pending multipart upload. With all
