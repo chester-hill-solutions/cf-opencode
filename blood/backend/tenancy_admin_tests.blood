@@ -1,0 +1,27 @@
+namespace aboiteau.backend
+
+test "tenancy admin scope and exact delegated paths" {
+    assert admin_step("scope", "api/tenants", 0.0, false) == "tenants"
+    assert admin_step("scope", "api/agent", 0.0, false) == ""
+    assert admin_step("tenants", "default/agents/default/browser-access", 6.0, false) == "grant"
+    assert admin_step("tenant", "workspace", 6.0, false) == "invalidTenant"
+    assert admin_step("tenant", "agents", 5.0, true) == "missing"
+    assert admin_step("agent", "unknown", 0.0, false) == "invalidAgent"
+    assert admin_step("agent", "budget", 0.0, true) == "budget"
+    assert admin_step("budget", "POST", 0.0, false) == "GET, PUT"
+    assert admin_step("channel", "channels", 4.0, false) == "missing"
+    assert admin_step("channels", "PATCH", 0.0, false) == "GET, PUT, DELETE"
+}
+
+test "tenancy admin credentials and field limits" {
+    assert admin_step("credential", "", 0.0, false) == "forbidden"
+    assert admin_step("credential", "", 2048.0, true) == ""
+    assert admin_step("credential", "", 2049.0, true) == "secretLength"
+    assert admin_step("optional", "model", 201.0, false) == "optionalFields"
+    assert admin_step("optional", "workspaceBranch", 257.0, false) == "optionalFields"
+    assert admin_step("optional", "workspaceRepo", 512.0, false) == ""
+    assert admin_step("name", "", 0.0, false) == "nameRequired"
+    assert admin_step("limit", "", 100000.0, true) == ""
+    assert admin_step("limit", "", 0.0, false) == "limitRequired"
+    assert admin_step("ceiling", "", 0.0, false) == "operatorDailyBudgetUSD"
+}

@@ -1,0 +1,123 @@
+namespace aboiteau.backend
+
+priv fn browser_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn browser_reference(s: str, image: bool) -> bool {
+    if s.is_empty() || (!image && s.len() > 128) { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_ascii_word_char(c) && (i > 0 || c != '_') { continue }
+        if i == 0 { return false }
+        if c == '.' || c == '-' { continue }
+        if image && (c == '/' || c == ':' || c == '@') { continue }
+        return false
+    }
+    true
+}
+
+priv fn browser_resource(s: str, memory: bool) -> bool {
+    if s.is_empty() || s.byte(0) == '0' || !browser_digit(s.byte(0)) { return false }
+    let decimal = false
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if browser_digit(c) { continue }
+        if memory { return i + 1 == s.len() && (c == 'm' || c == 'g') }
+        if decimal || c != '.' || i + 1 == s.len() { return false }
+        decimal = true
+    }
+    !memory
+}
+
+priv fn browser_tag(s: str, zone: bool) -> bool {
+    if zone && s == "UTC" { return true }
+    let parts = s.split(if zone { "/" } else { "-" })
+    if parts.is_empty() || (zone && parts.len() < 2) { return false }
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() { return false }
+        if !zone && (part.len() < 2 || part.len() > 8 || (i == 0 && part.len() > 3)) { return false }
+        for j in 0..part.len() {
+            let c = part.byte(j)
+            if zone && i > 0 && (c == '+' || c == '-') { continue }
+            if !is_ascii_word_char(c) || (!zone && c == '_') || (i == 0 && browser_digit(c)) { return false }
+        }
+    }
+    true
+}
+
+// URL text is only the parsed protocol. The host appends the original
+// sensitive origin to its error, never a proxy value.
+pub fn browser_error(field: str, text: str, number: f64, flag: bool) -> str {
+    let http = text == "http:" || text == "https:"
+    match field {
+        "conversation" if !browser_reference(text, false) => "conversation key is invalid",
+        "root" if !flag => "browser host root must be an absolute path",
+        "image" if !browser_reference(text, true) => "browser image reference is invalid",
+        "mode" if text != "headless" && text != "headed" => "browser mode must be headless or headed",
+        "uid" | "gid" if !flag || number < 1.0 || number > 2147483647.0 => "browser $field is invalid",
+        "memory" if !browser_resource(text, true) => "browser memory must be a Docker size such as 4g",
+        "cpus" if !browser_resource(text, false) => "browser cpus must be a positive number",
+        "pidsLimit" if !flag || number < 16.0 => "browser pids limit is invalid",
+        "origin" if text.is_empty() => "browser sensitive origin is invalid: ",
+        "origin" if !http || !flag || number != 0.0 => "browser sensitive origin must be an exact http(s) origin: ",
+        "locale" if !browser_tag(text, false) => "browser locale is invalid",
+        "timezone" if !browser_tag(text, true) => "browser timezone is invalid",
+        "userAgentLength" if !flag || number > 512.0 => "browser user agent is invalid",
+        "userAgent" if !flag => "browser user agent is invalid",
+        "proxy" if text.is_empty() => "browser proxy is invalid",
+        "proxy" if !flag || (!http && text != "socks4:" && text != "socks5:") => "browser proxy must not contain inline credentials",
+        "support" if !flag => "browser support directory escaped its root",
+        _ => "",
+    }
+}
+
+@export("browser_host_error")
+pub fn wasm_browser_host_error(key: [u8], value: [u8], number: f64, flag: bool, mut out: [u8]) -> i32 {
+    let .Some(field) = read_text(key) else { return -2 }
+    let .Some(text) = read_text(value) else { return -2 }
+    write_text(browser_error(field, text, number, flag), mut out)
+}
+
+@derive(std.Json)
+pub struct BrowserLaunch {
+    mode: str
+    uid: u64
+    gid: u64
+    memory: str
+    cpus: str
+    pidsLimit: u64
+    prefix: str
+    run: Vec<str>
+    origin: str
+    identity: Vec<Vec<str>>
+    headedMode: str
+    headed: str
+    stop: Vec<str>
+    status: Vec<str>
+}
+
+pub fn browser_launch() -> BrowserLaunch {
+    BrowserLaunch {
+        mode: "headless", uid: 1001, gid: 1001, memory: "4g", cpus: "2", pidsLimit: 512,
+        prefix: "aboiteau-crab-",
+        run: [
+            "run", "-d", "--name", "{containerName}", "--label", "aboiteau.browser.conversation={conversation}",
+            "--user", "{uid}:{gid}", "--init", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m",
+            "--memory", "{memory}", "--cpus", "{cpus}", "--pids-limit", "{pidsLimit}", "--restart", "no",
+            "-e", "HOME=/tmp", "-v", "{supportDir}:/data:rw", "{image}", "--agent", "--support-dir", "/data",
+            "--chrome", "/usr/bin/chromium", "--url", "about:blank",
+        ],
+        origin: "--allow-sensitive",
+        identity: [["locale", "--locale"], ["timezone", "--timezone"], ["userAgent", "--user-agent"], ["proxy", "--proxy"]],
+        headedMode: "headed", headed: "--headed",
+        stop: ["rm", "-f"],
+        status: ["inspect", "--format", "{{.State.Status}}"],
+    }
+}
+
+@export("browser_host_launch")
+pub fn wasm_browser_host_launch(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<BrowserLaunch>(browser_launch()), mut out)
+}

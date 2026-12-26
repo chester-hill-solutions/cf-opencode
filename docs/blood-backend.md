@@ -6791,3 +6791,38 @@ local value copies. No token, path or hostname enters Wasm.
 An isolated Wasm comparison exercised all 4,096 field-presence combinations
 for three functions. All 12,288 results and read traces matched. Seven
 50,000-call rounds measured median container projection at 0.17 → 0.19 µs.
+
+### Browser host
+
+`src/browser-host.ts` reads the `browser_host_launch` defaults, container name
+prefix, ordered identity flags and Docker templates once. The host substitutes
+slots in a single pass, preserving literal braces and dollar signs. Stop and
+status calls append the supplied container name to fresh argument arrays.
+
+`browser_host_error` checks one field at a time so a refusal precedes the next
+getter, path operation or URL parse. The numeric argument carries an integer,
+a UTF-16 length or the presence of extra URL components. The flag carries the
+corresponding host fact (integer, path check, user agent check or absence of
+credentials). The existing `printable` export runs after the length check.
+Only the protocol and flags cross for URLs. The host normalizes origins, echoes
+the original origin on refusal and retains the original proxy on success.
+Proxy errors omit its value. Node path operations, native exceptions, shallow
+freezing, Docker execution and discovery stay on the host.
+
+### Tenancy administration
+
+`src/tenancy-admin.ts` asks `tenancy_admin_step` for the route scope before
+authorization. Only authorized calls with a database proceed to detail routing.
+The literal browser grant precedes tenant decoding. Channel routes check path
+shape and method before validating the decoded agent ID. Budget writes check
+membership and Settings availability before consuming the body.
+
+`src/blood/api-tenancy-admin.ts` exposes the staged decisions and caches
+`tenancy_admin_layout`: ordered public columns, optional-field omission,
+agent replay comparisons and error responses. The host applies these plans
+to original values, preserving null Slack teams, UTF-16 strings and numeric
+precision. Slack IDs reuse the tenant alphabet. Tenant creation also checks
+the existing default-agent derivation. Secret validation sends only allowlist
+membership and UTF-16 length. Passwords, bearer and reset tokens, vault values,
+raw bodies, SQL, Settings calls, Better Auth, clocks, logs and exception handling
+stay on the host.

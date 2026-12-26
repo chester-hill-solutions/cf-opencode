@@ -125,6 +125,10 @@ export interface BloodExports extends ConversationTurnObservationWasmExports, Bu
   agent_internet_route(input: number, length: number, out: number, outLength: number): number
   agent_preferences(input: number, length: number, out: number, outLength: number): number
   [name: string]: unknown
+  tenancy_admin_layout(out: number, size: number): number
+  tenancy_admin_step(key: number, keySize: number, text: number, length: number, value: number, flag: number, out: number, size: number): number
+  browser_host_launch(out: number, size: number): number
+  browser_host_error(key: number, keySize: number, text: number, length: number, value: number, flag: number, out: number, size: number): number
   memory: WebAssembly.Memory
   __wasm_call_ctors(): void
   blood_alloc(bytes: number, align: number): number
