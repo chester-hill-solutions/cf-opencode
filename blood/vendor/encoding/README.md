@@ -1,7 +1,7 @@
 # CHS encoding: text subset
 
-Source: [chester-hill-solutions, `blood/packages/encoding`](https://github.com/chester-hill-solutions/chester-hill-solutions/tree/b1f7ef39bbf697d83cb582b4bb0c592bb9f5d975/blood/packages/encoding)
-at `b1f7ef39bbf697d83cb582b4bb0c592bb9f5d975`. See [LICENSE](LICENSE).
+Source: [chester-hill-solutions, `blood/packages/encoding`](https://github.com/chester-hill-solutions/chester-hill-solutions/tree/9efa3f31b20a1a98c86a7612c085075f99f80471/blood/packages/encoding)
+at `9efa3f31b20a1a98c86a7612c085075f99f80471`. See [LICENSE](LICENSE).
 
 Aboiteau compiles the unmodified `javascript.blood` and `utf16.blood` files
 under the upstream package manifest. Keeping these files here lets public

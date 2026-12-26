@@ -812,6 +812,40 @@ under `src/` outside the Blood directory without a direct Blood import. This is
 a search aid: type declarations, runtime adapters and modules that delegate
 indirectly are included. Some files with an import still contain decisions.
 
+### Integration inventory
+
+The branch started at `167dc34f`. Against `main` at `4749fd61`, a
+three-way trial merge reported 168 conflicting paths, including 149
+under `src/`. The results above apply to the migration branch alone.
+Reconcile changes to the controller, Worker, CI, tests and quality
+baselines before repeating the public contract comparison and full suite
+against the integrated tree. Compare new exports against current main too.
+
+The 18 files without direct Blood imports break down as follows under `src/`:
+
+- `agent-providers`, `slack-policy` and `workspace-team` supply types.
+- `agent-preferences`, `workspace-review`, `workspace-automation`,
+  `github-review-preview-contract` and `slack-automation-destination-contract`
+  expose paths, types, browser rules or public schemas. Keep the exported
+  Slack Zod oracle for compatibility; the backend uses `destinationExpectation`.
+- `slack-actor`, `provider-egress-entrypoint` and `workspace-egress-entrypoint`
+  delegate verdicts or routing and perform logging, binding or fetch effects.
+- `agent-tool-token`, `conversation/mutation`, `log`, `opencode` and
+  `opencode-proxy` wrap hashing, transactions, native error conversion,
+  logging, SDK calls and transport.
+- `branch-status-app` registers MCP resources; `soul` contains prompt text.
+
+A synthetic local Bun probe returned `true` from an isolated callback in
+1,601 µs per call, including instance setup and wiping. Decoding and parsing
+the same four bytes alone took 0.045 µs (median of seven batches, 30 and
+100,000 calls respectively). Keep the single JSON decoder and both wipes.
+The useful optimization target remains the number of private calls.
+
+[CHS #371](https://github.com/chester-hill-solutions/chester-hill-solutions/pull/371)
+and [#395](https://github.com/chester-hill-solutions/chester-hill-solutions/pull/395)
+merged. Both offline subsets, manifests and licenses matched the combined
+revision `9efa3f31b20a1a98c86a7612c085075f99f80471` byte for byte.
+
 ### Native writer, recovery and delivery verification
 
 The build with SHA-256 `233aa654496b05713663366d8f101f611ee6fc99726444f16afb8e8238ca8070`
@@ -982,6 +1016,14 @@ holds. Each framed record or part must fit in 512 MiB. Never convert or
 roll back in place. Preserve later writes for reconciliation. The
 workspace archive test does not establish filesystem format compatibility.
 No production data, remote R2 restore or live cutover was tested.
+
+The controller invokes `workspace prepare` and `workspace serve`.
+Restore its paired workspace and state archives together; never point
+the filesystem converter at these archives. Separately, the managed
+importer in `scripts/managed-stow.ts` can run a persistent filesystem
+store. Inventory each such scope and its authority records before
+conversion. Verify deployed image digests and rehearse recovery from
+representative R2 copies before authorizing a production change.
 
 On Linux ARM64, a disposable 0.4.4 filesystem store held one binary
 object with custom metadata and one pending multipart upload. With all
