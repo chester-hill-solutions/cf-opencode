@@ -5318,3 +5318,38 @@ cost most on the synchronous paths.
 `check:blood` passed with zero lint findings; `test:blood` passed 1,437
 tests (three new). Five targeted Bun suites passed 36 tests.
 Typecheck and quality passed without ratchet changes.
+
+### Workspace revision snapshot builder
+
+`workspace_revision_snapshot.blood` owns the revision identity, commit
+framing, snapshot fields, file and object limits, and Git tree plan.
+The grant path validator already enforces the same ASCII grammar, protected
+names, 240-byte ceiling and 32 components. The planner groups siblings by
+folded name, accepting a repeated directory only with identical spelling.
+The flat node list ends with the root. Each node lists file indices and
+child nodes in launch order; its sorted headers point back into those two
+result arrays. A directory sorts with a trailing slash, while an ASCII
+filename sorts as if terminated by NUL.
+
+The host checks native shape, own properties, UTF-16 and typed arrays in
+read order. It copies sources only after collision checks, executes the
+existing concurrent digest calls, packs raw OIDs and bytes, and sends the
+ordered objects to the existing snapshot verifier. Only metadata and OIDs
+cross the new ABI. The verifier still receives the full snapshot.
+
+Against `git show cb5ca1a6:src/workspace-revision-snapshot.ts`, 518
+differential cases matched, comparing serialized results or error names and
+messages, digest inputs in call order, verifier input, and selected getter
+traces. Cases included SHA-1 and SHA-256, malformed UTF-16, byte limits,
+source mutations and a 64-file, 32-component tree. Median Bun microseconds
+before → after (two warm-up batches, seven alternating measured batches):
+path 0.14 → 0.32 (100,000 calls), empty 140.66 → 138.42 and eight files
+313.37 → 288.90 (300 calls), 64 files 2385.94 → 2703.54 (80 calls).
+Files were 128 bytes across four directories. Timings varied under load;
+the boundary adds encoding and plan allocation.
+
+`build:blood` produced 18,130,273 bytes with zero imports, SHA-256
+`e6db753fd95ea3442f44a3207cb3da4059777dc84832a2a3c531ccd511f11746`.
+Blood check and lint passed with zero findings, 1,441 Blood tests passed
+(four new), and three targeted Bun suites passed 50 tests. Typecheck and
+quality passed without ratchet increases.
