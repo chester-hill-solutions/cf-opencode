@@ -17,8 +17,8 @@ pub fn provider_egress_guard(stage: i32, fact: f64) -> i32 {
         4 => if fact == 1.0 { 0 } else { 4 }, // MIME
         5 => if fact == 1.0 { 0 } else { 5 }, // authorization
         6 => if fact == 1.0 { 0 } else { 6 }, // reader
-        7 => if std.f64.is_finite(fact) && fact > 1048576.0 { 7 } else { 0 },
-        8 => if fact > 1048576.0 { 7 } else { 0 },
+        7 => if std.f64.is_finite(fact) && fact > MAX_JSON_BYTES { 7 } else { 0 },
+        8 => if fact > MAX_JSON_BYTES { 7 } else { 0 },
         9 => if fact == 1.0 { 0 } else { 8 }, // decode
         10 => if fact == 1.0 { 0 } else { 9 }, // object
         11 => if fact == 1.0 { 0 } else { 10 }, // model
@@ -64,8 +64,8 @@ pub fn provider_egress_status(step: i32, status: f64) -> bool {
 }
 
 @export("provider_egress_grant")
-pub fn provider_egress_grant(conversation: bool, model: bool, finite: bool) -> bool {
-    conversation && model && finite
+pub fn provider_egress_grant(conversation: i32, model: i32, finite: i32) -> bool {
+    conversation != 0 && model != 0 && finite != 0
 }
 
 @export("provider_egress_active")

@@ -1,14 +1,12 @@
 import { bool, callOut, wasm } from "./runtime.js"
 
-declare module "./wasm-exports.js" {
-  interface BloodExports {
-    provider_egress_config(out: number, length: number): number
-    provider_egress_guard(stage: number, fact: number): number
-    provider_egress_reply(code: number, out: number, length: number): number
-    provider_egress_status(step: number, status: number): number
-    provider_egress_grant(conversation: number, model: number, finite: number): number
-    provider_egress_active(now: number, expires: number): number
-  }
+export interface ProviderEgressWasmExports {
+  provider_egress_config(out: number, length: number): number
+  provider_egress_guard(stage: number, fact: number): number
+  provider_egress_reply(code: number, out: number, length: number): number
+  provider_egress_status(step: number, status: number): number
+  provider_egress_grant(conversation: number, model: number, finite: number): number
+  provider_egress_active(now: number, expires: number): number
 }
 
 export const config: {

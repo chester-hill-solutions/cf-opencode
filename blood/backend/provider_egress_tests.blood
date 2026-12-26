@@ -1,10 +1,10 @@
 namespace aboiteau.backend
 
 test "provider egress grant and strict expiration" {
-    assert provider_egress_grant(true, true, true)
-    assert !provider_egress_grant(false, true, true)
-    assert !provider_egress_grant(true, false, true)
-    assert !provider_egress_grant(true, true, false)
+    assert provider_egress_grant(1, 1, 1)
+    assert !provider_egress_grant(0, 1, 1)
+    assert !provider_egress_grant(1, 0, 1)
+    assert !provider_egress_grant(1, 1, 0)
     assert provider_egress_active(1.5, 2.0)
     assert !provider_egress_active(2.0, 2.0)
 }
