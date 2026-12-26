@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/server"
 import { z } from "zod"
+import { BranchError, branchMcp, requireTarget } from "./blood/api-branch-mcp"
 import { branchStatusView, modelOnly, registerBranchStatusApp } from "./branch-status-app"
 import { branchSlot, resolveBranchScope, type BranchScope, type BranchTarget } from "./branch-grant"
 import type { branchReceipt } from "./conversation/branch-receipt"
@@ -33,22 +34,19 @@ const cancelled = z.object({ ok: z.boolean(), cancellation: z.object({
   requested: z.boolean(), queuedCleared: z.boolean(), observedStop: z.boolean(), settled: z.boolean(),
 }) })
 
-class BranchError extends Error {}
-
 async function result(run: () => Promise<Record<string, unknown>>) {
   try {
     const data = await run()
     return { content: [{ type: "text" as const, text: JSON.stringify(data) }], structuredContent: data }
   } catch (error) {
-    const text = error instanceof BranchError ? error.message : "Receipt unavailable. Check branch_status before retrying."
+    const text = error instanceof BranchError ? error.message : branchMcp.fallback
     return { isError: true, content: [{ type: "text" as const, text }] }
   }
 }
 
 function targetFor(scope: BranchScope, slot: string) {
   const target = scope.branches.find(item => item.slot === slot)
-  if (!target) throw new BranchError("Slot outside this grant.")
-  if (Date.parse(scope.expiresAt) <= Date.now()) throw new BranchError("Grant expired.")
+  requireTarget(target, scope.expiresAt)
   return target
 }
 
@@ -58,12 +56,10 @@ function describeBranch({ slot, selection }: BranchTarget) {
 
 async function inspect(env: Env, url: URL, target: BranchTarget) {
   const response = await conversationStub(env, target.key).fetch("https://conversation/branch-receipt")
-  if (!response.ok) throw new BranchError("Branch status unavailable.")
+  branchMcp.check("receipt", response.ok)
   const { binding, ...receipt } = await response.json<ReturnType<typeof branchReceipt>>()
-  if (binding && !sameWorkspaceRepositorySelection(parseWorkspaceRepositoryBinding(binding), target.selection)) {
-    throw new BranchError("Repository binding changed. Contact the operator.")
-  }
-  const workURL = receipt.status === "claimed" ? workTurnURL(url, target.key, receipt.turn.id) : undefined
+  branchMcp.check("inspectedBinding", !binding || sameWorkspaceRepositorySelection(parseWorkspaceRepositoryBinding(binding), target.selection))
+  const workURL = receipt.status === branchMcp.claimed ? workTurnURL(url, target.key, receipt.turn.id) : undefined
   return status.parse({ ...describeBranch(target), ...receipt, baseCommit: binding?.baseCommit ?? null, workURL })
 }
 
@@ -74,30 +70,29 @@ async function start({ env, ctx, url }: Client, target: BranchTarget, input: z.i
   const selected = await stub.fetch("https://conversation/workspace/repository", {
     method: "PUT", body: JSON.stringify(target.selection),
   })
-  if (!selected.ok) throw new BranchError("Cannot bind this workspace. Check branch_status.")
+  branchMcp.check("bind", selected.ok)
   const binding = parseWorkspaceRepositoryBinding((await selected.json<{ workspaceRepository: unknown }>()).workspaceRepository)
-  if (!sameWorkspaceRepositorySelection(binding, target.selection)) throw new BranchError("Repository binding changed.")
+  branchMcp.check("selectedBinding", sameWorkspaceRepositorySelection(binding, target.selection))
   const { goal, acceptanceCriteria, context, constraints } = input
   const response = await stub.fetch("https://conversation/message", {
     method: "POST", body: JSON.stringify({
-      branchBindingID: binding.bindingID, text: goal, transport: "http", delivery: "queue",
+      branchBindingID: binding.bindingID, text: goal, transport: branchMcp.transport, delivery: branchMcp.delivery,
       workOrder: { acceptanceCriteria, context, constraints },
     }),
   })
   await response.body?.cancel()
-  if (response.status === 409) throw new BranchError("Order conflict or maintenance. Check branch_status.")
-  if (!response.ok) throw new BranchError("Admission unconfirmed. Check branch_status before retrying the identical order.")
+  branchMcp.check("admission", response.ok, response.status)
   ctx.waitUntil(settingsDo(env, "/conversations", { key: target.key }).catch(() => undefined))
   return inspect(env, url, target)
 }
 
 async function exactTurn({ env, url }: Client, target: BranchTarget, turnID: string, action: "reply" | "cancel") {
   const current = await inspect(env, url, target)
-  if (current.turn?.id !== turnID) throw new BranchError("Turn does not match the branch receipt.")
+  branchMcp.check("exactTurn", current.turn?.id === turnID)
   const response = await conversationStub(env, target.key).fetch(`https://conversation/turns/${turnID}/${action}`,
-    action === "cancel" ? { method: "POST", body: "{}" } : undefined)
-  if (!response.ok) throw new BranchError("Turn unavailable. Check branch_status.")
-  return (action === "cancel" ? cancelled : reply).parse(await response.json())
+    action === branchMcp.cancel ? { method: "POST", body: "{}" } : undefined)
+  branchMcp.check("turn", response.ok)
+  return (action === branchMcp.cancel ? cancelled : reply).parse(await response.json())
 }
 
 function branchServer(scope: BranchScope, env: Env, ctx: ExecutionContext, url: URL) {
@@ -135,7 +130,7 @@ function branchServer(scope: BranchScope, env: Env, ctx: ExecutionContext, url: 
 }
 
 export async function branchMcpRoute(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-  if (env.WORKSPACE_PINNED_STARTS !== "true") return new Response("not found", { status: 404 })
+  if (env.WORKSPACE_PINNED_STARTS !== branchMcp.enabled) return new Response("not found", { status: 404 })
   const scope = await resolveBranchScope(request, env)
   if (scope instanceof Response) return scope
   const limited = await enforceRateLimit(env.API_RATE_LIMIT, request, "branch-mcp")

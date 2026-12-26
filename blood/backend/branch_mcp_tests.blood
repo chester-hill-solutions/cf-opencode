@@ -1,0 +1,19 @@
+namespace aboiteau.backend
+
+test "branch MCP checks slot before inclusive expiry" {
+    assert branch_mcp_target(0, 1.0, 2.0) == "Slot outside this grant."
+    assert branch_mcp_target(1, 2.0, 2.0) == "Grant expired."
+    assert branch_mcp_target(1, 3.0, 2.0) == ""
+}
+
+test "branch MCP refuses each failed step and distinguishes admission conflict" {
+    for i in 0..7 {
+        assert branch_mcp_check(i.to_i32(), 1, 200) == ""
+        assert !branch_mcp_check(i.to_i32(), 0, 500).is_empty()
+    }
+    assert branch_mcp_check(1, 0, 0) == "Repository binding changed. Contact the operator."
+    assert branch_mcp_check(3, 0, 0) == "Repository binding changed."
+    assert branch_mcp_check(4, 0, 409) == "Order conflict or maintenance. Check branch_status."
+    assert branch_mcp_check(4, 0, 503) == "Admission unconfirmed. Check branch_status before retrying the identical order."
+    assert branch_mcp_check(6, 0, 409) == "Turn unavailable. Check branch_status."
+}

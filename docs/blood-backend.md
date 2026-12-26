@@ -5955,3 +5955,29 @@ batches of 500 after three warmups, mocked timeouts and I/O): start
 15.67 → 10.72, cancel conflict 2.06 → 2.16, delete 2.05 → 1.96.
 Zero-import Wasm: 18,431,263 bytes, SHA-256
 `f9904b669883f53ac6315bc6492169e0018345be4de120fa2d8434d9ce164db2`.
+
+### Branch MCP
+
+`branch_mcp_target` checks slot membership before inclusive expiry. The
+host finds the first matching target and reads the clock only for a match.
+`branch_mcp_check` gates receipt reads, binding checks, admission and
+exact-turn operations. Only admission gives HTTP 409 a distinct refusal.
+The host cancels the message body before checking admission and schedules
+the settings update only after success. `list_branches` retains its original
+scope-only projection.
+
+`src/blood/api-branch-mcp.ts` caches the static protocol values from
+`branch_mcp_plan`. Its decision calls pass timestamps, stage numbers,
+booleans and HTTP status. SDK schemas, grant resolution, repository
+parsing and comparison, Work links and I/O stay with their existing
+helpers. The new calls receive no credentials, keys, orders, turn IDs,
+receipts or replies.
+
+Against `fbc5550e`, 780 synthetic Bun cases matched tool results and
+ordered mock traces across all five handlers, including missing slots,
+expiry boundaries, changed bindings, JSON failures and HTTP errors.
+Median warm µs per handler (original → port, mocked I/O, 21 alternating
+batches of 500 after three warmups): status 0.96 → 1.28, start 1.48 →
+1.96, read 1.17 → 1.53, cancel 1.22 → 1.62, admission conflict 1.05 →
+1.43. Zero-import Wasm: 18,435,240 bytes, SHA-256
+`d2893877f0502867d758c647f98a57416cb2b403b32e3e1c617d4217c907eb35`.
