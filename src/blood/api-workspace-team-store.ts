@@ -1,6 +1,6 @@
 import type { TeamRole } from "../workspace-team.js"
 import type { TenantAgentRefJson } from "./types.js"
-import { callJson, wasm } from "./runtime.js"
+import { callJson, callOut, wasm } from "./runtime.js"
 
 export interface WorkspaceTeamConstantsJson {
   slot: string
@@ -116,7 +116,27 @@ export type WorkspaceTeamIndexPlanJson =
     hints: string[]
   }
 
+interface OwnerRow {
+  userID: string
+  userCreated: number
+  tenantCreated: number
+  agentCreated: number
+}
+
+// Prevent Wasm f64 coercion of strings, booleans and null.
+function timestamp(value: unknown): number {
+  return typeof value === "number" ? value : NaN
+}
+
 export const workspaceTeamStoreBackend = {
+  workspaceOwnerError(available: boolean): string {
+    return callOut((o, ol) => wasm.workspace_owner_error(Number(available), o, ol))
+  },
+  workspaceOwnerFields(row: OwnerRow | null): (keyof (TenantAgentRefJson & OwnerRow))[] | null {
+    return JSON.parse(callOut((o, ol) => wasm.workspace_owner_fields(
+      Number(Boolean(row?.userID)), timestamp(row?.userCreated), timestamp(row?.tenantCreated), timestamp(row?.agentCreated), o, ol,
+    )))
+  },
   workspaceManager(input: {
     agent: TenantAgentRefJson
     active: TenantAgentRefJson

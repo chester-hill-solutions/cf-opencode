@@ -32,3 +32,31 @@ test "workspace manager refuses malformed input and short output" {
     let input = std.bytes.of_str(r#"{"agent":{"tenantID":"T","agentID":"A"},"active":{"tenantID":"T","agentID":"A"},"role":"admin","binding":null}"#)
     assert workspace_manager_abi(input, mut out) == -1
 }
+
+test "workspace owner requires tenancy and preserves the authority error" {
+    let out: [u8; 64] = [0; 64]
+    assert workspace_owner_error(true, mut out) == 0
+    let n = workspace_owner_error(false, mut out)
+    assert n > 0
+    assert (std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "") == "Workspace authority unavailable"
+}
+
+priv fn owner_fields(present: bool, user: f64, tenant: f64, agent: f64) -> str {
+    let out: [u8; 128] = [0; 128]
+    let n = workspace_owner_fields(present, user, tenant, agent, mut out)
+    assert n > 0
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "workspace owner requires a truthy ID and three signed safe integers in fixed order" {
+    assert owner_fields(false, 1.0, 2.0, 3.0) == "null"
+    for invalid in [0.5f64, -9_007_199_254_740_992.0, 9_007_199_254_740_992.0] {
+        assert owner_fields(true, invalid, 2.0, 3.0) == "null"
+        assert owner_fields(true, 1.0, invalid, 3.0) == "null"
+        assert owner_fields(true, 1.0, 2.0, invalid) == "null"
+    }
+    assert owner_fields(true, -9_007_199_254_740_991.0, 0.0, 9_007_199_254_740_991.0) ==
+        r#"["tenantID","agentID","userID","userCreated","tenantCreated","agentCreated"]"#
+    let short: [u8; 1] = [0; 1]
+    assert workspace_owner_fields(true, 1.0, 2.0, 3.0, mut short) == -1
+}

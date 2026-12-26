@@ -1,3 +1,5 @@
+import type { WorkspaceCheckCollectorReplyJson as ReplyPlan } from "./blood/api-workspace-check-collector"
+import { reply } from "./workspace-collector-reply"
 import type { Env } from "./env"
 import { backend } from "./blood/backend"
 import { parseWorkspaceCheckCollectorClaimRequest, parseWorkspaceCheckExecution, WorkspaceCheckDispatchError } from "./workspace-check-dispatch"
@@ -14,17 +16,11 @@ export interface CheckCollectorOwner { conversationKey: string; collectorID: str
 export interface OfflineSetupCollectorConfig { collectorID: string; imageID: string; platform: "linux/amd64" | "linux/arm64" }
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } })
 
-interface ReplyPlan { kind: string; status: number; body: string; allow: string; cacheControl: string }
 interface AccessPlan { action: string; reply: ReplyPlan; collectorID: string; imageID: string }
 interface RoutePlan { kind: string; reply: ReplyPlan; key: string; attemptID: string; operation: string; source: boolean }
 type ActorCall = (key: string, path: string, init?: RequestInit) => Promise<Response>
 type OwnerCall = (operation: string, body?: unknown) => Promise<Response>
 interface RouteContext { request: Request; access: AccessPlan; actor: ActorCall; ownerCall: OwnerCall }
-
-function reply(plan: ReplyPlan): Response {
-  if (plan.kind === "text") return new Response(plan.body, { status: plan.status, headers: plan.allow ? { allow: plan.allow } : {} })
-  return Response.json(JSON.parse(plan.body) as unknown, { status: plan.status, headers: { "cache-control": plan.cacheControl } })
-}
 
 function collectorEnv(env: Env) {
   return {

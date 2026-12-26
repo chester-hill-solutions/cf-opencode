@@ -28,3 +28,26 @@ pub fn workspace_manager_abi(input: [u8], mut out: [u8]) -> i32 {
 pub fn wasm_workspace_manager(input: [u8], mut out: [u8]) -> i32 {
     workspace_manager_abi(input, mut out)
 }
+
+pub fn workspace_owner_error(available: bool, mut out: [u8]) -> i32 {
+    write_text(if available { "" } else { "Workspace authority unavailable" }, mut out)
+}
+
+// JS serializes original values, including lone surrogates.
+pub fn workspace_owner_fields(has_user: bool, user: f64, tenant: f64, agent: f64, mut out: [u8]) -> i32 {
+    if !has_user || !review_summary_is_safe_integer(user) ||
+        !review_summary_is_safe_integer(tenant) || !review_summary_is_safe_integer(agent) {
+        return write_text("null", mut out)
+    }
+    write_text(r#"["tenantID","agentID","userID","userCreated","tenantCreated","agentCreated"]"#, mut out)
+}
+
+@export("workspace_owner_error")
+pub fn wasm_workspace_owner_error(available: bool, mut out: [u8]) -> i32 {
+    workspace_owner_error(available, mut out)
+}
+
+@export("workspace_owner_fields")
+pub fn wasm_workspace_owner_fields(has_user: bool, user: f64, tenant: f64, agent: f64, mut out: [u8]) -> i32 {
+    workspace_owner_fields(has_user, user, tenant, agent, mut out)
+}

@@ -1,0 +1,64 @@
+namespace aboiteau.backend
+
+// Match the raw segment synchronously. Decode only after access and config.
+priv fn wpsi_route(path: str) -> str {
+    let prefix = WCC_API_CONVERSATIONS.clone()
+    let suffix = "/${WORKSPACE_PROJECT_SETUP_REPORTS_SEGMENT}"
+    if !path.starts_with(prefix) || !path.ends_with(suffix) || path.len() <= prefix.len() + suffix.len() { return "" }
+    let raw = path[prefix.len()..(path.len() - suffix.len())].clone()
+    if raw.contains("/") { "" } else { raw }
+}
+
+priv fn wpsi_access(authorized: bool, method: str) -> Option<WccReplyOut> {
+    if !authorized { return .Some(wcc_unauthorized_reply()) }
+    if method != "POST" { return .Some(wcc_method_reply("POST")) }
+    .None
+}
+
+priv fn wpsi_error(status: f64, message: str) -> str {
+    std.json.encode<WccReplyOut>(wcc_error_reply(status, message))
+}
+
+priv fn wpsi_key(configured: bool, raw: str) -> str {
+    if !configured { return wpsi_error(503.0, "project setup reporting is not configured") }
+    match wcc_setup_key(raw) {
+        .Some(key) => std.json.encode<str>(key),
+        .None => wpsi_error(400.0, "invalid conversation key"),
+    }
+}
+
+priv fn wpsi_report(present: bool, collector: bool, approval: bool) -> str {
+    if !present { return wpsi_error(400.0, "invalid project setup report") }
+    if !collector || !approval { return wpsi_error(403.0, "project setup approval mismatch") }
+    "{\"path\":${std.json.encode<str>(WORKSPACE_PROJECT_SETUP_REPORT_ACTOR_PATH)},\"mismatch\":\"project setup acknowledgement unavailable\"}"
+}
+
+@export("project_setup_ingress_route")
+pub fn wasm_project_setup_ingress_route(input: [u8], mut out: [u8]) -> i32 {
+    let path = std.text.from_utf8_slice(input) ?? { return -2 }
+    let raw = wpsi_route(path)
+    if raw.is_empty() { return 0 }
+    write_text(std.json.encode<str>(raw), mut out)
+}
+
+@export("project_setup_ingress_access")
+pub fn wasm_project_setup_ingress_access(authorized: i32, input: [u8], mut out: [u8]) -> i32 {
+    let method = std.text.from_utf8_slice(input) ?? { return -2 }
+    write_text(std.json.encode<Option<WccReplyOut>>(wpsi_access(authorized != 0, method)), mut out)
+}
+
+@export("project_setup_ingress_key")
+pub fn wasm_project_setup_ingress_key(configured: i32, input: [u8], mut out: [u8]) -> i32 {
+    let raw = std.text.from_utf8_slice(input) ?? { return -2 }
+    write_text(wpsi_key(configured != 0, raw), mut out)
+}
+
+@export("project_setup_ingress_report")
+pub fn wasm_project_setup_ingress_report(present: i32, collector: i32, approval: i32, mut out: [u8]) -> i32 {
+    write_text(wpsi_report(present != 0, collector != 0, approval != 0), mut out)
+}
+
+@export("project_setup_ingress_unavailable")
+pub fn wasm_project_setup_ingress_unavailable(mut out: [u8]) -> i32 {
+    write_text(wpsi_error(503.0, "project setup report unavailable"), mut out)
+}

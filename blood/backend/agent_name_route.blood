@@ -1,0 +1,67 @@
+namespace aboiteau.backend
+
+// Scalar ABI mirrored by wasm-agent-name-route.ts.
+priv const NAME_PERSONAL: i32 = 1
+priv const NAME_DEFAULT: i32 = 2
+priv const NAME_VIEW: i32 = 3
+priv const NAME_READONLY: i32 = 4
+priv const NAME_SETTINGS: i32 = 5
+priv const NAME_SUBMIT: i32 = 6
+priv const NAME_RENAME: i32 = 7
+priv const NAME_UNKNOWN: i32 = 8
+priv const NAME_DENIED: i32 = -1
+
+@export("agent_name_scope")
+pub fn agent_name_scope(active: i32, same_user: i32, same_session: i32, personal: i32, is_default: i32) -> i32 {
+    if active != 1 || same_user != 1 || same_session != 1 { return NAME_DENIED }
+    if personal == 1 { return NAME_PERSONAL }
+    if is_default == 1 { return NAME_DEFAULT }
+    NAME_DENIED
+}
+
+@export("agent_name_action")
+pub fn agent_name_action(operation: [u8], scope: i32, owned: i32, unowned: i32) -> i32 {
+    let get = bytes_equal_text(operation, "GET /api/agent/name")
+    if scope == NAME_DEFAULT && unowned == 1 && get { return NAME_READONLY }
+    if scope != NAME_PERSONAL || owned != 1 { return NAME_DENIED }
+    if get { return NAME_VIEW }
+    if bytes_equal_text(operation, "GET /api/agent/name/suggest") { return NAME_SETTINGS }
+    if bytes_equal_text(operation, "POST /api/agent/name/suggest") || bytes_equal_text(operation, "PUT /api/agent/name/suggest") { return NAME_SUBMIT }
+    if bytes_equal_text(operation, "PUT /api/agent/name") { return NAME_RENAME }
+    NAME_UNKNOWN
+}
+
+// Even unsupported operations consume and validate the bounded body first.
+@export("agent_name_body")
+pub fn agent_name_body(action: i32, object_body: i32, keys: i32, has_name: i32, expected_string: i32) -> i32 {
+    if object_body != 1 { return -2 }
+    if action == NAME_SUBMIT { return NAME_SUBMIT }
+    if action != NAME_RENAME { return -3 }
+    if keys != 2 || has_name != 1 || expected_string != 1 { return -4 }
+    NAME_RENAME
+}
+
+@export("agent_name_written")
+pub fn agent_name_written(changes: f64) -> i32 {
+    if changes == 1.0 { NAME_VIEW } else { -6 }
+}
+
+@derive(std.Json)
+priv struct NameRouteError {
+    status: u32
+    error: str
+}
+
+@export("agent_name_error")
+pub fn agent_name_error(code: i32, mut out: [u8]) -> i32 {
+    let reply = match code {
+        -1 => NameRouteError { status: 403, error: "Agent name access denied." },
+        -2 => NameRouteError { status: 400, error: "Send a JSON object." },
+        -3 => NameRouteError { status: 400, error: "Unsupported name request." },
+        -4 => NameRouteError { status: 400, error: "Send the name and the previous name." },
+        -5 => NameRouteError { status: 400, error: "Enter a valid agent name." },
+        -6 => NameRouteError { status: 409, error: "Agent name changed. Reload it before saving." },
+        _ => NameRouteError { status: 503, error: "Agent names are temporarily unavailable." },
+    }
+    write_text(std.json.encode<NameRouteError>(reply), mut out)
+}

@@ -5753,3 +5753,106 @@ storage and network time. JSON and Wasm add overhead for active selections.
 | Bound admin | 0.117–0.300 | 2.194–9.504 |
 | Bound owner | 0.120–0.124 | 1.470–7.678 |
 | Tenant mismatch | 0.112–0.121 | 1.800–2.292 |
+
+### Workspace owner identity
+
+`workspace_authority.blood` supplies the missing-tenancy error and returns
+either `null` or the ordered field names for the owner hash. The workspace
+team-store portal passes JavaScript truthiness flags and three f64 values,
+using NaN for non-numbers to prevent Wasm coercion. Blood checks the full
+signed safe-integer range. D1, `JSON.stringify` of the original values and
+`sha256Hex` stay on the host, preserving even unpaired UTF-16 surrogates.
+
+A temporary differential against `da30357b` matched all 120 cases with
+mock D1, comparing SQL, bindings, digest bytes, results and exceptions.
+Cases included absent authority, database failure, absent rows, falsy and
+non-string IDs, fractional and non-finite dates, and safe-integer boundaries.
+Bun 1.4.4 median microseconds per call (two warmups, nine measured batches
+of 1,000, alternating order, mock D1 and real WebCrypto): missing row
+0.160 → 0.509; valid owner 1.809 → 2.865. These timings exclude D1 latency.
+
+### Workspace project setup report ingress
+
+`workspace_project_setup_ingress.blood` matches the collector path, checks
+access and configuration in order, decodes the key with `wcc_setup_key`,
+and selects collector replies or the actor forwarding plan. The new ABI
+takes raw path, method and key text plus flags. The host retains bearer
+verification, configuration lookup, bounded reads, fatal UTF-8 and JSON
+decoding, report parsing, digest computation, HTTP and exception handling.
+It compares the collector ID before reading the approval digest and passes
+only equality flags. A route miss still returns `undefined` synchronously.
+
+A temporary Bun differential against `bbfe9782` matched 480 cases across
+24 paths and 20 scenarios, checking synchronous misses, status, headers,
+body, call order, forwarding arguments and exceptions. It mocked config,
+stream reads, report parsing, hashing and forwarding. Bun 1.4.4 median
+microseconds per call (two warmups, nine measured batches of 1,000,
+alternating order): route miss 0.035 → 0.892, unauthorized 0.836 → 2.113,
+mocked success 2.206 → 3.195. These timings exclude actor latency.
+
+### Agent display names
+
+`src/agent-name.ts` uses the existing browser-compatible work portal alongside
+the name quota methods. The host checks the JS type and reports the raw
+Cc/Cf/Cs/Zl/Zp property match to `agent_name_accepts_raw` before NFC or UTF-8
+encoding, preserving unpaired surrogate rejection. It then supplies NFC text,
+the L/N/Extended_Pictographic match and the public literal limit (64) to
+`agent_name`. Collapsing whitespace cannot change that match. Blood uses
+`collapse_text`, counts Unicode scalars and returns the label or zero bytes
+for rejection. Both settings and the Worker use this path. All seven browser
+entry points retained identical Bun metafile input sets against `379fcd17`;
+settings and workspace already loaded the shared Wasm runtime.
+
+A temporary Bun 1.4.4 differential matched 1,199,656 cases against `379fcd17`:
+every single code point, every UTF-16 unit between text, 20,000 mixed strings,
+long inputs and non-strings. Median µs/call (three warmups, eleven alternating
+batches of 20,000): decomposed accented label with spaces 0.526 → 0.727,
+64 tree pictographs 1.604 → 2.547, lone surrogate rejection 0.022 → 0.024.
+
+### Agent name route
+
+`agent_name_route.blood` takes binding and ownership facts, the method and
+pathname, body shape and the changed-row count via `api-agent-name-route.ts`.
+Home selection takes precedence even when it matches the default. A separate
+unowned default allows only a read without suggestion discovery. The browser
+caller still checks delegated roles and the selection epoch. Session IDs,
+credentials, suggestion payloads and the previous label stay in the host.
+
+The host reuses tenancy validation and name normalization. It queries verified
+ownership before reading a body (4096 bytes, 5 seconds) and preserves the one
+conditional D1 update checking the previous name, owner and verified email.
+Blood selects errors including conflicts for any count other than one.
+
+A temporary Bun 1.4.4 differential against `47d15f2f` matched 3,852 cases
+(status, headers, response bytes, body consumption, SQL/binds and suggestion
+calls with mocked effects). Median µs/request before → after, three warmups
+then eleven alternating batches of 3,000: personal GET 2.28 → 2.33,
+rename 15.35 → 14.65, default GET 2.25 → 2.36, missing binding 2.15 → 2.32.
+These timings exclude live D1 and provider latency.
+
+### Agent name suggestions
+
+`agent_name_suggestion.blood` chooses the quota schema and empty-request
+default, checks managed credential cardinality, plans quota approval and
+routes the result. Failed reads always return 503. Only mutations expose
+409/429, and PUT can reach Settings without approval so the existing quota
+transaction can allow a limit reduction. POST requires a live model before
+reservation. Blood builds the fixed provider JSON in wire order, including
+`reasoning_effort` only for Luna, and validates completion facts and the
+one- or two-word grammar.
+
+`api-agent-name-suggestion.ts` passes scalar facts, method, model and Unicode
+classes. The host reuses the quota schemas, model list and `normalizeAgentName`.
+It checks key syntax and rejects NFC key echoes before passing text to the
+shared normalizer. Printable ASCII keys contain no whitespace, so collapsing
+spaces cannot create a new match. The host keeps the provider store, key,
+revision headers, grants, bounded HTTP reads, cancellation and response
+serialization. The suggestion ABI never receives a credential or grant.
+
+A temporary Bun 1.4.4 differential matched `b6899ad0` on 2,565 cases
+including malformed inputs, mixed Unicode, store and live-model failures,
+quota errors and provider replies. It compared status, headers, response
+bytes, exceptions and ordered mock calls including request bodies. Median
+µs/request before → after (three warmups, eleven alternating batches of
+3,000): invalid POST 1.32 → 1.60, GET 5.85 → 6.13, successful POST
+21.54 → 21.73. No live provider or Settings latency was measured.

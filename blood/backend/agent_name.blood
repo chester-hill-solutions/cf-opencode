@@ -1,0 +1,22 @@
+namespace aboiteau.backend
+
+// Observe Cc/Cf/Cs/Zl/Zp before NFC and lossy UTF-8 encoding.
+@export("agent_name_accepts_raw")
+pub fn agent_name_accepts_raw(has_control: i32) -> i32 {
+    if has_control == 0 { 1 } else { 0 }
+}
+
+// Whitespace cannot contribute L, N or Extended_Pictographic, so the
+// host can supply this fact before collapse. Empty output means rejection.
+@export("agent_name")
+pub fn agent_name(input: [u8], has_content: i32, max_length: u32, mut out: [u8]) -> i32 {
+    if has_content != 1 { return 0 }
+    let nfc = std.text.from_utf8_slice(input) ?? { return -2 }
+    let name = collapse_text(nfc)
+    let count: u32 = 0
+    for _ in name.chars() {
+        if count == max_length { return 0 }
+        count += 1
+    }
+    write_text(name, mut out)
+}

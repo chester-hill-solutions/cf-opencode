@@ -1,5 +1,7 @@
 /** Wasm export signatures for workspace team-store decisions. */
 export interface WorkspaceTeamStoreWasmExports {
+  workspace_owner_error(available: number, out: number, outLength: number): number
+  workspace_owner_fields(hasUser: number, user: number, tenant: number, agent: number, out: number, outLength: number): number
   workspace_manager(input: number, length: number, out: number, outLength: number): number
   workspace_team_constants(input: number, length: number, out: number, outLength: number): number
   workspace_team_names(input: number, length: number, out: number, outLength: number): number
