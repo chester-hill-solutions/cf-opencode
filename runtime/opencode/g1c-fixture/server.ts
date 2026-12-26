@@ -58,14 +58,23 @@ function completeStream(text: string) {
   }
 }
 
-function questionStream() {
+const formInput = {
+  questions: [{
+    header: "Choice", question: "Which fixture option?",
+    options: [
+      { label: "Blue", description: "First synthetic option" },
+      { label: "Orange", description: "Second synthetic option" },
+    ],
+  }],
+}
+
+function questionStream(toolName: "read" | "question", input: object) {
   return {
     stream: new ReadableStream({
       start(controller) {
         controller.enqueue({ type: "stream-start", warnings: [] })
         controller.enqueue({
-          type: "tool-call", toolCallId: "g1c-question-1", toolName: "read",
-          input: JSON.stringify({ path: "/etc/hostname" }),
+          type: "tool-call", toolCallId: "g1c-question-1", toolName, input: JSON.stringify(input),
         })
         finish(controller, "tool-calls")
       },
@@ -104,7 +113,10 @@ const model = {
   async doStream(request: Request) {
     const text = userText(request.prompt)
     if (text.includes(G1C_PROMPT_QUESTION)) {
-      return hasToolResult(request.prompt) ? completeStream("synthetic question answered") : questionStream()
+      return hasToolResult(request.prompt) ? completeStream("synthetic question answered") : questionStream("read", { path: "/etc/hostname" })
+    }
+    if (text.includes("G1C_FORM")) {
+      return hasToolResult(request.prompt) ? completeStream("synthetic question answered") : questionStream("question", formInput)
     }
     if (text.includes(G1C_PROMPT_HOLD)) return holdStream(request.abortSignal)
     if (text.includes(G1C_PROMPT_COMPLETE)) return completeStream("synthetic complete")
