@@ -102,3 +102,72 @@ pub fn github_onboarding_step(stage: i32, fact: i32, length: f64) -> i32 {
 pub fn github_onboarding_layout(mut out: [u8]) -> i32 {
     write_text(r#"{"provider":"github","operation":"token","method":"POST","url":"https://api.github.com/user","accept":"application/vnd.github+json","agent":"aboiteau","timeout":15000,"redirect":"manual","vault":"https://settings/secrets/put","onboarding":"https://settings/onboarding","failures":[null,{"status":405,"headers":{"allow":"POST"},"body":{"error":"method not allowed"}},{"status":400,"body":{"error":"a GitHub token is required","code":"INVALID_GITHUB_TOKEN"}},{"status":400,"body":{"error":"GitHub rejected the token","code":"GITHUB_TOKEN_REJECTED"}},{"status":503,"body":{"error":"the credential could not be stored","code":"VAULT_UNAVAILABLE"}}]}"#, mut out)
 }
+
+// Each answer authorizes the next observation, effect or terminal reply.
+// Credentials, OAuth values, provider responses and archives stay on the host.
+@export("wizard_step")
+pub fn wizard_step(step: i32, yes: bool) -> i32 {
+    match step {
+        1 => if yes { 2 } else { 0 }, // status GET -> settings
+        2 => 3, // secrets
+        10 => if yes { 11 } else { 0 }, // allowlisted path
+        11 => if yes { 12 } else { 16 }, // integration POST
+        12 => if yes { 13 } else { 14 }, // parsed
+        13 => if yes { 15 } else { 16 }, // OpenCode key
+        15 => if yes { 16 } else { 17 }, // validated
+        16 => if yes { 19 } else { 18 }, // GET or HEAD
+        20 => if yes { 21 } else { 0 }, // reset POST
+        30 => if yes { 31 } else { 32 }, // start
+        31 => if yes { 34 } else { 32 }, // GET
+        32 => if yes { 33 } else { 0 }, // disconnect
+        33 => if yes { 37 } else { 0 }, // POST
+        34 => if yes { 35 } else { 36 }, // configured -> persist state
+        35 => 39, // authorize
+        37 => 38, // delete login after token
+        38 => 41, // clear connection
+        40 => if yes { 42 } else { 0 }, // finish POST -> read settings
+        42 => if yes { 45 } else { 43 }, // recorded connection skips probe
+        43 => if yes { 44 } else { 46 }, // only decode successful probes
+        44 => if yes { 45 } else { 47 }, // strictly connected
+        45 => if yes { 48 } else { 49 }, // missing vault -> log skip
+        49 => if yes { 50 } else { 51 }, // checkpoint available
+        50 => if yes { 52 } else { 51 }, // nonempty -> store
+        51 => if yes { 53 } else { 54 }, // stamp connection only after put
+        60 => if yes { 61 } else { 70 }, // callback code and state
+        61 => if yes { 62 } else { 71 }, // configured
+        62 => if yes { 63 } else { 72 }, // consumed -> exchange
+        63 => if yes { 64 } else { 73 }, // token -> profile
+        64 => if yes { 65 } else { 66 }, // profile optional
+        66 => if yes { 67 } else { 68 }, // token saved -> optional login
+        67 => 69, // stamp with login
+        68 => 74,
+        69 => 74,
+        _ => -1,
+    }
+}
+
+@export("wizard_layout")
+pub fn wizard_layout(mut out: [u8]) -> i32 {
+    write_text(r#"{
+      "sections":{"status":1,"opencode":10,"reset":20,"github":30,"finish":40},
+      "methods":{"1":"GET","20":"POST","31":"GET","33":"POST","40":"POST"},
+      "suffixes":{"30":"start","32":"disconnect"},
+      "settings":{"2":"/get","3":"/secrets","35":"/oauth-state","37":"/secrets/delete","38":"/secrets/delete","41":"/onboarding","42":"/get"},
+      "key":"onboarding","update":"/onboarding","integration":"/integrations/","validate":"/integrations/opencode/connect/key",
+      "parseStatus":400,"skip":"onboarding.snapshot.skipped","reason":"vault_key_missing",
+      "put":"/secrets/put","consume":"/oauth-state/consume",
+      "proxy":"https://conversation/onboarding","reset":"https://conversation/reset",
+      "probe":"https://conversation/provider-status","checkpoint":"https://conversation/onboarding/state-checkpoint",
+      "strip":["content-encoding","content-length"],"branch":"main",
+      "callback":"/api/onboarding/github/callback","scope":"repo read:user",
+      "authorization":{"39":"https://github.com/login/oauth/authorize"},"exchange":"https://github.com/login/oauth/access_token",
+      "back":"/onboarding/?step=github&status=","redirect":302,
+      "statuses":{"70":"cancelled","71":"unconfigured","72":"invalid_state","73":"denied","74":"connected"},
+      "failures":{
+        "0":{"status":404,"body":{"error":"not found"}},
+        "36":{"status":503,"body":{"error":"GitHub OAuth is not configured","configured":false}},
+        "46":{"status":503,"body":{"error":"provider status unavailable","retryable":true}},
+        "47":{"status":400,"body":{"error":"connect a provider before finishing"}}
+      }
+    }"#, mut out)
+}
