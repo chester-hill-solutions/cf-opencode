@@ -1,3 +1,4 @@
+import { messageRoute } from "../src/index-messages"
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
@@ -450,5 +451,34 @@ describe("worker surface", () => {
       body: "{}",
     })
     expect(res.status).toBe(404)
+  })
+})
+
+describe("public message forwarding", () => {
+  it("checks browser authority before the envelope and identity before text", async () => {
+    const conversation = { fetch: async () => { throw new Error("unexpected fetch") } }
+    for (const [body, browser, status, error] of [
+      [{ nativeCheckGrant: null, user: false }, true, 403, "operator authorization required"],
+      [{ nativeCheckGrant: null, user: false }, false, 400, "invalid user"],
+      [{ nativeCheckGrant: null, idempotencyKey: "!" }, false, 400, "invalid nativeCheckGrant"],
+      [{ text: "x", delivery: null }, false, 400, "invalid delivery options"],
+    ] as const) {
+      const request = new Request("https://example.org", { method: "POST", body: JSON.stringify(body) })
+      const result = await messageRoute(request, conversation, undefined, { browser })
+      expect(result.status).toBe(status)
+      expect(await result.json()).toEqual({ error })
+    }
+  })
+  it("replay preserves field order, whitespace and false without recording", async () => {
+    const trace: unknown[] = []
+    const conversation = { fetch: async (url: string, init?: RequestInit) => {
+      trace.push(url, init?.body)
+      return new Response(null, { status: 202 })
+    } }
+    const request = new Request("https://example.org", { method: "POST",
+      body: JSON.stringify({ text: " x ", delivery: "queue", replaceQueue: false, user: "", idempotencyKey: "" }) })
+    const result = await messageRoute(request, conversation, () => trace.push("record"), { replayOnly: true })
+    expect(result.status).toBe(202)
+    expect(trace).toEqual(["https://conversation/message/replay", '{"delivery":"queue","replaceQueue":false,"text":" x ","transport":"http"}'])
   })
 })

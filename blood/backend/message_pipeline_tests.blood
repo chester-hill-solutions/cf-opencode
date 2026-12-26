@@ -397,3 +397,20 @@ test "message_accepted_response starts streaming only for truthy settings.stream
     assert mpt_out("accepted", r#"{"sessionID":"ses_1","settings":{"streaming":"yes"}}"#) ==
         r#"{"startStream":true,"status":200,"body":{"ok":true,"replayed":false,"sessionID":"ses_1"}}"#
 }
+
+test "public message validation preserves identity precedence and steering restrictions" {
+    assert public_message_grant(1, 0) == 0
+    assert public_message_grant(0, 1) == 1
+    assert public_message_grant(1, 1) == 2
+    let out: [u8; 64] = [0; 64]
+    let key = std.bytes.of_str("a:_-")
+    let mode = std.bytes.of_str("steer")
+    assert public_message_error(key, mode, 1, 1, 1, 0, 1, 0, 0, mut out) == 0
+    let n = public_message_error(key, mode, 1, 1, 1, 0, 1, 1, 1, mut out)
+    assert read_text(out[0..n.to_u64()]) == .Some("invalid delivery options")
+    let bad = std.bytes.of_str("bad key")
+    let k = public_message_error(bad, mode, 1, 1, 1, 0, 1, 1, 1, mut out)
+    assert read_text(out[0..k.to_u64()]) == .Some("invalid idempotencyKey")
+    let g = public_message_error(bad, mode, 1, 1, 0, 0, 1, 1, 1, mut out)
+    assert read_text(out[0..g.to_u64()]) == .Some("invalid nativeCheckGrant")
+}

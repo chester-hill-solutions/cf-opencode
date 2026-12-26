@@ -1,5 +1,10 @@
 /** Wasm export signatures for HTTP message-pipeline decisions. */
 export interface MessagePipelineWasmExports {
+  public_message_layout(out: number, length: number): number
+  public_message_grant(browser: number, present: number): number
+  public_message_error(key: number, keyLength: number, mode: number, modeLength: number,
+    userOK: number, keyOK: number, grant: number, missing: number, nonblank: number,
+    replace: number, boolean: number, out: number, length: number): number
   message_identity_plan(input: number, length: number, out: number, outLength: number): number
   message_maintenance_plan(input: number, length: number, out: number, outLength: number): number
   message_delivery_plan(input: number, length: number, out: number, outLength: number): number

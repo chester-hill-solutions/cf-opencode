@@ -1,5 +1,5 @@
 import { callDecodedJson } from "./stored-json.js"
-import { wasm } from "./runtime.js"
+import { callOut, wasm, writePair } from "./runtime.js"
 
 export interface MessageResponseJson {
   status: number
@@ -186,4 +186,27 @@ export const messagePipelineBackend = {
   messageAcceptedResponse(input: unknown): MessageAcceptedResponseJson {
     return callDecodedJson(input, (p, l, o, ol) => wasm.message_accepted_response(p, l, o, ol))
   },
+}
+
+type PublicRoute = { url: string; record: boolean }
+export const ingress: {
+  bad: number; forbidden: number; operator: string; intake: string; methodError: string; methodStatus: number
+  settings: string; method: string; transport: "http"; routes: [PublicRoute, PublicRoute]
+} = JSON.parse(callOut(wasm.public_message_layout))
+
+export function grantAction(browser: boolean, value: unknown) {
+  return wasm.public_message_grant(Number(Boolean(browser)), Number(value !== undefined))
+}
+
+// Leave the user and message content on the host. The work-order parser
+// gets the original goal only after the public envelope passes.
+export function publicMessageError(body: Record<string, unknown>, grant: boolean) {
+  const { user, idempotencyKey: key, text, delivery = "queue", replaceQueue } = body
+  const pair = writePair(typeof key === "string" ? key : "", typeof delivery === "string" ? delivery : "")
+  return callOut((out, length) => wasm.public_message_error(
+    pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength,
+    Number(user === undefined || typeof user === "string"), Number(key === undefined || typeof key === "string"),
+    Number(grant), Number(text === undefined), Number(typeof text === "string" && Boolean(text.trim())),
+    Number(replaceQueue !== undefined), Number(typeof replaceQueue === "boolean"), out, length,
+  ))
 }

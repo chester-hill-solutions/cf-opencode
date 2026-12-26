@@ -140,6 +140,40 @@ pub fn mp_js_to_string(candidate: std.json.Value) -> str {
     }
 }
 
+priv fn mp_delivery_ok(mode: str, replace_present: bool, replace_valid: bool) -> bool {
+    if mode != "queue" && mode != "steer" && mode != "interrupt" { return false }
+    !replace_present || (replace_valid && mode != "steer")
+}
+
+// Public ingress checks browser authority before grant parsing. The internal
+// pipeline has different error precedence and accepts a null delivery mode.
+@export("public_message_layout")
+pub fn public_message_layout(mut out: [u8]) -> i32 {
+    write_text(r#"{"bad":400,"forbidden":403,"operator":"operator authorization required","intake":"GET","methodError":"method not allowed","methodStatus":405,"settings":"https://settings","method":"POST","transport":"http","routes":[{"url":"https://conversation/message","record":true},{"url":"https://conversation/message/replay","record":false}]}"#, mut out)
+}
+
+@export("public_message_grant")
+pub fn public_message_grant(browser: i32, present: i32) -> i32 {
+    if present == 0 { return 0 }
+    if browser != 0 { return 2 }
+    1
+}
+
+@export("public_message_error")
+pub fn public_message_error(key: [u8], mode: [u8], user_ok: i32, key_ok: i32, grant: i32,
+                            missing: i32, nonblank: i32, replace: i32, boolean: i32, mut out: [u8]) -> i32 {
+    if user_ok == 0 { return write_text("invalid user", mut out) }
+    if key_ok == 0 { return write_text(MP_INVALID_KEY, mut out) }
+    if grant == 0 { return write_text("invalid nativeCheckGrant", mut out) }
+    if key.len() != 0 && !mp_valid_idempotency_key(read_text(key) ?? "") { return write_text(MP_INVALID_KEY, mut out) }
+    if missing != 0 { return write_text("text is required", mut out) }
+    if nonblank == 0 { return write_text(MP_EMPTY_MESSAGE, mut out) }
+    if !mp_delivery_ok(read_text(mode) ?? "", replace != 0, boolean != 0) {
+        return write_text(MP_INVALID_DELIVERY, mut out)
+    }
+    0
+}
+
 priv fn mp_valid_idempotency_key(text: str) -> bool {
     if text.len() < 1u64 || text.len() > 128u64 { return false }
     for i in 0..text.len() {
@@ -275,17 +309,10 @@ pub fn message_identity_plan_value(document: std.json.Value) -> Option<std.json.
         .Some(.Str { value }) => value,
         .Some(_) => "",
     }
-    let delivery_ok = delivery_value == "queue" || delivery_value == "steer" || delivery_value == "interrupt"
-    if !delivery_ok { return .Some(mp_error_plan(400.0, MP_INVALID_DELIVERY)) }
     let replace_opt = ca_opt_field(input, "replaceQueue")
     let replace_present = replace_opt.is_some()
-    if replace_present {
-        match replace_opt.clone() {
-            .Some(.Bool { .. }) => {}
-            _ => { return .Some(mp_error_plan(400.0, MP_INVALID_DELIVERY)) }
-        }
-        if delivery_value == "steer" { return .Some(mp_error_plan(400.0, MP_INVALID_DELIVERY)) }
-    }
+    let boolean = match replace_opt.clone() { .Some(.Bool { .. }) => true, _ => false }
+    if !mp_delivery_ok(delivery_value, replace_present, boolean) { return .Some(mp_error_plan(400.0, MP_INVALID_DELIVERY)) }
     let work_opt = ca_opt_field(input, "workOrder")
     let revision_opt = ca_opt_field(input, "revision")
     let grant_opt = ca_opt_field(input, "nativeCheckGrant")

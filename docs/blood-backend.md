@@ -300,6 +300,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-objective-authority.ts` | Live budget, availability and refusal precedence (typed portal) |
 | `src/blood/api-objective-integration.ts` | Checker identity, candidate freshness and receipt dependencies (typed portal) |
 | `src/blood/api-objective-control.ts` | Stored claims, cancellation, recovery and review (typed portal) |
+| `src/blood/api-harness-feedback-routes.ts` | Route selection and feedback refusal order (typed portal) |
+| `src/blood/wasm-harness-feedback-routes.ts` | Route selection and feedback refusal order (Wasm signatures) |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -640,6 +642,9 @@ listed decisions are resolved inside Blood.
 | `src/objective-authority-check.ts` | `objective_authority.blood` | Live budget, availability and refusal precedence | Owner and grant resolution, Settings reads and UTC date |
 | `src/objective-integration.ts` | `objective_integration.blood` | Checker identity, candidate freshness and receipt dependencies | Ordered field reads, projection and native errors |
 | `src/objective.ts` | `objective_control.blood` | Stored claims, cancellation, recovery and review | Authorization, storage transactions, lookup and enqueue |
+| `src/harness-feedback-config.ts` | `harness_feedback_config.blood` | Configuration availability and preflight | Environment reads, secret comparisons and URL parsing |
+| `src/harness-feedback-routes.ts` | `harness_feedback_routes.blood` | Route selection and feedback refusal order | Request reads, authentication and response construction |
+| `src/index-messages.ts` | `message_pipeline.blood` | Public message validation, grant precedence, replay and forwarding | Request decoding, callbacks and fetch |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -7474,3 +7479,35 @@ body consumption, binding reads, fetch arguments, cancellation and scheduling
 order. Bun 1.4.4 median µs/call across five 3,000-call batches after one
 warmup batch (reused requests, including Wasm): wrong method 0.49 → 0.49,
 missing media type 0.20 → 0.39, disabled report 0.42 → 0.95.
+
+### Public message ingress
+
+Blood now selects browser grant handling, validation errors, replay recording
+and forwarding constants. Public messages reject null delivery while the
+internal pipeline defaults it to queue. Both share the delivery and key
+validators. The host reads HTTP bodies, forwards original fields in order
+and records the conversation only after validation.
+
+All 2,520 mocked HTTP traces matched. Scalar inputs reduced the first
+implementation's cost. In nine alternating batches of 300 requests, accepted
+messages took 11.93 → 16.04 µs and bad users 7.09 → 7.83 µs. The route
+passed 33 Workers tests, 26 message Bun tests, 1,664 Blood tests, typecheck
+and quality without baseline growth.
+
+### Linux Stow release candidate and upstream status
+
+On December 26, 2026, [Stow RC4](https://github.com/chester-hill-solutions/stow-s3/releases/tag/0.5.0-rc.4)
+passed a Linux ARM64 smoke test (glibc 2.41, Bun 1.4.5, unprivileged UID
+1001, no external network, disposable tmpfs). The archive matched the
+published SHA-256 sums; the executable digest was
+`3006bfe8d5a4ee9647242412ef968b1b96fe6419e13fccb39a3f80810bc595fe`.
+Aboiteau parsed identity and readiness, verified a signed executable-file
+import across restart and secret rotation, accepted a retry and refused a
+conflicting root. Both servers exited cleanly. This only qualifies fresh
+data on ARM64. Keep 0.4.4 pinned: [Stow #210](https://github.com/chester-hill-solutions/stow-s3/issues/210)
+documents incompatible stores and checkpoints.
+
+[CHS #394](https://github.com/chester-hill-solutions/chester-hill-solutions/pull/394)
+merged at `4556c85d`; the pinned credential broker sources and license match
+that merge. [CHS #371](https://github.com/chester-hill-solutions/chester-hill-solutions/pull/371)
+remained open with eight passing checks.
