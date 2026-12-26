@@ -1,3 +1,7 @@
+import {
+  operatorAggregate, operatorBlockers, operatorConflict, operatorOwns, operatorPolicy as policy,
+  operatorPreview, projectedDay, replayOperator,
+} from "./blood/api-settings-operator.js"
 import { dispatchSettings, settingsSteps, type SettingsAction } from "./blood/api-settings-routing.js"
 import {
   cancellation, conflictResponse, cutoverReceipt, openingBalance, previewConflict, replayCutover, sourced,
@@ -26,7 +30,6 @@ import {
   legacyUsageReservationOwner as legacyReservationOwner,
   positiveUsageAmount as finiteAmount,
   reservationRetirementKey as retiredReservationKey,
-  usageHasPositiveAmounts as hasPositiveUsage,
   settingsReservationStorage,
   settingsReservationTransaction,
   type ReservationRetirement,
@@ -34,7 +37,6 @@ import {
 import {
   sha256Hex as sha256,
   usageCutoverReceiptKey as usageCutoverKey,
-  validUsageDate,
   handleSettingsAccountingRequest,
   readUsageCutoverSnapshot,
   type OperatorCoverage,
@@ -483,59 +485,21 @@ export class Settings extends DurableObject<Env> {
     const { sources, sourceBlockers, observedActualBlockers } = operatorInventory(entries, conversationID, sessionID)
 
     const originDate = validStoredDate(hold?.date) ? hold.date : null
-    let dayActualUSD = 0
-    let dayReservedUSD = 0
-    const basisBlockers: string[] = []
+    const day = projectedDay(originDate)
     if (originDate) {
       const dayEntries = await this.ctx.storage.list<UsageRow>({ prefix: `usage:${originDate}:` })
-      for (const [key, row] of dayEntries) {
-        const legacyOwner = legacyReservationOwner(key)
-        if (legacyOwner !== undefined || row?.reserved === true) {
-          if (legacyOwner !== undefined) {
-            if (row?.costUSD !== undefined && !validAmount(row.costUSD)) basisBlockers.push("malformed_projected_day_hold")
-            dayReservedUSD += finiteAmount(row?.costUSD)
-          }
-          continue
-        }
-        if ([row?.costUSD, row?.input, row?.output].some((amount) => amount !== undefined && !validAmount(amount))) {
-          basisBlockers.push("malformed_projected_day_usage")
-        }
-        dayActualUSD += finiteAmount(row?.costUSD)
-      }
+      day.usage(dayEntries)
       const holds = await this.ctx.storage.list<ReservationHold>({ prefix: "reservation:" })
-      for (const entry of holds.values()) {
-        if (entry.date === originDate) {
-          if (entry.costUSD !== undefined && !validAmount(entry.costUSD)) basisBlockers.push("malformed_projected_day_hold")
-          dayReservedUSD += finiteAmount(entry.costUSD)
-        }
-      }
+      day.holds(holds)
     }
-    const projectedDayBasis = {
-      basis: "historical_origin_date_attribution" as const,
-      date: originDate,
-      actualUSD: dayActualUSD,
-      reservedUSD: dayReservedUSD,
-      attributedUSD: dayActualUSD + dayReservedUSD,
-    }
+    const projectedDayBasis = day.basis()
     const currentBudgetBasis = await this.currentBudgetBasis()
+    const basisBlockers = day.blockers
     basisBlockers.push(...currentBudgetBasis.blockers)
-
-    const blockers = [...ledger.blockers.flatMap((blocker) => blocker.invalidFields.map((field) =>
-      `malformed_ledger:${blocker.date}:${field}`,
-    )), ...sourceBlockers, ...basisBlockers]
-    for (const row of ledger.rows) {
-      if (row.sourced !== true && hasPositiveUsage(row)) {
-        observedActualBlockers.push(`uncorrelated_legacy_usage:${row.date}`)
-      }
-    }
-    if (!hold || hold.conversationID !== conversationID || hold.reservationID !== reservationID ||
-      !validStoredDate(hold.date) || !validAmount(hold.costUSD)) blockers.push("matching_reservation_missing_or_malformed")
-    if (originDate && !validUsageDate(originDate)) blockers.push("reservation_date_outside_retention")
-    if (ledger.holds.length !== 1 || ledger.holds[0]?.kind !== "reservation" ||
-      ledger.holds[0]?.reservationID !== reservationID) blockers.push("additional_or_legacy_holds_present")
-    if (ledger.receipt) blockers.push("existing_cutover_epoch")
-    if (receipt && (receipt.conversationID !== conversationID || receipt.sessionID !== sessionID ||
-      receipt.reservationID !== reservationID)) blockers.push("existing_receipt_owner_mismatch")
+    const blockers = operatorBlockers(
+      { conversationID, sessionID, reservationID },
+      { ledger, hold, originDate, receipt, sourceBlockers, basisBlockers, observedActualBlockers },
+    )
 
     const canonical = JSON.stringify({
       conversationID,
@@ -577,20 +541,12 @@ export class Settings extends DurableObject<Env> {
     const result = await this.ctx.storage.transaction(async () => {
       const receiptKey = operatorReceiptKey(proposal.receiptID)
       const existingReceipt = await this.ctx.storage.get<OperatorReconciliationReceipt>(receiptKey)
-      if (existingReceipt) {
-        if (existingReceipt.requestDigest === requestDigest &&
-          existingReceipt.conversationID === proposal.conversationID &&
-          existingReceipt.reservationID === proposal.reservationID) return { receipt: existingReceipt, replayed: true }
-        return { conflict: "receipt-id" as const }
-      }
+      if (existingReceipt) return replayOperator("receipt", existingReceipt, requestDigest, proposal)
       const ownerKey = operatorOwnerKey(proposal.conversationID, proposal.reservationID)
       const existingOwnerID = await this.ctx.storage.get<string>(ownerKey)
       if (existingOwnerID) {
         const ownerReceipt = await this.ctx.storage.get<OperatorReconciliationReceipt>(operatorReceiptKey(existingOwnerID))
-        if (ownerReceipt?.requestDigest === requestDigest && ownerReceipt.receiptID === proposal.receiptID) {
-          return { receipt: ownerReceipt, replayed: true }
-        }
-        return { conflict: "owner-receipt" as const }
+        return replayOperator("ownerReceipt", ownerReceipt, requestDigest, proposal)
       }
 
       const snapshot = await this.operatorReconciliationSnapshot(
@@ -598,114 +554,101 @@ export class Settings extends DurableObject<Env> {
         proposal.sessionID,
         proposal.reservationID,
       )
-      if (snapshot.snapshotID !== proposal.expectedLedgerSnapshotID) return { conflict: "snapshot" as const }
-      if (snapshot.blockers.length > 0) return { conflict: "blocked" as const, blockers: snapshot.blockers }
-      if (snapshot.originDate !== proposal.originDate) return { conflict: "date" as const }
-      if (proposal.kind === "observed_actual") {
-        if (snapshot.observedActualBlockers.length > 0) {
-          return { conflict: "session-source" as const, blockers: snapshot.observedActualBlockers }
-        }
-        if (!proposal.usageDate || !validUsageDate(proposal.usageDate)) return { conflict: "usage-date" as const }
-      }
+      const refusal = operatorPreview(snapshot, proposal)
+      if (refusal) return refusal
 
       const holdKey = `reservation:${proposal.conversationID}`
       const hold = await this.ctx.storage.get<ReservationHold>(holdKey)
-      if (!hold || hold.conversationID !== proposal.conversationID ||
-        hold.reservationID !== proposal.reservationID || hold.date !== proposal.originDate ||
-        !validAmount(hold.costUSD)) return { conflict: "hold-owner" as const }
+      if (!operatorOwns(hold, proposal)) return { conflict: policy.conflicts.hold }
       const retirementKey = retiredReservationKey(proposal.conversationID, proposal.reservationID)
       const priorRetirement = await this.ctx.storage.get<ReservationRetirement>(retirementKey)
-      if (priorRetirement) return { conflict: "retired" as const }
+      if (priorRetirement) return { conflict: policy.conflicts.retirement }
 
       const receipt: OperatorReconciliationReceipt = {
         ...proposal,
         requestDigest,
         createdAt: Date.now(),
       }
-      if (proposal.kind === "observed_actual") {
-        const usageDate = proposal.usageDate as string
-        const aggregateKey = `usage:${usageDate}:${proposal.conversationID}`
-        const aggregate = await this.ctx.storage.get<UsageRow>(aggregateKey)
-        if (aggregate?.reserved === true) return { conflict: "legacy-source" as const }
-        const sourceID = `operator-reconciliation:${proposal.receiptID}`
-        const sourceKey = `usage-source:${JSON.stringify([proposal.conversationID, proposal.sessionID, sourceID])}`
-        if (await this.ctx.storage.get<UsageSource>(sourceKey)) return { conflict: "source-exists" as const }
-        const coverageKey = operatorCoverageKey(
-          proposal.conversationID,
-          proposal.sessionID,
-          proposal.assistantMessageID as string,
-        )
-        if (await this.ctx.storage.get<OperatorCoverage>(coverageKey)) return { conflict: "coverage-exists" as const }
-        const next = {
-          ...aggregate,
-          costUSD: (aggregate?.costUSD ?? 0) + (proposal.actualCostUSD as number),
-          input: (aggregate?.input ?? 0) + (proposal.input as number),
-          output: (aggregate?.output ?? 0) + (proposal.output as number),
-        }
-        if (![next.costUSD, next.input, next.output].every(Number.isFinite)) return { conflict: "overflow" as const }
-        const legacyOpening = aggregate?.sourced === true
-          ? aggregate.legacyOpening
-          : hasPositiveUsage(aggregate) ? {
-            costUSD: aggregate?.costUSD ?? 0,
-            input: aggregate?.input ?? 0,
-            output: aggregate?.output ?? 0,
-          } : aggregate?.legacyOpening
-        await this.ctx.storage.put(aggregateKey, {
-          ...next,
-          sourced: true,
-          ...(legacyOpening ? { legacyOpening } : {}),
-          updatedAt: Date.now(),
-        })
-        await this.ctx.storage.put(sourceKey, {
-          date: usageDate,
-          costUSD: proposal.actualCostUSD,
-          input: proposal.input,
-          output: proposal.output,
-          assistantMessageID: proposal.assistantMessageID as string,
-          sourceKind: "operator_observed",
-          operatorReceiptID: proposal.receiptID,
-          updatedAt: Date.now(),
-        })
-        await this.ctx.storage.put(coverageKey, {
-          receiptID: proposal.receiptID,
-          conversationID: proposal.conversationID,
-          sessionID: proposal.sessionID,
-          assistantMessageID: proposal.assistantMessageID as string,
-          date: usageDate,
-          costUSD: proposal.actualCostUSD as number,
-          input: proposal.input as number,
-          output: proposal.output as number,
-        } satisfies OperatorCoverage)
+      if (proposal.kind === policy.observed) {
+        const conflict = await this.importOperatorUsage(proposal)
+        if (conflict) return conflict
       }
 
       const retirement: ReservationRetirement = {
         conversationID: proposal.conversationID,
         reservationID: proposal.reservationID,
         date: proposal.originDate,
-        reason: "released",
+        reason: policy.reason,
         retiredAt: Date.now(),
-        released: true,
+        released: policy.released,
         operatorReceiptID: proposal.receiptID,
       }
-      await this.ctx.storage.delete(holdKey)
-      await this.ctx.storage.put(retirementKey, retirement)
-      await this.ctx.storage.put(receiptKey, receipt)
-      await this.ctx.storage.put(ownerKey, proposal.receiptID)
+      const writes = {
+        release: () => this.ctx.storage.delete(holdKey),
+        retirement: () => this.ctx.storage.put(retirementKey, retirement),
+        receipt: () => this.ctx.storage.put(receiptKey, receipt),
+        owner: () => this.ctx.storage.put(ownerKey, proposal.receiptID),
+      }
+      const [first, second, third, last] = policy.finish
+      await writes[first]()
+      await writes[second]()
+      await writes[third]()
+      await writes[last]()
       return { receipt, retirement, replayed: false }
     })
-    if ("conflict" in result) {
-      const status = result.conflict === "overflow" ? 400 : 409
-      return Response.json({
-        error: `operator reconciliation conflict: ${result.conflict}`,
-        ...(result.conflict === "blocked" || result.conflict === "session-source" ? { blockers: result.blockers } : {}),
-      }, { status })
-    }
+    if ("conflict" in result) return operatorConflict(result)
     return Response.json({
       ok: true,
       replayed: result.replayed,
       receipt: result.receipt,
       ...(result.retirement ? { retirement: result.retirement } : {}),
     })
+  }
+
+  private async importOperatorUsage(proposal: OperatorReconciliationProposal) {
+    const usageDate = proposal.usageDate as string
+    const aggregateKey = `usage:${usageDate}:${proposal.conversationID}`
+    const aggregate = await this.ctx.storage.get<UsageRow>(aggregateKey)
+    if (aggregate?.reserved === true) return { conflict: policy.conflicts.aggregate }
+    const sourceID = `${policy.sourcePrefix}${proposal.receiptID}`
+    const sourceKey = `usage-source:${JSON.stringify([proposal.conversationID, proposal.sessionID, sourceID])}`
+    if (await this.ctx.storage.get<UsageSource>(sourceKey)) return { conflict: policy.conflicts.source }
+    const coverageKey = operatorCoverageKey(
+      proposal.conversationID,
+      proposal.sessionID,
+      proposal.assistantMessageID as string,
+    )
+    if (await this.ctx.storage.get<OperatorCoverage>(coverageKey)) return { conflict: policy.conflicts.coverage }
+    const next = operatorAggregate(aggregate, proposal)
+    if (!next) return { conflict: policy.conflicts.overflow }
+    const writes = {
+      aggregate: () => this.ctx.storage.put(aggregateKey, { ...next, updatedAt: Date.now() }),
+      source: () => this.ctx.storage.put(sourceKey, {
+        date: usageDate,
+        costUSD: proposal.actualCostUSD,
+        input: proposal.input,
+        output: proposal.output,
+        assistantMessageID: proposal.assistantMessageID as string,
+        sourceKind: policy.sourceKind,
+        operatorReceiptID: proposal.receiptID,
+        updatedAt: Date.now(),
+      }),
+      coverage: () => this.ctx.storage.put(coverageKey, {
+        receiptID: proposal.receiptID,
+        conversationID: proposal.conversationID,
+        sessionID: proposal.sessionID,
+        assistantMessageID: proposal.assistantMessageID as string,
+        date: usageDate,
+        costUSD: proposal.actualCostUSD as number,
+        input: proposal.input as number,
+        output: proposal.output as number,
+      } satisfies OperatorCoverage),
+    }
+    const [first, second, last] = policy.import
+    await writes[first]()
+    await writes[second]()
+    await writes[last]()
+    return undefined
   }
 
   /** Retire an undispatched ID using the exact hold state captured by preview. */
@@ -841,10 +784,6 @@ type CurrentBudgetBasis = {
   admittedUSD: number
   remainingUSD: number | null
   blockers: string[]
-}
-
-function validAmount(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
 }
 
 function boundedID(value: unknown): value is string {
