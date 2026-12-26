@@ -5796,3 +5796,21 @@ use the existing Work URL helper after SDK envelope validation.
 
 `tests/mcp-policy.test.ts` compares synthetic gate outcomes and read order,
 route and field layouts, and polling against the existing turn predicate.
+
+### Runtime quiescence
+
+`runtime_quiescence` checks scalar evidence after each ordered native read.
+The host reads the generation, waits for idle, then reads session, context,
+inbox, permissions, forms and each form detail before rechecking generation.
+An invalid record stops the scan. Abort takes precedence over known evidence
+errors, and unexpected failures receive a generic message.
+
+`runtime_quiescence_timeout` uses a direct f64 argument to preserve positive
+fractions and the original handling of NaN and infinities. The host uses the
+returned duration for one shared abort timer. A zero result is invalid.
+
+Blood returns a fresh `QuiescenceOut` with ordered slots and the four proof
+flags. The host fills the slots with the original strings and context digest,
+then uses the existing operator proof canonicalizer and Web Crypto hash.
+The new portal receives no IDs, generations, context, reasoning, permission
+records or form contents. Canonical context serialization stays host-side.

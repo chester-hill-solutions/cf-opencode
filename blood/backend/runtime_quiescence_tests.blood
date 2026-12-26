@@ -1,0 +1,37 @@
+namespace aboiteau.backend
+
+priv fn rq_test(text: str) -> str {
+    let out: [u8; 256] = [0; 256]
+    let size = runtime_quiescence_abi(std.bytes.of_str(text), mut out)
+    if size < 0 { return "error ${size}" }
+    std.text.from_utf8_slice(out[0..size.to_u64()]) ?? ""
+}
+
+test "runtime quiescence timeout is positive and capped" {
+    assert runtime_quiescence_timeout(-1.0) == 0.0
+    assert runtime_quiescence_timeout(0.0) == 0.0
+    assert runtime_quiescence_timeout(0.125) == 0.125
+    assert runtime_quiescence_timeout(10001.0) == 10000.0
+}
+
+test "runtime quiescence evidence precedence and form status" {
+    assert rq_test(r#"{"stage":"inbox","valid":false,"occupied":true}"#).contains("unreadable")
+    assert rq_test(r#"{"stage":"inbox","valid":true,"occupied":true}"#).contains("not empty")
+    assert rq_test(r#"{"stage":"permission","valid":true,"matches":true}"#).contains("pending permission")
+    assert rq_test(r#"{"stage":"detail","valid":false,"sameSession":true,"hasState":true,"pending":true}"#).contains("unreadable")
+    assert rq_test(r#"{"stage":"detail","valid":true,"sameSession":true,"hasState":true,"pending":true}"#).contains("pending form")
+    assert rq_test(r#"{"stage":"detail","valid":true,"sameSession":true,"hasState":true,"unknown":true}"#).contains("unreadable")
+    assert rq_test(r#"{"stage":"detail","valid":true,"sameSession":true,"hasState":true,"answered":true}"#) == "\"\""
+    assert rq_test(r#"{"stage":"detail","valid":true,"sameSession":true,"hasState":true,"cancelled":true}"#) == "\"\""
+    assert rq_test(r#"{"stage":"failure","known":true,"aborted":true}"#).contains("cancelled")
+    assert rq_test(r#"{"stage":"failure","known":true}"#) == "\"\""
+    assert rq_test(r#"{"stage":"failure"}"#).contains("could not be verified")
+}
+
+test "runtime quiescence proof slots, field order and ABI errors" {
+    assert rq_test(r#"{"stage":"proof"}"#) == r#"{"sessionID":"","runtimeGeneration":"","contextDigest":"","waited":true,"inboxEmpty":true,"permissionsEmpty":true,"formsEmpty":true}"#
+    assert rq_test("{}") == "error -2"
+    assert rq_test("!") == "error -2"
+    let tiny: [u8; 1] = [0; 1]
+    assert runtime_quiescence_abi(std.bytes.of_str(r#"{"stage":"proof"}"#), mut tiny) == -1
+}
