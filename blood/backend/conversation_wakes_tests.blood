@@ -1,0 +1,52 @@
+namespace aboiteau.backend
+
+test "conversation wake fences and retry deadlines" {
+    assert conversation_wake(10, false) == 0
+    assert conversation_wake(10, true) == 11
+    assert conversation_wake(11, true) == 0
+    for step in 12..=14 {
+        assert conversation_wake(step.to_i32(), false) == 0
+    }
+    assert conversation_wake(15, true) == 3
+    assert conversation_wake(15, false) == 20
+    assert conversation_wake(16, false) == 0
+    assert conversation_wake(17, false) == 4
+    assert conversation_wake(18, true) == 3
+    assert conversation_wake(19, false) == 2
+    assert conversation_wake(19, true) == 20
+}
+
+test "conversation wake activity order short circuits" {
+    for step in 20..=25 {
+        assert conversation_wake(step.to_i32(), true) == 2
+    }
+    assert conversation_wake(20, false) == 21
+    assert conversation_wake(21, false) == 22
+    assert conversation_wake(22, false) == 1
+    assert conversation_wake(23, false) == 24
+    assert conversation_wake(24, false) == 25
+    assert conversation_wake(25, false) == 1
+}
+
+test "conversation wake ownership and scheduling" {
+    assert conversation_wake(26, true) == 27
+    assert conversation_wake(27, false) == 0
+    assert conversation_wake(28, true) == 0
+    assert conversation_wake(29, false) == 1
+    assert conversation_wake(30, false) == 0
+    assert conversation_wake(31, false) == 0
+    assert conversation_wake(32, false) == 7
+    assert conversation_wake(32, true) == 6
+    assert conversation_wake(33, false) == 0
+    assert conversation_wake(34, false) == 0
+    assert conversation_wake(39, true) == 1
+    assert conversation_wake(26, false) == 35
+    assert conversation_wake(35, false) == 0
+    assert conversation_wake(36, false) == 0
+    assert conversation_wake(37, true) == 23
+    assert conversation_wake(38, false) == 40
+    assert conversation_wake(40, false) == 5
+    assert conversation_wake(40, true) == 1
+    assert conversation_wake(41, false) == 0
+    assert conversation_wake(38, true) == 1
+}

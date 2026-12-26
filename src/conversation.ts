@@ -37,7 +37,7 @@ import { HARNESS_FEEDBACK_INTAKE_KEY } from "./harness-feedback-contract"
 import { ConversationMemoryShadow, memoryShadowFor } from "./conversation/memory-shadow"
 import { memoryServices } from "./conversation/memory-port"
 import { cancelTurn, passiveReadRoute } from "./conversation/turn-replies"
-import { queueCapacity, queueRetryDelay } from "./queue"
+import { queueCapacity } from "./queue"
 import { projectTurnObservation, type PersistedTurnTimeout } from "./turn-observation"
 import { ConversationAdmissions } from "./conversation/admissions"
 import { ConversationRuntimeUpgrades } from "./conversation/runtime-upgrades"
@@ -50,6 +50,7 @@ export type { PermissionRequest, SlackFormRequest } from "./conversation/control
 import type { Env } from "./env"
 import { logEvent } from "./log"
 import type { HarnessSettings } from "./settings"
+import { admissionDeadline, afterDrain, busy, checkpointDeadline, dispatchedReservation, originalRetry, ownsAdmission, scheduleOriginal, shouldResume, wake, Wake } from "./blood/conversation-wakes"
 import { staleAction } from "./lifecycle"
 import { withCleanupUsage } from "./conversation/cleanup-usage"
 import { GITHUB_TOKEN_KEY, conversationSettings, workspaceID } from "./vault"
@@ -87,8 +88,6 @@ import { applyPlan, dispatch, gate, operatorRequest, ordered, previewKind, recon
 
 const CONTROL_PORT = 4001
 const POLL_MS = 2000
-/** Delay before retrying a checkpoint that failed after a turn. */
-const CHECKPOINT_RETRY_MS = 30_000
 /** Admin key exempt from the container cap so onboarding is always reachable. */
 const ONBOARDING_KEY = "onboarding"
 
@@ -1140,69 +1139,65 @@ export class Conversation extends DurableObject<Env> {
     }, error)
   }
 
+  private wakeBusy(step: Wake) {
+    return busy(step, () => this.admissions.active, () => this.turnExecution.isPumping, () => this.recoveryActions.active)
+  }
+
   private async processAdmissionRetry(payload: ConversationJobPayload): Promise<{ rescheduleAt: number } | undefined> {
-    if (!(await this.scheduler.isCurrent(payload)) || await this.runtimeUpgrades.hasPending()) return undefined
+    if (wake(Wake.Current, Boolean(await this.scheduler.isCurrent(payload))) === Wake.Stop ||
+      wake(Wake.Upgrade, Boolean(await this.runtimeUpgrades.hasPending())) === Wake.Stop) return undefined
     const state = await this.store.get()
-    if (payload.queueID) {
-      if (!state.queue?.[0] || state.queue?.[0].id !== payload.queueID) return undefined
-      const due = state.queue?.[0].nextAttemptAt ?? 0
-      if (Date.now() < due) return { rescheduleAt: due }
-      if (this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active) return { rescheduleAt: Date.now() + POLL_MS }
-      await this.admissions.drainQueue()
-      const after = await this.store.get()
-      if (!after.queue?.[0] || after.queue?.[0].id !== payload.queueID) return undefined
-      return { rescheduleAt: Math.max(after.queue[0].nextAttemptAt ?? 0, Date.now() + queueRetryDelay(after, POLL_MS)) }
-    }
-    return undefined
+    const due = admissionDeadline(state, payload)
+    if (due === undefined) return undefined
+    const step = wake(Wake.AdmissionEarly, Date.now() < due)
+    if (step === Wake.Keep) return { rescheduleAt: due }
+    if (this.wakeBusy(step)) return { rescheduleAt: Date.now() + POLL_MS }
+    await this.admissions.drainQueue()
+    return afterDrain(await this.store.get(), payload, POLL_MS)
   }
 
   private async processCheckpointRetry(payload: ConversationJobPayload): Promise<{ rescheduleAt: number } | undefined> {
-    if (!(await this.scheduler.isCurrent(payload)) || await this.runtimeUpgrades.hasPending()) return undefined
+    if (wake(Wake.Current, Boolean(await this.scheduler.isCurrent(payload))) === Wake.Stop ||
+      wake(Wake.Upgrade, Boolean(await this.runtimeUpgrades.hasPending())) === Wake.Stop) return undefined
     const state = await this.store.get()
-    if (!state.checkpointPending) return undefined
-    const due = state.checkpointRetryAt ?? Date.now() + CHECKPOINT_RETRY_MS
-    if (!state.checkpointRetryAt) await this.store.patch({ checkpointRetryAt: due })
-    if (Date.now() < due) return { rescheduleAt: due }
-    if ((state.phase ?? "idle") !== "idle" || this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active) {
-      return { rescheduleAt: Date.now() + POLL_MS }
-    }
+    const deadline = checkpointDeadline(state)
+    if (!deadline) return undefined
+    if (deadline.patch) await this.store.patch({ checkpointRetryAt: deadline.due })
+    if (wake(Wake.CheckpointEarly, Date.now() < deadline.due) === Wake.Keep) return { rescheduleAt: deadline.due }
+    if (this.wakeBusy(wake(Wake.Phase, (state.phase ?? "idle") === "idle"))) return { rescheduleAt: Date.now() + POLL_MS }
     await this.recoveryActions.runAction(() => this.checkpoints.retry())
     return undefined
   }
 
   private async processRecoveryWake(payload: ConversationJobPayload): Promise<{ rescheduleAt: number } | undefined> {
-    if (!(await this.scheduler.isCurrent(payload)) || await this.runtimeUpgrades.hasPending()) return undefined
+    if (wake(Wake.Current, Boolean(await this.scheduler.isCurrent(payload))) === Wake.Stop ||
+      wake(Wake.Upgrade, Boolean(await this.runtimeUpgrades.hasPending())) === Wake.Stop) return undefined
     const state = await this.store.get()
-    if (payload.reason === "stale-admission-recovery") {
-      if ((state.phase ?? "idle") !== "admitting" || state.budgetReservation?.dispatched ||
-        (payload.admissionID && state.admissionID !== payload.admissionID)) return undefined
-      if (this.recoveryActions.active || this.admissions.active || this.turnExecution.isPumping) return { rescheduleAt: Date.now() + POLL_MS }
-      if (staleAction(state, Date.now(), false) !== "admission") return undefined
-      const queueID = state.queue?.[0]?.id
-      const retryAt = state.queue?.[0] ? Math.max(state.queue?.[0].nextAttemptAt ?? 0, Date.now()) : undefined
+    if (wake(Wake.Reason, payload.reason === "stale-admission-recovery") === Wake.Admitting) {
+      if (!ownsAdmission(state, payload)) return undefined
+      if (this.wakeBusy(Wake.WakeRecovery)) return { rescheduleAt: Date.now() + POLL_MS }
+      if (wake(Wake.Stale, staleAction(state, Date.now(), false) === "admission") === Wake.Stop) return undefined
+      const retry = originalRetry(state)
       await this.ctx.storage.transaction(async () => {
         const current = await this.store.get()
-        if ((current.phase ?? "idle") !== "admitting" || current.budgetReservation?.dispatched ||
-          (payload.admissionID && current.admissionID !== payload.admissionID)) return
+        if (!ownsAdmission(current, payload)) return
         await this.store.patch({
           admissionID: undefined,
           admissionStartedAt: undefined,
-          phase: current.queue?.[0] ? "queued" : "idle",
+          phase: wake(Wake.PatchHead, Boolean(current.queue?.[0])) === Wake.Queued ? "queued" : "idle",
         })
-        if (current.queue?.[0] && queueID && retryAt !== undefined) await this.scheduler.schedule("admission:retry", retryAt, {
-          queueID,
+        if (scheduleOriginal(current, retry)) await this.scheduler.schedule("admission:retry", retry.retryAt, {
+          queueID: retry.queueID,
           reason: "queued-after-stale-admission",
         })
       })
       logEvent("admission.stale")
       return undefined
     }
-    const reservation = state.budgetReservation
-    if (!reservation?.dispatched || reservation.reservationID !== payload.reservationID ||
-      reservation.date !== payload.reservationDate) return undefined
-    if (this.recoveryActions.active || this.admissions.active || this.turnExecution.isPumping) return { rescheduleAt: Date.now() + POLL_MS }
-    // This wake only observes/reconciles the already dispatched prompt.
-    if (!(["running", "settling"].includes(state.phase ?? "idle"))) await this.admissions.resumeDispatched(false)
+    const reservation = dispatchedReservation(state, payload)
+    if (!reservation) return undefined
+    if (this.wakeBusy(Wake.WakeRecovery)) return { rescheduleAt: Date.now() + POLL_MS }
+    if (shouldResume(state)) await this.admissions.resumeDispatched(false)
     await this.scheduler.schedule("turn:observe", Date.now() + POLL_MS, {
       reservationID: reservation.reservationID,
       reservationDate: reservation.date,

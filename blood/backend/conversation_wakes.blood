@@ -1,0 +1,42 @@
+namespace aboiteau.backend
+
+// Each step requests one host observation. Terminal actions: 0 stop, 1 proceed,
+// 2 poll, 3 keep deadline, 4 patch deadline, 5 resume, 6 queued, 7 idle.
+// IDs, clock values and the original queue snapshot stay in the host.
+@export("conversation_wake")
+pub fn conversation_wake(step: i32, yes: bool) -> i32 {
+    match step {
+        10 => if yes { 11 } else { 0 }, // current epoch
+        11 => if yes { 0 } else { 1 }, // upgrade pending
+        12 => if yes { 13 } else { 0 }, // queue ID supplied
+        13 => if yes { 14 } else { 0 }, // head present, also after drain
+        14 => if yes { 1 } else { 0 }, // head matches
+        15 => if yes { 3 } else { 20 }, // admission early
+        16 => if yes { 17 } else { 0 }, // checkpoint pending
+        17 => if yes { 18 } else { 4 }, // stored deadline truthy
+        18 => if yes { 3 } else { 19 }, // checkpoint early
+        19 => if yes { 20 } else { 2 }, // idle
+
+        // Retries inspect admission, pump, recovery; wakes inspect recovery first.
+        20 | 21 | 23 | 24 => if yes { 2 } else { step + 1 },
+        22 | 25 => if yes { 2 } else { 1 },
+
+        26 => if yes { 27 } else { 35 }, // stale admission vs dispatched
+        // Repeat these same four fences inside the transaction.
+        27 => if yes { 28 } else { 0 }, // admitting
+        28 => if yes { 0 } else { 29 }, // dispatched
+        29 => if yes { 30 } else { 1 }, // admission ID supplied
+        30 | 31 => if yes { 1 } else { 0 }, // ID matches / stale action
+        32 => if yes { 6 } else { 7 }, // phase at patch
+        33 => if yes { 34 } else { 0 }, // still queued after patch
+        34 => if yes { 39 } else { 0 }, // original queue ID
+        39 => if yes { 1 } else { 0 }, // original retry time
+
+        35 | 36 => if yes { step + 1 } else { 0 }, // dispatched, then same ID
+        37 => if yes { 23 } else { 0 }, // same date
+        38 => if yes { 1 } else { 40 }, // running
+        40 => if yes { 1 } else { 5 }, // settling
+        41 => if yes { 1 } else { 0 }, // original head has a retry deadline to capture
+        _ => 0,
+    }
+}

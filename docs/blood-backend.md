@@ -7993,3 +7993,32 @@ warmup. Median time was 29.99 µs before and 26.00 µs after, excluding real
 storage latency. Focused runs passed 25 native tests, 57 Bun tests and 46
 Workers tests with one worker. Blood build, check and lint, typecheck and
 quality passed. The rebuilt Wasm has zero imports.
+
+### Conversation admission, checkpoint and recovery wakes
+
+`conversation_wakes.blood` takes one numeric step and one boolean observation
+per call. Queue IDs, reservation details, session IDs and deadlines stay in
+the host. Retry handlers check admission, pump and recovery activity in that
+order. Recovery checks its own activity first. A missing checkpoint deadline
+uses the Blood checkpoint delay; zero still triggers a patch without reading
+the fallback clock. The queue delay and stale-action rules use the existing
+Blood helpers.
+
+A stale admission must still belong to the wake inside the transaction.
+The current head determines the new phase. After the patch, a remaining
+head permits scheduling with the original queue ID and deadline. A dispatched
+wake can resume observation without sending the prompt again.
+
+Against `67b64fe2`, 4,800 in-memory handler calls and 4,800 repeats with an
+injected fault matched on results, errors, getter and clock order, writes,
+transactions, logs and scheduled jobs. These included 37 errors from queue
+getters changing between reads. A further 1,125 combinations of changing
+queue getters matched across admission, post-drain and stale recovery reads.
+A Bun benchmark with equal batches of admission, checkpoint, stale and
+dispatched wakes alternated nine
+measured batches of 8,000 calls per version after two warmup rounds. Median
+time rose from 0.41 to 1.16 µs per call with a fixed clock and mocked I/O.
+
+Focused runs passed 11 native, 20 Bun and 27 Workers tests (one worker).
+Blood build, check and lint, typecheck and quality passed. The Wasm has
+zero imports.
