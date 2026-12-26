@@ -5411,3 +5411,32 @@ The 18,117,007-byte Wasm has zero imports and SHA-256
 `a97107e604c2eddfbaefc4070c5d9cb30548262aa880b7e10eceb332ab3b4710`.
 Blood check, lint and 1,447 tests (two new), 18 targeted Bun tests,
 typecheck and quality checks passed.
+
+### Agent preferences route
+
+`agent_preferences` accepts UTF-8 JSON and returns a JSON plan (`-2` for
+an unreadable envelope or unknown step, `-1` for insufficient output).
+`gate` checks agent scope, snapshot validity and method in order. `revision`
+authorizes reading the live-model header. `select` checks the projected
+request keys, expected version, model, streaming and polling. `repository`
+and `branch` map validation failures to field errors. `finish` compares
+the five normalized preferences and the network and policy change flags,
+returning the current view or a single incremented version.
+
+The host keeps the explicit public projection, native exceptions, header
+and body reads, clock and serialized save. It calls the existing Blood
+repository, Internet and owner-policy validators in order, and uses
+`changedPolicy` before merging owner overrides. The new ABI never receives
+the full settings, onboarding record, raw repository input or arbitrary
+nested request values. The host preserves JSON property order and own
+`undefined` values in the save object.
+
+Against `f1b80234`, 3,369 mocked Bun cases matched on method, body and
+header reads, save keys and values, errors, response status, headers and
+text. Median microseconds per call before → after (two warm-ups, seven
+alternating batches of 500, no storage latency): GET 2.18 → 3.35, unchanged
+PUT 11.09 → 20.97, changed PUT 11.59 → 20.71, stale PUT 2.95 → 7.39.
+The extra JSON crossings cost up to about 10 µs in these measurements.
+
+The 18,131,589-byte Wasm has zero imports and SHA-256
+`19daaf726ab08907303b9353c8de4843673d673014796b5148897d39f978638f`.

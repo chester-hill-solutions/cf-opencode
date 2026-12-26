@@ -1,0 +1,110 @@
+namespace aboiteau.backend
+
+// Only scalar facts cross this boundary. The host projects the public view,
+// resolves repository defaults and retains all credentials and storage handles.
+priv fn pref_error(status: u64, error: str, field: str) -> str {
+    let body = ca_member("{", "error", ca_str_json(error))
+    if field != "" { body = ca_member(body, "field", ca_str_json(field)) }
+    "{\"action\":\"reply\",\"status\":${status},\"body\":${body}}}"
+}
+
+priv fn pref_gate(input: std.json.Value) -> Option<str> {
+    let .Some(agent) = ca_field_bool(input, "agent") else { return .None }
+    if !agent { return .Some(r#"{"action":"reply","status":403,"body":null}"#) }
+    let .Some(valid) = ca_field_bool(input, "valid") else { return .None }
+    if !valid {
+        return .Some(pref_error(503, "Ask your operator to check this agent’s repository and model defaults.", ""))
+    }
+    let .Some(method) = ca_field_string(input, "method") else { return .None }
+    if method == "GET" { return .Some(r#"{"action":"view"}"#) }
+    if method == "PUT" { return .Some(r#"{"action":"read"}"#) }
+    .Some(r#"{"action":"reply","status":405,"body":null}"#)
+}
+
+priv const PREF_EDITABLE: [str; 5] = ["workspaceRepo", "workspaceBranch", "model", "pollSeconds", "streaming"]
+
+priv fn pref_shape(body: std.json.Value) -> bool {
+    let .Object { keys, .. } = body else { return false }
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if key == "expectedVersion" || key == "internet" || key == "policy" { continue }
+        let known: bool = for name in PREF_EDITABLE {
+            if name == key { break true }
+        } else { false }
+        if !known { return false }
+    }
+    for name in PREF_EDITABLE {
+        if json_get(body, name).is_none() { return false }
+    }
+    true
+}
+
+priv fn pref_revision(input: std.json.Value) -> Option<str> {
+    let .Some(revision) = ca_field_string(input, "revision") else { return .None }
+    if ca_field_string(input, "header") is .Some(header) {
+        if revision == header { return .Some(r#"{"readModel":true}"#) }
+    }
+    .Some(r#"{"readModel":false}"#)
+}
+
+priv fn pref_selection(input: std.json.Value) -> Option<str> {
+    let .Some(body) = json_get(input, "body") else { return .None }
+    if !body.is_object() { return .Some(pref_error(400, "Expected a JSON object.", "")) }
+    let .Some(version) = ca_field_number(input, "version") else { return .None }
+    let expected = ca_field_number(body, "expectedVersion")
+    if !pref_shape(body) || expected.is_none() || !review_summary_is_safe_integer(expected ?? 0.0) {
+        return .Some(pref_error(400, "Send the five editable preferences and their original version.", ""))
+    }
+    if (expected ?? 0.0) != version {
+        return .Some(pref_error(409, "These settings changed elsewhere. Reload the latest version before saving.", ""))
+    }
+    let model = ca_field_string(body, "model") ?? ""
+    if !valid_turn_model_text(model) || (model != (ca_field_string(input, "currentModel") ?? "") &&
+        model != (ca_field_string(input, "approved") ?? "")) {
+        return .Some(pref_error(400, "Choose a model from the catalogue.", "model"))
+    }
+    let .Some(streaming) = ca_field_bool(body, "streaming") else {
+        return .Some(pref_error(400, "Choose whether to stream progress.", "streaming"))
+    }
+    let poll = ca_field_number(body, "pollSeconds") ?? 0.0
+    if poll < 2.0 || poll > 60.0 || std.f64.floor(poll) != poll {
+        return .Some(pref_error(400, "Enter a whole number of seconds from 2 to 60.", "pollSeconds"))
+    }
+    .Some("{\"action\":\"select\",\"model\":${ca_str_json(model)},\"streaming\":${ca_bool_json(streaming)},\"pollSeconds\":${ca_num_json(poll)}}")
+}
+
+priv fn pref_finish(input: std.json.Value) -> Option<str> {
+    let .Some(current) = json_get(input, "current") else { return .None }
+    let .Some(next) = json_get(input, "next") else { return .None }
+    let .Some(version) = ca_field_number(input, "version") else { return .None }
+    let .Some(same_network) = ca_field_bool(input, "sameNetwork") else { return .None }
+    let .Some(policy_changed) = ca_field_bool(input, "policyChanged") else { return .None }
+    let same = same_network && !policy_changed
+    for key in PREF_EDITABLE {
+        let .Some(before) = json_get(current, key) else { return .None }
+        let .Some(after) = json_get(next, key) else { return .None }
+        if !ca_strict_json_eq(before, after) { same = false }
+    }
+    if same { return .Some(r#"{"action":"view"}"#) }
+    .Some("{\"action\":\"save\",\"version\":${js_number_to_string(version + 1.0)}}")
+}
+
+pub fn agent_preferences_abi(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = ca_input_object(input) else { return -2 }
+    let plan: Option<str> = match (ca_field_string(doc, "step") ?? "") {
+        "gate" => pref_gate(doc),
+        "revision" => pref_revision(doc),
+        "select" => pref_selection(doc),
+        "repository" => .Some(pref_error(400, "Enter a GitHub HTTPS URL without credentials or leave the repository blank.", "workspaceRepo")),
+        "branch" => .Some(pref_error(400, "Enter a branch name such as main or feature/docs.", "workspaceBranch")),
+        "finish" => pref_finish(doc),
+        _ => .None,
+    }
+    let .Some(text) = plan else { return -2 }
+    write_text(text, mut out)
+}
+
+@export("agent_preferences")
+pub fn wasm_agent_preferences(input: [u8], mut out: [u8]) -> i32 {
+    agent_preferences_abi(input, mut out)
+}
