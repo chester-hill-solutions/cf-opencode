@@ -5426,3 +5426,22 @@ stream reads, report parsing, hashing and forwarding. Bun 1.4.4 median
 microseconds per call (two warmups, nine measured batches of 1,000,
 alternating order): route miss 0.035 → 0.892, unauthorized 0.836 → 2.113,
 mocked success 2.206 → 3.195. These timings exclude actor latency.
+
+### Agent display names
+
+`src/agent-name.ts` uses the existing browser-compatible work portal alongside
+the name quota methods. The host checks the JS type and reports the raw
+Cc/Cf/Cs/Zl/Zp property match to `agent_name_accepts_raw` before NFC or UTF-8
+encoding, preserving unpaired surrogate rejection. It then supplies NFC text,
+the L/N/Extended_Pictographic match and the public literal limit (64) to
+`agent_name`. Collapsing whitespace cannot change that match. Blood uses
+`collapse_text`, counts Unicode scalars and returns the label or zero bytes
+for rejection. Both settings and the Worker use this path. All seven browser
+entry points retained identical Bun metafile input sets against `379fcd17`;
+settings and workspace already loaded the shared Wasm runtime.
+
+A temporary Bun 1.4.4 differential matched 1,199,656 cases against `379fcd17`:
+every single code point, every UTF-16 unit between text, 20,000 mixed strings,
+long inputs and non-strings. Median µs/call (three warmups, eleven alternating
+batches of 20,000): decomposed accented label with spaces 0.526 → 0.727,
+64 tree pictographs 1.604 → 2.547, lone surrogate rejection 0.022 → 0.024.

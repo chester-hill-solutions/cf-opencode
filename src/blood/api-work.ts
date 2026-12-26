@@ -586,6 +586,13 @@ export const workBackend = {
   exceedsObjectiveBudget(admitted: number, limit: number): boolean {
     return bool(wasm.exceeds_objective_budget(admitted, limit))
   },
+  agentNameAcceptsRaw(hasControl: boolean): boolean {
+    return bool(wasm.agent_name_accepts_raw(Number(hasControl)))
+  },
+  agentName(nfc: string, hasContent: boolean, maxLength: number): string | undefined {
+    return callText((p, l, o, ol) =>
+      wasm.agent_name(p, l, Number(hasContent), maxLength, o, ol), nfc) || undefined
+  },
   agentNameQuotaView<T>(stored: unknown): T {
     const raw = callText((p, l, o, ol) =>
       wasm.agent_name_quota_view(p, l, o, ol), jsonForBlood(stored))

@@ -1,0 +1,25 @@
+namespace aboiteau.backend
+
+test "agent name rejects forbidden raw properties before NFC and requires content" {
+    assert agent_name_accepts_raw(1) == 0
+    assert agent_name_accepts_raw(0) == 1
+    let out: [u8; 256] = [0; 256]
+    assert agent_name(std.bytes.of_str("..."), 0, 64, mut out) == 0
+    assert agent_name(std.bytes.of_str("   "), 0, 64, mut out) == 0
+}
+
+test "agent name counts collapsed spaces and astral scalars" {
+    let out: [u8; 256] = [0; 256]
+    let input = std.bytes.of_str("　René   🌲　")
+    let n = agent_name(input, 1, 6, mut out)
+    assert n == 10
+    assert bytes_equal_text(out[0..10], "René 🌲")
+    assert agent_name(input, 1, 5, mut out) == 0
+    let small: [u8; 9] = [0; 9]
+    assert agent_name(input, 1, 6, mut small) == -1
+    let trees: str = ""
+    for _ in 0..64 { trees.push("🌲") }
+    assert agent_name(std.bytes.of_str(trees), 1, 64, mut out) == 256
+    trees.push("!")
+    assert agent_name(std.bytes.of_str(trees), 1, 64, mut out) == 0
+}

@@ -531,6 +531,8 @@ export interface BloodExports extends ConversationTurnObservationWasmExports, Bu
   objective_budget_reason(input: number, length: number, out: number, outLength: number): number
   objective_decision(input: number, length: number, out: number, outLength: number): number
   exceeds_objective_budget(admitted: number, limit: number): number
+  agent_name_accepts_raw(hasControl: number): number
+  agent_name(input: number, length: number, hasContent: number, maxLength: number, out: number, outLength: number): number
   agent_name_quota_view(input: number, length: number, out: number, outLength: number): number
   agent_name_quota_mutate(input: number, length: number, out: number, outLength: number): number
   job_failure_reason(input: number, length: number, out: number, outLength: number): number
