@@ -6080,3 +6080,33 @@ SHA-256 `6d91f51f50b842399599bcb581c2e86e224d257a987b6e93d16b7e665d611ac4`.
 Median µs per history check (original → port; four warmups, 21 alternating
 batches): one row 0.33 → 0.77 (10,000 calls/batch), 200 rows 55.30 → 98.81
 (100 calls/batch). The extra per-row Wasm calls preserve lazy reads.
+
+### Conversation request dispatch
+
+`conversation_route` returns ordered effects or an HTTP reply descriptor for
+`Conversation.fetch` and `onRequest`. Only the stage, pathname, method and
+boolean probe results enter this ABI. The Worker keeps identities, headers,
+query values, Slack content, operator payloads, credentials, storage and
+debug data local. Existing recovery and reconciliation parsers retain their
+own contracts. `api-conversation-route.ts` freezes the four input-free plans
+once per isolate.
+
+Identity checks precede provider routing or protected dispatch. A synchronous
+decline advances the plan; a promise owns the route. The passive read is the
+exception: an empty result triggers legacy alarm migration before lifecycle
+dispatch. Method probes remain separate, including the second method read
+for operator POSTs. Only protected dispatch translates repository conflicts
+and pending idle closes. Slack checks workspace cleanup before provider repair;
+notice delivery remains best effort.
+
+Against `a201daab`, 7,797 synthetic Bun cases across 48 paths matched status,
+content type, body, errors and recorded effect order. Cases included changing
+method and plan-ID getters, malformed JSON, injected failures and rejected
+promises. With mocked collaborators, median µs per call (four warmups, 21
+alternating batches of 5,000; original → port) were 1.03 → 2.07 for passive
+workspace profile, 3.18 → 6.00 for lifecycle fallback, 2.70 → 3.55 for
+health and 2.50 → 3.89 for upgrade preview. These measure local dispatch
+overhead, excluding real storage and network latency.
+
+Zero-import Wasm: 18,468,792 bytes, SHA-256
+`ddb0aa87db27cc0505068a3846d58775322882c921addad42f4d52a6817fd0dc`.

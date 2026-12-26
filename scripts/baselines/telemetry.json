@@ -43,7 +43,6 @@
     "src/conversation.ts::Conversation.deliver::otel.async": 1,
     "src/conversation.ts::Conversation.ensureReadyOwned::otel.async": 1,
     "src/conversation.ts::Conversation.fetch::otel.async": 1,
-    "src/conversation.ts::Conversation.fetch::otel.io": 1,
     "src/conversation.ts::Conversation.markBudgetReservationDispatched::otel.async": 1,
     "src/conversation.ts::Conversation.onContext::otel.async": 1,
     "src/conversation.ts::Conversation.onDelete::otel.async": 1,

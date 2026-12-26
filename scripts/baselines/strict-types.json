@@ -2,7 +2,6 @@
   "version": 1,
   "counts": {
     "tsconfig.json:src/conversation.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'DurableObject<Env, {}>'.": 2,
-    "tsconfig.json:src/conversation.ts:TS2345:Argument of type 'string | undefined' is not assignable to parameter of type 'string'.   Type 'undefined' is not assignable to type 'string'.": 1,
     "tsconfig.json:src/conversation/event-stream.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'LifecycleCapability<object>'.": 1,
     "tsconfig.json:src/conversation/jobs.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'LifecycleCapability<object>'.": 1,
     "tsconfig.json:src/conversation/scheduler.ts:TS7030:Not all code paths return a value.": 1,
@@ -37,7 +36,6 @@
     "tsconfig.tests.json:workspace-preflight.ts:TS2322:Type '\"bun\" | \"npm\" | \"pnpm\" | \"yarn\" | undefined' is not assignable to type '\"bun\" | \"npm\" | \"pnpm\" | \"yarn\" | null'.   Type 'undefined' is not assignable to type '\"bun\" | \"npm\" | \"pnpm\" | \"yarn\" | null'.": 1,
     "tsconfig.tests.json:workspace-preflight.ts:TS2345:Argument of type 'string | undefined' is not assignable to parameter of type 'string'.   Type 'undefined' is not assignable to type 'string'.": 1,
     "tsconfig.worker-tests.json:src/conversation.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'DurableObject<Env, {}>'.": 2,
-    "tsconfig.worker-tests.json:src/conversation.ts:TS2345:Argument of type 'string | undefined' is not assignable to parameter of type 'string'.   Type 'undefined' is not assignable to type 'string'.": 1,
     "tsconfig.worker-tests.json:src/conversation/event-stream.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'LifecycleCapability<object>'.": 1,
     "tsconfig.worker-tests.json:src/conversation/jobs.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'LifecycleCapability<object>'.": 1,
     "tsconfig.worker-tests.json:src/conversation/scheduler.ts:TS7030:Not all code paths return a value.": 1,
@@ -70,7 +68,6 @@
     "scripts/native-storage-qualification/tsconfig.json:scripts/native-storage-qualification/s3-probe-client.ts:TS2345:Argument of type 'string | undefined' is not assignable to parameter of type 'string'.   Type 'undefined' is not assignable to type 'string'.": 2,
     "scripts/native-storage-qualification/tsconfig.json:scripts/native-storage-qualification/worker.ts:TS2532:Object is possibly 'undefined'.": 1,
     "scripts/native-storage-qualification/tsconfig.json:src/conversation.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'DurableObject<Env, {}>'.": 2,
-    "scripts/native-storage-qualification/tsconfig.json:src/conversation.ts:TS2345:Argument of type 'string | undefined' is not assignable to parameter of type 'string'.   Type 'undefined' is not assignable to type 'string'.": 1,
     "scripts/native-storage-qualification/tsconfig.json:src/conversation/event-stream.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'LifecycleCapability<object>'.": 1,
     "scripts/native-storage-qualification/tsconfig.json:src/conversation/jobs.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'LifecycleCapability<object>'.": 1,
     "scripts/native-storage-qualification/tsconfig.json:src/conversation/scheduler.ts:TS7030:Not all code paths return a value.": 1,

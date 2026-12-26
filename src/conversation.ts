@@ -5,7 +5,7 @@ import { type makeClient, withPortClient, type ContainerPort } from "./opencode"
 import { ConversationStore, type BudgetReservation } from "./state"
 import type { ConversationEvent } from "./events"
 import { ConversationEventStream } from "./conversation/event-stream"
-import { ConversationCheckpoints, isSourceCheckpointPath } from "./conversation/checkpoints"
+import { ConversationCheckpoints } from "./conversation/checkpoints"
 import { assertWarmInternet, workspaceStartupOptions } from "./conversation/internet"
 import { workspaceSettings } from "./workspace-egress"
 import { ConversationRuntime } from "./conversation/runtime"
@@ -30,10 +30,10 @@ import { conversationTracing } from "./telemetry"
 import { createOperatorNativeCheckGrants, connectOperatorNativeChecks, nativeCheckMaintenance,
   nativeCheckPassiveRoute, operatorNativeCheckGrants, revokeOperatorNativeCheckGrant } from "./conversation/native-check-registration"
 import { postCodeChat } from "./code-chat"
-import { handleIssueWork, isIssueWorkPath, verifyDeferredHarnessFeedback } from "./conversation/harness-feedback-work"
+import { handleIssueWork, verifyDeferredHarnessFeedback } from "./conversation/harness-feedback-work"
 import { receiveHarnessFeedback } from "./conversation/harness-feedback-intake"
 import { containerStartupEnvironment, feedbackPreflightCapability, feedbackVerificationConfig } from "./harness-feedback-config"
-import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_INTAKE_PATH } from "./harness-feedback-contract"
+import { HARNESS_FEEDBACK_INTAKE_KEY } from "./harness-feedback-contract"
 import { ConversationMemoryShadow, memoryShadowFor } from "./conversation/memory-shadow"
 import { memoryServices } from "./conversation/memory-port"
 import { cancelTurn, passiveReadRoute } from "./conversation/turn-replies"
@@ -44,20 +44,18 @@ import { ConversationRuntimeUpgrades } from "./conversation/runtime-upgrades"
 import { ConversationWorkspaceChecks } from "./conversation/workspace-checks"
 import { ConversationWorkspaceCheckDispatcher } from "./conversation/workspace-check-dispatcher"
 import { workspaceCheckDispatcherServices, workspaceGitHubCISettings } from "./conversation/workspace-check-registration"
-import { restoreWorkspaceReview, slackWorkspaceReviewCommands, workspaceReviewChecks, WORKSPACE_REVIEW_RESTORE_PATH } from "./conversation/workspace-review"
+import { restoreWorkspaceReview, slackWorkspaceReviewCommands, workspaceReviewChecks } from "./conversation/workspace-review"
 import { verifyWorkspaceRevision } from "./conversation/workspace-revision"
 export type { PermissionRequest, SlackFormRequest } from "./conversation/control-plane"
 import type { Env } from "./env"
 import { logEvent } from "./log"
 import type { HarnessSettings } from "./settings"
 import { staleAction } from "./lifecycle"
-import { recoveryRequest } from "./recovery"
 import { withCleanupUsage } from "./conversation/cleanup-usage"
 import { GITHUB_TOKEN_KEY, conversationSettings, workspaceID } from "./vault"
 import { LEGACY_ACCOUNT_STATE_KEY } from "./tenancy"
 import { AccountingPolicyError } from "./accounting-policy"
 import { WorkspaceRepositoryConflictError } from "./workspace-repository"
-import { parseOperatorReconciliationProposal } from "./operator-reconciliation"
 import { AgentProviderAccount } from "./conversation/agent-providers"
 import type { ConversationJobPayload } from "./conversation/jobs"
 import { settleMissingSession } from "./conversation/missing-session"
@@ -73,23 +71,19 @@ import { workspaceRepositoryRoute } from "./conversation/workspace-repository-ro
 import { workspacePreflightRoute } from "./conversation/workspace-preflight-route"
 import { ConversationFinalReplies } from "./conversation/final-replies"
 import { ConversationWorkspaceAccess } from "./conversation/workspace-access"
-import { slackWorkspaceEnvironment, WORKSPACE_ACCESS_MIGRATE_PATH } from "./workspace-access"
+import { slackWorkspaceEnvironment } from "./workspace-access"
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import { recycleRoute } from "./conversation/recycle-route"
 import { readCredential, writeCredential } from "./credential-read"
 import { publishFromReadyRuntime, workspacePublishRoute, workspacePublishReviewedSelection, type WorkspacePublishDeps } from "./conversation/workspace-publish"
 import { ConversationWorkspaceSync } from "./conversation/workspace-sync"
-import { createConversationAutomations, isAutomationControl, sameAutomationScope, verifiedAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope, type ConversationAutomations } from "./conversation/automations"
+import { createConversationAutomations, sameAutomationScope, verifiedAutomationScope, verifyDailyAutomation, workAutomationScope, type AutomationScope, type ConversationAutomations } from "./conversation/automations"
 import { slackChannelAllowlisted } from "./slack-auth"
-import { GitHubReviewAutomation, isGitHubReviewPath, isGitHubReviewRead } from "./conversation/github-review-automation"
-import type { MessageRequest, SlackEventRequest } from "./conversation/requests"
+import { GitHubReviewAutomation } from "./conversation/github-review-automation"
+import type { MessageRequest } from "./conversation/requests"
 export type { MessageRequest, SlackEventRequest } from "./conversation/requests"
-
-type UnknownRecord = Record<string, unknown>
-
-function isRecord(value: unknown): value is UnknownRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-}
+import { effects, entryPlans } from "./blood/api-conversation-route"
+import { applyPlan, dispatch, gate, operatorRequest, ordered, previewKind, reconcile, recover, respond, slackRequest } from "./conversation/request-boundary"
 
 const CONTROL_PORT = 4001
 const POLL_MS = 2000
@@ -656,151 +650,109 @@ export class Conversation extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    const identityError = this.acceptForwardedIdentity(request)
-    if (identityError) return identityError
-    this.providerAccount ??= AgentProviderAccount.create(this.ctx, this.env, fn => this.withClient(fn, false),
-      () => this.runtimeAccess.exclusive(async () => { if (this.ctx.container?.running && await this.runtime.stop()) await this.leases.releaseAfterStop() }))
-    if (this.providerAccount) return this.providerAccount.fetch(request)
-    const path = new URL(request.url).pathname
-    if (path === HARNESS_FEEDBACK_INTAKE_PATH && this.key === HARNESS_FEEDBACK_INTAKE_KEY) return receiveHarnessFeedback(request, this.ctx.storage, this.env)
-    if (isSourceCheckpointPath(path)) return this.checkpoints.source.request(request, () => this.admissions.withLock(() => this.runtimeAccess.useWarm(() => this.checkpoints.captureSourceWhenQuiescent(async () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? "")))))
-    const workspace = this.passiveWorkspaceRoute(request, path)
-    if (workspace) return workspace
-    const passive = await passiveReadRoute(request, this.store, { nativeUsage: this.nativeUsage, questions: () => this.controlPlane.onQuestions(), answer: (id, body) => this.controlPlane.answerQuestion(id, body), cancel: (id) => cancelTurn(this.deliveryControls, id) })
-    if (passive) return passive
-    await this.scheduler.captureLegacyAlarmMigration(false)
-    return this.lifecycle.fetch(request)
+    return dispatch(entryPlans.fetch, {
+      identity: () => this.acceptForwardedIdentity(request),
+      account: () => {
+        this.providerAccount ??= AgentProviderAccount.create(this.ctx, this.env, fn => this.withClient(fn, false),
+          () => this.runtimeAccess.exclusive(async () => { if (this.ctx.container?.running && await this.runtime.stop()) await this.leases.releaseAfterStop() }))
+        if (this.providerAccount) return this.providerAccount.fetch(request)
+        return undefined
+      },
+      passive: () => this.passiveWorkspaceRoute(request, new URL(request.url).pathname),
+    }, request)
   }
 
-  /** Passive reads and workspace-specific control routes do not start the runtime. */
-  private passiveWorkspaceRoute(request: Request, path: string): Promise<Response> | undefined {
-    if (path === WORKSPACE_ACCESS_MIGRATE_PATH) return this.workspaceAccess.route(request)
-    const nativeCheck = nativeCheckPassiveRoute({ request, path, store: this.store, checks: this.workspaceChecks,
-      dispatcher: this.checkDispatcher, revoke: () => revokeOperatorNativeCheckGrant(request, this.store, task => this.admissions.withLock(task)) })
-    if (nativeCheck) return nativeCheck
-    if (path === "/workspace/preflight") return this.workspacePreflight(request)
-    if (["/workspace/profile", "/workspace/discard"].includes(path)) return this.workspaceLifecycle.fetch(request)
-    if (path === "/workspace/repository") return this.workspaceRepository(request)
-    if (isAutomationControl(request.method, path)) return this.automations.fetch(request)
-    if (isGitHubReviewRead(request, path)) return this.githubReviews.fetch(request, path)
-    if (path === "/workspace/publish") return this.workspacePublish(request)
-    if (path === "/providers/repair") return this.providerRepair.fetch(request)
-    return undefined
+  private workspaceRoutes(request: Request, path: string) {
+    return {
+      preflight: () => this.workspacePreflight(request),
+      workspace: () => this.workspaceLifecycle.fetch(request),
+      repository: () => this.workspaceRepository(request),
+      automation: () => this.automations.fetch(request),
+      github: () => this.githubReviews.fetch(request, path),
+      repair: () => this.providerRepair.fetch(request),
+    }
+  }
+
+  private passiveWorkspaceRoute(request: Request, path: string) {
+    return dispatch(effects("passive", path), {
+      ...this.workspaceRoutes(request, path),
+      feedback: () => this.key === HARNESS_FEEDBACK_INTAKE_KEY ? receiveHarnessFeedback(request, this.ctx.storage, this.env) : undefined,
+      checkpoint: () => this.checkpoints.source.request(request, () => this.admissions.withLock(() => this.runtimeAccess.useWarm(() =>
+        this.checkpoints.captureSourceWhenQuiescent(async () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""))))),
+      access: () => this.workspaceAccess.route(request),
+      native: () => nativeCheckPassiveRoute({ request, path, store: this.store, checks: this.workspaceChecks,
+        dispatcher: this.checkDispatcher, revoke: () => revokeOperatorNativeCheckGrant(request, this.store, task => this.admissions.withLock(task)) }),
+      publish: () => this.workspacePublish(request),
+      read: async () => {
+        const passive = await passiveReadRoute(request, this.store, { nativeUsage: this.nativeUsage, questions: () => this.controlPlane.onQuestions(),
+          answer: (id, body) => this.controlPlane.answerQuestion(id, body), cancel: id => cancelTurn(this.deliveryControls, id) })
+        if (passive) return passive
+        return ordered(entryPlans.unhandled, {
+          migrate: () => this.scheduler.captureLegacyAlarmMigration(false),
+          lifecycle: () => this.lifecycle.fetch(request),
+        })
+      },
+    }, request, path)
   }
 
   async onRequest(request: Request): Promise<Response> {
-    const identityError = this.acceptForwardedIdentity(request)
-    if (identityError) return identityError
-    try {
-      return await (this.workspaceAccess.route(request) ?? this.routeRequest(request))
-    } catch (error) {
-      if (error instanceof WorkspaceRepositoryConflictError) {
-        return Response.json({ error: "workspace repository conflicts with the selected task; use a new conversation", code: "WORKSPACE_REPOSITORY_CONFLICT" }, { status: 409 })
-      }
-      if (error instanceof IdleClosePendingError) {
-        return Response.json({ error: "container close is pending; retry after stop recovery", retryable: true }, { status: 503 })
-      }
-      throw error
-    }
+    return dispatch(entryPlans.request, {
+      identity: () => this.acceptForwardedIdentity(request),
+      protected: async () => {
+        try {
+          return await dispatch(entryPlans.protected, {
+            access: () => this.workspaceAccess.route(request),
+            active: () => this.routeRequest(request),
+          }, request)
+        } catch (error) {
+          if (error instanceof WorkspaceRepositoryConflictError) return respond("conflict")
+          if (error instanceof IdleClosePendingError) return respond("closing")
+          throw error
+        }
+      },
+    }, request)
   }
 
   private async routeRequest(request: Request): Promise<Response> {
     const url = new URL(request.url)
-    if (isIssueWorkPath(url.pathname)) return handleIssueWork(request, this.feedbackPorts())
-    if (isGitHubReviewPath(url.pathname)) return this.githubReviews.fetch(request, url.pathname)
-    if (url.pathname === "/workspace/preflight") return this.workspacePreflight(request)
-    if (url.pathname === "/workspace/profile" || url.pathname === "/workspace/discard") return this.workspaceLifecycle.fetch(request)
-    if (url.pathname === "/workspace/repository") return this.workspaceRepository(request)
-    if (url.pathname === "/workspace/sync") return this.workspaceSync.fetch(request)
-    if (url.pathname === "/workspace/automation" || url.pathname === "/workspace/automation/run") return this.automations.fetch(request)
-    if (url.pathname === "/providers/repair") return this.providerRepair.fetch(request)
-    if (url.pathname === WORKSPACE_REVIEW_RESTORE_PATH) return restoreWorkspaceReview(request, {
-      store: this.store, checks: this.workspaceChecks, dispatcher: this.checkDispatcher,
-      admission: task => this.admissions.withLock(task), busy: () => this.workspaceSyncBlocked(), prepare: () => this.runtimeAccess.useReady(() => Promise.resolve()) })
-    if (url.pathname === "/message") return this.messagePipeline.handle((await request.json()) as MessageRequest)
-    if (url.pathname === "/message/replay") return this.messagePipeline.replay((await request.json()) as MessageRequest)
-    if (url.pathname === "/slack") {
-      const input = await request.json() as SlackEventRequest
-      if (await this.workspaceLifecycle.hasPending() && !/^\s*(?:<@[^>]+>\s*)?!workspace(?:\s|$)/i.test(input.event.text ?? "")) {
-        if (input.event.channel) await this.slackAdapter.postChunked(input.event.channel, "Workspace cleanup is pending. Use !workspace to inspect or resume the same discard; no message was queued.", input.replyTs).catch(() => {})
-        return Response.json({ error: "workspace maintenance pending", code: "WORKSPACE_DISCARD_PENDING" }, { status: 409 })
-      }
-      if (await this.providerRepair.hasPending()) {
-        if (input.event.channel) await this.slackAdapter.postChunked(input.event.channel, "Provider credential repair is pending. No message was queued; an operator must finish the same repair first.", input.replyTs).catch(() => {})
-        return Response.json({ error: "provider repair pending", code: "PROVIDER_REPAIR_PENDING" }, { status: 409 })
-      }
-      return this.slackAdapter.onEvent(input)
-    }
-    if (url.pathname === "/permission") return this.controlPlane.onPermission((await request.json()) as PermissionRequest)
-    if (url.pathname === "/form" && request.method === "POST") return this.controlPlane.onSlackForm((await request.json()) as SlackFormRequest)
-    if (url.pathname === "/events") return this.onEvents(request)
-    if (url.pathname === "/context") return this.onContext()
-    if (url.pathname === "/accounting/cutover" && request.method === "GET") return this.accountingCutover.preview()
-    if (url.pathname === "/accounting/cutover" && request.method === "POST") {
-      let parsed: unknown
-      try {
-        parsed = await request.json()
-      } catch {
-        return Response.json({ error: "valid JSON is required" }, { status: 400 })
-      }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
-        typeof (parsed as Record<string, unknown>).expectedPlanID !== "string" ||
-        !/^[a-f0-9]{64}$/.test((parsed as Record<string, string>).expectedPlanID)) {
-        return Response.json({ error: "expectedPlanID must be a SHA-256 plan id" }, { status: 400 })
-      }
-      return this.accountingCutover.apply((parsed as { expectedPlanID: string }).expectedPlanID)
-    }
-    if (url.pathname === "/accounting/reconciliation" && request.method === "GET") {
-      const kind = url.searchParams.get("kind")
-      if (kind !== "observed_actual" && kind !== "acknowledged_unknown") return Response.json({ error: "kind must be observed_actual or acknowledged_unknown" }, { status: 400 })
-      return this.reconciliation.preview(kind)
-    }
-    if (url.pathname === "/accounting/reconciliation" && request.method === "POST") {
-      let body: unknown
-      try {
-        body = await request.json()
-      } catch {
-        return Response.json({ error: "valid JSON is required" }, { status: 400 })
-      }
-      const parsed = parseOperatorReconciliationProposal(body)
-      if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-      return this.reconciliation.apply(parsed.value)
-    }
-    if (url.pathname === "/runtime/upgrade" && request.method === "GET") return this.runtimeUpgrades.preview()
-    if (url.pathname === "/runtime/upgrade" && request.method === "POST") {
-      let body: unknown
-      try {
-        body = await request.json()
-      } catch {
-        return Response.json({ error: "valid JSON is required" }, { status: 400 })
-      }
-      if (!isRecord(body) || Object.keys(body).length !== 1 ||
-        typeof body.expectedPlanID !== "string" || !/^[a-f0-9]{64}$/.test(body.expectedPlanID)) {
-        return Response.json({ error: "expectedPlanID must be a SHA-256 plan id" }, { status: 400 })
-      }
-      return this.runtimeUpgrades.apply(body.expectedPlanID)
-    }
-    if (url.pathname === "/recovery" && request.method === "GET") return this.recoveryActions.inspect()
-    if (url.pathname === "/recovery" && request.method === "POST") {
-      let parsed: unknown
-      try {
-        parsed = await request.json()
-      } catch {
-        return Response.json({ error: "valid JSON is required" }, { status: 400 })
-      }
-      const recovery = recoveryRequest(parsed)
-      if (!recovery) return Response.json({ error: "action and SHA-256 expectedSnapshotID are required" }, { status: 400 })
-      return this.recoveryActions.act(recovery.action, recovery.expectedSnapshotID)
-    }
-    if (url.pathname === "/state") return Response.json({ ...await this.store.get(), turnObservation: await this.turnObservation(), stop: await readStopObservation(this.ctx.storage, this.store) })
-    if (url.pathname === "/health") return Response.json({ ok: true })
-    if (url.pathname === "/provider-credentials") return this.providerOnboarding.providerCredentials(request)
-    if (url.pathname === "/provider-status") return this.providerOnboarding.providerStatus(request)
-    if (url.pathname.startsWith("/onboarding")) return this.providerOnboarding.onboarding(url.pathname, request)
-    if (url.pathname === "/reset" && request.method === "POST") return this.onReset()
-    if (url.pathname === "/recycle" && request.method === "POST") return this.onRecycle(url.searchParams.get("restart") === "1")
-    if (url.pathname === "/debug" && request.method === "GET") {
-      return Response.json({
+    const path = url.pathname
+    return dispatch(effects("active", path), {
+      ...this.workspaceRoutes(request, path),
+      ...this.debugRoutes(),
+      issue: () => handleIssueWork(request, this.feedbackPorts()),
+      sync: () => this.workspaceSync.fetch(request),
+      restore: () => restoreWorkspaceReview(request, {
+        store: this.store, checks: this.workspaceChecks, dispatcher: this.checkDispatcher,
+        admission: task => this.admissions.withLock(task), busy: () => this.workspaceSyncBlocked(), prepare: () => this.runtimeAccess.useReady(() => Promise.resolve()) }),
+      message: async () => this.messagePipeline.handle((await request.json()) as MessageRequest),
+      replay: async () => this.messagePipeline.replay((await request.json()) as MessageRequest),
+      slack: () => slackRequest(request, { workspacePending: () => this.workspaceLifecycle.hasPending(),
+        repairPending: () => this.providerRepair.hasPending(), adapter: () => this.slackAdapter }),
+      permission: async () => this.controlPlane.onPermission((await request.json()) as PermissionRequest),
+      form: async () => this.controlPlane.onSlackForm((await request.json()) as SlackFormRequest),
+      events: () => this.onEvents(request),
+      context: () => this.onContext(),
+      cutoverPreview: () => this.accountingCutover.preview(),
+      cutover: () => operatorRequest(request, body => applyPlan("cutover", body, plan => this.accountingCutover.apply(plan.expectedPlanID))),
+      kind: () => previewKind(url, kind => this.reconciliation.preview(kind)),
+      reconcile: () => operatorRequest(request, body => reconcile(body, value => this.reconciliation.apply(value))),
+      upgradePreview: () => this.runtimeUpgrades.preview(),
+      upgrade: () => operatorRequest(request, body => applyPlan("upgrade", body, plan => this.runtimeUpgrades.apply(plan.expectedPlanID))),
+      inspect: () => this.recoveryActions.inspect(),
+      recover: () => operatorRequest(request, body => recover(body, (action, id) => this.recoveryActions.act(action, id))),
+      credentials: () => this.providerOnboarding.providerCredentials(request),
+      providerStatus: () => this.providerOnboarding.providerStatus(request),
+      onboarding: () => this.providerOnboarding.onboarding(path, request),
+      reset: () => this.onReset(),
+      restart: () => this.onRecycle(gate("restart", url.searchParams.get("restart") === "1") === "restartNow"),
+      delete: () => this.onDelete(),
+    }, request, path)
+  }
+
+  private debugRoutes() {
+    return {
+      state: async () => Response.json({ ...await this.store.get(), turnObservation: await this.turnObservation(), stop: await readStopObservation(this.ctx.storage, this.store) }),
+      debug: async () => Response.json({
         turnObservation: await this.turnObservation(),
         stop: await readStopObservation(this.ctx.storage, this.store),
         streamState: this.turnExecution.currentStreamState,
@@ -812,26 +764,23 @@ export class Conversation extends DurableObject<Env> {
         snapshot: Boolean(await this.images.snapshotHandle()),
         events: Object.fromEntries(this.turnExecution.observedEvents),
         memoryShadow: await this.memoryShadow.list(),
-      })
+      }),
+      session: async () => {
+        const state = await this.store.get()
+        const action = gate("session", Boolean(state.sessionID))
+        if (action !== "messages") return respond(action)
+        const messages = await this.host.use(client => client.session.context({ sessionID: state.sessionID as string }))
+          .catch(error => ({ error: errorMessage(error) }))
+        return Response.json({ messages })
+      },
+      debugProviders: () => this.providerOnboarding.debugProviders(),
+      snapshot: async () => {
+        const existing = await this.ctx.storage.get<ContainerSnapshot>("snapshot")
+        return ordered(effects("snapshot", undefined, undefined, Boolean(existing)), {
+          invalidate: () => this.ctx.storage.put("snapshot", { id: "invalid-snapshot", size: 0 }),
+        })
+      },
     }
-    if (url.pathname === "/debug/messages" && request.method === "GET") {
-      const state = await this.store.get()
-      if (!state.sessionID) return Response.json({ messages: [] })
-      const messages = await this.host.use((client) =>
-        client.session.context({ sessionID: state.sessionID as string }),
-      ).catch((error) => ({ error: errorMessage(error) }))
-      return Response.json({ messages })
-    }
-    if (url.pathname === "/debug/providers" && request.method === "GET") return this.providerOnboarding.debugProviders()
-    if (url.pathname === "/debug/snapshot/invalidate" && request.method === "POST") {
-      // Ops/test seam: poison the handle so the next start falls back to image + R2.
-      const existing = await this.ctx.storage.get<ContainerSnapshot>("snapshot")
-      if (!existing) return Response.json({ ok: false, error: "no snapshot" }, { status: 404 })
-      await this.ctx.storage.put("snapshot", { id: "invalid-snapshot", size: 0 })
-      return Response.json({ ok: true })
-    }
-    if (url.pathname === "/delete" && request.method === "DELETE") return this.onDelete()
-    return new Response("not found", { status: 404 })
   }
 
   private acceptForwardedIdentity(request: Request): Response | undefined {

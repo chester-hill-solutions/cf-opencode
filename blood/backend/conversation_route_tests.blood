@@ -1,0 +1,41 @@
+namespace aboiteau.backend
+
+priv fn cv_test(input: str) -> str {
+    let out: [u8; 1024] = [0; 1024]
+    let n = conversation_route_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "refused" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "conversation probes account and workspace before lifecycle" {
+    assert cv_test(r#"{"stage":"fetch"}"#) == r#"["identity","account","passive"]"#
+    assert cv_test(r#"{"stage":"passive","path":"/workspace-access/migrate"}"#) == r#"["access","read"]"#
+    assert cv_test(r#"{"stage":"passive","path":"/workspace/review/source-checkpoint"}"#) == r#"["checkpoint"]"#
+    assert cv_test(r#"{"stage":"passive","path":"/workspace/profile"}"#) == r#"["native","workspace"]"#
+    assert cv_test(r#"{"stage":"unhandled"}"#) == r#"["migrate","lifecycle"]"#
+}
+
+test "conversation separates method reads and pending gates" {
+    assert cv_test(r#"{"stage":"getMethod","path":"/recovery","method":"POST"}"#) == r#"["postMethod"]"#
+    assert cv_test(r#"{"stage":"postMethod","path":"/recovery","method":"POST"}"#) == r#"["recover"]"#
+    assert cv_test(r#"{"stage":"command","yes":false}"#) == r#"["discardBlocked"]"#
+    assert cv_test(r#"{"stage":"snapshot","yes":true}"#) == r#"["invalidate","ok"]"#
+    assert cv_test(r#"{"stage":"active","path":"/onboarding-any"}"#) == r#"["onboarding"]"#
+    assert cv_test(r#"{"stage":"closing"}"#).contains("503")
+    assert cv_test("{}") == "refused"
+    let out: [u8; 1] = [0; 1]
+    assert conversation_route_abi(std.bytes.of_str(r#"{"stage":"ok"}"#), mut out) == -1
+}
+
+test "conversation protects access after identity and preserves operator validation order" {
+    assert cv_test(r#"{"stage":"request"}"#) == r#"["identity","protected"]"#
+    assert cv_test(r#"{"stage":"protected"}"#) == r#"["access","active"]"#
+    assert cv_test(r#"{"stage":"upgrade","yes":true}"#) == r#"["singleField"]"#
+    assert cv_test(r#"{"stage":"singleField","yes":false}"#) == r#"["badPlan"]"#
+    assert cv_test(r#"{"stage":"cutover","yes":true}"#) == r#"["checkPlan"]"#
+    assert cv_test(r#"{"stage":"checkPlan","yes":true}"#) == r#"["apply"]"#
+    assert cv_test(r#"{"stage":"repairPending","yes":true}"#) == r#"["repairBlocked"]"#
+    assert cv_test(r#"{"stage":"active","path":false}"#) == "refused"
+    assert cv_test(r#"{"stage":"snapshot","yes":"true"}"#) == "refused"
+    assert cv_test(r#"{"stage":"unknown"}"#) == "refused"
+}
