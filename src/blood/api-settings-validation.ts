@@ -8,6 +8,7 @@ interface Validation {
   status: number
   conflict: number
   ok: true
+  oauthPrefix: string
   cursor: string
   prefix: string
   limit: number
@@ -20,7 +21,7 @@ interface Validation {
   put: ["version", "updatedAt"]
   onboarding: ["onboarding", "updatedAt"]
   increment: number
-  errors: Record<Recovery | Secret | `${Recovery}Object` | "cursor" | "owner" | "busy" | "json" | "snapshot" | "proof", string>
+  errors: Record<"state" | Recovery | Secret | `${Recovery}Object` | "cursor" | "owner" | "busy" | "json" | "snapshot" | "proof", string>
 }
 
 export const validation: Validation = JSON.parse(callOut(wasm.settings_validation))
@@ -110,4 +111,9 @@ export function onboardingWrite(current: HarnessSettings, patch: Partial<Onboard
   const [field, timestamp] = validation.onboarding
   const onboarding = { ...current[field], ...patch }
   return { ...current, [field]: onboarding, [timestamp]: Date.now() }
+}
+
+const oauthEffects = ["refuse", "issue", "consume"] as const
+export function oauthEffect(action: "oauth" | "consume", present: boolean) {
+  return oauthEffects[wasm.settings_oauth_effect(Number(action === "consume"), Number(present))]
 }

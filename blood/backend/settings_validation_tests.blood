@@ -29,3 +29,10 @@ test "settings_validation recovery order" {
     assert wasm_settings_reconcile(true, false) == 1
     assert wasm_settings_reconcile(true, true) == 2
 }
+
+test "settings_validation requires state before issuing or consuming" {
+    assert wasm_settings_oauth_effect(false, false) == 0
+    assert wasm_settings_oauth_effect(true, false) == 0
+    assert wasm_settings_oauth_effect(false, true) == 1
+    assert wasm_settings_oauth_effect(true, true) == 2
+}

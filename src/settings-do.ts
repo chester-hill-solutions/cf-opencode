@@ -1,5 +1,5 @@
 import {
-  cancelInput, conversationPage, conversationResult, cutoverInput, invalid, needsProof, onboardingWrite, ownerEffect,
+  cancelInput, conversationPage, conversationResult, cutoverInput, invalid, needsProof, oauthEffect, onboardingWrite, ownerEffect,
   settingsWrite, snapshotScope, validation, validSecret, verifiedProof,
 } from "./blood/api-settings-validation.js"
 import {
@@ -302,17 +302,15 @@ export class Settings extends DurableObject<Env> {
 
     if (action === "readSecret") return readNamedSecret(request, settingsVaultWorkspace(this.ctx.id.name), () => this.vaultOrError())
 
-    if (action === "oauth") {
+    if (action === "oauth" || action === "consume") {
       const body = (await request.json()) as { state?: string }
-      if (!body.state) return Response.json({ error: "state is required" }, { status: 400 })
-      await this.ctx.storage.put(`oauth:${body.state}`, oauthDeadline(Date.now()))
-      return Response.json({ ok: true })
-    }
-
-    if (action === "consume") {
-      const body = (await request.json()) as { state?: string }
-      if (!body.state) return Response.json({ error: "state is required" }, { status: 400 })
-      const key = `oauth:${body.state}`
+      const effect = oauthEffect(action, Boolean(body.state))
+      if (effect === "refuse") return invalid(validation.errors.state)
+      const key = `${validation.oauthPrefix}${body.state}`
+      if (effect === "issue") {
+        await this.ctx.storage.put(key, oauthDeadline(Date.now()))
+        return Response.json({ ok: validation.ok })
+      }
       const expires = await this.ctx.storage.get<number>(key)
       await this.ctx.storage.delete(key)
       return Response.json({ valid: validOAuthExpiry(expires) })
@@ -659,7 +657,7 @@ export class Settings extends DurableObject<Env> {
     removed += await pruneRecentConversations(this.ctx.storage, policy.cutoffMs)
 
     // OAuth state values are short-lived and are deleted on use.
-    const oauth = await this.ctx.storage.list<number>({ prefix: "oauth:" })
+    const oauth = await this.ctx.storage.list<number>({ prefix: validation.oauthPrefix })
     for (const [key, expiresAt] of oauth) {
       if (policy.removeOAuth(expiresAt)) {
         await this.ctx.storage.delete(key)

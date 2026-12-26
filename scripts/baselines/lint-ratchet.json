@@ -637,7 +637,7 @@
       "src/conversation/usage.ts:max-lines-per-function:Async method 'ledger' has too many lines (85). Maximum allowed is 80.#1",
       "src/conversation/usage.ts:max-lines-per-function:Async method 'replayLogLocked' has too many lines (105). Maximum allowed is 80.#1",
       "src/index.ts:max-lines-per-function:Async function 'handleApi' has too many lines (132). Maximum allowed is 80.#1",
-      "src/settings-do.ts:max-lines-per-function:Async method 'handle' has too many lines (182). Maximum allowed is 80.#1",
+      "src/settings-do.ts:max-lines-per-function:Async method 'handle' has too many lines (181). Maximum allowed is 80.#1",
       "src/slack-interactivity.ts:max-lines-per-function:Async function 'handleSlackInteraction' has too many lines (84). Maximum allowed is 80.#1",
       "web/ui-kit/actions.tsx:max-lines-per-function:Function 'Actions' has too many lines (150). Maximum allowed is 80.#1",
       "web/ui-kit/data.tsx:max-lines-per-function:Function 'DataDisplay' has too many lines (407). Maximum allowed is 80.#1",
