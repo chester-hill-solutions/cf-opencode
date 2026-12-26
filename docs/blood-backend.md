@@ -5567,3 +5567,34 @@ active 0.25 → 0.27, context 0.82 → 0.91, personal 0.28 → 0.34, switch
 0.55 → 0.41. These exclude real I/O and CSRF generation. Zero-import Wasm:
 18,252,043 bytes, SHA-256
 `47233d593c2ba27d0795208a155183bd035fdbde7c039d6352782900fd9b367b`.
+
+### Browser Work scope
+
+`browser_work_scope.blood` plans browser dispatch after `activeBrowserAgent`.
+Bearer requests bypass selection. Only GET `/api/models` can pass without
+an active agent after selection. Slack and team routes precede member
+restrictions. Member checks and ordinary Work routes ignore empty segments;
+management routes retain their exact path and prefix rules. The webhook
+handler still owns key validation and requires both header comparisons
+before dispatch. Unknown route tags deny access.
+
+Ordinary conversation paths decode the key once, matching `safeDecode`'s
+single leading BOM removal. Registry keys are already decoded. Both reuse
+`is_conversation_key`, the tenancy parser and agent prefix to require an
+exact agent and nonempty suffix. Shared-tenant event requests without a
+matching home tenant receive 204 to avoid a stream outliving its grant.
+
+The typed portal sends method, pathname, role, active IDs and a tenant
+match flag. Registry rows use projection tags (skip, basic, with branch).
+Blood supplies admin flags, budget default, preference limits, index
+eligibility and error plans. The host keeps credentials, session and scope
+values, headers, request bodies, Settings and D1 effects, native errors and
+HTTP responses. Branch validation uses the existing repository adapter.
+
+Against `e8ff616c`, 7,075 mocked Bun comparisons matched across both exports,
+including recorded effects, header reads, statuses, response bytes and
+exceptions. Median µs/call (11 alternating warm batches of 3,000, original
+→ port): events 2.57 → 1.16, review patch 2.95 → 1.36, provider models
+0.78 → 1.21, unknown route 0.88 → 1.26, ten-row registry 19.71 → 8.54.
+These timings exclude real I/O. Zero-import Wasm: 18,281,420 bytes, SHA-256
+`f0cd78ff58899bc56b7c6fd8bc705c100f05f054e5b89739e945a1456b4d63f1`.
