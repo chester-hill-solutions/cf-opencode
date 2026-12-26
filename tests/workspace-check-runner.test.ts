@@ -78,6 +78,20 @@ test("journal precedes claim; fixed host image and collector authority produce o
   for (const args of f.docker.calls.filter(c => c[0] === "create")) for (const forbidden of ["--env", "-e", "--mount", "-v", "--volume"]) expect(args).not.toContain(forbidden)
 })
 
+test("collector preserves Docker cancellation and rejects conflicting completion evidence", async () => {
+  const f = await fixture()
+  await runWorkspaceCheckRunner(f.options)
+  const completion = parseWorkspaceCheckCollectorCompletion(f.completions[0])
+  const receipt = { ...completion.receipt, outcome: "cancelled" as const, exitCode: null }
+  expect(parseWorkspaceCheckCollectorCompletion({ ...completion, receipt }).receipt).toEqual(receipt)
+  for (const conflict of [
+    { exitCode: 0 }, { cleanupConfirmed: false }, { freshness: { ...receipt.freshness, before: "stale" } },
+    { machineExecution: { state: "not_started", machineIdentitySHA256: "a".repeat(64) } },
+  ]) {
+    expect(() => parseWorkspaceCheckCollectorCompletion({ ...completion, receipt: { ...receipt, ...conflict } })).toThrow()
+  }
+})
+
 test("collector binds freshness and completion to the bound-base target", async () => {
   const matched = await fixture({ boundBase: true })
   expect((await runWorkspaceCheckRunner(matched.options)).outcome).toBe("passed")

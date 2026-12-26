@@ -753,7 +753,7 @@ pub fn parse_workspace_check_local_receipt_cursor(root: std.json.Cursor) -> Opti
         },
         .None => { return .None }
     }
-    if outcome != "passed" && outcome != "failed" && outcome != "timeout" && outcome != "oom" &&
+    if outcome != "passed" && outcome != "failed" && outcome != "timeout" && outcome != "cancelled" && outcome != "oom" &&
         outcome != "collector_error" && outcome != "not_run" && outcome != "cleanup_unknown" {
         return .None
     }
@@ -871,6 +871,9 @@ pub fn parse_workspace_check_local_receipt_cursor(root: std.json.Cursor) -> Opti
             }
         },
         .None => {}
+    }
+    if outcome == "cancelled" && (exit_code.is_some() || freshness.before != "matched" || machine.is_some()) {
+        return .None
     }
     .Some(CheckLocalReceiptOut {
         request,

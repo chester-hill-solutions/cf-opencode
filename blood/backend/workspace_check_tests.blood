@@ -451,6 +451,10 @@ test "workspace_check local receipt validates provenance, cleanup, freshness and
 
     let failed_receipt = wc_receipt_with(request, wc_binding(), "failed", "1", "true", "matched", "matched", "")
     assert wc_out_receipt(failed_receipt) == wc_success(failed_receipt)
+    let cancelled = wc_receipt_with(request, wc_binding(), "cancelled", "null", "true", "matched", "unknown", "")
+    assert wc_out_receipt(cancelled) == wc_success(cancelled)
+    assert wc_out_receipt(wc_receipt_with(request, wc_binding(), "cancelled", "0", "true", "matched", "unknown", "")) == failure
+    assert wc_out_receipt(wc_receipt_with(request, wc_binding(), "cancelled", "null", "true", "stale", "unknown", "")) == failure
     let timeout_receipt = wc_receipt_with(request, wc_binding(), "timeout", "null", "true", "stale", "unknown", "")
     assert wc_out_receipt(timeout_receipt) == wc_success(timeout_receipt)
     let cleanup_unknown = wc_receipt_with(request, wc_binding(), "cleanup_unknown", "null", "false", "unknown", "unknown", "")

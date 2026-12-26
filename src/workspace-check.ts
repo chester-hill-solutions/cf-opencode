@@ -214,24 +214,14 @@ export function parseWorkspaceCheckLocalReceipt(value: unknown): WorkspaceCheckL
   const record = value as Record<string, unknown>
   const request = record.request
   const hasStdin = !!request && typeof request === "object" && Object.hasOwn(request, "stdinPath")
-  const cancelled = record.outcome === "cancelled"
-  if (!hasStdin && !cancelled) return unwrap(backend.parseWorkspaceCheckLocalReceipt<WorkspaceCheckLocalReceipt>(value))
-  return parseDockerReceipt(record, cancelled)
-}
-
-function parseDockerReceipt(record: Record<string, unknown>, cancelled: boolean): WorkspaceCheckLocalReceipt {
+  if (!hasStdin) return unwrap(backend.parseWorkspaceCheckLocalReceipt<WorkspaceCheckLocalReceipt>(value))
   if (record.machineExecution !== undefined) return invalid()
 
-  // Docker-only extensions: validate the common receipt with Blood's non-passing
-  // rules, then enforce cancellation's stricter invariants before returning it.
+  // Only the local Docker runner accepts a committed file as stdin.
   const { stdinPath, ...common } = parseLocalCheckRequest(record.request)
   const receipt = unwrap(backend.parseWorkspaceCheckLocalReceipt<WorkspaceCheckLocalReceipt>({
-    ...record, request: common, outcome: cancelled ? "failed" : record.outcome,
+    ...record, request: common,
   }))
-  if (cancelled) {
-    if (receipt.exitCode !== null || receipt.freshness.before !== "matched") return invalid()
-    receipt.outcome = "cancelled"
-  }
   if (stdinPath !== undefined) receipt.request.stdinPath = stdinPath
   return receipt
 }
