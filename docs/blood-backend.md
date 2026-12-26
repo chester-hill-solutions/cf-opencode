@@ -5741,3 +5741,20 @@ mode and equality flags enter Blood. The access plan runs before reading the
 admission clock. Older windows reset, future windows remain intact, and replays
 succeed without a write even at capacity. Only new admissions persist. Provider
 errors use the existing `providerError` envelope; management errors stay private.
+
+### Browser host
+
+`src/browser-host.ts` reads the `browser_host_launch` defaults, container name
+prefix, ordered identity flags and Docker templates once. The host substitutes
+slots in a single pass, preserving literal braces and dollar signs. Stop and
+status calls append the supplied container name to fresh argument arrays.
+
+`browser_host_error` checks one field at a time so a refusal precedes the next
+getter, path operation or URL parse. The numeric argument carries an integer,
+a UTF-16 length or the presence of extra URL components. The flag carries the
+corresponding host fact (integer, path check, user agent check or absence of
+credentials). The existing `printable` export runs after the length check.
+Only the protocol and flags cross for URLs. The host normalizes origins, echoes
+the original origin on refusal and retains the original proxy on success.
+Proxy errors omit its value. Node path operations, native exceptions, shallow
+freezing, Docker execution and discovery stay on the host.
