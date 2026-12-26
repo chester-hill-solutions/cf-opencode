@@ -5882,7 +5882,8 @@ no live I/O. Zero-import Wasm: 18,413,210 bytes, SHA-256
 effects through `src/blood/api-provider-broker.ts`. The portal reads the plan
 once. Host callbacks evaluate only the requested predicates, stopping at the
 first refusal. The broker exports take only creation time, activity and
-cancellation flags, the call count and the consume flag. Keys, identifiers,
+cancellation flags, the call count and the consume flag. The typed portal
+converts all three named booleans to `i32` (0 or 1). Keys, identifiers,
 proofs, grant and settings objects, clocks and I/O stay with the host.
 
 `src/provider-channel/broker.ts` matches the named job before revalidating
@@ -5898,3 +5899,8 @@ mock call order, replies, thrown errors and writes. Median warm Bun times in
 and 10.16 → 10.97 for consuming admission. These include mock tracing with
 no live I/O. Zero-import Wasm: 18,418,389 bytes, SHA-256
 `47459cd1befb59af4ffd06e2e83a40aaa9f3986e32b9bc5a9a1b67c75883f124`.
+
+Making the admission flags explicit `i32` values produced byte-identical Wasm
+to `0b968fe7` and matched all 128 scalar comparisons. A repeat against
+`3a2422f3` matched 216 mock admission traces, with median consuming admission
+times of 8.88 → 9.61 µs using the same batch sizes.

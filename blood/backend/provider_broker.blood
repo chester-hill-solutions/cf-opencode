@@ -44,7 +44,7 @@ pub fn provider_broker_expiry(created: f64) -> f64 {
 
 // 0 deny, 1 reply, 2 persist increment then reply. Probes share the limit.
 @export("provider_broker_admission")
-pub fn provider_broker_admission(active: bool, cancelled: bool, calls: f64, consume: i32) -> i32 {
-    if !active || cancelled || calls >= 8.0 { return 0 }
+pub fn provider_broker_admission(active: i32, cancelled: i32, calls: f64, consume: i32) -> i32 {
+    if active == 0 || cancelled != 0 || calls >= 8.0 { return 0 }
     if consume != 0 { 2 } else { 1 }
 }

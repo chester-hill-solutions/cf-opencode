@@ -17,10 +17,10 @@ test "broker checks local eligibility before policy, identity before time" {
 test "broker rechecks cancellation and activity even for probes" {
     let modes: Vec<i32> = [1, 0]
     for consume in modes {
-        assert provider_broker_admission(false, false, 0.0, consume) == 0
-        assert provider_broker_admission(true, true, 0.0, consume) == 0
-        assert provider_broker_admission(true, false, 8.0, consume) == 0
+        assert provider_broker_admission(0, 0, 0.0, consume) == 0
+        assert provider_broker_admission(1, 1, 0.0, consume) == 0
+        assert provider_broker_admission(1, 0, 8.0, consume) == 0
     }
-    assert provider_broker_admission(true, false, 7.0, 0) == 1
-    assert provider_broker_admission(true, false, 7.0, 1) == 2
+    assert provider_broker_admission(1, 0, 7.0, 0) == 1
+    assert provider_broker_admission(1, 0, 7.0, 1) == 2
 }
