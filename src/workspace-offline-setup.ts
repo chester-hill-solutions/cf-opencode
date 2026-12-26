@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
-import { backend } from "./blood/backend"
+import { checkerBackend as backend } from "./blood/api-snapshot-graph"
 import type { VerifiedWorkspaceCheckSnapshot } from "./workspace-check-snapshot"
 
 export const WORKSPACE_OFFLINE_SETUP_PROFILE = "bun-offline-fixture-v1" as const

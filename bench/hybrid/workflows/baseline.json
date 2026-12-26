@@ -56,7 +56,7 @@
     "src/workspace-access.ts": "76503674e4142c1353ddc4a7",
     "src/ticket-intake.ts": "9f98f54fbb6d362c299d2274",
     "src/harness-feedback-contract.ts": "ab029c86cb35d6035fc13ec4",
-    "src/work-run-transfer.ts": "d89fcbbc82c497a777b339e5",
+    "src/work-run-transfer.ts": "3500a177d1502be52dbff2bc",
     "src/agent-github-contract.ts": "10fe39fe9ef1ce50c72cc506",
     "src/agent-preferences.ts": "0d7731e43d13cfcddf0df5bf",
     "src/conversation/workspace-project-setup-routes.ts": "12c68edaaff9688be32007c4",

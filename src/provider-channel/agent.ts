@@ -1,7 +1,8 @@
+import { turnRepliesBackend } from "../blood/api-turn-replies"
 import { providerAgent as policy } from "../blood/api-provider-agent"
 import type { Env } from "../env"
 import { conversationKey } from "../tenancy"
-import { WORK_RUN_TRANSFER_SOURCE_PATH, workRunTransferSource, workRunTransferReplyFits } from "../work-run-transfer"
+import { WORK_RUN_TRANSFER_SOURCE_PATH, workRunTransferSource } from "../work-run-transfer"
 import { conversationStub } from "../worker-routes"
 import { sha256Hex } from "../control-auth"
 import type { ProviderGrant } from "./keys"
@@ -58,7 +59,7 @@ async function finalReply(get: (path: string) => Promise<Response>, id: string):
   const saved = workRunTransferSource.parse(source)
   const checks = {
     sameTurn: () => saved.turnID === id,
-    fits: () => workRunTransferReplyFits(reply),
+    fits: () => turnRepliesBackend.turnTransferReplyFits(reply),
     digest: async () => await sha256Hex(reply) === saved.replySHA256,
   }
   const [identity, size, digest] = policy.reply

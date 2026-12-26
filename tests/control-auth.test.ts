@@ -152,7 +152,10 @@ test("work transfer inputs match the public schemas and keep addresses private",
     }
   }
   const reply = crypto.randomUUID()
-  expect(workRunTransferReplyFits(reply)).toBe(true)
+  expect(backend.turnTransferReplyFits(reply)).toBe(true)
+  for (const text of [reply, "", " \n", "\uFEFFa", "\ud800", "😀".repeat(16384), "x".repeat(65537)]) {
+    expect(backend.turnTransferReplyFits(text)).toBe(workRunTransferReplyFits(text))
+  }
   expect(Buffer.from(wasm.memory.buffer).includes(reply)).toBe(false)
   const email = crypto.randomUUID() + "@example.test"
   expect(transferBody(true, { ...offer, recipientEmail: email }, z.regexes.email)).toEqual({ ...offer, recipientEmail: email })

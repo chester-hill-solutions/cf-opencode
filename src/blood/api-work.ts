@@ -1,5 +1,5 @@
 import { jobDescriptors } from "./api-job-descriptors.js"
-import { workspaceCheckGraph } from "./api-snapshot-graph.js"
+import { checkerBackend } from "./api-snapshot-graph.js"
 import { transactionalEmail } from "./api-auth-email.js"
 import type {
   AllowedFromJson,
@@ -44,7 +44,7 @@ import {
 } from "./runtime.js"
 
 export const workBackend = {
-  workspaceCheckGraph,
+  ...checkerBackend,
   workspacePatchMaxBytes(): number {
     return wasm.workspace_patch_max_bytes()
   },
@@ -313,21 +313,6 @@ export const workBackend = {
       wasm.parse_workspace_check_execution(p, l, o, ol), jsonForBlood(value))
     return JSON.parse(raw) as WorkspaceCheckResultJson<T>
   },
-  workspaceCheckTreeEntries<T>(dataBase64: string, oidLength: number): WorkspaceCheckResultJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.workspace_check_tree_entries(p, l, o, ol), jsonForBlood({ dataBase64, oidLength }))
-    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
-  },
-  parseWorkspaceCheckSnapshotHeader<T>(value: unknown): WorkspaceCheckResultJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.parse_workspace_check_snapshot_header(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
-  },
-  verifyWorkspaceCheckSnapshot<T>(input: unknown): WorkspaceCheckResultJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.verify_workspace_check_snapshot(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
-  },
   workspaceProjectSetupInventory<T>(packages: unknown): ValueEnvelopeJson<T> {
     const raw = callText((p, l, o, ol) =>
       wasm.workspace_project_setup_inventory(p, l, o, ol), jsonForBlood(packages))
@@ -380,19 +365,6 @@ export const workBackend = {
     const raw = callText((p, l, o, ol) =>
       wasm.workspace_offline_setup_evidence(p, l, o, ol), jsonForBlood(input))
     return JSON.parse(raw) as ValueEnvelopeJson<T>
-  },
-  workspaceOfflineFileGate(...fact:
-    | [stage: "count", count: number]
-    | [stage: "encoded", isString: boolean, length: number]
-    | [stage: "regular" | "symlink" | "canonical" | "pinned", yes: boolean]
-  ): boolean {
-    const [stage, value, length] = fact
-    if (stage === "count") return wasm.workspace_offline_file_gate(offlineFileStages.count, false, typeof value === "number" ? value : NaN) === 1
-    return wasm.workspace_offline_file_gate(offlineFileStages[stage], value, length ?? 0) === 1
-  },
-  isWorkspaceOfflineSetup(argv: unknown): boolean {
-    const encoded = writeText(jsonForBlood(argv))
-    return wasm.is_workspace_offline_setup(encoded.pointer, encoded.length) === 1
   },
   parseWorkspaceOfflineSetupReport<T>(value: unknown): ValueEnvelopeJson<T> {
     const raw = callText((p, l, o, ol) =>
@@ -765,5 +737,3 @@ export const workBackend = {
     return JSON.parse(raw) as T
   },
 }
-
-const offlineFileStages = { count: 0, regular: 1, symlink: 2, encoded: 3, canonical: 4, pinned: 5 } as const

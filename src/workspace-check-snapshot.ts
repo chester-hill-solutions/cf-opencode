@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
-import { backend } from "./blood/backend"
+import { checkerBackend as backend } from "./blood/api-snapshot-graph"
 import type { WorkspaceRepositoryReceipt } from "./workspace-repository"
 
 export const WORKSPACE_BASE_CHECK_HEAD_PATH = "/workspace/checks/base/head"

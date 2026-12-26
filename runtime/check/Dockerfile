@@ -8,7 +8,9 @@ WORKDIR /opt/aboiteau-check
 COPY runtime/check/bootstrap.ts runtime/check/offline-setup.ts ./runtime/check/
 COPY runtime/check/setup-fixture/setup-fixture-1.0.0.tgz ./setup-fixture/setup-fixture-1.0.0.tgz
 COPY src/workspace-offline-setup.ts ./src/workspace-offline-setup.ts
-COPY src/workspace-check-snapshot.ts src/workspace-repository.ts src/log.ts ./src/
+COPY src/workspace-check-snapshot.ts ./src/
+COPY src/blood/api-snapshot-graph.ts src/blood/runtime.ts ./src/blood/
+COPY blood/backend/aboiteau_backend.wasm ./blood/backend/aboiteau_backend.wasm
 RUN printf '[install]\nauto = "disable"\n' > bunfig.toml
 ENV PATH=/usr/local/bin:/usr/bin:/bin BUN_OPTIONS=""
 COPY --from=python /usr/local/bin/python3.13 /usr/bin/python3
@@ -16,6 +18,7 @@ COPY --from=python /usr/local/lib/libpython3.13.so.1.0 /usr/lib/
 COPY --from=python /usr/local/lib/python3.13 /usr/lib/python3.13
 RUN /usr/bin/python3 -I -S -B -c 'import json, sys; assert sys.version_info[:2] == (3, 13) and json.loads("[1]") == [1]'
 USER 65532:65532
+RUN /usr/local/bin/bun --no-env-file --no-install -e 'import "./runtime/check/bootstrap.ts"'
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/bun", "--no-env-file", "--no-install", "--config=/opt/aboiteau-check/bunfig.toml", "/opt/aboiteau-check/runtime/check/bootstrap.ts"]
 CMD []

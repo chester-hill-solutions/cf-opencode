@@ -1,5 +1,4 @@
 import { z } from "zod"
-import { backend } from "./blood/backend"
 import { KEY_PATTERN } from "./conversation-key"
 
 export const WORK_RUN_TRANSFER_PATH = "/api/work-run-transfers"
@@ -24,7 +23,8 @@ export const workRunTransferSource = z.strictObject({ turnID: z.string().regex(t
 export type WorkRunTransferSource = z.infer<typeof workRunTransferSource>
 
 export function workRunTransferReplyFits(reply: string): boolean {
-  return backend.turnTransferReplyFits(reply)
+  const bytes = new TextEncoder().encode(reply)
+  return !!reply.trim() && bytes.byteLength <= WORK_RUN_TRANSFER_REPLY_LIMIT && new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) === reply
 }
 
 export const workRunTransferSnapshot = z.strictObject({ source: workRunTransferSource, reply: z.string().refine(workRunTransferReplyFits) })

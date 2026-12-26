@@ -11,7 +11,7 @@ import { turnList } from "./turn-list"
 import type { NativeExecutionUsage } from "./native-execution-usage"
 import type { WorkOrder } from "../work-order"
 import { sha256Hex } from "../control-auth"
-import { WORK_RUN_TRANSFER_SOURCE_PATH, workRunTransferReplyFits, type WorkRunTransferSnapshot } from "../work-run-transfer"
+import { WORK_RUN_TRANSFER_SOURCE_PATH, type WorkRunTransferSnapshot } from "../work-run-transfer"
 import { appendDelegationEvent, readIssuedDelegation, readDelegationRecord, type DelegationRecord } from "../delegation-ledger"
 import { projectDelegationHandle, publicDelegationSummary } from "../delegation-handle"
 import { callerFromRequest, UNKNOWN_CALLER, type TrustedCaller } from "../caller-context"
@@ -286,7 +286,7 @@ async function transferSource(store: ConversationStore, turnID: string): Promise
   if (!retained) return Response.json({ error: "unknown_turn" }, { status: 404 })
   const { turn, state, reply } = retained
   if (turn.repositoryUsageUnknown) return Response.json({ error: "transfer_source_not_settled" }, { status: 409 })
-  const replyFits = typeof reply === "string" && workRunTransferReplyFits(reply)
+  const replyFits = typeof reply === "string" && backend.turnTransferReplyFits(reply)
   const plan = backend.turnTransferSourcePlan({
     retained: true,
     state: { budgetReservation: state.budgetReservation },
