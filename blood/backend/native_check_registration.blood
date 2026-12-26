@@ -30,7 +30,7 @@ namespace aboiteau.backend
 //   native_check_passive_route {path, method}
 //     -> {action:str}
 
-const NCR_REVOKE_PATH: str = "/native-check/grant/revoke"
+pub const NCR_REVOKE_PATH: str = "/native-check/grant/revoke"
 const NCR_COLLECTOR_PREFIX: str = "/workspace/check-collector"
 const NCR_UNAVAILABLE_ERROR: str = "native check grants are unavailable"
 const NCR_TURN_ID_ERROR: str = "turnID is required"

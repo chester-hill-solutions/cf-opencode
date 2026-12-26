@@ -302,6 +302,14 @@ messages) live in `blood/backend/`.
 | `src/blood/api-objective-control.ts` | Stored claims, cancellation, recovery and review (typed portal) |
 | `src/blood/api-harness-feedback-routes.ts` | Route selection and feedback refusal order (typed portal) |
 | `src/blood/wasm-harness-feedback-routes.ts` | Route selection and feedback refusal order (Wasm signatures) |
+| `src/blood/api-repository-broker-calls.ts` | Claim, dispatch and recovery decisions (typed portal) |
+| `src/blood/api-settings-sources.ts` | Operator reconciliation inventory and amount validation (typed portal) |
+| `src/blood/wasm-settings-sources.ts` | Operator reconciliation inventory and amount validation (Wasm signatures) |
+| `src/blood/api-conversation-route.ts` | Dispatch, preview and request decisions (typed portal) |
+| `src/blood/api-settings-budget.ts` | Budget basis and lease decisions (typed portal) |
+| `src/blood/wasm-settings-budget.ts` | Budget basis and lease decisions (Wasm signatures) |
+| `src/blood/api-settings-retention.ts` | Retention and OAuth deadlines (typed portal) |
+| `src/blood/wasm-settings-retention.ts` | Retention and OAuth deadlines (Wasm signatures) |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -647,6 +655,11 @@ listed decisions are resolved inside Blood.
 | `src/index-messages.ts` | `message_pipeline.blood` | Public message validation, grant precedence, replay and forwarding | Request decoding, callbacks and fetch |
 | `src/harness-feedback-github.ts` | `harness_feedback_github.blood` | Approval, issue creation and rate limits | GitHub I/O, credentials, clocks and hashing |
 | `src/auth-routes.ts` | `worker_routes.blood` | Auth provider dispatch and path boundaries | URL parsing and provider calls |
+| `src/provider-channel/repository-broker-calls.ts` | `repository_broker_calls.blood` | Claim, dispatch and recovery decisions | Transactions, clocks and provider I/O |
+| `src/index.ts` | `worker_routes.blood` | Ingress precedence, manual admission, setup and permission gates | URL and header access, handler dispatch and streaming |
+| `src/state-events.ts` | `state_events.blood` | Slack control provenance, dedupe and expiry | Ordered reads, typed rows and tombstone updates |
+| `src/settings-do.ts` | `settings_sources.blood` | Operator reconciliation inventory and amount validation | Storage and locale collation |
+| `src/conversation/request-boundary.ts` | `conversation_route.blood` | Dispatch, preview and request decisions | Lazy reads, JSON parsing and HTTP responses |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -7732,3 +7745,25 @@ overhead, excluding real storage and network latency.
 
 Zero-import Wasm: 18,468,792 bytes, SHA-256
 `ddb0aa87db27cc0505068a3846d58775322882c921addad42f4d52a6817fd0dc`.
+
+### Worker ingress and operator forwarding
+
+Blood supplies an ordered dispatch table. The host checks exact paths before
+prefixes and keeps webhook credentials out of the routing ABI. Ticket intake
+takes precedence over the GitHub wildcard. Operator previews leave the
+conversation registry untouched. Cutover and upgrade share the conversation
+plan validator: cutover accepts extra keys and forwards just the plan ID,
+while upgrade rejects extra keys. Recovery retains its separate projection.
+
+Against `34c96784`, 2,574 routing and validation comparisons and 2,112 mocked
+HTTP traces matched. The traces cover six methods, 22 paths, eight bodies and
+two upstream statuses. Median top-level classification across eleven alternating
+batches rose from 0.038 to 0.069 µs. This excludes HTTP and storage work.
+
+The combined build passed 1,687 Blood tests, 51 focused Bun tests and 117
+focused Workers tests across nine files after retry. The 3 MiB framed-source
+case timed out during concurrent checks; isolated with the original five-second
+limit, it took 1.947 seconds. Typecheck, Blood lint and quality checks passed.
+The lint ratchet also captured earlier improvements in Slack interaction
+handling and the preflight test fixture. The 40-token duplication limit fell
+from 37 to 32 clones and from 309 to 272 duplicated lines.

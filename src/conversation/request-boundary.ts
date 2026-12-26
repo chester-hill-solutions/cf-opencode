@@ -1,3 +1,4 @@
+import { workerRoutesBackend } from "../blood/api-worker-routes"
 import { effects, reply } from "../blood/api-conversation-route"
 import { parseOperatorReconciliationProposal, type OperatorReconciliationKind, type OperatorReconciliationProposal } from "../operator-reconciliation"
 import { recoveryRequest, type RecoveryAction } from "../recovery"
@@ -67,7 +68,7 @@ async function dispatchSlack(input: SlackEventRequest, ports: SlackPorts): Promi
 
 export function previewKind(url: URL, preview: (kind: OperatorReconciliationKind) => Promise<Response>): Result {
   const kind = url.searchParams.get("kind")
-  const action = gate("kind", kind === "observed_actual" || kind === "acknowledged_unknown")
+  const action = gate("kind", workerRoutesBackend.workerRouteStep("previewKind", kind ?? ""))
   return action === "preview" ? preview(kind as OperatorReconciliationKind) : respond(action)
 }
 
@@ -86,7 +87,7 @@ export function applyPlan(stage: "upgrade" | "cutover", body: unknown, apply: (p
   let action = gate(stage, Boolean(record))
   if (action === "singleField" && record) action = gate(action, Object.keys(record).length === 1)
   const plan = record as { expectedPlanID?: unknown } | undefined
-  if (action === "checkPlan") action = gate(action, typeof plan?.expectedPlanID === "string" && /^[a-f0-9]{64}$/.test(plan.expectedPlanID))
+  if (action === "checkPlan") action = gate(action, typeof plan?.expectedPlanID === "string" && workerRoutesBackend.workerRouteStep("planID", `${plan.expectedPlanID}`))
   return action === "apply" ? apply(body as { expectedPlanID: string }) : respond(action)
 }
 

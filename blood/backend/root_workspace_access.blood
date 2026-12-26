@@ -44,9 +44,9 @@ namespace aboiteau.backend
 //     -> {"ok":bool,"data":value}
 
 const WAR_ACTION: str = "connect_workspace"
-const WAR_CONNECT_PATH: str = "/connect/workspace"
+pub const WAR_CONNECT_PATH: str = "/connect/workspace"
 const WAR_ACCESS_INTERNAL_PATH: str = "/workspace-access"
-const WAR_MIGRATE_PATH: str = "/workspace-access/migrate"
+pub const WAR_MIGRATE_PATH: str = "/workspace-access/migrate"
 const WAR_STATUS_AGENT_PATH: str = "/agent/workspace-status"
 const WAR_TURN_ID_PATTERN: str = "^turn_[a-f0-9-]{36}$"
 const WAR_CAPABILITY_PATTERN: str = "^[a-f0-9]{64}$"

@@ -1,5 +1,7 @@
 namespace aboiteau.backend
 
+pub const FEEDBACK_WEBHOOK_PATH: str = "/api/webhooks/harness-feedback"
+
 // Zero status continues to the next host effect. Never accept credentials,
 // signatures, request bodies or GitHub issue text at this boundary.
 @export("feedback_method_status")
@@ -9,7 +11,7 @@ priv fn feedback_method_status(method: [u8]) -> i32 {
 
 @export("feedback_webhook_path")
 priv fn feedback_webhook_path(path: [u8]) -> bool {
-    (read_text(path) ?? "") == "/api/webhooks/harness-feedback"
+    (read_text(path) ?? "") == FEEDBACK_WEBHOOK_PATH
 }
 
 @export("feedback_webhook_ready")

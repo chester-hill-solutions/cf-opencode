@@ -1,12 +1,13 @@
 import { boundApiRequest } from "./request-body"
 import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
-import { providerChannel, providerIngressError, providerPath } from "./provider-channel/routes"
+import { providerChannel, providerIngressError } from "./provider-channel/routes"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
+import { workerDestination } from "./blood/api-worker-routes"
 import { backend } from "./blood/backend"
 import { annotate, traceId } from "./telemetry"
 import { checkAlerts } from "./alert-scheduling"
-import { recoveryRequest } from "./recovery"
+import { applyPlan, previewKind, recover } from "./conversation/request-boundary"
 import { MODEL_CATALOG, recommendModel } from "./models"
 import { handleSlackIngress } from "./slack-ingress"
 import { GITHUB_LOGIN_KEY, GITHUB_TOKEN_KEY, archiveKeyId, legacySettings, seedAgent, workspaceID } from "./vault"
@@ -30,22 +31,18 @@ import { enforceRateLimit } from "./rate-limit"
 import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
 import { parseObjectJson } from "./http-json"
 import { handleCheckCollectorRequest } from "./workspace-check-collector"
-import { WORKSPACE_PROJECT_SETUP_INTENT_PATH } from "./workspace-project-setup-report"
-import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER, WORKSPACE_GITHUB_CI_PATH } from "./workspace-github-ci"
 import {
   alertsRoute, conversationInteractionsRoute, conversationStub, decodePathSegments, isConversationInteractionRequest, KEY_PATTERN, safeDecode, settingsDo, turnReadRoute,
 } from "./worker-routes"
 import { mcpRoute } from "./mcp"
 import { branchMcpRoute } from "./branch-mcp"
 import { onboardingRoute } from "./onboarding-github-token"
-import { webhookIngress, webhookPrefix } from "./automation-webhook-route"
+import { webhookIngress } from "./automation-webhook-route"
 import { GITHUB_REVIEW_DELIVERY_PATH, handleGitHubReviewWebhook } from "./github-review-webhook"
-import { TICKET_INTAKE_ADMISSION_PATH, TICKET_INTAKE_CONVERSATION, TICKET_INTAKE_WEBHOOK_PATH } from "./ticket-intake"
+import { TICKET_INTAKE_ADMISSION_PATH } from "./ticket-intake"
 import { agentToolRoute, isAgentToolRoute } from "./agent-tool-route"
 import { handleTicketWebhook } from "./ticket-intake-webhook"
-import { HARNESS_FEEDBACK_REPORT_PATH, HARNESS_FEEDBACK_WEBHOOK_PATH } from "./harness-feedback-contract"
 import { harnessFeedbackRoute } from "./harness-feedback-routes"
-import { WORKSPACE_ACCESS_MIGRATE_PATH, WORKSPACE_CONNECT_PATH } from "./workspace-access"
 import { workspaceConnectPage } from "./workspace-access-ingress"
 import { tenancyAdminRoute } from "./tenancy-admin"
 import { accountStateKey } from "./tenancy"
@@ -63,17 +60,18 @@ export { WorkspaceEgress } from "./workspace-egress-entrypoint"
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
-    if (url.pathname === "/health") return new Response("ok")
-    if (url.pathname.startsWith("/api/check-collector/")) return handleCheckCollectorRequest(request, env, url.pathname)
-    if (url.pathname === HARNESS_FEEDBACK_REPORT_PATH || url.pathname === HARNESS_FEEDBACK_WEBHOOK_PATH) return harnessFeedbackRoute(request, env, ctx)
-    if (url.pathname === TICKET_INTAKE_WEBHOOK_PATH) return handleTicketWebhook(request, {
+    const destination = workerDestination(url.pathname)
+    if (destination === "health") return new Response("ok")
+    if (destination === "collector") return handleCheckCollectorRequest(request, env, url.pathname)
+    if (destination === "feedback") return harnessFeedbackRoute(request, env, ctx)
+    if (destination === "tickets") return handleTicketWebhook(request, {
       master: env.TICKET_INTAKE_WEBHOOK_KEY,
       repository: env.TICKET_INTAKE_REPOSITORY,
       forward: (intake) => conversationStub(env, ticketIntakeConversation(env)).fetch(`https://conversation${TICKET_INTAKE_ADMISSION_PATH}`, {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(intake),
       }),
     })
-    if (url.pathname.startsWith("/api/webhooks/github/")) return handleGitHubReviewWebhook(request, {
+    if (destination === "github") return handleGitHubReviewWebhook(request, {
       master: env.GITHUB_REVIEW_WEBHOOK_KEY,
       forward: (key, delivery) => conversationStub(env, key).fetch(`https://conversation${GITHUB_REVIEW_DELIVERY_PATH}`, {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(delivery),
@@ -82,58 +80,44 @@ export default {
 
     // GitHub redirects the browser here without our bearer token; the OAuth
     // state value is the credential, and it is single-use.
-    if (url.pathname === "/api/onboarding/github/callback") {
+    if (destination === "callback") {
       return handleGithubCallback(request, env, url)
     }
 
-    if (API_OR_MCP.test(url.pathname)) {
-      const input = await boundApiRequest(request)
-      if (input instanceof Response) return providerIngressError(url, input)
-      return apiRoute(input, env, url, ctx)
-    }
-
-    return publicIngress(request, env, ctx, url)
+    if (destination === "connect") return workspaceConnectPage(request, env, url)
+    if (destination === "slack") return handleSlackIngress(request, env, ctx, url)
+    const input = await boundApiRequest(request)
+    if (input instanceof Response) return providerIngressError(url, input)
+    return apiRoute(input, env, url, { ctx, destination })
   },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(checkAlerts(env))
   },
 }
 
-function publicIngress(request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
-  return url.pathname.startsWith(`${WORKSPACE_CONNECT_PATH}/`)
-    ? workspaceConnectPage(request, env, url) : handleSlackIngress(request, env, ctx, url)
-}
-
 /** One configured conversation owns triage; an invalid override falls back rather than 500s. */
 function ticketIntakeConversation(env: Env): string {
-  const configured = env.TICKET_INTAKE_CONVERSATION
-  return configured && KEY_PATTERN.test(configured) ? configured : TICKET_INTAKE_CONVERSATION
+  return backend.workerRouteStep("ticketConversation", env.TICKET_INTAKE_CONVERSATION)
 }
 
-/**
- * Conversation DO handle that carries the key with every call. The DO checks
- * this forwarded value against its canonical id name before routing or seeding.
- */
-const API_OR_MCP = new RegExp("^(?:/v1(?:/|$)|/api/|/mcp(?:/branches)?$)")
-
 function isManualAdmission(parts: string[]): boolean {
-  return parts[1] === "conversations" && (parts[3] === "messages" ||
-    ["workspace/automation/run", "workspace/review/restore", WORKSPACE_PROJECT_SETUP_INTENT_PATH.slice(1), WORKSPACE_GITHUB_CI_PATH.slice(1)].includes(parts.slice(3).join("/")))
+  return backend.workerRouteStep("manualAdmission", "/" + parts.slice(3).join("/"), Number(parts[1] === "conversations"))
 }
 
 function isProjectSetupOperatorPath(url: URL): boolean {
   const parts = url.pathname.split("/").filter(Boolean)
-  return parts[0] === "api" && parts[1] === "conversations" && `/${parts.slice(3).join("/")}` === WORKSPACE_PROJECT_SETUP_INTENT_PATH
+  const scoped = parts[0] === "api" && parts[1] === "conversations"
+  return backend.workerRouteStep("operatorPath", "/" + parts.slice(3).join("/"), Number(scoped))
 }
 
-async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
-  if (providerPath.test(url.pathname)) return providerChannel(request, env, url)
-  if (isAgentToolRoute(url.pathname)) return agentToolRoute(request, env)
-  if (url.pathname.startsWith(webhookPrefix)) return webhookIngress(request, env, url)
-  if (url.pathname === "/mcp/branches") return branchMcpRoute(request, env, ctx)
+async function apiRoute(request: Request, env: Env, url: URL, { ctx, destination }: { ctx: ExecutionContext; destination: ReturnType<typeof workerDestination> }): Promise<Response> {
+  if (destination === "provider") return providerChannel(request, env, url)
+  if (destination === "api" && isAgentToolRoute(url.pathname)) return agentToolRoute(request, env)
+  if (destination === "automation") return webhookIngress(request, env, url)
+  if (destination === "branches") return branchMcpRoute(request, env, ctx)
   const account = accountRoute(request, env, url)
   if (account) return account
-  const mcp = url.pathname === "/mcp" ? await mcpRoute(request, env, ctx) : undefined
+  const mcp = destination === "mcp" ? await mcpRoute(request, env, ctx) : undefined
   if (mcp) return mcp
   const tenancy = await tenancyAdminRoute(request, env, url)
   if (tenancy) return tenancy
@@ -176,42 +160,29 @@ async function handleScopedApi(request: Request, env: Env, url: URL, { ctx, acto
   return scoped ?? handleApi(request, env, url, { ctx, githubCI: workReviewAuthority(actor), browser: actor.kind === "session" })
 }
 
-function workReviewAuthority(actor: AuthActor): boolean { return actor.kind === "session" || actor.token === "api" }
-
-function workspaceForwardHeaders(method: string, kind: string | undefined, githubCI: boolean): Record<string, string> {
-  const headers: Record<string, string> = {}
-  if (method !== "GET" && method !== "HEAD") headers["content-type"] = "application/json"
-  if (kind === "review" && githubCI) headers[WORKSPACE_GITHUB_CI_AUTHORITY_HEADER] = "1"
-  return headers
+function workReviewAuthority(actor: AuthActor): boolean {
+  const kind = actor.kind
+  return backend.workerRouteStep("reviewAuthority", kind, Number(kind === "bearer" && actor.token === "api"))
 }
 
-async function workspaceAccessMigrationRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
-  if (suffix.join("/") !== "workspace-access/migrate" || request.method !== "POST") return undefined
-  return conversation.fetch(`https://conversation${WORKSPACE_ACCESS_MIGRATE_PATH}`, { method: "POST" })
+function workspaceForwardHeaders(method: string, kind: string | undefined, githubCI: boolean): Record<string, string> {
+  return backend.workerRouteStep("workspaceHeaders", method, Number(kind === "review") + 2 * Number(githubCI))
 }
 
 async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, options: { record(): void; browser: boolean }): Promise<Response | undefined> {
-  return await conversationInteractionsRoute(request, suffix, conversation, options.record) ??
-    await workMessageReplayRoute(request, suffix, conversation, options.browser) ??
-    await workspaceAccessMigrationRoute(request, suffix, conversation) ?? nativeCheckGrantRevokeRoute(request, suffix, conversation)
-}
-
-async function workMessageReplayRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, browser: boolean): Promise<Response | undefined> {
-  if (suffix.join("/") !== "messages/replay") return undefined
-  if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
-  return messageRoute(request, conversation, undefined, { replayOnly: true, browser })
-}
-
-async function nativeCheckGrantRevokeRoute(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }): Promise<Response | undefined> {
-  if (suffix.length !== 3 || suffix[0] !== "native-check" || suffix[1] !== "grant" || suffix[2] !== "revoke") return undefined
-  if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
+  const interaction = await conversationInteractionsRoute(request, suffix, conversation, options.record)
+  if (interaction) return interaction
+  const plan = backend.workerRouteStep("scoped", "/" + suffix.join("/"), Number(request.method === "POST"))
+  if (!plan) return undefined
+  if (plan.action === "refuse") return new Response(plan.error, { status: plan.status, headers: { allow: plan.allow } })
+  if (plan.action === "replay") return messageRoute(request, conversation, undefined, { replayOnly: true, browser: options.browser })
+  if (plan.action === "migrate") return conversation.fetch(plan.url, { method: plan.method })
   const parsed = await parseObjectJson(request)
   if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-  if (Object.keys(parsed.value).length !== 1 || typeof parsed.value.turnID !== "string") {
-    return Response.json({ error: "turnID is required" }, { status: 400 })
-  }
-  return conversation.fetch("https://conversation/native-check/grant/revoke", {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(parsed.value),
+  const refusal = backend.workerRouteStep("revokeBody", typeof parsed.value.turnID, Object.keys(parsed.value).length)
+  if (refusal) return Response.json({ error: refusal.error }, { status: refusal.status })
+  return conversation.fetch(plan.url, {
+    method: plan.method, headers: { "content-type": "application/json" }, body: JSON.stringify(parsed.value),
   })
 }
 
@@ -321,16 +292,13 @@ async function handleApi(
   const conversation = conversationStub(env, key)
   const scopedOperation = await routeScopedApiOperations(request, suffix, conversation, { record: recordConversation, browser })
   if (scopedOperation) return scopedOperation
-  if (suffix.length === 2 && suffix[0] === "workspace" && ["profile", "discard"].includes(suffix[1]!)) {
-    const allowed = suffix[1] === "profile" ? ["GET", "PUT"] : ["GET", "POST"]
-    if (!allowed.includes(request.method)) return new Response("method not allowed", { status: 405, headers: { allow: allowed.join(", ") } })
-    return conversation.fetch(`https://conversation/workspace/${suffix[1]}${url.search}`, { method: request.method,
-      ...(request.method === "GET" ? {} : { headers: { "content-type": "application/json" }, body: request.body }) })
-  }
-  if (suffix.length === 2 && suffix[0] === "providers" && suffix[1] === "repair") {
-    if (request.method !== "GET" && request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "GET, POST" } })
-    return conversation.fetch(`https://conversation/providers/repair${url.search}`, { method: request.method,
-      ...(request.method === "POST" ? { headers: { "content-type": "application/json" }, body: request.body } : {}) })
+  const route = "/" + suffix.join("/")
+  const methodCode = ["", "GET", "PUT", "POST"].indexOf(request.method)
+  const proxy = backend.workerRouteStep("workspaceProxy", route, methodCode)
+  if (proxy) {
+    if ("error" in proxy) return new Response(proxy.error, { status: proxy.status, headers: { allow: proxy.allow } })
+    return conversation.fetch(proxy.url + url.search, { method: request.method,
+      ...(proxy.body ? { headers: { "content-type": "application/json" }, body: request.body } : {}) })
   }
 
   if (suffix[0] === "workspace" && ["automation", "checks", "publish", "review", "sync"].includes(String(suffix[1]))) {
@@ -342,107 +310,34 @@ async function handleApi(
     return response
   }
 
-  if (suffix.length === 2 && suffix[0] === "workspace" && suffix[1] === "repository") {
-    if (request.method !== "GET" && request.method !== "PUT") {
-      return Response.json({ error: "method not allowed" }, { status: 405, headers: { allow: "GET, PUT" } })
+  const operation = backend.workerRouteStep("operatorRoute", route, methodCode)
+  if (operation) {
+    if (operation.action === "refuse") {
+      return Response.json({ error: operation.error }, {
+        status: operation.status, ...(operation.allow ? { headers: { allow: operation.allow } } : {}),
+      })
     }
-    if (request.method === "GET") return conversation.fetch("https://conversation/workspace/repository")
+    if (operation.action === "read") return conversation.fetch(operation.url)
+    if (operation.action === "preview") return previewKind(url, kind => conversation.fetch(`${operation.url}?kind=${kind}`))
     const parsed = await parseObjectJson(request)
     if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-    return indexBrowserBranch(env, key, browser, await conversation.fetch("https://conversation/workspace/repository", {
-      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(parsed.value),
-    }))
-  }
-
-  if (suffix.length === 2 && suffix[0] === "workspace" && suffix[1] === "preflight") {
-    if (request.method !== "GET") {
-      return Response.json({ error: "method not allowed" }, { status: 405, headers: { allow: "GET" } })
+    if (operation.action === "index") {
+      return indexBrowserBranch(env, key, browser, await conversation.fetch(operation.url, {
+        method: operation.method, headers: { "content-type": "application/json" }, body: JSON.stringify(parsed.value),
+      }))
     }
-    // Inspection must not register a conversation or admit execution.
-    return conversation.fetch("https://conversation/workspace/preflight")
-  }
-
-  if (suffix.length === 1 && suffix[0] === "recovery") {
-    if (request.method === "GET") {
-      // Passive recovery inspection must not register the conversation.
-      return conversation.fetch("https://conversation/recovery")
-    }
-    if (request.method === "POST") {
-      const parsed = await parseObjectJson(request)
-      if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-      const recovery = recoveryRequest(parsed.value)
-      if (!recovery) return Response.json({ error: "action and SHA-256 expectedSnapshotID are required" }, { status: 400 })
-      const response = await conversation.fetch("https://conversation/recovery", {
-        method: "POST",
-        body: JSON.stringify(recovery),
+    const forward = async (body: unknown) => {
+      const response = await conversation.fetch(operation.url, {
+        method: operation.method,
+        ...(operation.json ? { headers: { "content-type": "application/json" } } : {}),
+        body: JSON.stringify(body),
       })
+      if (operation.record && response.ok) recordConversation()
       return new Response(response.body, { status: response.status, headers: response.headers })
     }
-    return Response.json({ error: "method not allowed" }, { status: 405 })
-  }
-
-  if (suffix.length === 2 && suffix[0] === "accounting" && suffix[1] === "cutover") {
-    if (request.method === "GET") {
-      // Read-only planning must not create/update the conversation registry.
-      return conversation.fetch("https://conversation/accounting/cutover")
-    }
-    if (request.method === "POST") {
-      const parsed = await parseObjectJson(request)
-      if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-      const expectedPlanID = parsed.value.expectedPlanID
-      if (typeof expectedPlanID !== "string" || !/^[a-f0-9]{64}$/.test(expectedPlanID)) {
-        return Response.json({ error: "expectedPlanID must be a SHA-256 plan id" }, { status: 400 })
-      }
-      const response = await conversation.fetch("https://conversation/accounting/cutover", {
-        method: "POST",
-        body: JSON.stringify({ expectedPlanID }),
-      })
-      if (response.ok) recordConversation()
-      return new Response(response.body, { status: response.status, headers: response.headers })
-    }
-    return Response.json({ error: "method not allowed" }, { status: 405 })
-  }
-
-  if (suffix.length === 2 && suffix[0] === "accounting" && suffix[1] === "reconciliation") {
-    if (request.method === "GET") {
-      const kind = url.searchParams.get("kind")
-      if (kind !== "observed_actual" && kind !== "acknowledged_unknown") {
-        return Response.json({ error: "kind must be observed_actual or acknowledged_unknown" }, { status: 400 })
-      }
-      return conversation.fetch(`https://conversation/accounting/reconciliation?kind=${kind}`)
-    }
-    if (request.method === "POST") {
-      const parsed = await parseObjectJson(request)
-      if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-      const response = await conversation.fetch("https://conversation/accounting/reconciliation", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(parsed.value),
-      })
-      if (response.ok) recordConversation()
-      return new Response(response.body, { status: response.status, headers: response.headers })
-    }
-    return Response.json({ error: "method not allowed" }, { status: 405 })
-  }
-
-  if (suffix.length === 2 && suffix[0] === "runtime" && suffix[1] === "upgrade") {
-    if (request.method === "GET") return conversation.fetch("https://conversation/runtime/upgrade")
-    if (request.method === "POST") {
-      const parsed = await parseObjectJson(request)
-      if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-      if (Object.keys(parsed.value).length !== 1 || typeof parsed.value.expectedPlanID !== "string" ||
-        !/^[a-f0-9]{64}$/.test(parsed.value.expectedPlanID)) {
-        return Response.json({ error: "expectedPlanID must be a SHA-256 plan id" }, { status: 400 })
-      }
-      const response = await conversation.fetch("https://conversation/runtime/upgrade", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ expectedPlanID: parsed.value.expectedPlanID }),
-      })
-      if (response.ok) recordConversation()
-      return new Response(response.body, { status: response.status, headers: response.headers })
-    }
-    return Response.json({ error: "method not allowed" }, { status: 405 })
+    if (operation.action === "recover") return recover(parsed.value, (action, expectedSnapshotID) => forward({ action, expectedSnapshotID }))
+    if (operation.action === "reconcile") return forward(parsed.value)
+    return applyPlan(operation.action, parsed.value, ({ expectedPlanID }) => forward({ expectedPlanID }))
   }
 
   if (request.method === "POST" && suffix.length === 1 && suffix[0] === "messages") {
@@ -461,33 +356,19 @@ async function handleApi(
   const turnRead = request.method === "GET" ? turnReadRoute(conversation, suffix, recordConversation) : undefined
   if (turnRead) return turnRead
 
-  if (request.method === "GET" && suffix.length === 1 && suffix[0] === "context") {
-    recordConversation()
-    return conversation.fetch("https://conversation/context")
+  if (request.method === "GET") {
+    const read = backend.workerRouteStep("readRoute", route)
+    if (read) {
+      if (read.record) recordConversation()
+      return conversation.fetch(read.url)
+    }
   }
-
-  if (request.method === "GET" && suffix.length === 1 && suffix[0] === "debug") {
-    recordConversation()
-    return conversation.fetch("https://conversation/debug")
-  }
-
-  if (request.method === "GET" && suffix.join("/") === "debug/messages") {
-    recordConversation()
-    return conversation.fetch("https://conversation/debug/messages")
-  }
-
-  if (request.method === "GET" && suffix.join("/") === "debug/providers") {
-    return conversation.fetch("https://conversation/debug/providers")
-  }
-
-  if (request.method === "POST" && suffix.join("/") === "debug/snapshot/invalidate") {
-    recordConversation()
-    return conversation.fetch("https://conversation/debug/snapshot/invalidate", { method: "POST" })
-  }
-
-  if (request.method === "POST" && suffix.length === 1 && suffix[0] === "recycle") {
-    recordConversation()
-    return conversation.fetch(`https://conversation/recycle${url.search}`, { method: "POST" })
+  if (request.method === "POST") {
+    const write = backend.workerRouteStep("writeRoute", route)
+    if (write) {
+      recordConversation()
+      return conversation.fetch(write.url + (write.query ? url.search : ""), { method: write.method })
+    }
   }
 
   if (request.method === "DELETE" && suffix.length === 0) {
@@ -495,11 +376,6 @@ async function handleApi(
     const res = await conversation.fetch("https://conversation/delete", { method: "DELETE" })
     if (res.ok) await settingsDo(env, "/conversations/delete", { key }).catch(() => undefined)
     return res
-  }
-
-  if (request.method === "GET" && suffix.length === 0) {
-    recordConversation()
-    return conversation.fetch("https://conversation/state")
   }
 
   if (request.method === "POST" && suffix.length === 2 && suffix[0] === "permissions") {

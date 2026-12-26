@@ -53,3 +53,36 @@ test "permission denial length is checked after the decision" {
     assert worker_step("permission", "always", 500) == r#""note""#
     assert worker_step("permission", "reject", 501) == r#"{"error":"message must be at most 500 characters"}"#
 }
+
+test "worker ingress distinguishes exact overrides and manual admission paths" {
+    assert worker_step("manualAdmission", "/messages/replay", 1) == "true"
+    assert worker_step("manualAdmission", "/messages-old", 1) == "false"
+    assert worker_step("manualAdmission", WR_GITHUB_CI_PATH, 0) == "false"
+    assert worker_step("operatorPath", WORKSPACE_PROJECT_SETUP_INTENT_PATH, 1) == "true"
+    assert worker_step("reviewAuthority", "bearer", 0) == "false"
+    assert worker_step("reviewAuthority", "session", 0) == "true"
+    assert worker_step("workspaceHeaders", "HEAD", 3) == r#"{"x-work-review-github-ci":"1"}"#
+    assert worker_step("ticketConversation", "../bad", 0) == r#""ticket-intake""#
+}
+
+test "scoped worker routes preserve method refusals and recording" {
+    assert worker_step("scoped", WAR_MIGRATE_PATH, 0) == "null"
+    assert worker_step("scoped", NCR_REVOKE_PATH, 0).contains("405")
+    assert worker_step("scoped", "/messages/replay", 1) == r#"{"action":"replay"}"#
+    assert worker_step("revokeBody", "string", 1) == "null"
+    assert worker_step("revokeBody", "string", 2).contains("turnID")
+    assert worker_step("workspaceProxy", "/workspace/profile", 3).contains("GET, PUT")
+    assert worker_step("workspaceProxy", "/providers/repair", 3).contains("true")
+    assert worker_step("readRoute", "/debug/providers", 0).contains("false")
+    assert worker_step("writeRoute", "/recycle", 0).contains("true")
+}
+
+test "worker operator route flags distinguish passive reads and writes" {
+    assert worker_step("operatorRoute", "/workspace/preflight", 2).contains("405")
+    assert worker_step("operatorRoute", "/accounting/reconciliation", 1).contains("preview")
+    assert worker_step("operatorRoute", "/runtime/upgrade", 3).contains(r#""json":true,"record":true"#)
+    assert worker_step("operatorRoute", "/accounting/cutover", 3).contains(r#""json":false,"record":true"#)
+    assert worker_step("operatorRoute", "/recovery", 3).contains(r#""json":false,"record":false"#)
+    assert worker_step("planID", "bad", 0) == "false"
+    assert worker_step("previewKind", "acknowledged_unknown", 0) == "true"
+}

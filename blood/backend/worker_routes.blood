@@ -1,9 +1,112 @@
 namespace aboiteau.backend
 
+// Return a static dispatch table. The host matches the URL locally so that
+// webhook credentials in path segments never enter reusable Wasm memory.
+priv fn worker_dispatch_table() -> str {
+    let exact = std.json.object()
+    for pair in [
+        ["/health", "health"], [WPF_FEEDBACK_REPORT_PATH, "feedback"],
+        [FEEDBACK_WEBHOOK_PATH, "feedback"], ["/api/webhooks/github/tickets", "tickets"],
+        ["/api/onboarding/github/callback", "callback"], ["/v1", "provider"],
+        ["/mcp", "mcp"], ["/mcp/branches", "branches"],
+    ] {
+        exact.push(pair[0], .Str { value: pair[1].clone() })
+    }
+    let prefixes = std.json.object()
+    for pair in [
+        ["/api/check-collector/", "collector"], ["/api/webhooks/github/", "github"],
+        ["/v1/", "provider"], [AWR_PREFIX, "automation"], ["/api/", "api"],
+        ["${WAR_CONNECT_PATH}/", "connect"],
+    ] {
+        prefixes.push(pair[0], .Str { value: pair[1].clone() })
+    }
+    let table = std.json.object()
+    table.push("exact", exact.finish())
+    table.push("prefixes", prefixes.finish())
+    table.push("fallback", .Str { value: "slack" })
+    std.json.encode<std.json.Value>(table.finish())
+}
+
 // One observation per step. IDs have already passed through safeDecode,
 // including the host UTF-8 decoder's handling of a leading BOM.
 priv fn worker_step(op: str, value: str, count: u32) -> str {
     match op {
+        "operatorRoute" => {
+            let path = value
+            let target = "https://conversation$path"
+            if path == "/workspace/repository" || path == "/workspace/preflight" {
+                if count == 1 { return "{\"action\":\"read\",\"url\":\"$target\"}" }
+                if path == "/workspace/preflight" { return r#"{"action":"refuse","status":405,"error":"method not allowed","allow":"GET"}"# }
+                if count != 2 { return r#"{"action":"refuse","status":405,"error":"method not allowed","allow":"GET, PUT"}"# }
+                return "{\"action\":\"index\",\"url\":\"$target\",\"method\":\"PUT\"}"
+            }
+            let action = match path {
+                "/recovery" => "recover",
+                "/accounting/cutover" => "cutover",
+                "/accounting/reconciliation" => "reconcile",
+                "/runtime/upgrade" => "upgrade",
+                _ => { return "null" }
+            }
+            if count == 1 {
+                let read = if action == "reconcile" { "preview" } else { "read" }
+                return "{\"action\":\"$read\",\"url\":\"$target\"}"
+            }
+            if count != 3 { return r#"{"action":"refuse","status":405,"error":"method not allowed"}"# }
+            let json = if action == "upgrade" || action == "reconcile" { "true" } else { "false" }
+            let record = if action == "recover" { "false" } else { "true" }
+            "{\"action\":\"$action\",\"url\":\"$target\",\"method\":\"POST\",\"json\":$json,\"record\":$record}"
+        },
+        "planID" => if runtime_upgrade_sha256_text(value) { "true" } else { "false" },
+        "previewKind" => if value == "observed_actual" || value == "acknowledged_unknown" { "true" } else { "false" },
+        "scoped" => {
+            if value == WAR_MIGRATE_PATH {
+                return if count == 1 { r#"{"action":"migrate","method":"POST","url":"https://conversation/workspace-access/migrate"}"# } else { "null" }
+            }
+            if value != "/messages/replay" && value != NCR_REVOKE_PATH { return "null" }
+            if count != 1 { return r#"{"action":"refuse","status":405,"error":"method not allowed","allow":"POST"}"# }
+            if value == "/messages/replay" { return r#"{"action":"replay"}"# }
+            r#"{"action":"revoke","method":"POST","url":"https://conversation/native-check/grant/revoke"}"#
+        },
+        "revokeBody" => if count == 1 && value == "string" { "null" }
+            else { r#"{"status":400,"error":"turnID is required"}"# },
+        "readRoute" => {
+            if value == "/" { return r#"{"record":true,"url":"https://conversation/state"}"# }
+            if value == "/debug/providers" { return r#"{"record":false,"url":"https://conversation/debug/providers"}"# }
+            if value == "/context" || value == "/debug" || value == "/debug/messages" {
+                return "{\"record\":true,\"url\":\"https://conversation$value\"}"
+            }
+            "null"
+        },
+        "writeRoute" => match value {
+            "/recycle" => r#"{"url":"https://conversation/recycle","query":true,"method":"POST"}"#,
+            "/debug/snapshot/invalidate" => r#"{"url":"https://conversation/debug/snapshot/invalidate","query":false,"method":"POST"}"#,
+            _ => "null",
+        },
+        "workspaceProxy" => {
+            let allow = match value {
+                "/workspace/profile" => "GET, PUT",
+                "/workspace/discard" | "/providers/repair" => "GET, POST",
+                _ => { return "null" }
+            }
+            let allowed = count == 1 || (count == 2 && value == "/workspace/profile") ||
+                (count == 3 && value != "/workspace/profile")
+            if !allowed { return "{\"status\":405,\"error\":\"method not allowed\",\"allow\":\"$allow\"}" }
+            let body = if count == 1 { "false" } else { "true" }
+            "{\"url\":\"https://conversation$value\",\"body\":$body}"
+        },
+        "dispatch" => worker_dispatch_table(),
+        "ticketConversation" => std.json.encode<str>(if is_conversation_key(value) { value } else { "ticket-intake" }),
+        "manualAdmission" => if count == 1 && (value == "/messages" || value.starts_with("/messages/") ||
+            value == AM_MANUAL_RUN_PATH || value == WR_RESTORE_PATH ||
+            value == WORKSPACE_PROJECT_SETUP_INTENT_PATH || value == WR_GITHUB_CI_PATH) { "true" } else { "false" },
+        "operatorPath" => if count == 1 && value == WORKSPACE_PROJECT_SETUP_INTENT_PATH { "true" } else { "false" },
+        "workspaceHeaders" => {
+            let headers = std.json.object()
+            if value != "GET" && value != "HEAD" { headers.push("content-type", .Str { value: "application/json" }) }
+            if count == 3 { headers.push(WR_GITHUB_CI_AUTHORITY_HEADER, .Str { value: "1" }) }
+            std.json.encode<std.json.Value>(headers.finish())
+        },
+        "reviewAuthority" => if value == "session" || count == 1 { "true" } else { "false" },
         "authProvider" => {
             if value == "/api/auth/slack" || value.starts_with("/api/auth/slack/") { return r#""slack""# }
             if value == "/api/auth" || value.starts_with("/api/auth/") { return r#""email""# }

@@ -4,7 +4,34 @@ type Failure = { status: 400 | 401 | 503; error: string }
 type Read = { effect: "fetch" | "recordFetch"; url: string }
 type Interaction = { effect: "recordForward"; url: string }
 
+type Destination = "health" | "collector" | "feedback" | "tickets" | "github" | "callback" |
+  "provider" | "automation" | "api" | "branches" | "mcp" | "connect" | "slack"
+type DispatchTable = {
+  exact: Record<string, Destination>
+  prefixes: Record<string, Destination>
+  fallback: Destination
+}
+
+type MethodRefusal = { status: 405; error: string; allow: string }
 interface WorkerSteps {
+  operatorRoute: { action: "refuse"; status: 405; error: string; allow?: string } |
+    { action: "read"; url: string } | { action: "preview"; url: string } |
+    { action: "index"; method: "PUT"; url: string } |
+    { action: "recover" | "cutover" | "upgrade" | "reconcile"; method: "POST"; url: string; record: boolean; json: boolean } | null
+  planID: boolean
+  previewKind: boolean
+  scoped: ({ action: "refuse" } & MethodRefusal) | { action: "replay" } |
+    { action: "revoke" | "migrate"; method: "POST"; url: string } | null
+  revokeBody: Failure | null
+  readRoute: { record: boolean; url: string } | null
+  writeRoute: { method: "POST"; query: boolean; url: string } | null
+  workspaceProxy: MethodRefusal | { url: string; body: boolean } | null
+  dispatch: DispatchTable
+  manualAdmission: boolean
+  operatorPath: boolean
+  reviewAuthority: boolean
+  ticketConversation: string
+  workspaceHeaders: Record<string, string>
   authProvider: "email" | "slack" | null
   permission: "decision" | "note" | { error: string }
   permissionTarget: Failure | { url: string; method: "POST" }
@@ -50,4 +77,14 @@ export const workerRoutesBackend = {
     return JSON.parse(callOut((out, size) =>
       wasm.worker_route_step(firstPointer, firstLength, secondPointer, secondLength, count, out, size)))
   },
+}
+
+const table = workerRoutesBackend.workerRouteStep("dispatch")
+const prefixes = Object.entries(table.prefixes)
+export function workerDestination(pathname: string): Destination {
+  if (Object.hasOwn(table.exact, pathname)) return table.exact[pathname] ?? table.fallback
+  for (const [prefix, destination] of prefixes) {
+    if (pathname.startsWith(prefix)) return destination
+  }
+  return table.fallback
 }

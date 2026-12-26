@@ -1,3 +1,5 @@
+import { workerDestination } from "../src/blood/api-worker-routes"
+import { wasm } from "../src/blood/runtime"
 import { expect, test } from "bun:test"
 import { backend } from "../src/blood/backend"
 
@@ -31,4 +33,20 @@ test("settings planning keeps arbitrary JSON in the host and preserves forwardin
       kind: "forward", path: "/automation-webhook-settings", fields: ["userID", "input"],
     })
   }
+})
+
+test("Worker dispatch respects exact paths, prefix order and credential boundaries", () => {
+  const token = crypto.randomUUID()
+  const { prefix } = backend.automationWebhookRouteConstants()
+  expect(workerDestination(prefix + token)).toBe("automation")
+  expect(Buffer.from(wasm.memory.buffer).includes(token)).toBe(false)
+  expect(workerDestination("/api/webhooks/github/tickets")).toBe("tickets")
+  expect(workerDestination("/api/webhooks/github/tickets/")).toBe("github")
+  expect(workerDestination("/api/check-collector")).toBe("api")
+  expect(workerDestination("/api/check-collector/pending")).toBe("collector")
+  expect(workerDestination("/api")).toBe("slack")
+  expect(workerDestination("/v1")).toBe("provider")
+  expect(workerDestination("/v10")).toBe("slack")
+  expect(workerDestination("/mcp/branches")).toBe("branches")
+  expect(workerDestination("/mcp/branches/")).toBe("slack")
 })
