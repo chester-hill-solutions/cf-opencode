@@ -1,3 +1,4 @@
+import { activeLease, currentBudget, leaseLimits } from "./blood/api-settings-budget.js"
 import { operatorInventory } from "./blood/api-settings-sources.js"
 import { providerAlarm, providerSettingsRoute } from "./provider-channel/jobs"
 import { DurableObject } from "cloudflare:workers"
@@ -62,8 +63,6 @@ import {
 
 /** How long a GitHub OAuth state value stays usable. */
 const OAUTH_STATE_TTL_MS = 10 * 60_000
-/** How long a conversation's container lease lasts without a heartbeat. */
-const LEASE_TTL_MS = 10 * 60_000
 const LEASE_PREFIX = "lease:"
 const agentRoutes = new Map([["/agent-internet", updateInternetBounds], ["/agent-providers", providerStoreRoute], ["/agent-name-quota", agentNameQuota]])
 /** Days of per-day counters, alerts and usage ledger entries to keep. */
@@ -439,7 +438,7 @@ export class Settings extends DurableObject<Env> {
     const entries = await this.ctx.storage.list<number>({ prefix: LEASE_PREFIX })
     const active: Array<{ id: string; expiresAt: number }> = []
     for (const [key, expiresAt] of entries) {
-      if (expiresAt > now) active.push({ id: key.slice(LEASE_PREFIX.length), expiresAt })
+      if (activeLease(expiresAt, now)) active.push({ id: key.slice(LEASE_PREFIX.length), expiresAt })
       else await this.ctx.storage.delete(key)
     }
     return active
@@ -454,34 +453,7 @@ export class Settings extends DurableObject<Env> {
       this.ctx.storage.list<ReservationHold>({ prefix: "reservation:" }),
       this.current(),
     ])
-    const blockers: string[] = []
-    let actualUSD = 0
-    let reservedUSD = 0
-    for (const [key, entry] of dayEntries) {
-      if (legacyReservationOwner(key) !== undefined || entry.reserved === true) continue
-      if (entry.costUSD !== undefined && !validAmount(entry.costUSD)) blockers.push("malformed_current_day_usage")
-      actualUSD += finiteAmount(entry.costUSD)
-    }
-    for (const [key, entry] of allUsage) {
-      if (legacyReservationOwner(key) === undefined) continue
-      if (entry.costUSD !== undefined && !validAmount(entry.costUSD)) blockers.push("malformed_current_budget_hold")
-      reservedUSD += finiteAmount(entry.costUSD)
-    }
-    for (const entry of reservations.values()) {
-      if (entry.costUSD !== undefined && !validAmount(entry.costUSD)) blockers.push("malformed_current_budget_hold")
-      reservedUSD += finiteAmount(entry.costUSD)
-    }
-    const budgetUSD = settings.dailyBudgetUSD
-    const admittedUSD = actualUSD + reservedUSD
-    return {
-      date,
-      actualUSD,
-      reservedUSD,
-      budgetUSD,
-      admittedUSD,
-      remainingUSD: budgetUSD > 0 ? Math.max(0, budgetUSD - admittedUSD) : null,
-      blockers: [...new Set(blockers)].sort(),
-    }
+    return currentBudget(date, { dayEntries, allUsage, reservations }, settings)
   }
 
   /**
@@ -490,11 +462,7 @@ export class Settings extends DurableObject<Env> {
    */
   private async acquireLease(id: string, ttlMs?: number): Promise<Response> {
     const settings = await this.current()
-    const cap = Math.max(1, settings.maxContainers ?? 2)
-    const ttl = Math.min(
-      Math.max(Number(ttlMs ?? LEASE_TTL_MS) || LEASE_TTL_MS, 60_000),
-      6 * 60 * 60_000,
-    )
+    const { cap, ttl } = leaseLimits(settings.maxContainers, ttlMs)
     const active = await this.activeLeases()
     const decision = decideContainerLease({ leases: active, id, now: Date.now(), ttlMs: ttl, cap })
     if (!decision.grant) {

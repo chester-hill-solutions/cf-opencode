@@ -6025,3 +6025,37 @@ present, 20 warmups and 100 samples, milliseconds per inventory (median / p95):
 The scalar path removes repeated whole-row JSON encoding and decoding. Both
 paths still pay for Wasm key classification. Timings exclude storage and
 network I/O.
+
+### Settings current budget and container leases (2026-12-26)
+
+`settings_budget.blood` selects entries using the existing reservation key
+parser. The day scan excludes legacy keys before the host reads `reserved`.
+The second scan collects only legacy holds. Modern reservations continue that
+same running sum, preserving rounding. Scalar `f64` calls reuse the ledger's
+finite, nonnegative validation and reservation positive-amount check. The host
+reads cost presence, validity and contribution separately and fetches the
+budget after all three scans. Blood computes admitted and remaining USD and
+returns distinct blockers in lexical order. A negative remaining sentinel
+means no limit. Overflow stays on the numeric ABI until response encoding.
+
+`leases.blood` shares expiry and cap checks with `decide_container_lease` and
+applies the duration default and bounds. Settings still samples time before
+listing leases, awaits each expired deletion in order, then takes the second
+timestamp for admission. The host retains request coercion, native errors,
+storage, response construction and transactions. Malformed stored costs use
+the existing JSON amount helper. Malformed budget and expiry values retain
+JS comparison and arithmetic semantics, including mixed BigInt errors.
+
+Differential against the extracted `4cfaafee` methods: 3,696 budget combinations,
+484 getter mutation/throw cases, 10,000 seeded nonnegative binary64 bit patterns
+and 682 lease cases matched (values, property order, read traces and errors).
+`tests/settings-budget.test.ts` covers skipped entries, changing getters,
+rounding, overflow, native exceptions, expiry and TTL limits. Native filters:
+`settings_budget`, `settings_reservations`, `decideContainerLease`.
+
+Bun 1.4.4 in-memory benchmark, 100 day rows, those same rows plus 25 legacy
+holds in the all-usage scan, and 25 reservations: median / p95 **0.034 / 0.049 ms**
+versus **0.163 / 0.210 ms** previously (20 warmups, 100 samples). For 100
+expiry comparisons, median / p95 was 0.25 / 0.81 µs versus 0.36 / 0.76 µs
+(500 warmups, 1,000 samples of 20 scans with one limits calculation per sample).
+These timings exclude storage and HTTP.

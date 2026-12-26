@@ -387,7 +387,6 @@
       "src/settings-do.ts:complexity:Async arrow function has a complexity of 11. Maximum allowed is 10.#1",
       "src/settings-do.ts:complexity:Async arrow function has a complexity of 13. Maximum allowed is 10.#1",
       "src/settings-do.ts:complexity:Async arrow function has a complexity of 45. Maximum allowed is 10.#1",
-      "src/settings-do.ts:complexity:Async method 'currentBudgetBasis' has a complexity of 14. Maximum allowed is 10.#1",
       "src/settings-do.ts:complexity:Async method 'handle' has a complexity of 133. Maximum allowed is 10.#1",
       "src/settings-do.ts:complexity:Async method 'operatorReconciliationSnapshot' has a complexity of 48. Maximum allowed is 10.#1",
       "src/settings-do.ts:complexity:Async method 'prune' has a complexity of 15. Maximum allowed is 10.#1",

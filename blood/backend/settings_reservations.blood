@@ -103,9 +103,13 @@ priv fn sr_finite_nonnegative_value(value: std.json.Value) -> Option<f64> {
     if std.f64.is_finite(parsed) && parsed >= 0.0 { .Some(parsed) } else { .None }
 }
 
+priv fn sr_positive_number(value: f64) -> f64 {
+    if std.f64.is_finite(value) && value > 0.0 { value } else { 0.0 }
+}
+
 priv fn sr_positive(value: std.json.Value) -> f64 {
     match sr_number(value) {
-        .Some(v) => if std.f64.is_finite(v) && v > 0.0 { v } else { 0.0 },
+        .Some(v) => sr_positive_number(v),
         .None => 0.0,
     }
 }
