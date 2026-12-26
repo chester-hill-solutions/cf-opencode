@@ -5353,3 +5353,37 @@ the boundary adds encoding and plan allocation.
 Blood check and lint passed with zero findings, 1,441 Blood tests passed
 (four new), and three targeted Bun suites passed 50 tests. Typecheck and
 quality passed without ratchet increases.
+
+### Wave added on 2026-12-25 (workspace team routes)
+
+`workspace_team_request` plans team, bootstrap and Slack operations before
+the host reads a body. Its second phase checks object shape before tenant
+or invitation role. Bootstrap shares the directory store's action allowlist.
+Only team routes validate the request tenant; bootstrap and Slack retain
+their caller-supplied scope. The portal passes ASCII control fields and
+presence flags. Request parsing, opaque JSON, Settings calls, D1 rows and
+selector assembly with JavaScript `join` stay in TypeScript.
+
+An omitted selector discovers hints, retaining duplicates and input order
+while isolating each lookup failure. Null and empty selectors return no
+options. Explicit selection bypasses hints and propagates lookup errors.
+A 403 suppresses options before JSON parsing. Only a live member or admin
+with a truthy incarnation reaches the ordered agent query.
+
+Against `git show c2d70706:src/workspace-team-route.ts`, 2,632 Bun cases
+matched with mocked Settings and D1. Comparisons included status, headers,
+body text and consumption, returned options, thrown names and messages,
+outbound payloads and ordered binding calls. Cases covered malformed JSON,
+4,096/16,384-byte limits, invalid UTF-16, tenant boundaries, roles,
+incarnations, rejected hints and duplicate tenants.
+
+Median microseconds per mocked call before → after (two warm-up and seven
+alternating measured batches of 300): members GET 5.19 → 10.03, bootstrap
+invite 15.30 → 19.75, selected options 3.72 → 8.99, six hints 25.81 → 45.61.
+The extra JSON calls add overhead per lookup. These timings exclude real
+binding latency.
+
+The 18,114,950-byte Wasm has zero imports and SHA-256
+`a534e733bc1649c526b9ff84986b34dcfc3f58392e47cb3e44a6181fba436f51`.
+Blood check and lint passed, as did 1,445 Blood tests (four new) and 25
+targeted Bun tests across four suites.

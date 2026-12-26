@@ -1,0 +1,42 @@
+namespace aboiteau.backend
+
+priv fn wtr_test(input: str) -> str {
+    let out: [u8; 256] = [0; 256]
+    let size = workspace_team_request_abi(std.bytes.of_str(input), mut out)
+    if size < 0 { return "refused" }
+    std.text.from_utf8_slice(out[0..size.to_u64()]) ?? ""
+}
+
+test "workspace team routes gate settings before operations and restrict bootstrap" {
+    assert wtr_test(r#"{"step":"start","route":"bootstrap","method":"PATCH","suffix":"members"}"#) == r#"{"action":"reject","status":503,"error":"Workspace unavailable"}"#
+    assert wtr_test(r#"{"step":"start","route":"bootstrap","settings":true,"method":"PATCH","suffix":"members"}"#).contains("Unknown operation")
+    assert wtr_test(r#"{"step":"start","route":"team","method":"POST","suffix":"invitations/preview"}"#).contains(r#""limit":4096,"fromBody":true"#)
+    assert wtr_test(r#"{"step":"start","route":"slack","method":"GET"}"#).contains(r#""limit":0"#)
+    assert wtr_test(r#"{"step":"start","route":"slack","method":"PUT"}"#).contains("16384")
+}
+
+test "workspace team body shape precedes role and tenant checks" {
+    assert wtr_test(r#"{"step":"body","bootstrap":true,"action":"invite"}"#).contains("Invalid request")
+    assert wtr_test(r#"{"step":"body","object":true,"bootstrap":true,"action":"invite","role":"member"}"#).contains("Administrator role required")
+    assert wtr_test(r#"{"step":"body","object":true,"bootstrap":true,"action":"invite","role":"admin"}"#).contains("send")
+    assert wtr_test(r#"{"step":"body","object":true,"tenant":"_bad"}"#).contains("Invalid workspace")
+}
+
+test "workspace team discovery distinguishes omitted, null, legacy and explicit selectors" {
+    assert wtr_test(r#"{"step":"options"}"#).contains("hints")
+    assert wtr_test(r#"{"step":"options","selector":null}"#).contains("empty")
+    assert wtr_test(r#"{"step":"options","selector":"team::other","fallback":"default"}"#).contains("empty")
+    assert wtr_test(r#"{"step":"options","selector":"legacy","fallback":"default"}"#).contains("default")
+    assert wtr_test(r#"{"step":"options","selector":"team:t-2:a:10:i"}"#).contains(r#""tenant":"t-2""#)
+}
+
+test "workspace team lookup requires delegated membership and incarnation" {
+    assert wtr_test(r#"{"step":"access","status":403,"ok":false}"#).contains("empty")
+    assert wtr_test(r#"{"step":"access","status":500,"ok":false}"#).contains("Workspace unavailable")
+    assert wtr_test(r#"{"step":"membership","role":"owner","incarnation":true}"#).contains("empty")
+    assert wtr_test(r#"{"step":"membership","role":"admin","incarnation":false}"#).contains("empty")
+    assert wtr_test(r#"{"step":"membership","role":"member","incarnation":true}"#).contains("agents")
+    assert wtr_test("[]") == "refused"
+    let tiny: [u8; 1] = [0; 1]
+    assert workspace_team_request_abi(std.bytes.of_str(r#"{"step":"options"}"#), mut tiny) == -1
+}
