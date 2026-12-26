@@ -6006,3 +6006,26 @@ warmups then 21 alternating batches of 1,000): prepare 0.47 → 0.61,
 confirm 0.61 → 1.12, request 1.69 → 2.16. Zero-import Wasm: 18,437,952
 bytes, SHA-256
 `e733421c9b3a5d25f4fde498d5e32e520d6d38a56c5c9a1ebe087ee86bcdf05c`.
+
+### Repository broker authority
+
+`repository_broker.blood` extends the cached provider broker plan with
+ordered eligibility, target, checkout, settings, credential and decision
+checks, the turn pattern, refusal text and three-call limit. The typed
+portal runs lazy host predicates. Binding, owner and settings reads still
+start together; both settings fetches and both JSON reads remain paired.
+The host checks the provider key before the turn ID and hashes the ordered
+identity only after objective approval. Private values stay with the host.
+
+`repository_requested_usd` multiplies the channel reservation by the call
+limit. `repository_budget_exceeded` takes four f64 scalars and checks
+`(spent + reserved) + requested * slots` with the objective tolerance.
+Daily headroom retains its positive-limit guard and lazy usage read.
+
+Against `0380a1e4`, 108 synthetic Bun cases matched results, errors and
+ordered mock traces, including injected failures. Another 8,568 numeric
+comparisons matched the original envelope across sibling counts, rounding
+boundaries and nonfinite values. Warm median time per successful mock
+authorization rose from 1.78 to 4.69 µs (four warmups, 21 alternating
+batches of 1,000, no external I/O). Zero-import Wasm: 18,440,856 bytes,
+SHA-256 `66bef87bdfb2aeee10e4b73dff460fbef4326c57a3946c7f86e60748723f7c92`.

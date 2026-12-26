@@ -10,11 +10,13 @@ import { agentSettingsName } from "../vault"
 import { ownerIdentity } from "../workspace-owner-identity"
 import { parseWorkspaceRepositoryReceipt, sameWorkspaceRepositorySelection, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import { brokerEnabled, openAIKey } from "./keys"
-import { modelReservationUSD } from "./model"
+import { providerBroker } from "../blood/api-provider-broker"
 import { channelModel } from "./types"
 
-export const callLimit = 3
-export const denied = () => new Error("Repository broker unavailable")
+const { repository, checkGuards } = providerBroker
+const turnPattern = new RegExp(repository.turnPattern)
+export const callLimit = repository.callLimit
+export const denied = () => new Error(repository.unavailable)
 
 // Host-only facts. Re-read the live turn, trusted checkout receipt, grant,
 // and objective spend outside this port. No fields come from repository HTTP.
@@ -37,8 +39,13 @@ export type RepositoryHost = {
 }
 
 function eligible(env: Env, intent: ObjectiveIntent) {
-  return brokerEnabled(env) && !env.CONTAINER_URL && env.WORKSPACE_PINNED_STARTS === "true"
-    && intent.operation === "dispatch" && intent.audience === "repository-broker"
+  return checkGuards(repository.eligible, {
+    enabled: () => brokerEnabled(env),
+    local: () => !env.CONTAINER_URL,
+    pinned: () => env.WORKSPACE_PINNED_STARTS === "true",
+    dispatch: () => intent.operation === repository.operation,
+    audience: () => intent.audience === repository.label,
+  })
 }
 
 async function checkBinding(env: Env, turn: RepositoryTurn) {
@@ -47,40 +54,58 @@ async function checkBinding(env: Env, turn: RepositoryTurn) {
   const scope = await resolveBranchScope(authorization, env)
   if (scope instanceof Response || scope.branches.length !== 1) throw denied()
   const target = scope.branches[0]
-  if (target?.key !== key || target.slot !== intent.slot) throw denied()
+  if (!target || !checkGuards(repository.target, {
+    key: () => target.key === key,
+    slot: () => target.slot === intent.slot,
+  })) throw denied()
   const receipt = parseWorkspaceRepositoryReceipt(turn.repository)
-  if (!sameWorkspaceRepositorySelection(receipt, target.selection) || receipt.baseCommit !== scope.expectedBaseCommit) throw denied()
+  if (!checkGuards(repository.checkout, {
+    selection: () => sameWorkspaceRepositorySelection(receipt, target.selection),
+    commit: () => receipt.baseCommit === scope.expectedBaseCommit,
+  })) throw denied()
   return { scope, receipt }
 }
 
 async function settingsFor(env: Env, actor: AgentRef) {
   const service = env.SETTINGS.getByName(agentSettingsName(actor))
   const [config, today] = await Promise.all([service.fetch("https://settings/get"), service.fetch("https://settings/usage/today")])
-  if (!config.ok || !today.ok) throw denied()
+  if (!checkGuards(repository.responsesOK, { config: () => config.ok, today: () => today.ok })) throw denied()
   const [settings, usage] = await Promise.all([
     config.json<HarnessSettings>(), today.json<{ date: string; admittedUSD: number; historicalUsageUnreconciled: boolean }>(),
   ])
-  if (usage.historicalUsageUnreconciled !== false || usage.date !== new Date().toISOString().slice(0, 10)) throw denied()
-  if (settings.dailyBudgetUSD > 0 && exceedsObjectiveBudget(usage.admittedUSD, settings.dailyBudgetUSD)) throw denied()
-  if (settings.model !== "openai/" + channelModel || internetPolicy(settings).length) throw denied()
+  if (!checkGuards(repository.usage, {
+    reconciled: () => usage.historicalUsageUnreconciled === false,
+    current: () => usage.date === new Date().toISOString().slice(0, 10),
+    budget: () => !(settings.dailyBudgetUSD > 0 && exceedsObjectiveBudget(usage.admittedUSD, settings.dailyBudgetUSD)),
+    model: () => settings.model === "openai/" + channelModel,
+    isolated: () => !internetPolicy(settings).length,
+  })) throw denied()
   return settings
+}
+
+function hasCredentials<T>(facts: { owner: T | undefined; revision?: number }): facts is { owner: T; revision: number } {
+  return checkGuards(repository.credential, { owner: () => !!facts.owner, revision: () => !!facts.revision })
 }
 
 async function authorizeTurn(env: Env, turn: RepositoryTurn, actor: AgentRef) {
   const { snapshot, intent, key, turnID } = turn
-  const [{ scope, receipt }, owner, settings] = await Promise.all([checkBinding(env, turn), ownerIdentity(env, actor), settingsFor(env, actor)])
-  const revision = settings.onboarding.providerRevision
-  if (!owner || !revision || !await openAIKey(env, actor, revision)) throw denied()
-  if (!/^turn_[a-zA-Z0-9_-]{1,120}$/.test(turnID)) throw denied()
+  const [{ scope, receipt }, identityOwner, settings] = await Promise.all([checkBinding(env, turn), ownerIdentity(env, actor), settingsFor(env, actor)])
+  const credentials = { owner: identityOwner, revision: settings.onboarding.providerRevision }
+  if (!hasCredentials(credentials)) throw denied()
+  const { owner, revision } = credentials
+  if (!await openAIKey(env, actor, revision)) throw denied()
+  if (!turnPattern.test(turnID)) throw denied()
   // Conservative envelope for the bounded read/edit/finish loop across every
   // sibling. Settings still acquires one real hold for each actual attempt.
-  const budget = { ...snapshot.budget, requestedUSD: modelReservationUSD * callLimit }
-  const envelope = budget.spentUSD + budget.reservedUSD + budget.requestedUSD * snapshot.parent.slots.length
-  if (exceedsObjectiveBudget(envelope, snapshot.parent.budgetUSD)) throw denied()
+  const budget = { ...snapshot.budget, requestedUSD: providerBroker.requestedUSD() }
+  if (providerBroker.budgetExceeded(budget.spentUSD, budget.reservedUSD, snapshot.parent.slots.length, snapshot.parent.budgetUSD)) throw denied()
   const result = await decideObjectiveAuthority({
     ...snapshot, budget, scope, subjectID: owner.hash, actor, now: Date.now(), intent,
   })
-  if (result.decision !== "allow" || !result.fingerprint) throw denied()
+  if (!checkGuards(repository.decision, {
+    allow: () => result.decision === "allow",
+    fingerprint: () => !!result.fingerprint,
+  })) throw denied()
   const identity = [key, turnID, receipt.bindingID, result.fingerprint, revision, settings.version, channelModel]
   return { actor, revision, key, receipt, generation: turn.generation, fingerprint: await sha256Hex(JSON.stringify(identity)), permissions: settings.permissions }
 }
