@@ -5981,3 +5981,28 @@ batches of 500 after three warmups): status 0.96 → 1.28, start 1.48 →
 1.96, read 1.17 → 1.53, cancel 1.22 → 1.62, admission conflict 1.05 →
 1.43. Zero-import Wasm: 18,435,240 bytes, SHA-256
 `d2893877f0502867d758c647f98a57416cb2b403b32e3e1c617d4217c907eb35`.
+
+### Repository broker
+
+The existing `provider_broker_plan` export now includes the repository
+guard order, image suffix pattern, startup isolation flag, label, lifetime
+and proof version. The typed provider broker portal caches the plan.
+Host callbacks stop on the first failed predicate, including before label
+reads, clock reads and receipt comparison. The image pattern checks only
+the suffix; the runtime upgrade validator imposes additional prefix rules.
+
+The host keeps native exceptions, parallel verification, grant creation,
+storage transactions, interception, inference and settlement. No session,
+image, receipt, proof, credential or model payload crosses into Blood.
+The broker shares the provider refusal mapping and completion plan.
+Unknown outcomes leave the hold untouched. Reported calls settle before
+the final authority check and serialization.
+
+Against `78cf3f86`, 642 synthetic Bun cases matched results, errors and
+ordered mock traces across the three exports, including injected getter
+and I/O failures, expiry equality, malformed labels and uncertain calls.
+Warm median µs per successful call (original → port, mocked I/O, three
+warmups then 21 alternating batches of 1,000): prepare 0.47 → 0.61,
+confirm 0.61 → 1.12, request 1.69 → 2.16. Zero-import Wasm: 18,437,952
+bytes, SHA-256
+`e733421c9b3a5d25f4fde498d5e32e520d6d38a56c5c9a1ebe087ee86bcdf05c`.
