@@ -124,6 +124,52 @@ describe("ConversationStore", () => {
     expect(canTransition("settling", "admitting")).toBe(false)
   })
 
+  test("permission snapshots preserve native holes, duplicates and saved row identity", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const saved = { sessionID: "s", attempts: 3, delivered: true, nextAttemptAt: 8 }
+    const original = { sessionID: "s", pending: { a: "s", b: "s" }, permissionNotifications: { a: saved, b: saved } }
+    storage.map.set("state", original)
+    await store.syncPermissions("s", ["a", "a"])
+    await store.syncPermissions("s", new Array<string>(2))
+    expect(storage.map.get("state")).toBe(original)
+    await expect(store.syncPermissions("s", new Array<string>(1))).rejects.toThrow(TypeError)
+    expect(storage.map.get("state")).toBe(original)
+    await store.syncPermissions("s", ["a", "a", "__proto__"])
+    const state = await store.get()
+    expect(state.permissionNotifications?.a).toBe(saved)
+    expect(Object.keys(state.pending)).toEqual(["a", "__proto__"])
+    expect(state.permissionNotifications?.["__proto__"]).toEqual({ sessionID: "s", attempts: 0, delivered: false, nextAttemptAt: 0 })
+    await store.rememberPermissions(new Array<string>(1), "s")
+    expect(await store.peekPermission("undefined")).toBe("s")
+  })
+
+  test("permission completion captures the notice before owner checks and skips stale patches", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const reads: string[] = []
+    const saved = { get sessionID() { reads.push("owner"); return "s" }, attempts: 1, delivered: false, nextAttemptAt: 0 }
+    const original = {
+      sessionID: "s",
+      pending: { get a() { reads.push("pending"); return "s" } },
+      permissionNotifications: { get a() { reads.push("notice"); return saved } },
+    }
+    storage.map.set("state", original)
+    const patch = { get delivered() { reads.push("patch"); return true } }
+    expect(await store.updatePermissionNotification("a", "old", patch)).toBe(false)
+    await store.clearPermission("a", "old")
+    expect(reads).toEqual(["notice", "pending"])
+    expect(storage.map.get("state")).toBe(original)
+    reads.length = 0
+    expect(await store.updatePermissionNotification("a", "s", patch)).toBe(true)
+    expect(reads).toEqual(["notice", "pending", "owner", "notice", "owner", "patch"])
+    expect((await store.get()).permissionNotifications?.a).not.toBe(saved)
+    reads.length = 0
+    await store.clearPermission("a", "s")
+    expect(reads).toEqual(["pending", "pending", "pending"])
+    expect((await store.get()).permissionNotifications).toEqual({})
+  })
+
   test("records a batch of pending permissions with one write", async () => {
     const storage = fakeStorage()
     const store = new ConversationStore(storage)

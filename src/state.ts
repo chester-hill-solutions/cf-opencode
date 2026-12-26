@@ -17,6 +17,7 @@ import {
 } from "./workspace-repository"
 
 import { parseWorkspaceControlEvent, workspaceControlEventKey, type WorkspaceControlEvent } from "./workspace-profile"
+import { clearRequest, rememberBatch, reuseNotification, syncSnapshot, updateNotification } from "./blood/state-permissions.js"
 import { holdDecision, reuseHold } from "./blood/state-holds.js"
 import { commandCode, eventPolicy, validEventID } from "./blood/state-events.js"
 import { benignTombstone, claimedHistory, hasBenignSlackControlHistory, purgeTombstones } from "./state-events.js"
@@ -668,7 +669,7 @@ export class ConversationStore {
 
   /** Record several pending permissions with one read and one write. */
   async rememberPermissions(requestIDs: string[], sessionID: string): Promise<void> {
-    if (requestIDs.length === 0) return
+    if (!rememberBatch(requestIDs)) return
     await this.transact((state) => {
       const pending = { ...state.pending }
       for (const requestID of requestIDs) pending[requestID] = sessionID
@@ -683,16 +684,11 @@ export class ConversationStore {
   /** Apply only a successful current-session permission snapshot; prune resolved requests. */
   async syncPermissions(sessionID: string, requestIDs: string[]): Promise<void> {
     await this.transact((state) => {
-      if (state.sessionID !== sessionID) return { result: undefined }
-      if (requestIDs.length === Object.keys(state.pending).length &&
-        requestIDs.length === Object.keys(state.permissionNotifications ?? {}).length &&
-        requestIDs.every((id) => state.pending[id] === sessionID && state.permissionNotifications?.[id]?.sessionID === sessionID)) {
-        return { result: undefined }
-      }
+      if (!syncSnapshot(state, sessionID, requestIDs)) return { result: undefined }
       const pending = Object.fromEntries(requestIDs.map((id) => [id, sessionID]))
       const permissionNotifications = Object.fromEntries(requestIDs.map((id) => {
         const saved = state.permissionNotifications?.[id]
-        return [id, state.pending[id] === sessionID && saved?.sessionID === sessionID ? saved : {
+        return [id, reuseNotification(state, id, sessionID, saved) ? saved : {
           sessionID, delivered: false, attempts: 0, nextAttemptAt: 0,
         }]
       }))
@@ -708,7 +704,7 @@ export class ConversationStore {
   ): Promise<boolean> {
     return this.transact((state) => {
       const saved = state.permissionNotifications?.[requestID]
-      if (state.sessionID !== sessionID || state.pending[requestID] !== sessionID || saved?.sessionID !== sessionID) {
+      if (!updateNotification(state, requestID, sessionID, saved)) {
         return { result: false }
       }
       return {
@@ -723,8 +719,7 @@ export class ConversationStore {
   /** Remove a permission only after the decision was recorded. */
   async clearPermission(requestID: string, sessionID?: string): Promise<void> {
     await this.transact((state) => {
-      if (sessionID && state.pending[requestID] !== sessionID) return { result: undefined }
-      if (!state.pending[requestID] && !state.permissionNotifications?.[requestID]) return { result: undefined }
+      if (!clearRequest(state, requestID, sessionID)) return { result: undefined }
       const pending = { ...state.pending }
       delete pending[requestID]
       const permissionNotifications = { ...state.permissionNotifications }

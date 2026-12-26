@@ -1,0 +1,33 @@
+namespace aboiteau.backend
+
+// Each entry names the first observation. Return 0 to skip, 1 to apply
+// (or reuse a matching row), or the next live observation to request.
+const PERM_EMPTY: i32 = 2
+const PERM_SYNC_SESSION: i32 = 3
+const PERM_PENDING_COUNT: i32 = 4
+const PERM_NOTICE_COUNT: i32 = 5
+const PERM_ALL_MATCH: i32 = 6
+const PERM_UPDATE_SESSION: i32 = 7
+const PERM_PENDING_OWNER: i32 = 8
+const PERM_NOTICE_OWNER: i32 = 9
+const PERM_CLEAR_SCOPED: i32 = 10
+const PERM_CLEAR_OWNER: i32 = 11
+const PERM_HAS_PENDING: i32 = 12
+const PERM_HAS_NOTICE: i32 = 13
+
+@export("state_permission_step")
+pub fn wasm_state_permission_step(fact: i32, yes: bool) -> i32 { state_permission_step(fact, yes) }
+
+pub fn state_permission_step(fact: i32, yes: bool) -> i32 {
+    if fact == PERM_EMPTY || fact == PERM_ALL_MATCH { return if yes { 0 } else { 1 } }
+    if fact == PERM_SYNC_SESSION { return if yes { PERM_PENDING_COUNT } else { 0 } }
+    if fact == PERM_PENDING_COUNT { return if yes { PERM_NOTICE_COUNT } else { 1 } }
+    if fact == PERM_NOTICE_COUNT { return if yes { PERM_ALL_MATCH } else { 1 } }
+    if fact == PERM_UPDATE_SESSION { return if yes { PERM_PENDING_OWNER } else { 0 } }
+    if fact == PERM_PENDING_OWNER { return if yes { PERM_NOTICE_OWNER } else { 0 } }
+    if fact == PERM_CLEAR_SCOPED { return if yes { PERM_CLEAR_OWNER } else { PERM_HAS_PENDING } }
+    if fact == PERM_CLEAR_OWNER { return if yes { PERM_HAS_PENDING } else { 0 } }
+    if fact == PERM_HAS_PENDING { return if yes { 1 } else { PERM_HAS_NOTICE } }
+    if fact == PERM_NOTICE_OWNER || fact == PERM_HAS_NOTICE { return if yes { 1 } else { 0 } }
+    0
+}

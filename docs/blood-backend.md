@@ -7837,3 +7837,33 @@ time noisy; these numbers exclude real storage latency.
 
 Three focused native Blood tests, 45 Bun tests and 60 Workers tests across
 nine Workers files passed. Workers ran with `--maxWorkers=1`.
+
+### Conversation permission snapshots and delivery
+
+`state_permission_step` accepts a fact number and a boolean. Blood chooses
+whether to skip (0), apply or reuse (1), or request another observation.
+The entry facts are empty batch (2), current snapshot (3), current delivery
+session (7), pending owner (8) and scoped clear (10). Request and session
+IDs, notification objects and patches stay in JavaScript. No private bytes
+enter the reusable Wasm memory.
+
+`ConversationStore` keeps its serialized read and write boundary. Empty
+batches skip storage. Snapshot comparison checks counts before `every`,
+which skips holes and visits duplicates. Rebuilding still uses two native
+`map`/`Object.fromEntries` passes: a hole can throw before any notice is
+read. The scan reads pending ownership first; rebuild and delivery capture
+the notice first. Matching rows keep their identity. A scoped clear checks
+ownership before rereading pending presence.
+
+Against `bbce383b`, 4,186 Bun traces matched results, exceptions, observed
+reads and writes, stored output and reference reuse. These include failures
+injected at each observed step, sparse and duplicate requests, lone
+surrogates, and inherited property names. The zero-import Wasm grew by
+430 bytes to 19,428,863 bytes (SHA-256
+`a3180660126539b58e615931f9b8c91e564774aae0ee31f0130f390e67846f94`).
+
+Median Bun process CPU time in µs per serialized call, before → after:
+unchanged sync 0.624 → 1.361, rebuild 0.904 → 1.520, remember 0.701 → 1.023,
+clear 0.775 → 1.215, update 0.687 → 0.894. Five warmups preceded 15
+alternating batches of 2,000 per version with a fixed one-row snapshot
+and no-op writes. These measurements exclude real storage latency.
