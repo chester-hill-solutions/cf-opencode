@@ -5466,3 +5466,30 @@ calls with mocked effects). Median µs/request before → after, three warmups
 then eleven alternating batches of 3,000: personal GET 2.28 → 2.33,
 rename 15.35 → 14.65, default GET 2.25 → 2.36, missing binding 2.15 → 2.32.
 These timings exclude live D1 and provider latency.
+
+### Agent name suggestions
+
+`agent_name_suggestion.blood` chooses the quota schema and empty-request
+default, checks managed credential cardinality, plans quota approval and
+routes the result. Failed reads always return 503. Only mutations expose
+409/429, and PUT can reach Settings without approval so the existing quota
+transaction can allow a limit reduction. POST requires a live model before
+reservation. Blood builds the fixed provider JSON in wire order, including
+`reasoning_effort` only for Luna, and validates completion facts and the
+one- or two-word grammar.
+
+`api-agent-name-suggestion.ts` passes scalar facts, method, model and Unicode
+classes. The host reuses the quota schemas, model list and `normalizeAgentName`.
+It checks key syntax and rejects NFC key echoes before passing text to the
+shared normalizer. Printable ASCII keys contain no whitespace, so collapsing
+spaces cannot create a new match. The host keeps the provider store, key,
+revision headers, grants, bounded HTTP reads, cancellation and response
+serialization. The suggestion ABI never receives a credential or grant.
+
+A temporary Bun 1.4.4 differential matched `b6899ad0` on 2,565 cases
+including malformed inputs, mixed Unicode, store and live-model failures,
+quota errors and provider replies. It compared status, headers, response
+bytes, exceptions and ordered mock calls including request bodies. Median
+µs/request before → after (three warmups, eleven alternating batches of
+3,000): invalid POST 1.32 → 1.60, GET 5.85 → 6.13, successful POST
+21.54 → 21.73. No live provider or Settings latency was measured.

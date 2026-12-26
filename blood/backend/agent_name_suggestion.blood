@@ -1,0 +1,84 @@
+namespace aboiteau.backend
+
+// Scalar actions mirror wasm-agent-name-suggestion.ts.
+priv const SUGGEST_GET: i32 = 1
+priv const SUGGEST_PUT: i32 = 2
+priv const SUGGEST_POST: i32 = 3
+
+@export("suggest_method")
+pub fn suggest_method(method: [u8]) -> i32 {
+    if bytes_equal_text(method, "GET") { return SUGGEST_GET }
+    if bytes_equal_text(method, "PUT") { return SUGGEST_PUT }
+    if bytes_equal_text(method, "POST") { return SUGGEST_POST }
+    0
+}
+
+@export("suggest_submission")
+pub fn suggest_submission(method: i32, empty: i32) -> i32 {
+    if method == SUGGEST_PUT { return 2 }
+    if empty == 1 { 1 } else { 0 }
+}
+
+@export("suggest_credential")
+pub fn suggest_credential(managed: i32, active: i32) -> i32 {
+    if managed == 1 && active == 1 { 1 } else { 0 }
+}
+
+@export("suggest_quota")
+pub fn suggest_quota(method: i32, current: i32, live: i32) -> i32 {
+    if method == SUGGEST_GET { return 1 }
+    if current == 1 && live == 1 { return 2 }
+    if method == SUGGEST_POST { return 503 }
+    3
+}
+
+@export("suggest_result")
+pub fn suggest_result(method: i32, ok: i32, status: i32, current: i32) -> i32 {
+    if ok != 1 {
+        if method != SUGGEST_GET && (status == 409 || status == 429) { return status }
+        return 503
+    }
+    if method == SUGGEST_GET || method == SUGGEST_PUT { return 1 }
+    if current == 1 { 2 } else { 503 }
+}
+
+@export("suggest_error")
+pub fn suggest_error(status: i32, mut out: [u8]) -> i32 {
+    let message = match status {
+        400 => "Check the model and daily limit.",
+        409 => "Suggestion settings changed. Reload before trying again.",
+        429 => "Daily suggestion limit reached.",
+        _ => "Name suggestions are unavailable. Enter a name manually.",
+    }
+    write_text(message, mut out)
+}
+
+@export("suggest_payload")
+pub fn suggest_payload(model: [u8], mut out: [u8]) -> i32 {
+    let id = std.text.from_utf8_slice(model) ?? { return -2 }
+    let effort = if id == "gpt-6-luna" { ",\"reasoning_effort\":\"none\"" } else { "" }
+    let prompt = "Suggest one short, distinctive name for a coding assistant. Reply only with one or two words, using letters and spaces."
+    write_text("{\"model\":${std.json.encode<str>(id)},\"max_completion_tokens\":16,\"stream\":false${effort},\"messages\":[{\"role\":\"user\",\"content\":\"${prompt}\"}]}", mut out)
+}
+
+@export("suggest_completion")
+pub fn suggest_completion(choices: i32, stopped: i32, text: i32) -> i32 {
+    if choices == 1 && stopped == 1 && text == 1 { 1 } else { 0 }
+}
+
+// L = letter, M = combining mark. Input already normalized by agent_name.
+@export("suggest_words")
+pub fn suggest_words(classes: [u8], echoes_key: i32) -> i32 {
+    if echoes_key != 0 || classes.len() == 0 { return 0 }
+    let second = false
+    let initial = true
+    for c in classes {
+        if c == 'L' { initial = false }
+        else if initial { return 0 }
+        else if c == ' ' && !second {
+            second = true
+            initial = true
+        } else if c != 'M' { return 0 }
+    }
+    if initial { 0 } else { 1 }
+}
