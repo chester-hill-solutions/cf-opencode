@@ -7787,3 +7787,20 @@ cancellation time went from 6.75 to 6.90 µs and four-row cutover from 18.86 to
 8.33 µs. These local timings include fixture creation and response consumption;
 concurrent load varied, so they do not establish a production speedup.
 The zero-import Wasm build grew by 2,973 bytes to 19,425,137 bytes.
+
+### Worker readiness and API resources
+
+Blood specifies the checks required for readiness, redacted details, response
+statuses and cache headers. The Worker observes vault availability twice and
+probes checkpoint storage, Settings and identity in order. GitHub remains
+optional. Only the static policy crosses the readiness ABI. The same route
+portal selects administrative resources, operator and interaction refusals,
+Settings forwarding and conversation key errors.
+
+Compared with `f8740690`, 8,192 mocked health traces and 360 resource requests
+matched, including changing vault getters, unavailable bindings and trace IDs.
+Median time per mocked health request rose from 3.68 to 4.99 µs over thirteen
+alternating batches of 1,000 including fixture creation and response reads.
+The locally built module passed 11 native tests, 3 Bun tests, 37 Workers tests,
+typecheck and quality. Explicit integer inputs at the cancellation ABI removed
+a Blood lint advisory without changing the compiled bytes. Blood lint is clean.

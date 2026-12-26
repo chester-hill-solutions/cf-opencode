@@ -86,3 +86,16 @@ test "worker operator route flags distinguish passive reads and writes" {
     assert worker_step("planID", "bad", 0) == "false"
     assert worker_step("previewKind", "acknowledged_unknown", 0) == "true"
 }
+
+test "worker readiness excludes optional GitHub and guards administrative requests" {
+    assert worker_step("health", "", 0).contains(r#""required":["apiToken","vault","checkpoints","settings","identity"]"#)
+    assert worker_step("setupAuthority", "", 0).contains("403")
+    assert worker_step("interactionAuthority", "", 1).contains("401")
+    assert worker_step("restrictedDelete", AM_AUTOMATION_PATH, 0) == "true"
+    assert worker_step("conversationKey", "", 0).contains("404")
+    assert worker_step("conversationKey", "../", 1).contains("400")
+    assert worker_step("conversationKey", "a:b", 1) == "null"
+    assert worker_step("settingsTarget", "PUT", 0).contains("POST")
+    assert worker_step("apiResource", "conversations", 2).contains("fetch")
+    assert worker_step("apiResource", "conversations", 1) == "null"
+}

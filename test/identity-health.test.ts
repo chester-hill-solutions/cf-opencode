@@ -48,3 +48,18 @@ it("keeps routing-only and legacy deployments independent of the account tables"
   expect((await check({ ...routing, TENANCY: undefined })).status).toBe(503)
   expect((await check({ ...routing, TENANCY: undefined, TENANCY_MODE: "legacy" })).status).toBe(200)
 })
+
+it("keeps GitHub optional and redacts checkpoint errors in the ordered health report", async () => {
+  const legacy: Partial<Env> = { SIGNUP_ENABLED: undefined, BETTER_AUTH_SECRET: undefined, TENANCY_MODE: "legacy",
+    GITHUB_CLIENT_ID: undefined, GITHUB_CLIENT_SECRET: undefined }
+  const healthy = await check(legacy)
+  expect(healthy.status).toBe(200)
+  const checks = (await healthy.json<{ checks: Record<string, unknown> }>()).checks
+  expect(Object.keys(checks)).toEqual(["apiToken", "vault", "github", "checkpoints", "settings", "identity"])
+  expect(checks.github).toEqual({ ok: false, detail: "GitHub OAuth is not configured" })
+  const failed = await check({ ...legacy, CHECKPOINTS: { list() { throw new Error(secret) } } as unknown as R2Bucket })
+  expect(failed.status).toBe(503)
+  const body = await failed.json()
+  expect(body).toMatchObject({ ok: false, checks: { checkpoints: { ok: false, detail: "checkpoint storage unavailable" } } })
+  expect(JSON.stringify(body)).not.toContain(secret)
+})

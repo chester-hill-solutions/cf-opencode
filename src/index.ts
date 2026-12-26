@@ -32,7 +32,7 @@ import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
 import { parseObjectJson } from "./http-json"
 import { handleCheckCollectorRequest } from "./workspace-check-collector"
 import {
-  alertsRoute, conversationInteractionsRoute, conversationStub, decodePathSegments, isConversationInteractionRequest, KEY_PATTERN, safeDecode, settingsDo, turnReadRoute,
+  alertsRoute, conversationInteractionsRoute, conversationStub, decodePathSegments, isConversationInteractionRequest, safeDecode, settingsDo, turnReadRoute,
 } from "./worker-routes"
 import { mcpRoute } from "./mcp"
 import { branchMcpRoute } from "./branch-mcp"
@@ -137,11 +137,13 @@ function accountRoute(request: Request, env: Env, url: URL) {
 async function authorizedApi(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   const auth = await authenticateRequest(request, env, { tenantID: homeTenantConstraint(url) })
   if (!auth.ok) return auth.response
-  if (isProjectSetupOperatorPath(url) && (auth.actor.kind !== "bearer" || auth.actor.token !== "api")) {
-    return Response.json({ error: "operator authorization required" }, { status: 403 })
+  if (isProjectSetupOperatorPath(url)) {
+    const denied = backend.workerRouteStep("setupAuthority", "", Number(auth.actor.kind === "bearer" && auth.actor.token === "api"))
+    if (denied) return Response.json({ error: denied.error }, { status: denied.status })
   }
-  if (auth.actor.kind === "bearer" && auth.actor.token === "mcp" && restrictedInteraction(request, url)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 })
+  if (auth.actor.kind === "bearer" && auth.actor.token === "mcp") {
+    const denied = backend.workerRouteStep("interactionAuthority", "", Number(restrictedInteraction(request, url)))
+    if (denied) return Response.json({ error: denied.error }, { status: denied.status })
   }
   const response = url.pathname === "/api/session" && request.method === "GET"
     ? await browserSessionContext(env, auth.actor)
@@ -151,7 +153,7 @@ async function authorizedApi(request: Request, env: Env, url: URL, ctx: Executio
 
 function restrictedInteraction(request: Request, url: URL) {
   return isConversationInteractionRequest(request, url) ||
-    (request.method === "DELETE" && url.pathname.split("/").filter(Boolean).slice(3).join("/") === "workspace/automation")
+    (request.method === "DELETE" && backend.workerRouteStep("restrictedDelete", "/" + url.pathname.split("/").filter(Boolean).slice(3).join("/")))
 }
 
 async function handleScopedApi(request: Request, env: Env, url: URL, { ctx, actor }: { ctx: ExecutionContext; actor: AuthActor }): Promise<Response> {
@@ -208,6 +210,18 @@ async function permissionRoute(
   return new Response(res.body, { status: res.status, headers: res.headers })
 }
 
+function apiResource(parts: string[], request: Request) {
+  const shape = parts.length === 2 ? 2 : Number(parts[2] === "check")
+  const plan = backend.workerRouteStep("apiResource", parts[1], shape)
+  return plan?.method && plan.method !== request.method ? null : plan
+}
+
+function conversationTarget(parts: string[]) {
+  const scoped = parts[0] === "api" && parts[1] === "conversations" && Boolean(parts[2])
+  const key = scoped ? safeDecode(parts[2] ?? "") ?? "" : ""
+  return backend.workerRouteStep("conversationKey", key, Number(scoped)) ?? { key }
+}
+
 async function handleApi(
   request: Request,
   env: Env,
@@ -223,11 +237,9 @@ async function handleApi(
     if (limited) return limited
   }
 
-  if (parts[1] === "health" && request.method === "GET") {
-    return healthCheck(env)
-  }
-
-  if (parts[1] === "usage" && request.method === "GET") {
+  const resource = apiResource(parts, request)
+  if (resource?.action === "health") return healthCheck(env)
+  if (resource?.action === "usage") {
     const [today, settings] = await Promise.all([
       settingsDo(env, "/usage/today"),
       settingsDo(env, "/get"),
@@ -237,52 +249,30 @@ async function handleApi(
     return Response.json({ ...usage, budgetUSD: current.dailyBudgetUSD ?? 0 })
   }
 
-  if (parts[1] === "metrics" && request.method === "GET") {
-    return settingsDo(env, `/metrics${url.search}`)
-  }
-
-  if (parts[1] === "leases" && request.method === "GET") {
-    return settingsDo(env, "/leases")
-  }
-
-  if (parts[1] === "alerts" && parts[2] === "check" && request.method === "POST") {
-    return checkAlerts(env)
-  }
+  if (resource?.action === "fetch") return settingsDo(env, resource.path + (resource.query ? url.search : ""))
+  if (resource?.action === "check") return checkAlerts(env)
 
   const alerts = alertsRoute(settingsDo.bind(null, env), url, parts, request)
   if (alerts) return alerts
 
-  if (parts[1] === "models" && request.method === "GET") {
+  if (resource?.action === "models") {
     return Response.json({ models: MODEL_CATALOG, recommended: recommendModel().ref })
   }
 
-  if (parts[1] === "settings") {
+  if (resource?.action === "settings") {
     const settings = legacySettings(env)
-    if (request.method === "GET") return settings.fetch("https://settings/get")
-    if (request.method === "PUT" || request.method === "POST") {
-      const parsed = await parseObjectJson(request)
-      if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-      return settings.fetch("https://settings/put", {
-        method: "POST",
-        body: JSON.stringify(parsed.value),
-      })
-    }
-    return Response.json({ error: "not found" }, { status: 404 })
+    const target = backend.workerRouteStep("settingsTarget", request.method)
+    if ("error" in target) return Response.json({ error: target.error }, { status: target.status })
+    if (!target.method) return settings.fetch(target.url)
+    const parsed = await parseObjectJson(request)
+    if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
+    return settings.fetch(target.url, { method: target.method, body: JSON.stringify(parsed.value) })
   }
+  if (resource?.action === "onboarding") return onboardingRoute({ request, env, url, parts, fallback: handleOnboarding })
 
-  if (parts[1] === "onboarding") return onboardingRoute({ request, env, url, parts, fallback: handleOnboarding })
-
-  if (parts[1] === "conversations" && parts.length === 2 && request.method === "GET") {
-    return settingsDo(env, "/conversations")
-  }
-
-  if (parts[0] !== "api" || parts[1] !== "conversations" || !parts[2]) {
-    return Response.json({ error: "not found" }, { status: 404 })
-  }
-  const key = safeDecode(parts[2])
-  if (!key || !KEY_PATTERN.test(key)) {
-    return Response.json({ error: "invalid conversation key" }, { status: 400 })
-  }
+  const target = conversationTarget(parts)
+  if ("error" in target) return Response.json({ error: target.error }, { status: target.status })
+  const { key } = target
   annotate({ "conversation.key": key, "http.route": `/api/conversations/{key}/${suffixLabel(parts)}` })
   const recordConversation = () =>
     ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))
@@ -610,42 +600,41 @@ function suffixLabel(parts: string[]): string {
   return suffix.map((part, index) => (index === 0 ? part : "{value}")).join("/")
 }
 
+const healthPolicy = backend.workerRouteStep("health")
+
+function vaultAvailable(env: Env) {
+  return Boolean(env.VAULT_MASTER_KEY) || plaintextArchivesAllowed(env)
+}
+
 /** Operator readiness check. Never start a container or return raw binding errors. */
 async function healthCheck(env: Env): Promise<Response> {
+  const policy = healthPolicy
   const github = Boolean(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET)
-  const checks: Record<string, { ok: boolean; detail?: string }> = {
-    apiToken: { ok: Boolean(env.API_TOKEN) },
-    vault: {
-      ok: Boolean(env.VAULT_MASTER_KEY) || plaintextArchivesAllowed(env),
-      ...(env.VAULT_MASTER_KEY || plaintextArchivesAllowed(env)
-        ? {}
-        : {
-            detail:
-              "VAULT_MASTER_KEY is not set; checkpoints and account seeds are disabled (set ALLOW_PLAINTEXT_ARCHIVES=1 to override)",
-          }),
-    },
-    github: github ? { ok: true } : { ok: false, detail: "GitHub OAuth is not configured" },
+  const apiToken = { ok: Boolean(env.API_TOKEN) }
+  // Keep both observations: bindings can change between the check and its detail.
+  const vault = {
+    ok: vaultAvailable(env),
+    ...(vaultAvailable(env) ? {} : { detail: policy.vault }),
   }
-
+  let checkpoints, settings
   try {
     await env.CHECKPOINTS.list({ limit: 1 })
-    checks.checkpoints = { ok: true }
+    checkpoints = { ok: true }
   } catch {
-    checks.checkpoints = { ok: false, detail: "checkpoint storage unavailable" }
+    checkpoints = { ok: false, detail: policy.checkpoints }
   }
-
   try {
     const response = await legacySettings(env).fetch("https://settings/get")
-    checks.settings = response.ok
-      ? { ok: true }
-      : { ok: false, detail: `status ${response.status}` }
+    settings = response.ok ? { ok: true } : { ok: false, detail: policy.statusPrefix + `${response.status}` }
   } catch {
-    checks.settings = { ok: false, detail: "settings unavailable" }
+    settings = { ok: false, detail: policy.settings }
   }
-
-  checks.identity = await identityHealth(env)
-  const ok = checks.apiToken.ok && checks.vault.ok && checks.checkpoints.ok && checks.settings.ok && checks.identity.ok
+  const checks = {
+    apiToken, vault, github: github ? { ok: true } : { ok: false, detail: policy.github },
+    checkpoints, settings, identity: await identityHealth(env),
+  }
+  const ok = policy.required.every(name => checks[name].ok)
   const trace = traceId()
   return Response.json({ ok, checks, ...(trace ? { traceId: trace } : {}) },
-    { status: ok ? 200 : 503, headers: { "cache-control": "no-store" } })
+    { status: ok ? policy.ready : policy.unavailable, headers: policy.headers })
 }

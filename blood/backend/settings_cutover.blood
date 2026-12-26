@@ -35,6 +35,6 @@ priv fn cancellation_effect(present: bool, valid: bool, count: f64) -> str {
 }
 
 @export("settings_cancel_effect")
-pub fn wasm_settings_cancel_effect(present: bool, valid: bool, count: f64, mut out: [u8]) -> i32 {
-    write_text(cancellation_effect(present, valid, count), mut out)
+pub fn wasm_settings_cancel_effect(present: i32, valid: i32, count: f64, mut out: [u8]) -> i32 {
+    write_text(cancellation_effect(present != 0, valid != 0, count), mut out)
 }

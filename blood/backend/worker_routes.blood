@@ -31,6 +31,42 @@ priv fn worker_dispatch_table() -> str {
 // including the host UTF-8 decoder's handling of a leading BOM.
 priv fn worker_step(op: str, value: str, count: u32) -> str {
     match op {
+        "health" => r#"{
+            "required":["apiToken","vault","checkpoints","settings","identity"],
+            "github":"GitHub OAuth is not configured",
+            "vault":"VAULT_MASTER_KEY is not set; checkpoints and account seeds are disabled (set ALLOW_PLAINTEXT_ARCHIVES=1 to override)",
+            "checkpoints":"checkpoint storage unavailable",
+            "settings":"settings unavailable",
+            "statusPrefix":"status ",
+            "ready":200,"unavailable":503,"headers":{"cache-control":"no-store"}
+        }"#,
+        "setupAuthority" => if count == 1 { "null" } else {
+            r#"{"status":403,"error":"operator authorization required"}"#
+        },
+        "interactionAuthority" => if count == 1 {
+            r#"{"status":401,"error":"unauthorized"}"#
+        } else { "null" },
+        "restrictedDelete" => if value == AM_AUTOMATION_PATH { "true" } else { "false" },
+        "apiResource" => match value {
+            "health" | "usage" | "models" => "{\"action\":\"$value\",\"method\":\"GET\"}",
+            "metrics" => r#"{"action":"fetch","path":"/metrics","query":true,"method":"GET"}"#,
+            "leases" => r#"{"action":"fetch","path":"/leases","query":false,"method":"GET"}"#,
+            "alerts" => if count == 1 { r#"{"action":"check","method":"POST"}"# } else { "null" },
+            "settings" => r#"{"action":"settings"}"#,
+            "onboarding" => r#"{"action":"onboarding"}"#,
+            "conversations" => if count == 2 {
+                r#"{"action":"fetch","path":"/conversations","query":false,"method":"GET"}"#
+            } else { "null" },
+            _ => "null",
+        },
+        "settingsTarget" => match value {
+            "GET" => r#"{"url":"https://settings/get"}"#,
+            "PUT" | "POST" => r#"{"url":"https://settings/put","method":"POST"}"#,
+            _ => r#"{"status":404,"error":"not found"}"#,
+        },
+        "conversationKey" => if count == 0 { r#"{"status":404,"error":"not found"}"# }
+            else if !is_conversation_key(value) { r#"{"status":400,"error":"invalid conversation key"}"# }
+            else { "null" },
         "operatorRoute" => {
             let path = value
             let target = "https://conversation$path"

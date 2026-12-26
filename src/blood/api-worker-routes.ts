@@ -14,6 +14,18 @@ type DispatchTable = {
 
 type MethodRefusal = { status: 405; error: string; allow: string }
 interface WorkerSteps {
+  health: {
+    required: ("apiToken" | "vault" | "checkpoints" | "settings" | "identity")[]
+    github: string; vault: string; checkpoints: string; settings: string; statusPrefix: string
+    ready: 200; unavailable: 503; headers: { "cache-control": "no-store" }
+  }
+  setupAuthority: { status: 403; error: string } | null
+  interactionAuthority: { status: 401; error: string } | null
+  restrictedDelete: boolean
+  apiResource: ({ action: "health" | "usage" | "models" | "check" | "settings" | "onboarding" } |
+    { action: "fetch"; path: string; query: boolean }) & { method?: "GET" | "POST" } | null
+  settingsTarget: { url: string; method?: "POST" } | { status: 404; error: string }
+  conversationKey: { status: 400 | 404; error: string } | null
   operatorRoute: { action: "refuse"; status: 405; error: string; allow?: string } |
     { action: "read"; url: string } | { action: "preview"; url: string } |
     { action: "index"; method: "PUT"; url: string } |
