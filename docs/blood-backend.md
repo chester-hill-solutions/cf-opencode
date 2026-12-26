@@ -5796,3 +5796,29 @@ types and loopback variants. Median warm time per valid identity/readiness
 pair across 11 alternating batches of 10,000: 0.54 µs original, 0.82 µs
 with Blood (local microbenchmark, no I/O). Wasm: 18,344,893 bytes, zero
 imports, SHA-256 `9a0f5f78b04e1fc8e2839fda83b99b1ecaa33bbd0a7448cdbc61be12b6644978`.
+
+### Browser attachment supervision
+
+`blood/backend/browser_attachment.blood` returns ordered executable,
+support-directory, token-file and discovery checks plus MCP command flags.
+`src/blood/api-browser-attachment.ts` reads and freezes these plans once.
+The controller and plugin use the existing packaged Wasm. The host executes
+checks in order, stopping at the first error. Lexical containment precedes
+`lstat`; canonical containment follows socket and symlink checks. A remap
+requires the exact advertised PID mount and an absent original socket.
+
+Scalar exports select startup, mode and transport, validate ports, permission
+bits, PIDs and containment, and decide retry timing. The host retains strict
+environment comparisons, JS trimming, last-colon splitting, `Number` coercion,
+whitespace detection, JSON parsing, native errors, filesystem and clock calls.
+Only numbers and booleans go into Wasm. Paths, addresses, profiles, credential
+values, discovery documents and environment objects stay on the host. The
+plugin command skips enablement and mode checks as before.
+
+Against `b8669f58`, 9,579 synthetic Bun comparisons matched results, frozen
+state, errors and property/filesystem traces. Eight mocked retry scenarios
+also matched, including NaN and infinite deadlines. Median warm time per
+mocked TCP configuration and discovery pair across 11 alternating batches
+of 10,000: 4.14 µs original, 7.09 µs with Blood. No live browser connections.
+Zero-import Wasm: 18,346,838 bytes, SHA-256
+`503ab10236db7032d78f1289953a71ea8f8e2b887c8c1546de6e36490ddac849`.

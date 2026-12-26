@@ -1,0 +1,48 @@
+namespace aboiteau.backend
+
+test "browser attachment gates and endpoint exclusivity" {
+    assert browser_attachment_start(0, 1, 1) == 0
+    assert browser_attachment_start(1, 1, 0) == 1
+    assert browser_attachment_start(1, 0, 0) == 2
+    assert browser_attachment_start(1, 0, 1) == 3
+    assert browser_attachment_mode(1, 0, 0) == 1
+    assert browser_attachment_mode(0, 0, 1) == 2
+    assert browser_attachment_mode(0, 0, 0) == 0
+    assert browser_attachment_transport(1, 1) == 0
+    assert browser_attachment_transport(0, 0) == 0
+    assert browser_attachment_transport(1, 0) == 1
+    assert browser_attachment_transport(0, 1) == 2
+}
+
+test "browser attachment local facts" {
+    assert browser_attachment_tcp(1.0, 65535.0, 0)
+    assert !browser_attachment_tcp(0.0, 1.0, 0)
+    assert !browser_attachment_tcp(1.0, 1.5, 0)
+    assert !browser_attachment_tcp(1.0, 65536.0, 0)
+    assert !browser_attachment_tcp(1.0, 1.0, 1)
+    assert browser_attachment_private(384)
+    assert !browser_attachment_private(385)
+    assert browser_attachment_pid(9007199254740992.0)
+    assert !browser_attachment_pid(0.0)
+    assert !browser_attachment_pid(2.5)
+    assert browser_attachment_inside(0, 0, 0)
+    assert !browser_attachment_inside(0, 1, 0)
+    assert !browser_attachment_inside(1, 0, 0)
+    assert !browser_attachment_inside(0, 0, 1)
+    assert browser_attachment_timeout(-1.0) == 0.0
+    assert browser_attachment_delay(1.0) == 10.0
+    assert browser_attachment_retry(1.0, 2.0)
+    assert !browser_attachment_retry(2.0, 2.0)
+}
+
+test "browser attachment only remaps an absent exact mount" {
+    assert browser_attachment_mount(1, 0)
+    assert !browser_attachment_mount(1, 1)
+    assert !browser_attachment_mount(0, 0)
+    let out: Vec<u8> = Vec.filled(512, 0)
+    let n = browser_attachment_plans(mut out.items.slice_mut(0, 512))
+    assert n > 0
+    let plans = read_text(out.view_of()[0..n.to_u64()]) ?? ""
+    assert plans.contains(r#"["absolute","stat","file","private"]"#)
+    assert plans.contains(r#""mount","inside","stat","socket","canonical""#)
+}
