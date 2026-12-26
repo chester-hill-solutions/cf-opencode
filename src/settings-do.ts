@@ -1,3 +1,6 @@
+import { dayScans, oauthDeadline, retention, validOAuthExpiry } from "./blood/api-settings-retention.js"
+import { activeLease, currentBudget, leaseLimits } from "./blood/api-settings-budget.js"
+import { operatorInventory } from "./blood/api-settings-sources.js"
 import { providerAlarm, providerSettingsRoute } from "./provider-channel/jobs"
 import { DurableObject } from "cloudflare:workers"
 import { defaultSettings, MAX_PERMISSION_PATTERNS, normalizeSettings, validateSettings, type HarnessSettings, type OnboardingState } from "./settings"
@@ -19,7 +22,6 @@ import {
   positiveUsageAmount as finiteAmount,
   reservationRetirementKey as retiredReservationKey,
   usageHasPositiveAmounts as hasPositiveUsage,
-  SETTINGS_USAGE_RETENTION_DAYS as RETENTION_DAYS,
   settingsReservationStorage,
   settingsReservationTransaction,
   type ReservationRetirement,
@@ -59,14 +61,8 @@ import {
   type OperatorReconciliationReceipt, type OperatorReconciliationSource,
 } from "./operator-reconciliation"
 
-/** How long a GitHub OAuth state value stays usable. */
-const OAUTH_STATE_TTL_MS = 10 * 60_000
-/** How long a conversation's container lease lasts without a heartbeat. */
-const LEASE_TTL_MS = 10 * 60_000
 const LEASE_PREFIX = "lease:"
 const agentRoutes = new Map([["/agent-internet", updateInternetBounds], ["/agent-providers", providerStoreRoute], ["/agent-name-quota", agentNameQuota]])
-/** Days of per-day counters, alerts and usage ledger entries to keep. */
-const DAY_PREFIXES = ["metric:", "alert:", "alertMark:", "usage:"]
 
 /** Singleton Durable Object holding the harness-wide settings and secrets. */
 export class Settings extends DurableObject<Env> {
@@ -387,7 +383,7 @@ export class Settings extends DurableObject<Env> {
     if (url.pathname === "/oauth-state" && request.method === "POST") {
       const body = (await request.json()) as { state?: string }
       if (!body.state) return Response.json({ error: "state is required" }, { status: 400 })
-      await this.ctx.storage.put(`oauth:${body.state}`, Date.now() + OAUTH_STATE_TTL_MS)
+      await this.ctx.storage.put(`oauth:${body.state}`, oauthDeadline(Date.now()))
       return Response.json({ ok: true })
     }
 
@@ -397,7 +393,7 @@ export class Settings extends DurableObject<Env> {
       const key = `oauth:${body.state}`
       const expires = await this.ctx.storage.get<number>(key)
       await this.ctx.storage.delete(key)
-      return Response.json({ valid: typeof expires === "number" && expires > Date.now() })
+      return Response.json({ valid: validOAuthExpiry(expires) })
     }
 
     // Prefix route: the exact-path table above never claims this surface, so
@@ -438,7 +434,7 @@ export class Settings extends DurableObject<Env> {
     const entries = await this.ctx.storage.list<number>({ prefix: LEASE_PREFIX })
     const active: Array<{ id: string; expiresAt: number }> = []
     for (const [key, expiresAt] of entries) {
-      if (expiresAt > now) active.push({ id: key.slice(LEASE_PREFIX.length), expiresAt })
+      if (activeLease(expiresAt, now)) active.push({ id: key.slice(LEASE_PREFIX.length), expiresAt })
       else await this.ctx.storage.delete(key)
     }
     return active
@@ -453,34 +449,7 @@ export class Settings extends DurableObject<Env> {
       this.ctx.storage.list<ReservationHold>({ prefix: "reservation:" }),
       this.current(),
     ])
-    const blockers: string[] = []
-    let actualUSD = 0
-    let reservedUSD = 0
-    for (const [key, entry] of dayEntries) {
-      if (legacyReservationOwner(key) !== undefined || entry.reserved === true) continue
-      if (entry.costUSD !== undefined && !validAmount(entry.costUSD)) blockers.push("malformed_current_day_usage")
-      actualUSD += finiteAmount(entry.costUSD)
-    }
-    for (const [key, entry] of allUsage) {
-      if (legacyReservationOwner(key) === undefined) continue
-      if (entry.costUSD !== undefined && !validAmount(entry.costUSD)) blockers.push("malformed_current_budget_hold")
-      reservedUSD += finiteAmount(entry.costUSD)
-    }
-    for (const entry of reservations.values()) {
-      if (entry.costUSD !== undefined && !validAmount(entry.costUSD)) blockers.push("malformed_current_budget_hold")
-      reservedUSD += finiteAmount(entry.costUSD)
-    }
-    const budgetUSD = settings.dailyBudgetUSD
-    const admittedUSD = actualUSD + reservedUSD
-    return {
-      date,
-      actualUSD,
-      reservedUSD,
-      budgetUSD,
-      admittedUSD,
-      remainingUSD: budgetUSD > 0 ? Math.max(0, budgetUSD - admittedUSD) : null,
-      blockers: [...new Set(blockers)].sort(),
-    }
+    return currentBudget(date, { dayEntries, allUsage, reservations }, settings)
   }
 
   /**
@@ -489,11 +458,7 @@ export class Settings extends DurableObject<Env> {
    */
   private async acquireLease(id: string, ttlMs?: number): Promise<Response> {
     const settings = await this.current()
-    const cap = Math.max(1, settings.maxContainers ?? 2)
-    const ttl = Math.min(
-      Math.max(Number(ttlMs ?? LEASE_TTL_MS) || LEASE_TTL_MS, 60_000),
-      6 * 60 * 60_000,
-    )
+    const { cap, ttl } = leaseLimits(settings.maxContainers, ttlMs)
     const active = await this.activeLeases()
     const decision = decideContainerLease({ leases: active, id, now: Date.now(), ttlMs: ttl, cap })
     if (!decision.grant) {
@@ -507,23 +472,6 @@ export class Settings extends DurableObject<Env> {
   }
 
   /** Read-only central authority snapshot for one held reservation and session. */
-  /** Session-scoped usage sources, with malformed inventory recorded as blockers. */
-  private async operatorSources(conversationID: string, sessionID: string): Promise<{
-    sources: OperatorReconciliationSource[]
-    sourceBlockers: string[]
-  }> {
-    const sources: OperatorReconciliationSource[] = []
-    const sourceBlockers: string[] = []
-    const sourceEntries = await this.ctx.storage.list<UsageSource>({ prefix: "usage-source:" })
-    for (const [key, source] of sourceEntries) {
-      const parsed = parseOperatorSource(key, source, conversationID, sessionID)
-      if (parsed.kind === "malformed") { sourceBlockers.push("malformed_source_inventory"); continue }
-      if (parsed.kind === "source") sources.push(parsed.source)
-    }
-    sources.sort((a, b) => a.date.localeCompare(b.date) || a.sourceID.localeCompare(b.sourceID))
-    return { sources, sourceBlockers }
-  }
-
   private async operatorReconciliationSnapshot(
     conversationID: string,
     sessionID: string,
@@ -537,7 +485,8 @@ export class Settings extends DurableObject<Env> {
       ? await this.ctx.storage.get<OperatorReconciliationReceipt>(operatorReceiptKey(ownerReceiptID))
       : undefined
 
-    const { sources, sourceBlockers } = await this.operatorSources(conversationID, sessionID)
+    const entries = await this.ctx.storage.list<UsageSource>({ prefix: "usage-source:" })
+    const { sources, sourceBlockers, observedActualBlockers } = operatorInventory(entries, conversationID, sessionID)
 
     const originDate = validStoredDate(hold?.date) ? hold.date : null
     let dayActualUSD = 0
@@ -580,8 +529,6 @@ export class Settings extends DurableObject<Env> {
     const blockers = [...ledger.blockers.flatMap((blocker) => blocker.invalidFields.map((field) =>
       `malformed_ledger:${blocker.date}:${field}`,
     )), ...sourceBlockers, ...basisBlockers]
-    const observedActualBlockers: string[] = []
-    if (sources.some((source) => hasPositiveUsage(source))) observedActualBlockers.push("existing_positive_session_source")
     for (const row of ledger.rows) {
       if (row.sourced !== true && hasPositiveUsage(row)) {
         observedActualBlockers.push(`uncorrelated_legacy_usage:${row.date}`)
@@ -895,19 +842,13 @@ export class Settings extends DurableObject<Env> {
    * alert check (every 15 minutes), so storage stops growing forever.
    */
   private async prune(): Promise<number> {
-    const now = Date.now()
-    const cutoffMs = now - RETENTION_DAYS * 86_400_000
-    const cutoffDate = new Date(cutoffMs).toISOString().slice(0, 10)
+    const policy = retention(Date.now())
     let removed = 0
 
-    for (const prefix of DAY_PREFIXES) {
-      const entries = await this.ctx.storage.list<{ reserved?: boolean }>({ prefix })
+    for (const scan of dayScans) {
+      const entries = await this.ctx.storage.list<{ reserved?: boolean }>({ prefix: scan.prefix })
       for (const [key, value] of entries) {
-        const day = key.slice(prefix.length, prefix.length + 10)
-        if (
-          /^\d{4}-\d{2}-\d{2}$/.test(day) && day < cutoffDate &&
-          !(prefix === "usage:" && value?.reserved === true)
-        ) {
+        if (policy.removeDay(scan, key, value)) {
           await this.ctx.storage.delete(key)
           removed++
         }
@@ -916,18 +857,18 @@ export class Settings extends DurableObject<Env> {
 
     const usageSources = await this.ctx.storage.list<UsageSource>({ prefix: "usage-source:" })
     for (const [key, value] of usageSources) {
-      if (validStoredDate(value?.date) && value.date < cutoffDate) {
+      if (policy.removeSource(value)) {
         await this.ctx.storage.delete(key)
         removed++
       }
     }
 
-    removed += await pruneRecentConversations(this.ctx.storage, cutoffMs)
+    removed += await pruneRecentConversations(this.ctx.storage, policy.cutoffMs)
 
     // OAuth state values are short-lived and are deleted on use.
     const oauth = await this.ctx.storage.list<number>({ prefix: "oauth:" })
     for (const [key, expiresAt] of oauth) {
-      if (typeof expiresAt === "number" && expiresAt < now) {
+      if (policy.removeOAuth(expiresAt)) {
         await this.ctx.storage.delete(key)
         removed++
       }
@@ -978,64 +919,4 @@ function validAmount(value: unknown): value is number {
 
 function boundedID(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0 && value.length <= 256
-}
-
-/** The usage-source key carries `[owner, session, sourceID]`; anything else is malformed. */
-function sourceIdentity(key: string): [string, string, string] | undefined {
-  let identity: unknown
-  try {
-    identity = JSON.parse(key.slice("usage-source:".length))
-  } catch {
-    return undefined
-  }
-  if (!Array.isArray(identity) || identity.length !== 3 || !identity.every((part) => typeof part === "string")) {
-    return undefined
-  }
-  return identity as [string, string, string]
-}
-
-function validOperatorSource(sourceID: string, source: UsageSource | undefined): boolean {
-  return boundedID(sourceID) && validOperatorAmounts(source) && validOperatorReferences(source)
-}
-
-function validOperatorAmounts(source: UsageSource | undefined): boolean {
-  return validStoredDate(source?.date) && [source?.costUSD, source?.input, source?.output].every(validAmount)
-}
-
-function validOperatorReferences(source: UsageSource | undefined): boolean {
-  return (source?.assistantMessageID === undefined || boundedID(source.assistantMessageID)) &&
-    (source?.sourceKind === undefined || source.sourceKind === "native" || source.sourceKind === "operator_observed") &&
-    (source?.operatorReceiptID === undefined || boundedID(source.operatorReceiptID))
-}
-
-type ParsedOperatorSource =
-  | { kind: "foreign" }
-  | { kind: "malformed" }
-  | { kind: "source"; source: OperatorReconciliationSource }
-
-/** Reject malformed inventory but keep other sessions' sources out of this snapshot. */
-function parseOperatorSource(
-  key: string,
-  source: UsageSource | undefined,
-  conversationID: string,
-  sessionID: string,
-): ParsedOperatorSource {
-  const identity = sourceIdentity(key)
-  if (!identity) return { kind: "malformed" }
-  const [owner, sourceSessionID, sourceID] = identity
-  if (owner !== conversationID || sourceSessionID !== sessionID) return { kind: "foreign" }
-  if (!source || !validOperatorSource(sourceID, source)) return { kind: "malformed" }
-  return {
-    kind: "source",
-    source: {
-      sourceID,
-      date: source.date,
-      costUSD: source.costUSD,
-      input: source.input,
-      output: source.output,
-      ...(source.assistantMessageID ? { assistantMessageID: source.assistantMessageID } : {}),
-      ...(source.sourceKind ? { sourceKind: source.sourceKind } : {}),
-      ...(source.operatorReceiptID ? { operatorReceiptID: source.operatorReceiptID } : {}),
-    },
-  }
 }

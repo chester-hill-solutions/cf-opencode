@@ -1,0 +1,44 @@
+namespace aboiteau.backend
+
+// Read once by the host. Required fields are copied unconditionally; optional
+// references have a truthiness read followed by a separate value read.
+priv const SOURCE_PLAN: str = r#"{"required":["date","costUSD","input","output"],"references":["assistantMessageID","sourceKind","operatorReceiptID"],"kinds":["native","operator_observed"],"invalid":"malformed_source_inventory","positive":"existing_positive_session_source"}"#
+
+@export("settings_source_plan")
+pub fn wasm_settings_source_plan(mut out: [u8]) -> i32 {
+    write_text(SOURCE_PLAN, mut out)
+}
+
+// Scope precedes ID bounds. Prefix the ID so an initial BOM survives decoding.
+// Empty output = malformed, "-" = foreign, "+" followed by ID = local.
+priv fn source_key(key: str, owner: str, session: str, mut out: [u8]) -> i32 {
+    let parts = std.json.decode<Vec<str>>(key) ?? { return 0 }
+    if parts.len() != 3 { return 0 }
+    if parts[0] != owner || parts[1] != session { return write_text("-", mut out) }
+    if !bounded_text(parts[2], MAX_TEXT) { return 0 }
+    write_text("+${parts[2]}", mut out)
+}
+
+@export("settings_source_key")
+pub fn wasm_settings_source_key(key: [u8], owner: [u8], session: [u8], mut out: [u8]) -> i32 {
+    source_key(read_text(key) ?? { return 0 }, read_text(owner) ?? { return 0 }, read_text(session) ?? { return 0 }, mut out)
+}
+
+@export("settings_source_date")
+pub fn wasm_settings_source_date(input: [u8]) -> bool {
+    sul_stored_date_text(read_text(input) ?? { return false })
+}
+
+@export("settings_source_id")
+pub fn wasm_settings_source_id(input: [u8]) -> bool {
+    bounded_text(read_text(input) ?? { return false }, MAX_TEXT)
+}
+
+priv fn source_amounts(cost: f64, input: f64, output: f64) -> bool {
+    sul_valid_amount_number(cost) && sul_valid_amount_number(input) && sul_valid_amount_number(output)
+}
+
+@export("settings_source_amounts")
+pub fn wasm_settings_source_amounts(cost: f64, input: f64, output: f64) -> bool {
+    source_amounts(cost, input, output)
+}

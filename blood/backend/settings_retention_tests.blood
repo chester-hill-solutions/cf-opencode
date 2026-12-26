@@ -1,0 +1,19 @@
+namespace aboiteau.backend
+
+test "settings_retention distinguishes key syntax from the ledger calendar" {
+    let cutoff = "2024-03-01"
+    assert retention_cutoff(2592000123.0) == 123.0
+    assert retention_date("2023-02-29", cutoff, false) == 2
+    assert retention_date("2023-02-29", cutoff, true) == 0
+    assert retention_date("2024-02-29", cutoff, true) == 2
+    assert retention_date("2024-03-01", cutoff, false) == 1
+    assert retention_date("2024-03-02", cutoff, true) == 1
+    assert retention_date("2024-2-001", cutoff, false) == 0
+}
+
+test "settings_retention OAuth deadline and strict boundaries" {
+    assert oauth_deadline(13.0) == 600013.0
+    assert oauth_expiry(0.0) == 0
+    assert oauth_expiry(0.1) == 1
+    assert oauth_expiry(-0.1) == -1
+}

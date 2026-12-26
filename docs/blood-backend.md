@@ -7567,3 +7567,111 @@ the dispatch/recovery race. Median µs per successful mock call (original
 → 1.05, settle 1.05 → 1.18, recover with receipt 2.17 → 2.34.
 Zero-import Wasm: 18,446,086 bytes, SHA-256
 `e670ebefa03ae07a950159a9f009eba87df484211f253cdd6773bdc2a62012ae`.
+
+### Settings operator source inventory (2026-12-26)
+
+`settings_source_key` decodes the JSON tuple after the storage prefix, checks
+shape before ownership and applies reconciliation's `bounded_text` only to
+local IDs. Its result is empty for malformed keys, `-` for foreign keys or
+`+` followed by the local ID. The prefix protects leading BOMs. Potential
+unpaired surrogates use JS JSON decoding and quoted owners/sessions for exact
+comparison, retaining the original source ID after validation.
+
+The adapter reads `settings_source_plan` once for field order, allowed source
+kinds and blockers. Scalar exports use the ledger's `sul_stored_date_text`
+and `sul_valid_amount_number` and reconciliation's bounded ID check. Non-number
+amounts cross as NaN. All three amount getters run before validation. Reference
+presence and value checks read separately, including a third source-kind read
+if the first comparison fails. Projection re-reads required fields and tests
+each optional field before reading its value again. Original JS values retain
+signed zero and lone surrogates. After locale sorting, the existing Settings
+positive-usage predicate short-circuits over the projected sources. Storage,
+credentials and unrelated metadata remain on the host.
+
+Against the extracted `fd06b4d5` parser, inventory loop and positive check,
+7,145 data cases matched by deep equality and serialized order (6,859
+owner/ID/target permutations, 13 key syntax cases and 273 field mutations).
+Another 385 cases varied the first through fifth read of each of seven fields
+across eleven replacements including throws; results, errors and getter traces
+matched. `tests/settings-sources.test.ts` pins changing values, unreachable
+reads and throws at all 21 positions of a fully populated operator row.
+Native tests: `blood test -k settings_sources --engine native` and
+`blood test -k settings_usage_ledger --engine native` in `blood/backend`.
+
+Local Bun 1.4.4, 100 distinct IDs per in-memory Map with all references
+present, 20 warmups and 100 samples, milliseconds per inventory (median / p95):
+
+| Scope | Original `fd06b4d5` | Staged `204d6978` | Scalar |
+| --- | ---: | ---: | ---: |
+| Local | 0.073 / 0.123 | 0.968 / 1.188 | 0.089 / 0.117 |
+| Foreign | 0.0088 / 0.011 | 0.1135 / 0.124 | 0.032 / 0.038 |
+
+The scalar path removes repeated whole-row JSON encoding and decoding. Both
+paths still pay for Wasm key classification. Timings exclude storage and
+network I/O.
+
+### Settings current budget and container leases (2026-12-26)
+
+`settings_budget.blood` selects entries using the existing reservation key
+parser. The day scan excludes legacy keys before the host reads `reserved`.
+The second scan collects only legacy holds. Modern reservations continue that
+same running sum, preserving rounding. Scalar `f64` calls reuse the ledger's
+finite, nonnegative validation and reservation positive-amount check. The host
+reads cost presence, validity and contribution separately and fetches the
+budget after all three scans. Blood computes admitted and remaining USD and
+returns distinct blockers in lexical order. A negative remaining sentinel
+means no limit. Overflow stays on the numeric ABI until response encoding.
+
+`leases.blood` shares expiry and cap checks with `decide_container_lease` and
+applies the duration default and bounds. Settings still samples time before
+listing leases, awaits each expired deletion in order, then takes the second
+timestamp for admission. The host retains request coercion, native errors,
+storage, response construction and transactions. Malformed stored costs use
+the existing JSON amount helper. Malformed budget and expiry values retain
+JS comparison and arithmetic semantics, including mixed BigInt errors.
+
+Differential against the extracted `4cfaafee` methods: 3,696 budget combinations,
+484 getter mutation/throw cases, 10,000 seeded nonnegative binary64 bit patterns
+and 682 lease cases matched (values, property order, read traces and errors).
+`tests/settings-budget.test.ts` covers skipped entries, changing getters,
+rounding, overflow, native exceptions, expiry and TTL limits. Native filters:
+`settings_budget`, `settings_reservations`, `decideContainerLease`.
+
+Bun 1.4.4 in-memory benchmark, 100 day rows, those same rows plus 25 legacy
+holds in the all-usage scan, and 25 reservations: median / p95 **0.034 / 0.049 ms**
+versus **0.163 / 0.210 ms** previously (20 warmups, 100 samples). For 100
+expiry comparisons, median / p95 was 0.25 / 0.81 µs versus 0.36 / 0.76 µs
+(500 warmups, 1,000 samples of 20 scans with one limits calculation per sample).
+These timings exclude storage and HTTP.
+
+### Settings retention and OAuth expiry (2026-12-26)
+
+`settings_retention.blood` supplies the ordered daily scans (`metric:`,
+`alert:`, `alertMark:`, `usage:`) and computes the cutoff from
+`SETTINGS_USAGE_RETENTION_DAYS_BLOOD`. The host constructs the UTC date with
+`Date.toISOString()` so native range errors propagate. Only the ten-character
+date slice of a daily key reaches Blood. `valid_reservation_date_text` checks
+syntax; even impossible dates can expire. An old usage row is retained when
+`reserved === true`. Consecutive matching day slices reuse a classification,
+while every eligible row gets its own reserved check.
+
+Source dates use `sul_stored_date_text` for calendar validity. Invalid dates
+suppress the second read. Valid dates trigger a comparison read even at the
+cutoff. A changing getter keeps JS relational coercion. The host awaits each
+delete in list order, counts completed deletions, and calls the existing
+conversation registry cleanup before listing OAuth entries.
+
+OAuth issuance uses the clock to compute a ten-minute deadline. Only relative
+lifetime is passed to the expiry predicate; OAuth keys, state strings and
+stored values stay on the host. Positive lifetime permits consumption,
+negative lifetime permits pruning, and equality permits neither. Consumption
+deletes before validation and skips the clock for nonnumeric entries.
+
+Compared with `3556cc32`, 15,600 pruning combinations, 24 injected stop
+positions and 174 deadline/expiry cases matched, including list, getter and
+delete traces, native errors and removal counts. For a Bun 1.4.4 in-memory
+benchmark, each of six scans returned 100 rows. The registry helper returned
+three and async deletes were stubbed. Both versions reported 286 removals.
+Across two runs (20 warmups then 100 samples each), median / p95 milliseconds
+were 0.064 / 0.118 and 0.096 / 0.363 previously, 0.041 / 0.072 and
+0.071 / 0.086 after migration. These timings exclude storage I/O.

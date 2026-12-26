@@ -508,10 +508,14 @@ priv fn sul_legacy_owner_defined(key: str) -> bool {
     !sul_has_line_terminator(rest)
 }
 
+priv fn sul_valid_amount_number(value: f64) -> bool {
+    std.f64.is_finite(value) && value >= 0.0
+}
+
 priv fn sul_valid_amount_value(value: std.json.Value) -> bool {
     match value {
         .Number { value: number } => match number_as_f64(number) {
-            .Some(v) => std.f64.is_finite(v) && v >= 0.0,
+            .Some(v) => sul_valid_amount_number(v),
             .None => false
         },
         _ => false

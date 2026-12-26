@@ -1,0 +1,20 @@
+namespace aboiteau.backend
+
+test "settings_sources key shape before scope before bounds" {
+    let out: [u8; 64] = [0; 64]
+    assert source_key(r#"["x","s",3]"#, "o", "s", mut out) == 0
+    assert source_key(r#"["x","s",""]"#, "o", "s", mut out) == 1
+    assert out[0] == '-'
+    assert source_key(r#"["o","s"," "]"#, "o", "s", mut out) == 0
+    assert source_key(r#"["o","s"," a "]"#, "o", "s", mut out) == 4
+    assert (std.text.from_utf8_slice(out[0..4]) ?? "") == "+ a "
+}
+
+test "settings_sources scalar validation and ordered plan" {
+    assert sul_stored_date_text("2024-02-29")
+    assert !sul_stored_date_text("2025-02-29")
+    assert !source_amounts(0.0, -1.0, 1.0)
+    assert source_amounts(0.0, 0.5, 1.0)
+    assert SOURCE_PLAN.contains(r#""required":["date","costUSD","input","output"]"#)
+    assert SOURCE_PLAN.contains(r#""references":["assistantMessageID","sourceKind","operatorReceiptID"]"#)
+}

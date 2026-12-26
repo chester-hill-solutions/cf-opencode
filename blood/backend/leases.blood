@@ -30,13 +30,13 @@ pub struct LeaseDecision {
 /// Refresh a lease the caller already holds, grant one when a slot is free, or
 /// refuse with the earliest expiry so the caller knows when to retry.
 pub fn decide(request: LeaseRequest) -> LeaseDecision {
-    let cap = if request.cap < 1.0 { 1.0 } else { request.cap }
+    let cap = lease_cap(request.cap)
     let active: u64 = 0
     let held: bool = false
     let min_expiry: f64 = 0.0
     let first: bool = true
     for lease in request.leases {
-        if lease.expiresAt > request.now {
+        if lease_active(lease.expiresAt, request.now) {
             active += 1
             if lease.id == request.id { held = true }
             if first || lease.expiresAt < min_expiry {
@@ -64,4 +64,32 @@ pub fn wasm_decide_container_lease(input: [u8], mut out: [u8]) -> i32 {
     }
     let decision = decide(request)
     write_text(std.json.encode<LeaseDecision>(decision), mut out)
+}
+
+priv fn lease_cap(cap: f64) -> f64 {
+    if cap < 1.0 { 1.0 } else { cap }
+}
+
+priv fn lease_active(expiry: f64, now: f64) -> bool {
+    expiry > now
+}
+
+priv fn lease_duration(ttl: f64) -> f64 {
+    if std.f64.is_nan(ttl) || ttl == 0.0 { return 600000.0 }
+    std.num.clamp(ttl, 60000.0, 21600000.0)
+}
+
+@export("settings_lease_active")
+priv fn wasm_settings_lease_active(expiry: f64, now: f64) -> bool {
+    lease_active(expiry, now)
+}
+
+@export("settings_lease_cap")
+priv fn wasm_settings_lease_cap(present: bool, cap: f64) -> f64 {
+    if present { lease_cap(cap) } else { 2.0 }
+}
+
+@export("settings_lease_duration")
+priv fn wasm_settings_lease_duration(ttl: f64) -> f64 {
+    lease_duration(ttl)
 }

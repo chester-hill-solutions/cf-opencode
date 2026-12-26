@@ -1,0 +1,30 @@
+namespace aboiteau.backend
+
+test "settings_budget scan membership and sorted blockers" {
+    assert budget_include("usage:2026-01-01:a", true)
+    assert !budget_include("usage:2026-01-01:reserve:", true)
+    assert budget_include("usage:2026-01-01:reserve:a", false)
+    assert !budget_include("usage:2026-01-01:reserve:a\n", false)
+    assert budget_blockers(true, true) == r#"["malformed_current_budget_hold","malformed_current_day_usage"]"#
+    assert budget_blockers(false, false) == "[]"
+}
+
+test "settings_budget ordered positive sums and remaining" {
+    assert budget_add(0.25, 0.5) == 0.75
+    assert budget_add(0.25, -1.0) == 0.25
+    assert budget_add(0.25, std.f64.INFINITY) == 0.25
+    assert budget_remaining(0.0, 1.0) == -1.0
+    assert budget_remaining(1.0, 2.0) == 0.0
+    assert budget_remaining(1.0, 0.75) == 0.25
+}
+
+test "settings_budget lease expiry, cap and duration bounds" {
+    assert !lease_active(10.0, 10.0)
+    assert lease_active(10.5, 10.0)
+    assert lease_cap(-1.0) == 1.0
+    assert lease_cap(1.5) == 1.5
+    assert lease_duration(0.0) == 600000.0
+    assert lease_duration(-1.0) == 60000.0
+    assert lease_duration(60000.25) == 60000.25
+    assert lease_duration(std.f64.INFINITY) == 21600000.0
+}
