@@ -5494,3 +5494,29 @@ bindings (original → port): path match 0.017 → 0.179, malformed `%` 8.411 �
 0.859, GET 3.849 → 2.038, POST 3.279 → 6.259. These local timings exclude
 network I/O. The zero-import Wasm was 18,143,014 bytes, SHA-256
 `6448a8dc18e41ecb40a5f1e1a377af9461d714d8fc56d7e786dcad23d3b7711f`.
+
+### Agent provider route
+
+`blood/backend/agent_provider_route.blood` shares `AP_PROVIDER_PATH`,
+`safe_decode_text` and the turn-model segment grammar. `agent_provider_route`
+classifies the raw GET path or decoded integration segments. `discard` still
+consumes a bounded POST body. `agent_provider_body` checks field counts,
+replacement IDs, device method and printable secret lengths.
+`agent_provider_constants` supplies limits, header names and error responses.
+`agent_provider_model` plans the Settings and live catalogue steps;
+`agent_provider_select` uses scalar flags per entry to preserve short-circuit
+approval, list order and duplicates.
+
+`src/agent-provider-route.ts` owns streams, HTTP, headers, credentials, OAuth
+codes, session hashing and command construction. It uses the host-only
+`settings-usage-ledger` SHA-256 helper so even hex encoding keeps the digest
+outside Wasm. The existing `isTurnModel` validates the candidate on a version
+match. The host sets revision before parsing models and adds the live model
+only after approval, then submits the Settings PUT.
+
+Against `9c566f74`, 3,750 mocked Bun comparisons matched, including effect
+order and errors. Median microseconds per call over seven alternating warm
+1,000-call batches (original → port): GET 7.42 → 12.04, key POST 18.51 →
+25.19, save 4.31 → 6.83, list 3.07 → 4.06. These local timings exclude
+network I/O and vary with host load. The zero-import Wasm is 18,201,293 bytes,
+SHA-256 `602bb1e145c9deb2c23a313553f74c0c633a169bb164bc768d40aae787140aee`.
