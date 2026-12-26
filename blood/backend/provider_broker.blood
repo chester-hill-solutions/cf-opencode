@@ -3,6 +3,7 @@ namespace aboiteau.backend
 // Each guard requests one lazy host predicate. Stop at the first refusal.
 @derive(std.Json)
 pub struct ProviderBrokerPlan {
+    repository: RepositoryBrokerPlan
     issue: Vec<str>
     matchJob: Vec<str>
     outcomes: Vec<Vec<str>>
@@ -19,6 +20,7 @@ pub struct ProviderBrokerPlan {
 
 pub fn provider_broker_plan() -> ProviderBrokerPlan {
     ProviderBrokerPlan {
+        repository: repository_broker_plan(),
         issue: ["revision", "eligible"],
         matchJob: ["active", "name"],
         outcomes: [["deny"], ["reply"], ["increment", "reply"]],
@@ -52,9 +54,11 @@ pub fn wasm_provider_broker_plan(mut out: [u8]) -> i32 {
     write_text(std.json.encode(provider_broker_plan()), mut out)
 }
 
+pub const BROKER_LIFETIME_MS: f64 = 300000.0
+
 @export("provider_broker_expiry")
 pub fn provider_broker_expiry(created: f64) -> f64 {
-    created * 1000.0 + 300000.0
+    created * 1000.0 + BROKER_LIFETIME_MS
 }
 
 // 0 deny, 1 reply, 2 persist increment then reply. Probes share the limit.

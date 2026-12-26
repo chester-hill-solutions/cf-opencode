@@ -1,0 +1,34 @@
+namespace aboiteau.backend
+
+// Ordered predicates only. The host owns every read, including the clock,
+// native image coercion and comparison of private labels and receipts.
+@derive(std.Json)
+pub struct RepositoryBrokerPlan {
+    prepare: Vec<str>
+    boot: Vec<str>
+    session: Vec<str>
+    responses: Vec<str>
+    proof: Vec<str>
+    receipt: Vec<str>
+    label: str
+    pin: str
+    internet: bool
+    version: str
+    lifetimeMs: f64
+}
+
+pub fn repository_broker_plan() -> RepositoryBrokerPlan {
+    RepositoryBrokerPlan {
+        prepare: ["stopped", "pinned", "inspect", "intercept"],
+        boot: ["running", "image", "label"],
+        session: ["fingerprint", "conversation", "live", "revision", "generation", "sameGeneration"],
+        responses: ["configured", "started"],
+        proof: ["configured", "version", "started", "accounting"],
+        receipt: ["generation", "binding", "selection"],
+        label: "repository-broker",
+        pin: "@sha256:[a-f0-9]{64}$",
+        internet: false,
+        version: "v1",
+        lifetimeMs: BROKER_LIFETIME_MS,
+    }
+}

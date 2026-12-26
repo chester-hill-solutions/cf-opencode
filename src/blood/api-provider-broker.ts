@@ -23,7 +23,22 @@ type Egress = {
   includeUsage: boolean
 }
 
+type Repository = {
+  prepare: ("stopped" | "pinned" | "inspect" | "intercept")[]
+  boot: ("running" | "image" | "label")[]
+  session: ("fingerprint" | "conversation" | "live" | "revision" | "generation" | "sameGeneration")[]
+  responses: ("configured" | "started")[]
+  proof: ("configured" | "version" | "started" | "accounting")[]
+  receipt: ("generation" | "binding" | "selection")[]
+  label: string
+  pin: string
+  internet: false
+  version: string
+  lifetimeMs: number
+}
+
 type Plan = {
+  repository: Repository
   egress: Egress
   issue: ("revision" | "eligible")[]
   matchJob: ("active" | "name")[]
@@ -39,10 +54,16 @@ type Plan = {
 }
 
 const plan: Plan = JSON.parse(callOut(wasm.provider_broker_plan))
-type Stage = Exclude<keyof Plan, "denied" | "unavailable" | "outcomes" | "egress">
+type Stage = Exclude<keyof Plan, "repository" | "denied" | "unavailable" | "outcomes" | "egress">
 type Admission = { active: boolean; cancelled: boolean; calls: number; consume: boolean }
 
+function checkGuards<K extends string>(guards: K[], read: Record<K, () => boolean>) {
+  return guards.every(guard => read[guard]())
+}
+
 export const providerBroker = {
+  repository: plan.repository,
+  checkGuards,
   egress: plan.egress,
   refusal: wasm.provider_broker_refusal,
   denied: plan.denied,
@@ -50,7 +71,7 @@ export const providerBroker = {
   expiry: wasm.provider_broker_expiry,
   check<S extends Stage>(stage: S, read: Record<Plan[S][number], () => boolean>) {
     const guards: Plan[S][number][] = plan[stage]
-    return guards.every(guard => read[guard]())
+    return checkGuards(guards, read)
   },
   admission({ active, cancelled, calls, consume }: Admission) {
     const code = wasm.provider_broker_admission(+active, +cancelled, calls, +consume)
