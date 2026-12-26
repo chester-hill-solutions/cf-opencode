@@ -15,7 +15,8 @@ interface Client {
   activate(input: { credentialID: string }): Promise<void>
 }
 
-const { reconcileProviders } = await import("../src/agent-provider-store" as string) as {
+const { reconcileProviders, providerStoreRoute } = await import("../src/agent-provider-store" as string) as {
+  providerStoreRoute(request: object, ctx: object, settings: object): Promise<Response>
   reconcileProviders(client: { credential: Client }, snapshot: { revision: number; credentials: Entry[]; managed: string[] },
     account?: { pendingLabel?: string }): Promise<void>
 }
@@ -62,4 +63,21 @@ test("account protects an undefined pending label and stops after a failed remov
   await expect(reconcileProviders({ credential }, { revision: 1, credentials: [{ ...key, id: "new" }], managed: [] }, {}))
     .rejects.toThrow("refused")
   expect(calls).toEqual(["old"])
+})
+
+test("provider store checks scope and reads storage before inspecting the method", async () => {
+  const effects: string[] = []
+  const request = {
+    get method() { effects.push("method"); return "PUT" },
+    async json() { effects.push("body"); return null },
+  }
+  const ctx = {
+    id: { name: "global" },
+    storage: { async get() { effects.push("storage"); return undefined } },
+  }
+  expect((await providerStoreRoute(request, ctx, {})).status).toBe(403)
+  expect(effects).toEqual([])
+  ctx.id.name = "tenant:one:agent:two"
+  await expect(providerStoreRoute(request, ctx, {})).rejects.toThrow("next.revision")
+  expect(effects).toEqual(["storage", "method", "method", "body"])
 })

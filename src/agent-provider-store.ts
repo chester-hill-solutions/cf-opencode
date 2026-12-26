@@ -28,14 +28,17 @@ const { path, record } = config
 
 /** Settings serializes these writes with other edits. Only ciphertext crosses the binding. */
 export async function providerStoreRoute(request: Request, ctx: DurableObjectState, current: HarnessSettings) {
-  const status = backend.providerStoreRoute(Boolean(settingsAgent(ctx.id.name)), request.method)
-  if (status === 403) return new Response(null, { status })
+  const scoped = Boolean(settingsAgent(ctx.id.name))
+  if (!scoped) return new Response(null, { status: backend.providerStoreRoute(scoped) })
   const saved = await ctx.storage.get<SealedProviders>(record)
+  const get = request.method === "GET"
+  const status = backend.providerStoreRoute(scoped, get, !get && request.method === "PUT")
   if (status === 200) return Response.json(saved ?? null)
   if (status === 405) return new Response(null, { status })
   const next = await request.json<SealedProviders>()
+  const revision = next.revision
   const length = typeof next.ciphertext === "string" ? next.ciphertext.length : -1
-  if (!backend.providerStoreAccept(saved?.revision ?? 0, next.revision, length)) return new Response(null, { status: 409 })
+  if (!backend.providerStoreAccept(saved?.revision ?? 0, revision, length)) return new Response(null, { status: 409 })
   // One atomic put. A credential edit must not invalidate a pending preferences draft.
   const onboarding = { ...current.onboarding, providerRevision: next.revision, providerExpiresAt: next.expires }
   await ctx.storage.put({ [record]: next, settings: { ...current, onboarding } })

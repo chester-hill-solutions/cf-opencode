@@ -17,8 +17,8 @@ export const agentProviderStoreBackend = {
   providerStoreConfig(): ProviderStoreConfig {
     return JSON.parse(callOut(wasm.provider_store_config)) as ProviderStoreConfig
   },
-  providerStoreRoute(scoped: boolean, method: string) {
-    return wasm.provider_store_route(Number(scoped), Number(method === "GET"), Number(method === "PUT"))
+  providerStoreRoute(scoped: boolean, get = false, put = false) {
+    return wasm.provider_store_route(Number(scoped), Number(get), Number(put))
   },
   providerStoreAccept(saved: number, next: unknown, length: number): boolean {
     return bool(wasm.provider_store_accept(saved, typeof next === "number" ? next : NaN, length))

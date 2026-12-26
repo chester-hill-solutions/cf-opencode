@@ -6179,3 +6179,11 @@ and thrown error names/messages. Bun 1.4.4 median µs/request before → after:
 verify 3.83 → 4.01. These are medians of three runs, each with three warmup
 and 21 alternating measured batches of 200. Local timings varied with load
 and include mock setup and recording, with no real storage latency.
+
+### Provider store read order
+
+A follow-up checked observable method getters and failed reads across 72
+cases against `0790589e`. The route now checks scope before reading storage,
+reads the method after storage succeeds, and accesses `next.revision` first
+so a null body produces the original native TypeError. All 72 traces matched
+after the fix. Only method flags cross the ABI.
