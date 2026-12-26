@@ -215,6 +215,20 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-slack-intake.ts` | Slack intake mailbox admission, deduplication and status (Wasm signatures) |
 | `src/blood/api-ticket-intake.ts` | GitHub ticket delivery and record parsing, repository normalization, receipt key and triage rendering |
 | `src/blood/wasm-ticket-intake.ts` | Wasm signatures for ticket parsing and rendering |
+| `src/blood/api-slack-workspace-review.ts` | Review command and check formatting, publication evidence and output limits (typed portal) |
+| `src/blood/wasm-slack-workspace-review.ts` | Review command and check formatting, publication evidence and output limits (Wasm signatures) |
+| `src/blood/api-slack-interactivity.ts` | Button routing, permission and form dispatch, feedback (typed portal) |
+| `src/blood/wasm-slack-interactivity.ts` | Button routing, permission and form dispatch, feedback (Wasm signatures) |
+| `src/blood/api-slack-access.ts` | Tenant, actor and policy gates (typed portal) |
+| `src/blood/wasm-slack-access.ts` | Tenant, actor and policy gates (Wasm signatures) |
+| `src/blood/api-slack-destination.ts` | Destination validation, scope matching and thread URLs (typed portal) |
+| `src/blood/wasm-slack-destination.ts` | Destination validation, scope matching and thread URLs (Wasm signatures) |
+| `src/blood/api-slack-policy-store.ts` | Policy validation, operator views, direct message rules and freshness (typed portal) |
+| `src/blood/wasm-slack-policy-store.ts` | Policy validation, operator views, direct message rules and freshness (Wasm signatures) |
+| `src/blood/api-automation-schedule.ts` | Calendar search, occurrence and catch-up decisions (typed portal) |
+| `src/blood/wasm-automation-schedule.ts` | Calendar search, occurrence and catch-up decisions (Wasm signatures) |
+| `src/blood/api-agent-automations.ts` | Cursor, registry, summary and provisional cleanup gates (typed portal) |
+| `src/blood/wasm-agent-automations.ts` | Cursor, registry, summary and provisional cleanup gates (Wasm signatures) |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -474,6 +488,22 @@ listed decisions are resolved inside Blood.
 | `src/ticket-intake.ts` | `ticket_intake.blood` | Repository allowlist, issue and source identity, bounded text, label rules, receipt keys, issue JSON and prompt | Public constants and types, JSON and UTF-16 wire conversion |
 | `src/conversation/slack-workspace-context.ts` | `slack_workspace_context.blood` | Retry matching, authored messages, requester, turn and history selection | Digest calls and asynchronous sequencing |
 | `src/slack-notices.ts` | `slack_notices.blood` | Notification text, Block Kit fields, stop states and queue context | UTF-16 transport |
+| `src/slack-workspace-review.ts` | `slack_workspace_review.blood` | Review command and check formatting, publication evidence and output limits | Workspace reads and native errors |
+| `src/slack-interactivity.ts` | `slack_interactivity.blood` | Button routing, permission and form dispatch, feedback | Actor lookup, dispatch, Slack requests and logs |
+| `src/slack-receipt.ts` | `slack_ingress.blood` | Receipt eligibility and reaction response handling | Slack fetches and telemetry |
+| `src/slack-canary.ts` | `slack_canary.blood` | Probe routing, ownership, timestamp and claim decisions | Form and JSON parsing, timers and binding calls |
+| `src/slack-access.ts` | `slack_access.blood` | Tenant, actor and policy gates | Membership and directory reads |
+| `src/slack-automation-destination.ts` | `slack_destination.blood` | Destination validation, scope matching and thread URLs | Credentials, JSON parsing, signals and Slack I/O |
+| `src/slack-policy-store.ts` | `slack_policy_store.blood` | Policy validation, operator views, direct message rules and freshness | Database reads, storage, ordered JSON and hashing |
+| `src/automation-index.ts` | `automation_index.blood` | Owner checks, paging, expiry and legacy archival | Settings storage and HTTP responses |
+| `src/automation-schedule.ts` | `automation_schedule.blood` | Calendar search, occurrence and catch-up decisions | Zod, native dates, Intl timezone probes and errors |
+| `src/agent-automations.ts` | `agent_automations.blood` | Cursor, registry, summary and provisional cleanup gates | Settings and conversation fetches, cancellation and response serialization |
+| `src/workspace-peer.ts` | `workspace_peer.blood` | Private route, origin, authorization requirement and body limits | Bearer verification, bounded body reads and forwarding |
+| `src/workspace-access-slack.ts` | `workspace_access_ingress.blood` | Ephemeral reply plans and acknowledgement | Slack credentials, body serialization, bounded reads and native errors |
+| `src/workspace-project-setup-policy.ts` | `workspace_check_collector.blood` | Collector facts, approval byte bounds and platform checks | Token comparisons, UTF-8 measurement, JSON parsing and digest |
+| `src/workspace-revision-snapshot.ts` | `workspace_revision_snapshot.blood` | Path validation, snapshot projection and Git tree order | Unicode normalization, byte arrays and WebCrypto |
+| `src/workspace-authority.ts` | `workspace_authority.blood` | Active tenant and agent match, manager role precedence | Session gate and live selection lookup |
+| `src/workspace-owner-identity.ts` | `workspace_authority.blood` | Authority availability, timestamp validation and identity field order | D1, JSON serialization and digest |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -590,23 +620,23 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 ## Verification record
 
-Integrated commit `a5ef0cb5` on macOS arm64. The individual measurements below
+Integrated commit `9b681018` on macOS arm64. The individual measurements below
 were taken on their respective branches and can differ from this build.
 
 | Check | Result |
 | --- | --- |
 | Blood build, check and lint | Passed, zero lint findings |
-| Blood tests | 1,444 passed |
-| Bun tests | 1,437 passed in 191 files |
-| Workers integration | 1,173 passed in 161 files |
+| Blood tests | 1,492 passed |
+| Bun tests | 1,460 passed in 195 files |
+| Workers integration (four workers, default timeouts) | 1,173 passed in 161 files |
 | Typecheck, quality and configuration | Passed |
 | UI build and client bundle | Passed |
 
-The package has 378 Blood files, including 168 test suites, and
-174,228 lines. There are 2,072 `@export` declarations and 2,077
+The package has 404 Blood files, including 181 test suites, and
+175,973 lines. There are 2,114 `@export` declarations and 2,119
 Wasm exports, including memory and runtime symbols. The artifact has zero imports.
 
-The remaining inventory includes 115 TypeScript files (15,268 lines)
+The remaining inventory includes 99 TypeScript files (13,989 lines)
 under `src/` outside the Blood directory without a direct Blood import. This is
 a search aid: type declarations, runtime adapters and modules that delegate
 indirectly are included. Some files with an import still contain decisions.
@@ -3369,10 +3399,10 @@ exited 0; `bun run test:workers` was left to parent integration.
 
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 18,465,856 bytes raw, 4,888,803 bytes gzip (`gzip -n -c`).
-- SHA-256: `459b87c940162af1dae25bd17323f17095b00a6dea2a24872fb452e78046949c`.
+- `blood/backend/aboiteau_backend.wasm`: 18,744,603 bytes raw, 4,981,936 bytes gzip (`gzip -n -c`).
+- SHA-256: `ec5fd819131f0e0bf56c5916734d89220366f3ebef0f3867878b1afb80ce5725`.
 - Fresh Bun process import and instantiation of `src/blood/backend.ts`:
-  163.8 ms median over seven runs (157.2–169.9 ms).
+  159.3 ms median over seven runs (158.0–160.7 ms).
   This measures the module import inside Bun, excluding process launch.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
