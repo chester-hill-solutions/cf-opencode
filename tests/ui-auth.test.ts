@@ -258,6 +258,22 @@ describe("public auth config", () => {
     }
   })
 
+  test("preserves lazy config reads and counts UTF-16 units", async () => {
+    const disabled = {
+      SIGNUP_ENABLED: "false",
+      get EMAIL_FROM(): string { throw new Error("unexpected sender read") },
+      get TENANCY(): never { throw new Error("unexpected database read") },
+      get SLACK_REDIRECT_URI(): string { throw new Error("unexpected redirect read") },
+      EMAIL: {},
+    }
+    expect(await config(disabled)?.json()).toEqual({ slack: false, signup: false })
+    const ready = { TENANCY: {}, APP_ORIGIN: "https://app.test", EMAIL: {}, EMAIL_FROM: "test@example.test" }
+    for (const units of [31, 32]) {
+      const secret = "🔑".repeat(15) + "x".repeat(units - 30)
+      expect(await config({ ...ready, BETTER_AUTH_SECRET: secret })?.json()).toEqual({ slack: false, signup: units === 32 })
+    }
+  })
+
   test("non-GET is refused and other paths are not claimed", () => {
     const post = authConfigRoute(new Request(url.toString(), { method: "POST" }), {}, url)
     expect(post?.status).toBe(405)

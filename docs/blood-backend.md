@@ -6232,3 +6232,16 @@ exceptions. Median µs/call (11 alternating warm batches of 3,000, original
 0.78 → 1.21, unknown route 0.88 → 1.26, ten-row registry 19.71 → 8.54.
 These timings exclude real I/O. Zero-import Wasm: 18,281,420 bytes, SHA-256
 `f0cd78ff58899bc56b7c6fd8bc705c100f05f054e5b89739e945a1456b4d63f1`.
+
+### Public authentication configuration
+
+`auth_config.blood` exports ordered checks for the Slack and signup flags,
+the signing-secret length gate, and the GET and 405 response plans.
+The host evaluates each list lazily, keeps the public path literal type,
+and calls the CHS trusted-origin resolver. Only the UTF-16 length crosses
+the ABI; the signing secret and other environment values stay on the host.
+
+An isolated build matched 62,232 comparisons against `60bbcb7e` for property
+read order, exceptions, booleans, routing, response bytes and headers.
+Seven warmed rounds of 10,000 calls measured median times of 0.03 → 0.22 µs
+for an empty environment and 0.93 → 2.36 µs for configured signup.
