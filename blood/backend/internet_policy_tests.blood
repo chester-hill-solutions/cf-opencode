@@ -104,3 +104,10 @@ test "internetPolicy keeps operator and owner restrictions independent" {
     let null_bounds = parse_internet_policy_value(parse_value("null"))
     assert !null_bounds.ok
 }
+
+test "workspace egress requires a policy and manual redirects" {
+    let plan = workspace_egress_plan()
+    assert plan.contains(r#""minimumPolicies":1"#)
+    assert plan.contains(r#""redirect":"manual""#)
+    assert plan.contains(r#""ports":{"http:":"80","https:":"443"}"#)
+}

@@ -185,6 +185,7 @@ export interface BloodExports extends ProviderEgressWasmExports, CredentialBroke
   internet_hostname(hostname: number, length: number, out: number, outLength: number): number
   parse_internet_policy(input: number, length: number, out: number, outLength: number): number
   allows_internet_host(input: number, inputLength: number, hostname: number, hostnameLength: number): number
+  workspace_egress_plan(out: number, length: number): number
   internet_policy(input: number, length: number, out: number, outLength: number): number
   slack_actor_verdict(input: number, length: number): number
   slack_channel_allowlisted(allowed: number, allowedLength: number, allowedPresent: number, channel: number, channelLength: number, channelPresent: number): number
