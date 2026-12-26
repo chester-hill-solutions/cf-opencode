@@ -5738,3 +5738,33 @@ shared tenancy runtime): bound Settings name 1.255 → 1.122, strict onboarding
 seed 1.087 → 1.106, scoped Settings workspace 1.018 → 1.088. No storage or
 network I/O. Zero-import Wasm: 18,306,592 bytes, SHA-256
 `0639b49138fe55e6c48e7f04b048c7f10c89ab447c374b2f168fa7adcf58202b`.
+
+### Provider channel model
+
+`channel_model_plan` takes structural facts at each effect boundary. The host
+reads the Vault key, requests a grant only on approval, checks authority
+immediately before sending, and records the original upstream status before
+the proxy rewrites it. Only 400, 401, 403, 404, 422 and 429 imply rejection
+on a failed reply. A failed authority check supplies 403. Other failed or
+unreadable replies leave the outcome unknown.
+
+The host retains the bounded JSON reader, typed projection and finish-reason
+enum, measures tool identifiers and checks the escaped secret against the
+serialized public result. Blood checks the choice, assistant, tool, usage and
+secret facts before reporting. No credentials, identifiers, arguments or
+message strings cross this ABI. `channel_model_cost` accepts five binary64
+counts and returns -1 on invalid usage. It shares the accounting count check
+and preserves Luna's cache-write arithmetic, 272,000-token threshold and
+unrounded result. `channel_model_reservation` returns USD 0.266.
+
+Reservation denial returns the ledger status before reading JSON. A successful
+hold needs an acknowledged matching ID and a truthy date. Charged settlement
+requires a usage acknowledgement before release; uncharged settlement goes
+straight to release. The host keeps the ledger bodies, native JSON exceptions
+and transport failures.
+
+Against `2089ba24`, 363 synthetic Bun inference and 195 ledger comparisons matched.
+Median
+µs per mocked call across 11 alternating warm batches of 200: original 411.87,
+Blood 413.92. No live provider or storage calls. Zero-import Wasm: 18,340,831
+bytes, SHA-256 `4d27f1c80de5de5a3bd709026e73ae27508a13fb711af9238b54fa6443fe8375`.

@@ -193,13 +193,16 @@ pub fn github_review_reserve_cost_value(config: std.json.Value) -> Option<f64> {
     .Some((140_000.0 * input_rate + 4_096.0 * output_rate) / 1_000_000.0)
 }
 
+pub fn accounting_count(value: f64) -> bool {
+    value >= 0.0 && review_summary_is_safe_integer(value)
+}
+
 priv fn gr_safe_nonneg(value: Option<std.json.Value>) -> Option<f64> {
     let parsed = match value {
         .Some(v) => match gr_json_number(v) { .Some(n) => n, .None => { return .None } },
         .None => { return .None }
     }
-    if !std.f64.is_finite(parsed) || std.f64.floor(parsed) != parsed || parsed < 0.0 ||
-        parsed > 9_007_199_254_740_991.0 { return .None }
+    if !accounting_count(parsed) { return .None }
     .Some(parsed)
 }
 
