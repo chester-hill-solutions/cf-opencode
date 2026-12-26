@@ -3,7 +3,7 @@ import {
   isStoredUsageDate, legacyUsageReservationOwner, positiveUsageAmount, usageHasPositiveAmounts,
 } from "../settings-reservations.js"
 import { validUsageDate, type UsageCutoverSnapshot, type UsageHoldRecord, type UsageRow } from "../settings-usage-ledger.js"
-import { callOut, wasm } from "./runtime.js"
+import { callJson, callOut, wasm } from "./runtime.js"
 
 type Owner = ["conversationID", "reservationID"]
 type Scope = Pick<Proposal, Owner[number] | "sessionID">
@@ -43,6 +43,16 @@ interface Policy {
 }
 
 export const operatorPolicy: Policy = JSON.parse(callOut(wasm.settings_operator_policy))
+
+export function canonicalBlockers(blockers: readonly string[]) {
+  const values = [...blockers]
+  if (values.length < 2) return values
+  // Map each surrogate unit (even in pairs) to an ordered scalar in the
+  // same UTF-16 sort interval, between U+D7FF and U+E000.
+  const keys = values.map(value => value.replace(/[\ud800-\udfff]/g,
+    unit => String.fromCodePoint(0x10000 + unit.charCodeAt(0) - 0xd800)))
+  return callJson<number[]>(keys, wasm.settings_operator_blockers).map(index => values[index] as string)
+}
 
 function amount(value: unknown) {
   return typeof value === "number" ? value : NaN

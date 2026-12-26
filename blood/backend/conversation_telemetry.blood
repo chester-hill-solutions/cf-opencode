@@ -305,3 +305,10 @@ pub fn conversation_telemetry_trace_id_abi(input: [u8], mut out: [u8]) -> i32 {
 pub fn wasm_conversation_telemetry_trace_id(input: [u8], mut out: [u8]) -> i32 {
     conversation_telemetry_trace_id_abi(input, mut out)
 }
+
+// Worker spans exclude only the zero sentinel. Lifecycle envelopes apply
+// the stricter hex policy above. Keep raw span identifiers in the host.
+@export("worker_trace_sentinel")
+pub fn wasm_worker_trace_sentinel(mut out: [u8]) -> i32 {
+    write_text(r"^0+$", mut out)
+}

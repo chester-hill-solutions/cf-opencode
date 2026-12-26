@@ -110,44 +110,7 @@ priv struct EvidenceCandidate {
 /// std.text.cmp is UTF-8 byte order (code point order), which differs for
 /// supplementary characters versus BMP characters at or above U+E000.
 pub fn objective_evidence_compare(left: str, right: str) -> Ordering {
-    let left_at: u64 = 0
-    let right_at: u64 = 0
-    while left_at < left.len() && right_at < right.len() {
-        let left_decoded = std.text.decode_char(left, left_at)
-        let right_decoded = std.text.decode_char(right, right_at)
-        let left_char = left_decoded.c
-        let right_char = right_decoded.c
-        let left_supplementary = left_char > 0xFFFF
-        let right_supplementary = right_char > 0xFFFF
-        let left_first: u32 = if left_supplementary {
-            0xD800 + ((left_char - 0x10000) >> 10)
-        } else {
-            left_char
-        }
-        let right_first: u32 = if right_supplementary {
-            0xD800 + ((right_char - 0x10000) >> 10)
-        } else {
-            right_char
-        }
-        if left_first != right_first {
-            return if left_first < right_first { .Less } else { .Greater }
-        }
-        if left_supplementary != right_supplementary {
-            return if left_supplementary { .Greater } else { .Less }
-        }
-        if left_supplementary {
-            let left_second: u32 = 0xDC00 + ((left_char - 0x10000) & 0x3FF)
-            let right_second: u32 = 0xDC00 + ((right_char - 0x10000) & 0x3FF)
-            if left_second != right_second {
-                return if left_second < right_second { .Less } else { .Greater }
-            }
-        }
-        left_at += left_decoded.len
-        right_at += right_decoded.len
-    }
-    if left_at < left.len() { return .Greater }
-    if right_at < right.len() { return .Less }
-    .Equal
+    chs.encoding.utf16_compare(left, right)
 }
 
 /// An identifier: non-empty, at most 256 UTF-16 code units, already trimmed,

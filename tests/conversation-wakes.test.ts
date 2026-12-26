@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import {
   admissionDeadline, afterDrain, busy, checkpointDeadline, dispatchedReservation, originalRetry,
-  ownsAdmission, scheduleOriginal, shouldResume, wake, Wake,
+  checkWarm, ownsAdmission, repairPort, runtimeBusy, runtimeRunning, scheduleOriginal, shouldResume, wake, Wake, warmGeneration,
 } from "../src/blood/conversation-wakes.js"
 import type { ConversationState } from "../src/conversation-state.js"
 
@@ -66,4 +66,60 @@ test("a head disappearing between post-drain reads propagates the original gette
   } }
   expect(() => afterDrain(after, { queueID: "q" }, 2000)).toThrow(error)
   expect(reads).toBe(3)
+})
+
+test("runtime busy matches each original observation order through every possible first blocker", async () => {
+  for (const [probe, order] of [
+    [Wake.IdleBusy, ["admission", "pump", "recovery", "onboarding", "idleJobs", "upgrade", "repair"]],
+    [Wake.CheckBusy, ["admission", "pump", "recovery", "upgrade"]],
+    [Wake.RepairBusy, ["admission", "pump", "recovery", "jobs", "upgrade"]],
+    [Wake.RepositoryBusy, ["admission", "pump", "recovery", "ready", "generation", "running", "upgrade"]],
+  ] as const) {
+    for (let i = 0; i <= order.length; i++) {
+      const calls: string[] = []
+      const read = (name: string) => () => {
+        calls.push(name)
+        return name === order[i]
+      }
+      const result = await runtimeBusy(probe, {
+        activity: () => busy(Wake.RetryAdmission, read("admission"), read("pump"), read("recovery")),
+        onboarding: read("onboarding"), idleJobs: read("idleJobs"), jobs: read("jobs"),
+        ready: read("ready"), generation: read("generation"), running: read("running"),
+        upgrade: async () => read("upgrade")(), repair: async () => read("repair")(),
+      })
+      expect(result).toBe(i < order.length)
+      expect(calls).toEqual(order.slice(0, i + 1))
+    }
+  }
+})
+
+test("warm checks match the original result and getter trace for every combination", () => {
+  for (let mask = 0; mask < 128; mask++) {
+    const trace: number[] = []
+    const read = (bit: number) => {
+      trace.push(bit)
+      return Boolean(mask & (1 << bit))
+    }
+    const runtime = {
+      get ready() { return read(0) },
+      get apiPort() { return read(1) ? {} : undefined },
+      get generation() { return read(2) ? "g" : "" },
+    }
+    const expected = Boolean(runtime.ready && runtime.apiPort && runtime.generation && read(3) &&
+      (read(4) || read(5) || read(6)))
+    const original = trace.splice(0)
+    const running = () => runtimeRunning(() => read(4), () => read(5), () => read(6))
+    expect(checkWarm(() => runtime, () => read(3), running)).toBe(expected)
+    expect(trace).toEqual(original)
+  }
+})
+
+test("preflight needs only a generation; repair reads the port last and preserves its identity", () => {
+  const port = {}
+  const runtime = { ready: true, generation: "g", get apiPort() { return unexpected() } }
+  expect(warmGeneration(() => runtime)).toBe(true)
+  expect(repairPort(() => runtime, () => false)).toBeUndefined()
+  expect(repairPort(() => ({ ready: true, generation: "" }), unexpected)).toBeUndefined()
+  expect(repairPort(() => ({ ready: true, generation: "g", apiPort: port }), () => true)).toBe(port)
+  expect(runtimeRunning(() => false, () => false, () => undefined)).toBe(false)
 })

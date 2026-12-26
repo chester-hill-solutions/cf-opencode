@@ -1,3 +1,4 @@
+import { admissionDeadline, afterDrain, checkpointDeadline, wake, Wake } from "../blood/conversation-wakes"
 import { backend } from "../blood/backend"
 import { isContainerIdleRecord } from "./idle-state"
 import type { RecoverySchedulerEvidence } from "../recovery"
@@ -14,6 +15,44 @@ const RESET_KEY_PREFIXES = ["tombstones:", TURN_REPLY_PREFIX]
 
 type DomainOutcome = { rescheduleAt: number } | undefined
 type DomainWork = (payload: ConversationJobPayload) => Promise<DomainOutcome>
+
+/** Retry jobs share the scheduler's poll interval and observe activity only when due. */
+export function retryWork(host: {
+  store: ConversationStore
+  current(payload: ConversationJobPayload): Promise<boolean>
+  upgrade(): Promise<boolean>
+  busy(step: Wake): boolean
+  drain(): Promise<boolean>
+  retry(): Promise<boolean>
+}): Pick<ConversationSchedulerOptions["work"], "admissionRetry" | "checkpointRetry"> {
+  return {
+    async admissionRetry(payload) {
+      if (wake(Wake.Current, Boolean(await host.current(payload))) === Wake.Stop ||
+        wake(Wake.Upgrade, Boolean(await host.upgrade())) === Wake.Stop) return undefined
+      const state = await host.store.get()
+      const due = admissionDeadline(state, payload)
+      if (due === undefined) return undefined
+      const step = wake(Wake.AdmissionEarly, Date.now() < due)
+      if (step === Wake.Keep) return { rescheduleAt: due }
+      if (host.busy(step)) return { rescheduleAt: Date.now() + POLL_MS }
+      await host.drain()
+      return afterDrain(await host.store.get(), payload, POLL_MS)
+    },
+
+    async checkpointRetry(payload) {
+      if (wake(Wake.Current, Boolean(await host.current(payload))) === Wake.Stop ||
+        wake(Wake.Upgrade, Boolean(await host.upgrade())) === Wake.Stop) return undefined
+      const state = await host.store.get()
+      const deadline = checkpointDeadline(state)
+      if (!deadline) return undefined
+      if (deadline.patch) await host.store.patch({ checkpointRetryAt: deadline.due })
+      if (wake(Wake.CheckpointEarly, Date.now() < deadline.due) === Wake.Keep) return { rescheduleAt: deadline.due }
+      if (host.busy(wake(Wake.Phase, (state.phase ?? "idle") === "idle"))) return { rescheduleAt: Date.now() + POLL_MS }
+      await host.retry()
+      return undefined
+    },
+  }
+}
 
 export interface ConversationSchedulerOptions {
   storage: DurableObjectStorage

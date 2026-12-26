@@ -33,6 +33,12 @@ interface WorkerSteps {
     github: string; vault: string; checkpoints: string; settings: string; statusPrefix: string
     ready: 200; unavailable: 503; headers: { "cache-control": "no-store" }
   }
+  readiness: {
+    ok: boolean; status: 200 | 503
+    vault: "vault" | null; github: "github" | null; checkpoints: "checkpoints" | null
+    settings: "settings" | "statusPrefix" | null
+  }
+  suffixLabel: { empty: string; keep: 1; redacted: string }
   access: Access
   setupAuthority: { status: 403; error: string } | null
   interactionAuthority: { status: 401; error: string } | null
@@ -114,6 +120,35 @@ export const workerRoutesBackend = {
     return JSON.parse(callOut((out, size) =>
       wasm.worker_route_step(firstPointer, firstLength, secondPointer, secondLength, count, out, size)))
   },
+}
+
+// Apply the span policy locally: no suffix segment enters the label ABI.
+const label = workerRoutesBackend.workerRouteStep("suffixLabel")
+export function suffixLabel(suffix: string[]) {
+  if (!suffix.length) return label.empty
+  return suffix.slice(0, label.keep).join("/") + label.redacted.repeat(suffix.length - label.keep)
+}
+
+const health = workerRoutesBackend.workerRouteStep("health")
+// Only these eight flags affect the plan. Status text and identity stay request-local.
+const readinessPlans: WorkerSteps["readiness"][] = []
+type Observations = {
+  apiToken: boolean; vault: boolean; vaultDetailAvailable: boolean; github: boolean
+  checkpoints: boolean; settings: boolean; settingsStatus?: string; identity: { ok: boolean; detail?: string }
+}
+
+export function workerReadiness(input: Observations) {
+  const { apiToken, vault, vaultDetailAvailable, github, checkpoints, settings, settingsStatus, identity } = input
+  const flags = Number(apiToken) | Number(vault) << 1 | Number(checkpoints) << 2 | Number(settings) << 3 |
+    Number(identity.ok) << 4 | Number(vaultDetailAvailable) << 5 | Number(github) << 6 | Number(settingsStatus !== undefined) << 7
+  const plan = readinessPlans[flags] ??= workerRoutesBackend.workerRouteStep("readiness", "", flags)
+  const check = (ok: boolean, detail: "vault" | "github" | "checkpoints" | "settings" | "statusPrefix" | null) =>
+    detail === null ? { ok } : { ok, detail: health[detail] + (detail === "statusPrefix" ? settingsStatus : "") }
+  const checks = {
+    apiToken: { ok: apiToken }, vault: check(vault, plan.vault), github: check(github, plan.github),
+    checkpoints: check(checkpoints, plan.checkpoints), settings: check(settings, plan.settings), identity,
+  }
+  return { ok: plan.ok, checks, status: plan.status, headers: health.headers }
 }
 
 const table = workerRoutesBackend.workerRouteStep("dispatch")

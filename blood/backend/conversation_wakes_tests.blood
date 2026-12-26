@@ -50,3 +50,40 @@ test "conversation wake ownership and scheduling" {
     assert conversation_wake(41, false) == 0
     assert conversation_wake(38, true) == 1
 }
+
+test "runtime busy probes request only the caller's observations" {
+    for step in 42..=54 {
+        assert conversation_wake(step.to_i32(), true) == 2
+    }
+    assert conversation_wake(42, false) == 46
+    assert conversation_wake(46, false) == 47
+    assert conversation_wake(47, false) == 48
+    assert conversation_wake(48, false) == 49
+    assert conversation_wake(49, false) == 1
+    assert conversation_wake(43, false) == 54
+    assert conversation_wake(44, false) == 50
+    assert conversation_wake(50, false) == 54
+    assert conversation_wake(45, false) == 51
+    assert conversation_wake(51, false) == 52
+    assert conversation_wake(52, false) == 53
+    assert conversation_wake(53, false) == 54
+    assert conversation_wake(54, false) == 1
+}
+
+test "warm eligibility short circuits identity and transport" {
+    for step in 55..=61 {
+        assert conversation_wake(step.to_i32(), false) == 0
+    }
+    for step in 55..=58 {
+        assert conversation_wake(step.to_i32(), true) == step.to_i32() + 1
+    }
+    assert conversation_wake(59, true) == 1
+    assert conversation_wake(60, true) == 61
+    for step in 61..=65 {
+        assert conversation_wake(step.to_i32(), true) == 1
+    }
+    assert conversation_wake(62, false) == 63
+    assert conversation_wake(63, false) == 64
+    assert conversation_wake(64, false) == 0
+    assert conversation_wake(65, false) == 0
+}

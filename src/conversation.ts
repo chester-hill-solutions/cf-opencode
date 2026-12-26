@@ -50,7 +50,10 @@ export type { PermissionRequest, SlackFormRequest } from "./conversation/control
 import type { Env } from "./env"
 import { logEvent } from "./log"
 import type { HarnessSettings } from "./settings"
-import { admissionDeadline, afterDrain, busy, checkpointDeadline, dispatchedReservation, originalRetry, ownsAdmission, scheduleOriginal, shouldResume, wake, Wake } from "./blood/conversation-wakes"
+import {
+  busy, checkWarm, dispatchedReservation, originalRetry,
+  ownsAdmission, repairPort, runtimeBusy, runtimeRunning, type RuntimeProbe, scheduleOriginal, shouldResume, wake, Wake, warmGeneration,
+} from "./blood/conversation-wakes"
 import { staleAction } from "./lifecycle"
 import { withCleanupUsage } from "./conversation/cleanup-usage"
 import { GITHUB_TOKEN_KEY, conversationSettings, workspaceID } from "./vault"
@@ -59,7 +62,7 @@ import { WorkspaceRepositoryConflictError } from "./workspace-repository"
 import { AgentProviderAccount } from "./conversation/agent-providers"
 import type { ConversationJobPayload } from "./conversation/jobs"
 import { settleMissingSession } from "./conversation/missing-session"
-import { ConversationScheduler } from "./conversation/scheduler"
+import { ConversationScheduler, retryWork } from "./conversation/scheduler"
 import { ConversationSessions, prepareNativeSession } from "./conversation/sessions"
 import { repositoryImportPreparation, sessionOperations, type EmbeddedSessionHost } from "./conversation/session-host"
 import { verifySessionOwner } from "./conversation/session-owner"
@@ -202,7 +205,7 @@ export class Conversation extends DurableObject<Env> {
         port: this.runtime.apiPort,
         generation: this.runtime.generation,
         ready: this.runtime.ready,
-        running: Boolean(this.transport || this.env.CONTAINER_URL || this.ctx.container?.running === true),
+        running: this.runtimeRunning(),
       }),
     })
     this.providerOnboarding = new ConversationProviderOnboarding({
@@ -448,9 +451,7 @@ export class Conversation extends DurableObject<Env> {
       images: this.images,
       leases: this.leases,
       eligibleNative: () => this.nativeLeaseEnabled(),
-      locallyBusy: async () => this.admissions.active || this.turnExecution.isPumping ||
-        this.recoveryActions.active || this.providerOnboarding.activeOperations > 0 ||
-        this.scheduler.hasActiveOtherThan("container:idle", "workspace:sync") || await this.runtimeUpgrades.hasPending() || await this.providerRepair.hasPending(),
+      locallyBusy: () => this.runtimeBusy(Wake.IdleBusy),
       withAdmissionLock: (task) => this.admissions.withLock(task),
       stopStream: () => this.turnExecution.stopStream(),
       prove: (client, sessionID) => this.runtimeUpgrades.proveSession(client, sessionID),
@@ -562,11 +563,10 @@ export class Conversation extends DurableObject<Env> {
         () => this.workspaceLifecycle.hasPending(), () => this.providerRepair.hasPending()),
       admission: (task) => this.admissions.withLock(task),
       usage: (task) => this.usage.serialize(task),
-      isWarm: () => Boolean(this.runtime.ready && this.runtime.apiPort && this.runtime.generation && this.controlPlane.cachedToken &&
-        (this.transport || this.env.CONTAINER_URL || this.ctx.container?.running === true)),
+      isWarm: () => checkWarm(() => this.runtime, () => Boolean(this.controlPlane.cachedToken), () => this.runtimeRunning()),
       useWarmRuntime: (task) => this.runtimeAccess.useWarm(task),
       control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""),
-      blocked: async () => this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active || await this.runtimeUpgrades.hasPending(),
+      blocked: () => this.runtimeBusy(Wake.CheckBusy),
     })
     const nativeCheckGrants = createOperatorNativeCheckGrants({ embedded, conversationID: ctx.id.toString(), storage: ctx.storage, store: this.store, checks: this.workspaceChecks })
     this.checkDispatcher = new ConversationWorkspaceCheckDispatcher({
@@ -581,9 +581,9 @@ export class Conversation extends DurableObject<Env> {
       id: ctx.id.toString(), storage: ctx.storage, store: this.store, bucket: env.CHECKPOINTS, checkpoints: this.checkpoints,
       enabled: () => repairEnabled(env.SLACK_CANARY_CHANNEL, () => this.key),
       admission: task => this.admissions.withLock(task), usage: task => this.usage.serialize(task), exclusive: task => this.runtimeAccess.exclusive(task),
-      warmPort: () => this.runtime.ready && this.runtime.generation && (this.transport || env.CONTAINER_URL || this.ctx.container?.running === true) ? this.runtime.apiPort : undefined,
+      warmPort: () => repairPort(() => this.runtime, () => this.runtimeRunning(() => Boolean(env.CONTAINER_URL))),
       prepareOwned: () => this.ensureReadyOwned(), stopStream: () => this.turnExecution.stopStream(),
-      blocked: async () => this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active || this.scheduler.activeCount > 0 || await this.runtimeUpgrades.hasPending(),
+      blocked: () => this.runtimeBusy(Wake.RepairBusy),
       source: async () => {
         const response = await env.CONVERSATION.getByName("onboarding").fetch("https://conversation/provider-credentials", { headers: { "x-conversation-key": "onboarding" } })
         if (!response.ok) throw new Error(commands.provider)
@@ -786,8 +786,7 @@ export class Conversation extends DurableObject<Env> {
     return workspaceRepositoryRoute(request, {
       store: this.store, storage: this.ctx.storage, settings: () => this.settings(), pinnedStarts: this.env.WORKSPACE_PINNED_STARTS === "true",
       withLock: (task) => this.admissions.withLock(task), exclusive: (task) => this.runtimeAccess.exclusive(task),
-      runtimeBusy: async () => Boolean(this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active ||
-        this.runtime.ready || this.runtime.generation || this.ctx.container?.running || await this.runtimeUpgrades.hasPending()),
+      runtimeBusy: () => this.runtimeBusy(Wake.RepositoryBusy),
     })
   }
 
@@ -818,8 +817,14 @@ export class Conversation extends DurableObject<Env> {
       adoptLeaseIfNeeded: () => this.scheduleLeaseAdoptionIfNeeded(),
       work: {
         turnObserve: (payload) => this.turnObserver.run(payload),
-        admissionRetry: (payload) => this.processAdmissionRetry(payload),
-        checkpointRetry: (payload) => this.processCheckpointRetry(payload),
+        ...retryWork({
+          store: this.store,
+          current: payload => this.scheduler.isCurrent(payload),
+          upgrade: () => this.runtimeUpgrades.hasPending(),
+          busy: step => this.wakeBusy(step),
+          drain: () => this.admissions.drainQueue(),
+          retry: () => this.recoveryActions.runAction(() => this.checkpoints.retry()),
+        }),
         recoveryWake: (payload) => this.processRecoveryWake(payload),
         leaseRenew: (payload) => this.processLeaseRenew(payload),
         idleClose: (payload) => this.idleClose.run(payload),
@@ -856,8 +861,8 @@ export class Conversation extends DurableObject<Env> {
 
   private workspacePreflight(request: Request): Promise<Response> {
     return workspacePreflightRoute(request, {
-      warm: () => Boolean(this.runtime.ready && this.runtime.generation),
-      running: () => Boolean(this.transport || this.env.CONTAINER_URL || this.ctx.container?.running === true),
+      warm: () => warmGeneration(() => this.runtime),
+      running: () => this.runtimeRunning(),
       controlToken: () => this.controlPlane.cachedToken,
       control: token => this.runtime.warmControlPort(token),
       useWarm: task => this.runtimeAccess.useWarm(task), feedback: () => feedbackPreflightCapability(this.env, this.key ?? this.ctx.id.name),
@@ -1123,34 +1128,26 @@ export class Conversation extends DurableObject<Env> {
     }, error)
   }
 
+  private runtimeRunning(url: () => boolean = () => Boolean(this.env.CONTAINER_URL)) {
+    return runtimeRunning(() => Boolean(this.transport), url, () => this.ctx.container?.running)
+  }
+
+  private runtimeBusy(probe: RuntimeProbe) {
+    return runtimeBusy(probe, {
+      activity: () => this.wakeBusy(Wake.RetryAdmission),
+      onboarding: () => this.providerOnboarding.activeOperations > 0,
+      idleJobs: () => this.scheduler.hasActiveOtherThan("container:idle", "workspace:sync"),
+      jobs: () => this.scheduler.activeCount > 0,
+      ready: () => Boolean(this.runtime.ready),
+      generation: () => Boolean(this.runtime.generation),
+      running: () => Boolean(this.ctx.container?.running),
+      upgrade: () => this.runtimeUpgrades.hasPending(),
+      repair: () => this.providerRepair.hasPending(),
+    })
+  }
+
   private wakeBusy(step: Wake) {
     return busy(step, () => this.admissions.active, () => this.turnExecution.isPumping, () => this.recoveryActions.active)
-  }
-
-  private async processAdmissionRetry(payload: ConversationJobPayload): Promise<{ rescheduleAt: number } | undefined> {
-    if (wake(Wake.Current, Boolean(await this.scheduler.isCurrent(payload))) === Wake.Stop ||
-      wake(Wake.Upgrade, Boolean(await this.runtimeUpgrades.hasPending())) === Wake.Stop) return undefined
-    const state = await this.store.get()
-    const due = admissionDeadline(state, payload)
-    if (due === undefined) return undefined
-    const step = wake(Wake.AdmissionEarly, Date.now() < due)
-    if (step === Wake.Keep) return { rescheduleAt: due }
-    if (this.wakeBusy(step)) return { rescheduleAt: Date.now() + POLL_MS }
-    await this.admissions.drainQueue()
-    return afterDrain(await this.store.get(), payload, POLL_MS)
-  }
-
-  private async processCheckpointRetry(payload: ConversationJobPayload): Promise<{ rescheduleAt: number } | undefined> {
-    if (wake(Wake.Current, Boolean(await this.scheduler.isCurrent(payload))) === Wake.Stop ||
-      wake(Wake.Upgrade, Boolean(await this.runtimeUpgrades.hasPending())) === Wake.Stop) return undefined
-    const state = await this.store.get()
-    const deadline = checkpointDeadline(state)
-    if (!deadline) return undefined
-    if (deadline.patch) await this.store.patch({ checkpointRetryAt: deadline.due })
-    if (wake(Wake.CheckpointEarly, Date.now() < deadline.due) === Wake.Keep) return { rescheduleAt: deadline.due }
-    if (this.wakeBusy(wake(Wake.Phase, (state.phase ?? "idle") === "idle"))) return { rescheduleAt: Date.now() + POLL_MS }
-    await this.recoveryActions.runAction(() => this.checkpoints.retry())
-    return undefined
   }
 
   private async processRecoveryWake(payload: ConversationJobPayload): Promise<{ rescheduleAt: number } | undefined> {

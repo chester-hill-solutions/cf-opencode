@@ -40,6 +40,25 @@ priv fn wasm_settings_operator_policy(mut out: [u8]) -> i32 {
     write_text(OPERATOR_POLICY, mut out)
 }
 
+// Return positions so the host keeps the original JS strings, including
+// unpaired surrogates. Observation evidence never goes through this path.
+priv fn operator_blocker_indices(keys: Vec<str>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..keys.len() { order.push(i) }
+    order.sort_by { left, right => objective_evidence_compare(keys[left], keys[right]) }
+    let distinct: Vec<u64> = []
+    for i in 0..order.len() {
+        if i == 0 || keys[order[i]] != keys[order[i - 1]] { distinct.push(order[i]) }
+    }
+    distinct
+}
+
+@export("settings_operator_blockers")
+priv fn wasm_settings_operator_blockers(input: [u8], mut out: [u8]) -> i32 {
+    let keys = std.json.decode_bytes<Vec<str>>(input) ?? { return -2 }
+    write_text(std.json.encode(operator_blocker_indices(keys)), mut out)
+}
+
 // A direct lookup already selected the receipt ID. An owner lookup instead
 // selected the conversation and reservation. Never re-read either on mismatch.
 priv fn operator_replay(by_owner: bool, same_digest: bool) -> str {

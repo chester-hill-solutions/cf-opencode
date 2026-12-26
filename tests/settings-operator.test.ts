@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import {
-  operatorAggregate, operatorBlockers, operatorGuard, operatorOwns, operatorPreview, projectedDay, replayOperator,
+  canonicalBlockers, operatorAggregate, operatorBlockers, operatorGuard, operatorOwns, operatorPreview, projectedDay, replayOperator,
 } from "../src/blood/api-settings-operator.js"
 import type { OperatorReconciliationProposal } from "../src/operator-reconciliation.js"
 
@@ -17,6 +17,23 @@ const proposal: OperatorReconciliationProposal = {
 }
 const amounts = { costUSD: 1, input: 2, output: 3 }
 function unreachable(): never { throw new Error("unreachable") }
+
+test("canonical blockers match JS Set and UTF-16 sort without rewriting snapshot strings", () => {
+  const units = ["", "\0", "a", "A", "\ud7ff", "\ud800", "\ud801", "\udc00", "\udfff", "\ue000", "\ufffd", "😀", "𐀀"]
+  const pairs = units.flatMap(left => units.map(right => left + right))
+  for (const values of [[], units, pairs, [...pairs, ...pairs].reverse(), Array.from({ length: 1500 }, (_, i) => String(i))]) {
+    const expected = [...new Set(values)].sort()
+    expect(JSON.stringify(canonicalBlockers(Object.freeze(values)))).toBe(JSON.stringify(expected))
+  }
+})
+
+test("canonical blockers read each input only once and propagate getter errors", () => {
+  let reads = 0
+  const values = ["", "a"]
+  Object.defineProperty(values, 0, { get: () => ++reads === 1 ? "z" : unreachable() })
+  expect(canonicalBlockers(values)).toEqual(["a", "z"])
+  expect(() => canonicalBlockers(values)).toThrow("unreachable")
+})
 
 test("historical day reads legacy, ordinary and reservation costs in place", () => {
   const day = projectedDay(date)

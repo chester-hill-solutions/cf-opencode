@@ -27,10 +27,25 @@ priv fn worker_dispatch_table() -> str {
     std.json.encode<std.json.Value>(table.finish())
 }
 
+// Bits 0..4 are the required checks in health order. The second vault
+// observation, GitHub and a readable settings status affect details only.
+priv fn worker_readiness(flags: u32) -> str {
+    let ready = (flags & 31) == 31
+    let status: u32 = if ready { 200 } else { 503 }
+    let vault = if (flags & 32) == 0 { r#""vault""# } else { "null" }
+    let github = if (flags & 64) == 0 { r#""github""# } else { "null" }
+    let checkpoints = if (flags & 4) == 0 { r#""checkpoints""# } else { "null" }
+    let settings = if (flags & 8) != 0 { "null" }
+        else if (flags & 128) != 0 { r#""statusPrefix""# } else { r#""settings""# }
+    "{\"ok\":$ready,\"status\":$status,\"vault\":$vault,\"github\":$github,\"checkpoints\":$checkpoints,\"settings\":$settings}"
+}
+
 // One observation per step. IDs have already passed through safeDecode,
 // including the host UTF-8 decoder's handling of a leading BOM.
 priv fn worker_step(op: str, value: str, count: u32) -> str {
     match op {
+        "suffixLabel" => r#"{"empty":"state","keep":1,"redacted":"/{value}"}"#,
+        "readiness" => worker_readiness(count),
         "health" => r#"{
             "required":["apiToken","vault","checkpoints","settings","identity"],
             "github":"GitHub OAuth is not configured",

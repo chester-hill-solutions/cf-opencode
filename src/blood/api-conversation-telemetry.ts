@@ -1,4 +1,10 @@
-import { callJson, wasm } from "./runtime.js"
+import { callJson, callOut, wasm } from "./runtime.js"
+
+const traceSentinel = new RegExp(callOut(wasm.worker_trace_sentinel))
+
+export function workerTraceId(id: string | undefined): string | undefined {
+  return id && !traceSentinel.test(id) ? id : undefined
+}
 
 export type ConversationTelemetryComponent =
   | "admission"

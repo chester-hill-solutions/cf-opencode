@@ -1,6 +1,7 @@
 namespace aboiteau.backend
 
 test "settings_cutover cancellation precedence and ordered effects" {
+    assert CUTOVER_POLICY.contains(r#""cancelStart":["preview","released"]"#)
     assert cancellation_effect(true, false, 2.0).contains("ownership")
     assert cancellation_effect(true, true, 2.0).contains("unrelated")
     assert cancellation_effect(false, true, 1.0).contains("unrelated")

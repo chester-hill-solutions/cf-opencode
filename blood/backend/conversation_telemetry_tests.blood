@@ -1,5 +1,13 @@
 namespace aboiteau.backend
 
+test "worker trace sentinel: exact ECMAScript pattern and short output" {
+    let out: [u8; 4] = [0; 4]
+    assert wasm_worker_trace_sentinel(mut out) == 4
+    assert (std.text.from_utf8_slice(out) ?? "") == r"^0+$"
+    let tiny: [u8; 3] = [0; 3]
+    assert wasm_worker_trace_sentinel(mut tiny) == -1
+}
+
 // Blood regression tests for blood/backend/conversation_telemetry.blood.
 
 priv fn ct_out(input: str) -> str {

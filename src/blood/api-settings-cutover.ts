@@ -8,6 +8,7 @@ type Guard = "changed" | "foreign" | "blockers" | "holds"
 type Guards = [Guard, string][]
 interface Policy {
   status: number
+  cancelStart: ["preview", "released"]
   cancel: Guards
   apply: Guards
   kind: "reservation"
@@ -23,6 +24,14 @@ interface Policy {
 const policy: Policy = JSON.parse(callOut(wasm.settings_cutover_policy))
 export type Cancellation = Pick<ReservationRetirement, "conversationID" | "reservationID"> & { expectedSnapshotID: string }
 export type Cutover = Pick<UsageCutoverReceipt, typeof policy.replay[number]> & { conversationID: string }
+
+// A lost acknowledgement replays the stored release result even if the
+// ledger changed. Do not inspect the reason, owner, or a new snapshot.
+export function replayCancellation(retirement: ReservationRetirement | undefined) {
+  const step = policy.cancelStart[retirement ? 1 : 0]
+  if (step === "preview" || !retirement) return
+  return { retirement, released: retirement[step] }
+}
 
 export function previewConflict(action: "cancel" | "apply", snapshot: UsageCutoverSnapshot, input: { expectedSnapshotID: string }) {
   const checks = {

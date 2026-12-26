@@ -1,5 +1,21 @@
 namespace aboiteau.backend
 
+test "settings_operator blocker ABI distinguishes invalid input and short output" {
+    let out: [u8; 2] = [0; 2]
+    assert wasm_settings_operator_blockers(std.bytes.of_str("[null]"), mut out) == -2
+    assert wasm_settings_operator_blockers(std.bytes.of_str(r#"["x"]"#), mut out) == -1
+    assert wasm_settings_operator_blockers(std.bytes.of_str("[]"), mut out) == 2
+}
+
+test "settings_operator distinct blocker positions follow JS order" {
+    assert operator_blocker_indices([]).len() == 0
+    assert operator_blocker_indices(["", "😀", "", "ab", "a"]) == [2, 4, 3, 1, 0]
+    let keys: Vec<str> = ["z", "a", "z", "a", "a"]
+    let order = operator_blocker_indices(keys)
+    assert order.len() == 2
+    assert keys[order[0]] == "a" && keys[order[1]] == "z"
+}
+
 test "settings_operator projected attribution and finite aggregate" {
     assert wasm_settings_operator_day(true, true) == 1
     assert wasm_settings_operator_day(false, true) == -1

@@ -6,6 +6,11 @@ export enum Wake {
   Reason, Admitting, Dispatched, AdmissionID, SameAdmission, Stale,
   PatchHead, RemainingHead, OriginalID, Reservation, SameReservation, SameDate,
   Running, OriginalTime, Settling, OriginalHead,
+  IdleBusy, CheckBusy, RepairBusy, RepositoryBusy,
+  Onboarding, IdleJobs, IdleUpgrade, PendingRepair, RepairJobs,
+  RepositoryReady, RepositoryGeneration, RepositoryRunning, PendingUpgrade,
+  CheckReady, CheckPort, CheckGeneration, CheckToken, CheckRunning,
+  Ready, Generation, Transport, ContainerURL, ContainerRunning, RepairRunning,
 }
 
 export interface ConversationWakesWasmExports {

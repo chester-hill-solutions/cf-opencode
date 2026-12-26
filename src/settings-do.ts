@@ -3,12 +3,12 @@ import {
   settingsWrite, snapshotScope, validation, validSecret, verifiedProof,
 } from "./blood/api-settings-validation.js"
 import {
-  operatorAggregate, operatorBlockers, operatorConflict, operatorGuard, operatorOwns, operatorPolicy as policy,
+  canonicalBlockers, operatorAggregate, operatorBlockers, operatorConflict, operatorGuard, operatorOwns, operatorPolicy as policy,
   operatorPreview, projectedDay, replayOperator,
 } from "./blood/api-settings-operator.js"
 import { dispatchSettings, settingsSteps, type SettingsAction } from "./blood/api-settings-routing.js"
 import {
-  cancellation, conflictResponse, cutoverReceipt, openingBalance, previewConflict, replayCutover, sourced,
+  cancellation, conflictResponse, cutoverReceipt, openingBalance, previewConflict, replayCancellation, replayCutover, sourced,
   type Cancellation, type Cutover,
 } from "./blood/api-settings-cutover.js"
 import { dayScans, oauthDeadline, retention, validOAuthExpiry } from "./blood/api-settings-retention.js"
@@ -414,28 +414,28 @@ export class Settings extends DurableObject<Env> {
     const currentBudgetBasis = await this.currentBudgetBasis()
     const basisBlockers = day.blockers
     basisBlockers.push(...currentBudgetBasis.blockers)
-    const blockers = operatorBlockers(
+    const rawBlockers = operatorBlockers(
       { conversationID, sessionID, reservationID },
       { ledger, hold, originDate, receipt, sourceBlockers, basisBlockers, observedActualBlockers },
     )
 
-    const canonical = JSON.stringify({
+    const canonical = {
       conversationID,
       sessionID,
       reservationID,
       ledgerSnapshotID: ledger.snapshotID,
       hold: hold ?? null,
       sources,
-      sourceBlockers: [...new Set(sourceBlockers)].sort(),
-      basisBlockers: [...new Set(basisBlockers)].sort(),
+      sourceBlockers: canonicalBlockers(sourceBlockers),
+      basisBlockers: canonicalBlockers(basisBlockers),
       projectedDayBasis,
       currentBudgetBasis,
       existingReceipt: receipt ?? null,
       ownerReceiptID: ownerReceiptID ?? null,
-      blockers: [...new Set(blockers)].sort(),
+      blockers: canonicalBlockers(rawBlockers),
       observedActualBlockers,
-    })
-    const snapshotID = await sha256(canonical)
+    }
+    const snapshotID = await sha256(JSON.stringify(canonical))
     return {
       conversationID,
       sessionID,
@@ -448,7 +448,7 @@ export class Settings extends DurableObject<Env> {
       projectedDayBasis,
       currentBudgetBasis,
       existingReceipt: receipt ?? null,
-      blockers: [...new Set(blockers)].sort(),
+      blockers: canonical.blockers,
       observedActualBlockers,
     }
   }
@@ -580,9 +580,8 @@ export class Settings extends DurableObject<Env> {
     const result = await this.ctx.storage.transaction(async () => {
       const transaction = settingsReservationTransaction(this.ctx.storage)
       const retiredKey = retiredReservationKey(input.conversationID, input.reservationID)
-      const priorRetirement = await transaction.get<ReservationRetirement>(retiredKey)
-      // Lost acknowledgements are safe to retry even after the snapshot changed.
-      if (priorRetirement) return { retirement: priorRetirement, released: priorRetirement.released }
+      const replay = replayCancellation(await transaction.get<ReservationRetirement>(retiredKey))
+      if (replay) return replay
 
       const snapshot = await readUsageCutoverSnapshot(transaction, input.conversationID, input.reservationID)
       const conflict = previewConflict("cancel", snapshot, input)

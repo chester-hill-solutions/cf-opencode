@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import {
-  cancellation, cutoverReceipt, openingBalance, previewConflict, replayCutover,
+  cancellation, cutoverReceipt, openingBalance, previewConflict, replayCancellation, replayCutover,
 } from "../src/blood/api-settings-cutover.js"
 import type { UsageCutoverSnapshot } from "../src/settings-usage-ledger.js"
 
@@ -11,6 +11,26 @@ const input = {
 const snapshot: UsageCutoverSnapshot = {
   conversationID: input.conversationID, snapshotID: "s", rows: [], legacyRows: [], blockers: [], holds: [],
 }
+
+test("cancellation replay reads only the prior release result, including false, before preview", () => {
+  const stale = { ...snapshot, get snapshotID(): never { throw Error("preview") } }
+  for (const released of [false, true]) {
+    let reads = 0
+    const prior = {
+      ...input, retiredAt: 1, get reason(): never { throw Error("reason") },
+      get released() { reads++; return released },
+    }
+    const replay = replayCancellation(prior) ?? previewConflict("cancel", stale, input)
+    if (!replay || "conflict" in replay) throw Error("missing replay")
+    expect(replay.retirement).toBe(prior)
+    expect(replay.released).toBe(released)
+    expect(reads).toBe(1)
+  }
+  expect(() => replayCancellation(undefined) ?? previewConflict("cancel", stale, input)).toThrow("preview")
+  expect(() => replayCancellation({
+    ...input, retiredAt: 1, reason: "released", get released(): never { throw Error("release") },
+  })).toThrow("release")
+})
 
 test("preview stops before unrelated reads and reports the first blocker", () => {
   const changed = {

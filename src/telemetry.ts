@@ -1,4 +1,5 @@
 import { tracing } from "cloudflare:workers"
+import { workerTraceId } from "./blood/api-conversation-telemetry"
 
 type Attributes = Record<string, string | number | boolean | undefined>
 
@@ -19,8 +20,7 @@ export function withSpan<T>(name: string, fn: (span: Span) => T, attributes?: At
  * trace in the dashboard or an OTLP destination. Undefined when tracing is off.
  */
 export function traceId(): string | undefined {
-  const id = tracing.getActiveSpan()?.spanContext().traceId
-  return id && !/^0+$/.test(id) ? id : undefined
+  return workerTraceId(tracing.getActiveSpan()?.spanContext().traceId)
 }
 
 /** Add attributes to the currently active span, if tracing is on. */

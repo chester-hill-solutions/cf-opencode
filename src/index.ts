@@ -5,7 +5,7 @@ import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
 import { providerChannel, providerIngressError } from "./provider-channel/routes"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
-import { preAuthProbes, conversationEffects, workerAccess, workerDestination } from "./blood/api-worker-routes"
+import { preAuthProbes, conversationEffects, suffixLabel, workerAccess, workerDestination, workerReadiness } from "./blood/api-worker-routes"
 import { backend } from "./blood/backend"
 import { annotate, traceId } from "./telemetry"
 import { checkAlerts } from "./alert-scheduling"
@@ -245,11 +245,11 @@ async function handleApi(
   const target = conversationTarget(parts)
   if ("error" in target) return Response.json({ error: target.error }, { status: target.status })
   const { key } = target
-  annotate({ "conversation.key": key, "http.route": `/api/conversations/{key}/${suffixLabel(parts)}` })
+  const suffix = parts.slice(3)
+  annotate({ "conversation.key": key, "http.route": `/api/conversations/{key}/${suffixLabel(suffix)}` })
   const recordConversation = () =>
     ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))
 
-  const suffix = parts.slice(3)
   const effects = conversationEffects(suffix)
   if (effects.intake) return slackIntakeRoute(request, env, key)
   const conversation = conversationStub(env, key)
@@ -537,48 +537,34 @@ export async function handleGithubCallback(request: Request, env: Env, url: URL)
   return back(advance(step, true))
 }
 
-/** Route shape for span attributes, e.g. `messages` or `debug/messages`. */
-function suffixLabel(parts: string[]): string {
-  const suffix = parts.slice(3)
-  if (suffix.length === 0) return "state"
-  return suffix.map((part, index) => (index === 0 ? part : "{value}")).join("/")
-}
-
-const healthPolicy = backend.workerRouteStep("health")
-
 function vaultAvailable(env: Env) {
   return Boolean(env.VAULT_MASTER_KEY) || plaintextArchivesAllowed(env)
 }
 
 /** Operator readiness check. Never start a container or return raw binding errors. */
 async function healthCheck(env: Env): Promise<Response> {
-  const policy = healthPolicy
   const github = Boolean(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET)
-  const apiToken = { ok: Boolean(env.API_TOKEN) }
+  const apiToken = Boolean(env.API_TOKEN)
   // Keep both observations: bindings can change between the check and its detail.
-  const vault = {
-    ok: vaultAvailable(env),
-    ...(vaultAvailable(env) ? {} : { detail: policy.vault }),
-  }
-  let checkpoints, settings
+  const vault = vaultAvailable(env)
+  const vaultDetailAvailable = vaultAvailable(env)
+  let checkpoints, settings, settingsStatus
   try {
     await env.CHECKPOINTS.list({ limit: 1 })
-    checkpoints = { ok: true }
+    checkpoints = true
   } catch {
-    checkpoints = { ok: false, detail: policy.checkpoints }
+    checkpoints = false
   }
   try {
     const response = await legacySettings(env).fetch("https://settings/get")
-    settings = response.ok ? { ok: true } : { ok: false, detail: policy.statusPrefix + `${response.status}` }
+    settings = Boolean(response.ok)
+    if (!settings) settingsStatus = `${response.status}`
   } catch {
-    settings = { ok: false, detail: policy.settings }
+    settings = false
   }
-  const checks = {
-    apiToken, vault, github: github ? { ok: true } : { ok: false, detail: policy.github },
-    checkpoints, settings, identity: await identityHealth(env),
-  }
-  const ok = policy.required.every(name => checks[name].ok)
+  const { ok, checks, status, headers } = workerReadiness({
+    apiToken, vault, vaultDetailAvailable, github, checkpoints, settings, settingsStatus, identity: await identityHealth(env),
+  })
   const trace = traceId()
-  return Response.json({ ok, checks, ...(trace ? { traceId: trace } : {}) },
-    { status: ok ? policy.ready : policy.unavailable, headers: policy.headers })
+  return Response.json({ ok, checks, ...(trace ? { traceId: trace } : {}) }, { status, headers })
 }

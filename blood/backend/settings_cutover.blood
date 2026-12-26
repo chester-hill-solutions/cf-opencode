@@ -3,6 +3,7 @@ namespace aboiteau.backend
 // Guards run lazily against original JS values inside one transaction.
 priv const CUTOVER_POLICY: str = r#"{
   "status":409,
+  "cancelStart":["preview","released"],
   "cancel":[["changed","reservation snapshot changed after preview"],["foreign","legacy or unrelated holds prevent cancellation"]],
   "kind":"reservation",
   "owner":["conversationID","reservationID"],

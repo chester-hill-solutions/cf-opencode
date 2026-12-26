@@ -37,6 +37,29 @@ pub fn conversation_wake(step: i32, yes: bool) -> i32 {
         38 => if yes { 1 } else { 40 }, // running
         40 => if yes { 1 } else { 5 }, // settling
         41 => if yes { 1 } else { 0 }, // original head has a retry deadline to capture
+
+        // All four callers first run the ordered retry activity probe (20..22).
+        42 => if yes { 2 } else { 46 }, // idle
+        43 => if yes { 2 } else { 54 }, // workspace checks
+        44 => if yes { 2 } else { 50 }, // provider repair
+        45 => if yes { 2 } else { 51 }, // repository
+        // Idle: onboarding, other jobs, upgrade, repair.
+        // Repository: ready, generation, running, upgrade.
+        46 | 47 | 48 | 51 | 52 | 53 => if yes { 2 } else { step + 1 },
+        50 => if yes { 2 } else { 54 }, // repair considers all jobs
+        49 | 54 => if yes { 2 } else { 1 },
+
+        // Checks reach running only after ready, port, generation and token.
+        55 | 56 | 57 | 58 => if yes { step + 1 } else { 0 },
+        59 => {
+            let gate = runtime_access_warm_gate_value(RaWarmGateIn {
+                ready: true, portPresent: true, generationPresent: true, running: yes,
+            })
+            if gate.ok { 1 } else { 0 }
+        }
+        60 => if yes { 61 } else { 0 }, // preflight and repair: ready, generation
+        62 | 63 => if yes { 1 } else { step + 1 }, // transport or URL overrides container
+        61 | 64 | 65 => if yes { 1 } else { 0 },
         _ => 0,
     }
 }

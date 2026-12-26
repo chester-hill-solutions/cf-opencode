@@ -25,3 +25,24 @@ pub fn utf16_prefix(value: str, max_utf16_units: u64) -> str {
     }
     value.clone()
 }
+
+// Surrogate pairs preserve scalar order and sort between U+D7FF and U+E000.
+// Move the upper BMP range above all supplementary scalars.
+priv fn utf16_sort_key(c: u32) -> u32 {
+    if c >= 0xE000 && c <= 0xFFFF { c + 0x110000 } else { c }
+}
+
+/// Lexicographic UTF-16 code unit order, matching JavaScript string comparison.
+pub fn utf16_compare(left: str, right: str) -> Ordering {
+    // Equal scalars occupy the same number of UTF-8 bytes on both sides.
+    let i: u64 = 0
+    while i < left.len() && i < right.len() {
+        let a = std.text.decode_char(left, i)
+        let b = std.text.decode_char(right, i)
+        if a.c != b.c {
+            return utf16_sort_key(a.c).cmp(utf16_sort_key(b.c))
+        }
+        i += a.len
+    }
+    left.len().cmp(right.len())
+}

@@ -77,3 +77,56 @@ export function shouldResume(state: ConversationState) {
   const step = wake(Wake.Running, phase === "running")
   return step === Wake.Settling && wake(step, phase === "settling") === Wake.Resume
 }
+
+export type RuntimeProbe = Wake.IdleBusy | Wake.CheckBusy | Wake.RepairBusy | Wake.RepositoryBusy
+
+export async function runtimeBusy(probe: RuntimeProbe, observe: {
+  activity(): boolean
+  onboarding(): boolean
+  idleJobs(): boolean
+  jobs(): boolean
+  ready(): boolean
+  generation(): boolean
+  running(): boolean
+  upgrade(): Promise<boolean>
+  repair(): Promise<boolean>
+}) {
+  let step = wake(probe, observe.activity())
+  if (step === Wake.Onboarding) step = wake(step, observe.onboarding())
+  if (step === Wake.IdleJobs) step = wake(step, observe.idleJobs())
+  if (step === Wake.RepairJobs) step = wake(step, observe.jobs())
+  if (step === Wake.RepositoryReady) step = wake(step, observe.ready())
+  if (step === Wake.RepositoryGeneration) step = wake(step, observe.generation())
+  if (step === Wake.RepositoryRunning) step = wake(step, observe.running())
+  if (step === Wake.IdleUpgrade || step === Wake.PendingUpgrade) step = wake(step, Boolean(await observe.upgrade()))
+  if (step === Wake.PendingRepair) step = wake(step, Boolean(await observe.repair()))
+  return step === Wake.Poll
+}
+
+export function runtimeRunning(transport: () => boolean, url: () => boolean, running: () => boolean | undefined) {
+  let step = wake(Wake.Transport, transport())
+  if (step === Wake.ContainerURL) step = wake(step, url())
+  if (step === Wake.ContainerRunning) step = wake(step, running() === true)
+  return step === Wake.Proceed
+}
+
+type RuntimeIdentity<T> = { ready: boolean; generation?: string; apiPort?: T }
+
+export function checkWarm<T>(runtime: () => RuntimeIdentity<T>, token: () => boolean, running: () => boolean) {
+  let step = wake(Wake.CheckReady, Boolean(runtime().ready))
+  if (step === Wake.CheckPort) step = wake(step, Boolean(runtime().apiPort))
+  if (step === Wake.CheckGeneration) step = wake(step, Boolean(runtime().generation))
+  if (step === Wake.CheckToken) step = wake(step, token())
+  if (step === Wake.CheckRunning) step = wake(step, running())
+  return step === Wake.Proceed
+}
+
+export function warmGeneration(runtime: () => RuntimeIdentity<unknown>) {
+  const step = wake(Wake.Ready, Boolean(runtime().ready))
+  return step === Wake.Generation && wake(step, Boolean(runtime().generation)) === Wake.Proceed
+}
+
+export function repairPort<T>(runtime: () => RuntimeIdentity<T>, running: () => boolean) {
+  if (!warmGeneration(runtime)) return
+  return wake(Wake.RepairRunning, running()) === Wake.Proceed ? runtime().apiPort : undefined
+}

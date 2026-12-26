@@ -116,3 +116,14 @@ test "worker access orders account probes before MCP and tenancy" {
     assert plan.contains(r#""session":{"path":"/api/session","method":"GET"}"#)
     assert plan.contains(std.json.encode<Vec<str>>(public_agent_tool_paths()))
 }
+
+test "worker readiness keeps detail observations independent of availability" {
+    assert worker_step("readiness", "", 31) == r#"{"ok":true,"status":200,"vault":"vault","github":"github","checkpoints":null,"settings":null}"#
+    assert worker_step("readiness", "", 125) == r#"{"ok":false,"status":503,"vault":null,"github":null,"checkpoints":null,"settings":null}"#
+    assert worker_step("readiness", "", 0).contains(r#""checkpoints":"checkpoints","settings":"settings""#)
+    assert worker_step("readiness", "", 151).contains(r#""settings":"statusPrefix""#)
+}
+
+test "worker span labels preserve only the first suffix segment" {
+    assert worker_step("suffixLabel", "", 0) == r#"{"empty":"state","keep":1,"redacted":"/{value}"}"#
+}
