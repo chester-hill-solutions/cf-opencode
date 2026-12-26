@@ -5701,3 +5701,26 @@ supplies only the key length and character-class match to this ABI.
 Equal or newer stamps succeed without writes; otherwise the host awaits the
 secret write before storing the stamp. Missing stamps permit promotion at
 time zero. Native errors propagate and prevent subsequent effects.
+
+### Shared Worker routes
+
+`worker_routes.blood` drives `src/worker-routes.ts` through `worker_route_step`.
+The typed portal passes two UTF-8 slices (operation and observation) and a
+scalar (length, presence or comparison result). Settings packs body presence
+in bit 0 and a non-nullish method in bit 1. JSON results name the next read,
+a forwarding plan, an error or a miss. Unknown operations and invalid UTF-8
+return `-2`; `-1` requests a larger output buffer.
+
+The host keeps binding lookups, key stamping, HTTP objects, body serialization
+and native exceptions. The token gate requests the existing `bearerAuthorized`
+helper only when configured. The route ABI receives only the two booleans.
+Alert deletion alone reads the query. Settings omits `body` only for undefined
+input, even when serializing a present value produces undefined.
+
+Turn lists and replies fetch directly; a valid detail records before fetch.
+Interaction classification and forwarding share the same plan. Forwarding
+records before reading the method again, then either fetches directly or
+awaits `text()` before posting. IDs and proxy segments use `safeDecode` once,
+preserving malformed escape refusal, UTF-8 replacement and leading BOM removal.
+IDs use `encode_uri_component` for forwarding. Proxy segments reject decoded
+dots and separators, retain empty strings and stop at the first refusal.

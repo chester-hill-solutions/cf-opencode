@@ -1,12 +1,10 @@
-/**
- * Route helpers shared by the Worker entry point. They are deliberately
- * dependency-free apart from the forwarded DO handle, so `index.ts` keeps the
- * route table and nothing else.
- */
-
+/** Host effects for the shared Worker route decisions in worker_routes.blood. */
+import { backend } from "./blood/backend"
 import { bearerAuthorized } from "./control-auth"
 import type { Env } from "./env"
 import { safeDecode } from "./conversation-key"
+
+const step = backend.workerRouteStep
 
 export { KEY_PATTERN, safeDecode } from "./conversation-key"
 
@@ -14,9 +12,10 @@ export type SettingsFetch = (path: string, body?: unknown, method?: string) => P
 
 /** Settings DO is global and owns the conversation registry. */
 export async function settingsDo(env: Pick<Env, "SETTINGS">, path: string, body?: unknown, method?: string): Promise<Response> {
+  const plan = step("settings", "", Number(body !== undefined) + 2 * Number(method !== undefined && method !== null))
   return env.SETTINGS.getByName("global").fetch(`https://settings${path}`, {
-    method: method ?? (body === undefined ? "GET" : "POST"),
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    method: plan.method === "explicit" ? method : plan.method,
+    ...(plan.body ? { body: JSON.stringify(body) } : {}),
   })
 }
 
@@ -31,16 +30,17 @@ export function turnReadRoute(
   suffix: string[],
   recordConversation: () => void,
 ): Promise<Response> | Response | undefined {
-  if (suffix[0] !== "turns") return undefined
-  if (suffix.length === 1) return conversation.fetch("https://conversation/turns")
-  const reply = suffix.length === 3 && suffix[2] === "reply"
-  if (suffix.length !== 2 && !reply) return undefined
-  const turnID = safeDecode(suffix[1] ?? "")
-  if (!turnID) return Response.json({ error: "invalid turn id" }, { status: 400 })
-  const path = `https://conversation/turns/${encodeURIComponent(turnID)}`
-  if (reply) return conversation.fetch(`${path}/reply`)
-  recordConversation()
-  return conversation.fetch(path)
+  if (!step("turn", suffix[0])) return undefined
+  const next = step("turnLength", "", suffix.length)
+  if (typeof next === "object") return conversation.fetch(next.url)
+  const action = step(next, "", suffix.length)
+  const reply = action && step(action, suffix[2])
+  const route = step("turnTarget", reply ?? "", suffix.length)
+  if (!route) return undefined
+  const plan = step(route, safeDecode(suffix[1] ?? ""))
+  if ("error" in plan) return Response.json({ error: plan.error }, { status: plan.status })
+  if (plan.effect === "recordFetch") recordConversation()
+  return conversation.fetch(plan.url)
 }
 
 /** Alert history: the reads and the explicit clear both belong to Settings. */
@@ -50,18 +50,21 @@ export function alertsRoute(
   parts: string[],
   request: Request,
 ): Promise<Response> | undefined {
-  if (parts[1] !== "alerts") return undefined
-  if (request.method === "GET") return settings("/alerts")
-  if (request.method === "DELETE") return settings(`/alerts${url.search}`, undefined, "DELETE")
+  if (!step("alerts", parts[1])) return undefined
+  const read = step("alertRead", request.method)
+  if (read !== "method") return settings(read.path)
+  const clear = step("alertClear", request.method)
+  if (clear) return settings(clear.path + url.search, undefined, clear.method)
   return undefined
 }
 
 /** Shared bearer policy for the API routes served before the main table. */
 export function authorizeApiToken(request: Request, env: Pick<Env, "API_TOKEN">): Response | undefined {
-  if (!env.API_TOKEN) return Response.json({ error: "API_TOKEN is not configured" }, { status: 503 })
-  if (!bearerAuthorized(request.headers.get("authorization") ?? "", env.API_TOKEN)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 })
-  }
+  const gate = step("token", "", Number(Boolean(env.API_TOKEN)))
+  const failure = gate === "verify"
+    ? step("verified", "", Number(bearerAuthorized(request.headers.get("authorization") ?? "", env.API_TOKEN ?? "")))
+    : gate
+  if (failure) return Response.json({ error: failure.error }, { status: failure.status })
   return undefined
 }
 
@@ -77,24 +80,23 @@ export function conversationStub(env: Pick<Env, "CONVERSATION">, key: string) {
   }
 }
 
-function conversationPostPath(suffix: string[]): string | undefined {
+function interactionPlan(method: string, suffix: string[]) {
+  const next = step("interaction", method)
+  if (!next) return null
+  if (next === "length") return step("questionLength", "", suffix.length) ? step("questionList", suffix[0]) : null
   const [kind, rawID, action] = suffix
   const id = safeDecode(rawID ?? "")
-  if (!id) return undefined
-  if (kind === "questions" && suffix.length === 2) return `/questions/${encodeURIComponent(id)}`
-  if (kind === "turns" && suffix.length === 3 && action === "cancel") return `/turns/${encodeURIComponent(id)}/cancel`
-  return undefined
-}
-
-function conversationInteractionPath(method: string, suffix: string[]): string | undefined {
-  if (method === "GET" && suffix.length === 1 && suffix[0] === "questions") return "/questions"
-  return method === "POST" ? conversationPostPath(suffix) : undefined
+  const length = step("post", kind, Number(Boolean(id)))
+  if (!length) return null
+  const shape = step(length, "", suffix.length)
+  const route = shape === "action" ? step("cancelAction", action) : shape
+  return route && step(route, id)
 }
 
 export function isConversationInteractionRequest(request: Request, url: URL): boolean {
   const parts = url.pathname.split("/").filter(Boolean)
-  if (parts[0] !== "api" || parts[1] !== "conversations" || !parts[2]) return false
-  return conversationInteractionPath(request.method, parts.slice(3)) !== undefined
+  if (!step("prefix", parts.slice(0, 2).join("/"), Number(Boolean(parts[2])))) return false
+  return interactionPlan(request.method, parts.slice(3)) !== null
 }
 
 /** The shared API gate authorizes the tenant and checks CSRF before this handler runs. */
@@ -104,13 +106,14 @@ export async function conversationInteractionsRoute(
   conversation: ConversationHandle,
   record: () => void,
 ): Promise<Response | undefined> {
-  const path = conversationInteractionPath(request.method, suffix)
-  if (!path) return undefined
+  const plan = interactionPlan(request.method, suffix)
+  if (!plan) return undefined
   record()
-  if (request.method === "GET") return conversation.fetch(`https://conversation${path}`)
-  return conversation.fetch(`https://conversation${path}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
+  const forward = step("forward", request.method)
+  if (forward === "fetch") return conversation.fetch(plan.url)
+  return conversation.fetch(plan.url, {
+    method: forward.method,
+    headers: forward.headers,
     body: await request.text(),
   })
 }
@@ -121,7 +124,7 @@ export function decodePathSegments(parts: string[]): string | undefined {
   for (const value of parts) {
     const part = safeDecode(value)
     if (part === undefined) return undefined
-    if (part === "." || part === ".." || part.includes("/") || part.includes("\\")) return undefined
+    if (!step("segment", part)) return undefined
     decoded.push(part)
   }
   return "/" + decoded.join("/")
