@@ -12,7 +12,7 @@ import {
   type Cancellation, type Cutover,
 } from "./blood/api-settings-cutover.js"
 import { dayScans, oauthDeadline, retention, validOAuthExpiry } from "./blood/api-settings-retention.js"
-import { activeLease, currentBudget, leaseLimits } from "./blood/api-settings-budget.js"
+import { activeLease, counterDelta, currentBudget, daily, dailyUsage, leaseLimits, missingField } from "./blood/api-settings-budget.js"
 import { operatorInventory } from "./blood/api-settings-sources.js"
 import { providerAlarm, providerSettingsRoute } from "./provider-channel/jobs"
 import { DurableObject } from "cloudflare:workers"
@@ -31,8 +31,6 @@ import { prepareVaultRecords } from "./vault-records"
 import { credentialUse, readNamedSecret } from "./settings-credentials"
 import {
   isStoredUsageDate as validStoredDate,
-  legacyUsageReservationOwner as legacyReservationOwner,
-  positiveUsageAmount as finiteAmount,
   reservationRetirementKey as retiredReservationKey,
   settingsReservationStorage,
   settingsReservationTransaction,
@@ -73,7 +71,7 @@ import {
 } from "./operator-reconciliation"
 
 const agentRoutes = { internet: updateInternetBounds, providers: providerStoreRoute, quota: agentNameQuota }
-const LEASE_PREFIX = "lease:"
+const LEASE_PREFIX = daily.lease
 
 /** Singleton Durable Object holding the harness-wide settings and secrets. */
 export class Settings extends DurableObject<Env> {
@@ -172,36 +170,18 @@ export class Settings extends DurableObject<Env> {
         prefix: `usage:${date}:`,
       })
       const operatorReceipts = await this.ctx.storage.list<OperatorReconciliationReceipt>({
-        prefix: "operator-reconciliation:receipt:",
+        prefix: operatorReceiptKey(""),
       })
       const operatorWarnings = await this.ctx.storage.list<boolean>({
-        prefix: "operator-reconciliation:overlap:",
+        prefix: daily.warnings,
       })
-      let input = 0
-      let output = 0
-      const conversations = new Set<string>()
-      let historicalUsageUnreconciled = false
-      for (const [key, entry] of entries) {
-        if (legacyReservationOwner(key) !== undefined || entry.reserved === true) continue
-        input += finiteAmount(entry.input)
-        output += finiteAmount(entry.output)
-        if (entry.legacyOpening !== undefined) historicalUsageUnreconciled = true
-        conversations.add(key.slice(`usage:${date}:`.length))
-      }
-      const unknownReconciliationCount = [...operatorReceipts.values()].filter(
-        (receipt) => receipt.kind === "acknowledged_unknown",
-      ).length
-      if (unknownReconciliationCount > 0 || operatorWarnings.size > 0) historicalUsageUnreconciled = true
+      const totals = dailyUsage(`usage:${date}:`, entries, operatorReceipts, operatorWarnings)
       return Response.json({
         date,
         costUSD: currentBasis.actualUSD,
         reservedUSD: currentBasis.reservedUSD,
         admittedUSD: currentBasis.admittedUSD,
-        input,
-        output,
-        conversations: conversations.size,
-        historicalUsageUnreconciled,
-        unknownReconciliationCount,
+        ...totals,
       })
     }
 
@@ -209,11 +189,11 @@ export class Settings extends DurableObject<Env> {
     // for a dashboard or an external scrape.
     if (action === "increment") {
       const body = (await request.json()) as { name?: string; value?: number }
-      if (!body.name) return Response.json({ error: "name is required" }, { status: 400 })
+      if (!body.name) return missingField("name")
       const date = new Date().toISOString().slice(0, 10)
       const key = `metric:${date}:${body.name}`
       const current = (await this.ctx.storage.get<number>(key)) ?? 0
-      await this.ctx.storage.put(key, current + (Number(body.value ?? 1) || 1))
+      await this.ctx.storage.put(key, current + counterDelta(body.value))
       return Response.json({ ok: true })
     }
 
@@ -231,13 +211,13 @@ export class Settings extends DurableObject<Env> {
     // durable_object scheduling policy does not support.
     if (action === "acquireLease") {
       const body = (await request.json()) as { id?: string; ttlMs?: number }
-      if (!body.id) return Response.json({ error: "id is required" }, { status: 400 })
+      if (!body.id) return missingField("id")
       return this.acquireLease(body.id, body.ttlMs)
     }
 
     if (action === "releaseLease") {
       const body = (await request.json()) as { id?: string }
-      if (!body.id) return Response.json({ error: "id is required" }, { status: 400 })
+      if (!body.id) return missingField("id")
       await this.ctx.storage.delete(`${LEASE_PREFIX}${body.id}`)
       return Response.json({ ok: true })
     }
@@ -271,8 +251,11 @@ export class Settings extends DurableObject<Env> {
         marks,
       })
       for (const alert of alerts) {
-        await this.ctx.storage.put(`alertMark:${date}:${alert.name}`, alert.value)
-        await this.ctx.storage.put(`alert:${date}:${alert.name}`, { ...alert, at: Date.now() })
+        for (const write of daily.alertWrites) {
+          await (write === "mark"
+            ? this.ctx.storage.put(`alertMark:${date}:${alert.name}`, alert.value)
+            : this.ctx.storage.put(`alert:${date}:${alert.name}`, { ...alert, at: Date.now() }))
+        }
       }
       return Response.json({ date, alerts, pruned })
     }

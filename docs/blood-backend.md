@@ -8146,3 +8146,17 @@ errors and effect traces with a fixed clock. Successful cutover validation
 in Bun took 0.227 µs before and 0.293 µs after (median of seven 30,000-call
 batches after warmup, excluding JSON parsing and storage). The Wasm grew
 2,957 bytes to 19,460,555 bytes and has zero imports.
+
+### Settings daily totals and counters
+
+Daily usage reuses the Blood legacy-owner and positive-amount helpers and
+preserves input/output reads, conversation deduplication, field order and
+the warning-count shortcut. The budget ABI supplies counter defaults, lease
+and warning keys, validation errors and the mark-before-receipt alert plan.
+The host retains JS addition, date bucketing and storage access.
+
+Against `c9282e13`, 4,000 mocked traces matched across eight actions including
+storage failures and non-finite counters. Median time was 3.86 → 4.10 µs
+across thirteen alternating batches of 1,000. Four native tests, 57 Settings
+Bun tests and 25 Workers tests passed. Build, check, lint, typecheck and
+quality passed with `.board/rb-diff.ts` excluded in scratch configuration.

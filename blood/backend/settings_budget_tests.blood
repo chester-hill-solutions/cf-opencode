@@ -28,3 +28,13 @@ test "settings_budget lease expiry, cap and duration bounds" {
     assert lease_duration(60000.25) == 60000.25
     assert lease_duration(std.f64.INFINITY) == 21600000.0
 }
+
+test "daily counters preserve truthy increments and warning read order" {
+    assert settings_counter_delta(-1.5) == -1.5
+    assert settings_counter_delta(0.0) == 1.0
+    assert settings_counter_delta(std.f64.NAN) == 1.0
+    assert settings_counter_delta(std.f64.INFINITY) == std.f64.INFINITY
+    assert settings_usage_history(1, 0.0) == 3
+    assert settings_usage_history(0, 0.0) == 2
+    assert settings_usage_history(0, 1.0) == 1
+}
