@@ -1,4 +1,5 @@
 export interface SettingsValidationWasmExports {
+  settings_oauth_effect(consume: number, present: number): 0 | 1 | 2
   settings_validation(out: number, length: number): number
   settings_id(units: number, nonblank: number): number
   settings_sequence(safe: number, negative: number): number

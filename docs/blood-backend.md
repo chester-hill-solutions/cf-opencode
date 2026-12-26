@@ -8206,3 +8206,16 @@ storage failures and non-finite counters. Median time was 3.86 → 4.10 µs
 across thirteen alternating batches of 1,000. Four native tests, 57 Settings
 Bun tests and 25 Workers tests passed. Build, check, lint, typecheck and
 quality passed with `.board/rb-diff.ts` excluded in scratch configuration.
+
+### Settings OAuth state
+
+Blood selects refusal, issue or consumption from two booleans, and supplies
+the storage prefix and missing-state error. The host retains the state value,
+key coercion and storage. Consumption deletes before the existing expiry
+check samples the clock, including on replay and at the expiry boundary.
+
+Against `61294f24`, 2,366 traces matched including coercions, clock order and
+injected failures. Thirteen alternating batches of 1,000 successful mocked
+calls measured 0.90 → 0.67 µs per call. Four native, 57 Settings Bun and six
+Workers tests passed. Build, check, lint, typecheck and quality passed with
+the pre-existing `.board/rb-diff.ts` excluded in scratch configuration.

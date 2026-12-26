@@ -5,14 +5,14 @@ namespace aboiteau.backend
 priv const SETTINGS_VALIDATION: str = r#"{
   "status":400,"conflict":409,"ok":true,
   "cursor":"^[A-Za-z0-9:.\\\\_-]{1,256}$","prefix":"conversation:","limit":10,
-  "owner":"checkCollectorOwner","settings":"settings",
+  "oauthPrefix":"oauth:","owner":"checkCollectorOwner","settings":"settings",
   "digest":"^[a-f0-9]{64}$",
   "snapshot":["conversationID","sessionID","reservationID"],
   "cutover":["conversationID","cutoverID","sessionID","expectedSnapshotID","throughSeq"],
   "cancel":["conversationID","reservationID","expectedSnapshotID"],
   "put":["version","updatedAt"],"onboarding":["onboarding","updatedAt"],"increment":1,
   "errors":{
-    "cursor":"invalid cursor","owner":"invalid owner","busy":"collector owner unresolved",
+    "state":"state is required","cursor":"invalid cursor","owner":"invalid owner","busy":"collector owner unresolved",
     "json":"valid JSON is required","cutoverObject":"cutover request must be a JSON object",
     "cancelObject":"cancellation request must be a JSON object",
     "cutover":"conversationID, cutoverID, sessionID, SHA-256 expectedSnapshotID, and safe nonnegative throughSeq are required",
@@ -67,4 +67,12 @@ priv fn wasm_settings_sequence(safe: bool, negative: bool) -> bool {
 priv fn wasm_settings_reconcile(parsed: bool, verified: bool) -> i32 {
     if !parsed { return 0 }
     if verified { 2 } else { 1 }
+}
+
+// Only presence crosses the ABI. A consume effect always removes the row
+// before sampling the clock, including missing and malformed expirations.
+@export("settings_oauth_effect")
+priv fn wasm_settings_oauth_effect(consume: bool, present: bool) -> i32 {
+    if !present { return 0 }
+    if consume { 2 } else { 1 }
 }
