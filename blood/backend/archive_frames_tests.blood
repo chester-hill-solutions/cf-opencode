@@ -1,0 +1,16 @@
+namespace aboiteau.backend
+
+test "archive readers distinguish incomplete input from invalid framing" {
+    assert archive_frame_step(0, -1.0, 0.0) == -1
+    assert archive_frame_step(1, 7.0, 8.0) == -2
+    assert archive_frame_step(8, 7.0, 8.0) == 0
+    assert archive_frame_step(8, 8.0, 8.0) == 1
+    assert archive_frame_step(2, 64.0, 65.0) == -3
+    assert archive_frame_step(3, 0.0, 0.0) == -4
+    assert archive_frame_step(4, 1.0, 0.0) == -5
+    assert archive_frame_step(5, 1.0, 0.0) == -6
+    assert archive_frame_step(6, 0.0, 0.0) == -7
+    assert archive_frame_step(7, 0.0, 0.0) == -8
+    assert archive_encrypted_length(0.0, 0.0) == 40.0
+    assert archive_encrypted_length(1025.0, 1024.0) == 1129.0
+}

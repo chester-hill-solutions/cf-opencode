@@ -105,6 +105,7 @@ priv fn worker_step(op: str, value: str, count: u32) -> str {
         },
         "revokeBody" => if count == 1 && value == "string" { "null" }
             else { r#"{"status":400,"error":"turnID is required"}"# },
+        "forwarding" => r#"{"intake":{"name":"slack-intake","length":1},"workspace":"workspace","operations":{"review":{"query":true},"automation":{"query":false,"recordOnSuccess":"PUT"},"checks":{"query":false},"publish":{"query":false},"sync":{"query":false}},"message":{"method":"POST","name":"messages","length":1},"events":{"method":"GET","name":"events","length":1,"url":"https://conversation/events","accept":"text/event-stream","cursor":"last-event-id"},"deletion":{"method":"DELETE","length":0,"url":"https://conversation/delete","cleanup":"/conversations/delete"},"permission":{"method":"POST","name":"permissions","length":2},"missing":{"error":"not found","status":404}}"#,
         "readRoute" => {
             if value == "/" { return r#"{"record":true,"url":"https://conversation/state"}"# }
             if value == "/debug/providers" { return r#"{"record":false,"url":"https://conversation/debug/providers"}"# }

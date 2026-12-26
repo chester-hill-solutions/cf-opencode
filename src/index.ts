@@ -5,7 +5,7 @@ import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
 import { providerChannel, providerIngressError } from "./provider-channel/routes"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
-import { workerDestination } from "./blood/api-worker-routes"
+import { conversationEffects, workerDestination } from "./blood/api-worker-routes"
 import { backend } from "./blood/backend"
 import { annotate, traceId } from "./telemetry"
 import { checkAlerts } from "./alert-scheduling"
@@ -279,7 +279,8 @@ async function handleApi(
     ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))
 
   const suffix = parts.slice(3)
-  if (suffix.length === 1 && suffix[0] === "slack-intake") return slackIntakeRoute(request, env, key)
+  const effects = conversationEffects(suffix)
+  if (effects.intake) return slackIntakeRoute(request, env, key)
   const conversation = conversationStub(env, key)
   const scopedOperation = await routeScopedApiOperations(request, suffix, conversation, { record: recordConversation, browser })
   if (scopedOperation) return scopedOperation
@@ -292,12 +293,13 @@ async function handleApi(
       ...(proxy.body ? { headers: { "content-type": "application/json" }, body: request.body } : {}) })
   }
 
-  if (suffix[0] === "workspace" && ["automation", "checks", "publish", "review", "sync"].includes(String(suffix[1]))) {
+  const { workspace } = effects
+  if (workspace) {
     // The DO applies operation-specific schemas and tighter payload limits.
-    const response = await conversation.fetch(`https://conversation/${suffix.join("/")}${suffix[1] === "review" ? url.search : ""}`, {
+    const response = await conversation.fetch(`https://conversation/${suffix.join("/")}${workspace.query ? url.search : ""}`, {
       method: request.method, headers: workspaceForwardHeaders(request.method, suffix[1], githubCI), body: request.body,
     })
-    if (suffix[1] === "automation" && request.method === "PUT" && response.ok) recordConversation()
+    if (workspace.recordOnSuccess && request.method === workspace.recordOnSuccess && response.ok) recordConversation()
     return response
   }
 
@@ -331,17 +333,14 @@ async function handleApi(
     return applyPlan(operation.action, parsed.value, ({ expectedPlanID }) => forward({ expectedPlanID }))
   }
 
-  if (request.method === "POST" && suffix.length === 1 && suffix[0] === "messages") {
-    return messageRoute(request, conversation, recordConversation, { browser })
-  }
-  if (request.method === "GET" && suffix.length === 1 && suffix[0] === "events") {
+  if (effects.message(request.method)) return messageRoute(request, conversation, recordConversation, { browser })
+  const events = effects.events(request.method)
+  if (events) {
     recordConversation()
-    const headers = new Headers({ accept: "text/event-stream" })
-    const lastEventID = request.headers.get("last-event-id")
-    if (lastEventID !== null) headers.set("last-event-id", lastEventID)
-    return conversation.fetch("https://conversation/events", {
-      headers,
-    })
+    const headers = new Headers({ accept: events.accept })
+    const lastEventID = request.headers.get(events.cursor)
+    if (lastEventID !== null) headers.set(events.cursor, lastEventID)
+    return conversation.fetch(events.url, { headers })
   }
 
   const turnRead = request.method === "GET" ? turnReadRoute(conversation, suffix, recordConversation) : undefined
@@ -362,18 +361,18 @@ async function handleApi(
     }
   }
 
-  if (request.method === "DELETE" && suffix.length === 0) {
+  const deletion = effects.deletion(request.method)
+  if (deletion) {
     recordConversation()
-    const res = await conversation.fetch("https://conversation/delete", { method: "DELETE" })
-    if (res.ok) await settingsDo(env, "/conversations/delete", { key }).catch(() => undefined)
+    const res = await conversation.fetch(deletion.url, { method: deletion.method })
+    if (res.ok) await settingsDo(env, deletion.cleanup, { key }).catch(() => undefined)
     return res
   }
 
-  if (request.method === "POST" && suffix.length === 2 && suffix[0] === "permissions") {
-    return permissionRoute(conversation, request, suffix[1], recordConversation)
-  }
+  if (effects.permission(request.method)) return permissionRoute(conversation, request, suffix[1], recordConversation)
 
-  return Response.json({ error: "not found" }, { status: 404 })
+  const { missing } = effects
+  return Response.json({ error: missing.error }, { status: missing.status })
 }
 
 // ------------------------------------------------------------------ onboarding

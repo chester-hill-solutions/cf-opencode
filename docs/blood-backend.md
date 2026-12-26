@@ -7971,3 +7971,31 @@ measurements exclude Durable Object storage latency.
 Focused runs passed 18 native Blood tests, 27 Bun tests and 18 Workers
 tests with one worker. The rebuilt Wasm has zero imports. The migration
 removed the freshness helper's complexity allowance.
+
+### Worker conversation forwarding
+
+Blood supplies a cached forwarding table for intake, workspace operations,
+messages, event streams, deletion, permissions and unmatched requests. The
+host applies the ordered rules locally so these checks never send path
+segments or event cursors to Wasm. Against `66710e9b`, 1,764 mocked traces
+matched including method getter order, empty and absent cursors, response
+status, recording and deletion cleanup. Median mocked GET time was 2.30 →
+2.49 µs across thirteen alternating batches of 1,000. Ten native, six Bun
+and 57 Workers tests passed. Typecheck and quality passed with the existing
+`.board/rb-diff.ts` excluded from the scratch lint scope.
+
+### Archive framing
+
+The buffered and streaming readers use scalar Blood steps for lengths, magic
+bytes, completion and trailing data. The stream reader waits for fragments
+and ignores the chunk size as before. Workspace checks and archive writes
+share one encrypted-length calculation. Keys, IVs, ciphertext, plaintext,
+authenticated encryption, byte views and stream operations stay in the host.
+
+Against `c0fcdaf8`, 2,057 length and reader comparisons matched across both
+writers and all prefix lengths of eight fixtures. Median buffered 1 KiB
+decryption rose from 28.92 to 33.09 µs in thirteen alternating batches of
+100. One native suite, seven Bun and 32 Workers tests passed, plus typecheck,
+Blood check and lint, and quality excluding the existing `.board/rb-diff.ts`
+from scratch lint configuration. Two complexity allowances and one strict
+test diagnostic were removed.

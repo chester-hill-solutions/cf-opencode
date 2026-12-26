@@ -1,0 +1,44 @@
+namespace aboiteau.backend
+
+// ABO1 framing only. Web Crypto, keys, IVs, tags and payloads stay on the host.
+@export("archive_frame_errors")
+pub fn archive_frame_errors(mut out: [u8]) -> i32 {
+    write_text(r#"["plaintextLength must be a non-negative number","archive is truncated","archive has no Aboiteau header","archive has an invalid chunk size","archive final frame is not empty","archive has trailing data","archive final frame is missing","archive is empty"]"#, mut out)
+}
+
+// 0 waits for more bytes, 1 proceeds; negative codes select a public error.
+// The stream reader historically ignores the header's chunk size.
+@export("archive_frame_step")
+pub fn wasm_archive_frame_step(stage: u32, size: f64, required: f64) -> i32 {
+    archive_frame_step(stage, size, required)
+}
+
+pub fn archive_frame_step(stage: u32, size: f64, required: f64) -> i32 {
+    match stage {
+        0 => if std.f64.is_finite(size) && size >= 0.0 { 1 } else { -1 },
+        1 => if size < required { -2 } else { 1 },
+        2 => if size != required { -3 } else { 1 },
+        3 => if size == 0.0 { -4 } else { 1 },
+        4 => if size != 0.0 { -5 } else { 1 },
+        5 => if size != required { -6 } else { 1 },
+        6 => if size == 0.0 { -7 } else { 1 },
+        7 => if size == 0.0 { -8 } else { 1 },
+        8 => if size < required { 0 } else { 1 },
+        _ => -2
+    }
+}
+
+@export("archive_encrypted_length")
+pub fn wasm_archive_encrypted_length(plaintext: f64, chunk_size: f64) -> f64 {
+    archive_encrypted_length(plaintext, chunk_size)
+}
+
+pub fn archive_encrypted_length(plaintext: f64, chunk_size: f64) -> f64 {
+    let chunks = if plaintext == 0.0 {
+        0.0
+    } else {
+        let quotient = plaintext / chunk_size
+        if std.f64.floor(quotient) == quotient { quotient } else { std.f64.floor(quotient) + 1.0 }
+    }
+    8.0 + plaintext + chunks * 32.0 + 32.0
+}

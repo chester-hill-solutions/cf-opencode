@@ -13,10 +13,11 @@
  * or dropping the final marker fails authentication.
  */
 
+import { callOut, wasm } from "./blood/runtime.js"
+
 const MAGIC = [0x41, 0x42, 0x4f, 0x31] as const // "ABO1"
 const HEADER = 8
 const IV_LENGTH = 12
-const TAG_LENGTH = 16
 const FINAL_FLAG = 0x80000000
 const FINAL_AAD = 0xffffffff
 export const DEFAULT_CHUNK_SIZE = 1024 * 1024
@@ -26,6 +27,19 @@ export class ArchiveCryptoError extends Error {
     super(message)
     this.name = "ArchiveCryptoError"
   }
+}
+
+const frameStages = { plaintext: 0, require: 1, magic: 2, chunk: 3, final: 4, end: 5, complete: 6, started: 7, available: 8 }
+const frameErrors: string[] = JSON.parse(callOut(wasm.archive_frame_errors))
+
+function frameStep(stage: keyof typeof frameStages, size: number, required = 0) {
+  const result = wasm.archive_frame_step(frameStages[stage], size, required)
+  if (result < 0) throw new ArchiveCryptoError(String(frameErrors[-result - 1]))
+  return result === 1
+}
+
+function verifyMagic(bytes: Uint8Array) {
+  for (let i = 0; i < MAGIC.length; i++) frameStep("magic", Number(bytes[i]), MAGIC[i])
 }
 
 function concat(parts: Uint8Array[]): Uint8Array {
@@ -51,11 +65,8 @@ export function encryptedLength(
   plaintextLength: number,
   chunkSize = DEFAULT_CHUNK_SIZE,
 ): number {
-  if (!Number.isFinite(plaintextLength) || plaintextLength < 0) {
-    throw new ArchiveCryptoError("plaintextLength must be a non-negative number")
-  }
-  const chunks = plaintextLength === 0 ? 0 : Math.ceil(plaintextLength / chunkSize)
-  return HEADER + plaintextLength + chunks * (IV_LENGTH + 4 + TAG_LENGTH) + (IV_LENGTH + 4 + TAG_LENGTH)
+  frameStep("plaintext", typeof plaintextLength === "number" ? plaintextLength : NaN)
+  return wasm.archive_encrypted_length(plaintextLength, plaintextLength === 0 ? 0 : chunkSize)
 }
 
 function aadFor(index: number, final: boolean): Uint8Array<ArrayBuffer> {
@@ -124,47 +135,41 @@ export async function encryptBytes(
 }
 
 export async function decryptBytes(ciphertext: Uint8Array, key: CryptoKey): Promise<Uint8Array> {
-  if (ciphertext.length < HEADER) throw new ArchiveCryptoError("archive is truncated")
-  for (let i = 0; i < MAGIC.length; i++) {
-    if (ciphertext[i] !== MAGIC[i]) throw new ArchiveCryptoError("archive has no Aboiteau header")
-  }
+  frameStep("require", ciphertext.length, HEADER)
+  verifyMagic(ciphertext)
   const chunkSize = new DataView(
     ciphertext.buffer,
     ciphertext.byteOffset,
     ciphertext.byteLength,
   ).getUint32(4)
-  if (chunkSize === 0) throw new ArchiveCryptoError("archive has an invalid chunk size")
+  frameStep("chunk", chunkSize)
 
   const out: Uint8Array[] = []
   let offset = HEADER
   let index = 0
   let sawFinal = false
   while (offset < ciphertext.length) {
-    if (offset + IV_LENGTH + 4 > ciphertext.length) {
-      throw new ArchiveCryptoError("archive is truncated")
-    }
+    frameStep("require", ciphertext.length, offset + IV_LENGTH + 4)
     const view = new DataView(ciphertext.buffer, ciphertext.byteOffset + offset)
     const flagsAndLength = view.getUint32(IV_LENGTH)
     const final = (flagsAndLength & FINAL_FLAG) !== 0
     const length = flagsAndLength & 0x7fffffff
     const frameLength = IV_LENGTH + 4 + length
-    if (offset + frameLength > ciphertext.length) {
-      throw new ArchiveCryptoError("archive is truncated")
-    }
+    frameStep("require", ciphertext.length, offset + frameLength)
     const frame = ciphertext.subarray(offset, offset + frameLength)
     const plaintext = await open(key, frame, index, final)
     if (final) {
-      if (plaintext.length !== 0) throw new ArchiveCryptoError("archive final frame is not empty")
+      frameStep("final", plaintext.length)
       sawFinal = true
       offset += frameLength
-      if (offset !== ciphertext.length) throw new ArchiveCryptoError("archive has trailing data")
+      frameStep("end", offset, ciphertext.length)
       break
     }
     out.push(plaintext)
     index++
     offset += frameLength
   }
-  if (!sawFinal) throw new ArchiveCryptoError("archive final frame is missing")
+  frameStep("complete", Number(sawFinal))
   return concat(out)
 }
 
@@ -214,30 +219,28 @@ export function decryptTransform(key: CryptoKey): TransformStream<Uint8Array, Ui
   let sawFinal = false
   return new TransformStream<Uint8Array, Uint8Array>({
     async transform(chunk, controller) {
-      if (sawFinal) throw new ArchiveCryptoError("archive has trailing data")
+      frameStep("end", Number(sawFinal))
       pending = concat([pending, chunk])
       if (!started) {
-        if (pending.length < HEADER) return
-        for (let i = 0; i < MAGIC.length; i++) {
-          if (pending[i] !== MAGIC[i]) throw new ArchiveCryptoError("archive has no Aboiteau header")
-        }
+        if (!frameStep("available", pending.length, HEADER)) return
+        verifyMagic(pending)
         started = true
         pending = pending.slice(HEADER)
       }
       for (;;) {
-        if (pending.length < IV_LENGTH + 4) return
+        if (!frameStep("available", pending.length, IV_LENGTH + 4)) return
         const view = new DataView(pending.buffer, pending.byteOffset)
         const flagsAndLength = view.getUint32(IV_LENGTH)
         const final = (flagsAndLength & FINAL_FLAG) !== 0
         const length = flagsAndLength & 0x7fffffff
         const frameLength = IV_LENGTH + 4 + length
-        if (pending.length < frameLength) return
+        if (!frameStep("available", pending.length, frameLength)) return
         const frame = pending.slice(0, frameLength)
         pending = pending.slice(frameLength)
         const plaintext = await open(key, frame, index, final)
         if (final) {
-          if (plaintext.length !== 0) throw new ArchiveCryptoError("archive final frame is not empty")
-          if (pending.length !== 0) throw new ArchiveCryptoError("archive has trailing data")
+          frameStep("final", plaintext.length)
+          frameStep("end", pending.length)
           sawFinal = true
           return
         }
@@ -246,8 +249,8 @@ export function decryptTransform(key: CryptoKey): TransformStream<Uint8Array, Ui
       }
     },
     flush() {
-      if (!started) throw new ArchiveCryptoError("archive is empty")
-      if (!sawFinal) throw new ArchiveCryptoError("archive final frame is missing")
+      frameStep("started", Number(started))
+      frameStep("complete", Number(sawFinal))
     },
   })
 }

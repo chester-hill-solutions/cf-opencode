@@ -704,16 +704,6 @@ priv fn wc_source_identity_matches(intent: CheckIntentOut, source: std.json.Valu
     true
 }
 
-priv fn wc_encrypted_length(plaintext: f64, chunk_size: f64) -> f64 {
-    let chunks = if plaintext == 0.0 {
-        0.0
-    } else {
-        let quotient = plaintext / chunk_size
-        if std.f64.floor(quotient) == quotient { quotient } else { std.f64.floor(quotient) + 1.0 }
-    }
-    8.0 + plaintext + chunks * 32.0 + 32.0
-}
-
 priv fn wc_is_project_setup_argv(request: std.json.Value) -> bool {
     match wc_prop(request, "argv") {
         .Some(.List { items }) => {
@@ -1096,7 +1086,7 @@ pub fn workspace_checks_stored_stream_length_value(input: WcStoredStreamLengthIn
     let bytes = wc_js_number_value(input.sourceBytes)
     let valid = wc_safe_integer(bytes) && bytes > 0.0 &&
         bytes <= WORKSPACE_CHECK_SNAPSHOT_LIMIT_WIRE_BYTES.to_f64() &&
-        std.f64.is_finite(input.objectSize) && wc_encrypted_length(bytes, input.chunkSize) == input.objectSize
+        std.f64.is_finite(input.objectSize) && archive_encrypted_length(bytes, input.chunkSize) == input.objectSize
     if !valid {
         return WcStoredStreamLengthOut { ok: false, bytes: 0.0, message: "source length mismatch" }
     }
