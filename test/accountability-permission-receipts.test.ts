@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it, onTestFinished, vi } from "vitest"
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import { ConversationControlPlane } from "../src/conversation/control-plane"
 import { ConversationStore } from "../src/state"
@@ -325,7 +325,17 @@ describe("permission decision receipts", () => {
     { label: "non-producer pair", headers: { [APPROVAL_ROUTE_HEADER]: "browser", [APPROVAL_ACTOR_HEADER]: "session" }, route: "unknown", actor: "unknown" },
   ]
 
+  // Both groups leave active turns. Keep their native alarms ahead of the host
+  // clock so an earlier turn won't observe a later case's one-hour clock jump.
+  function usePermissionClock() {
+    const now = vi.getRealSystemTime() + 3_600_000
+    onTestFinished(() => { vi.useRealTimers() })
+    vi.setSystemTime(now)
+    return now
+  }
+
   it.each(provenanceCases)("records /permission provenance for $label", async ({ label, headers, route, actor }) => {
+    usePermissionClock()
     const stub = env.CONVERSATION.getByName("C1:permission-headers-" + label.replaceAll(" ", "-"))
     const receipt = await runInDurableObject(stub, async (instance, runtime) => {
       const replies: Array<Record<string, unknown>> = []
@@ -348,34 +358,36 @@ describe("permission decision receipts", () => {
   })
 
   it.each([
-    { outcome: "sent", reasonCode: "operator_allow_once" },
-    { outcome: "unknown", reasonCode: "dispatch_unknown" },
-  ])("exports API approval outcome $outcome with its active hold after abrupt Conversation restart", async ({ outcome, reasonCode }) => {
+    { reply: "once", outcome: "sent", reasonCode: "operator_allow_once", suffix: "export" },
+    { reply: "once", outcome: "unknown", reasonCode: "dispatch_unknown", suffix: "lost-ack" },
+    { reply: "reject", outcome: "sent", reasonCode: "operator_deny", suffix: "deny" },
+    { reply: "reject", outcome: "unknown", reasonCode: "dispatch_unknown", suffix: "deny-lost-ack" },
+  ])("exports API $reply outcome $outcome with its active hold after abrupt Conversation restart", async ({ reply, outcome, reasonCode, suffix }) => {
+    const now = usePermissionClock()
     const lost = outcome === "unknown"
-    const key = lost ? "C1:accountability-permission-lost-ack" : "C1:accountability-permission-export"
+    const expectedDecision = reply === "reject" ? "deny" : "allow_once"
+    const key = "C1:accountability-permission-" + suffix
     let stub = env.CONVERSATION.getByName(key)
     const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
     const conversationID = stub.id.toString()
     const scope = { tenantID: "default", agentID: "default", conversationKey: key, accountingConversationID: conversationID,
       contentMode: "metadata" as const }
-    // Keep native alarms ahead of the host clock across restart. Drive only turn:observe.
-    const now = vi.getRealSystemTime() + 3_600_000
     const timestamp = new Date(now).toISOString()
     const policy = { ...defaultSettings({}), streaming: false, version: 7, updatedAt: now }
     const text = "CANARY_PRIVATE_PROMPT"
     const permission = { id: "req_export", sessionID: "ses_1", action: "CANARY_ACTION", resources: ["CANARY_PRIVATE_PATH"] }
-    let approved = false
+    const replies: unknown[] = []
     const sdk = accountingRuntime(id => [{ id, type: "user", content: [{ type: "text", text }] }], undefined, {
-      ...permission, approved: () => approved, expired: () => lost && approved,
-      onReply: decision => { approved = decision === "once" }, loseReply: () => lost,
+      ...permission, approved: () => replies.includes("once"),
+      expired: () => replies.includes("reject") || (lost && replies.includes("once")),
+      onReply: decision => replies.push(decision), loseReply: () => lost,
     })
     const ledger = () => runInDurableObject(settings(), async (_, { storage }) =>
       scopedAccountingRows(await storage.list({ limit: 1000 }), conversationID))
     const outbound = vi.spyOn(globalThis, "fetch").mockImplementation(() => { throw new Error("Unexpected outbound request") })
-    vi.setSystemTime(now)
     try {
       await runInDurableObject(settings(), (_, { storage }) => storage.put("settings", policy))
-      const { receipt, reservation, turnID } = await runInDurableObject(stub, async (instance, runtime) => {
+      const { reservation, turnID } = await runInDurableObject(stub, async (instance, runtime) => {
         instance.transport = sdk.transport
         const sent = await instance.fetch(new Request("https://conversation/message", {
           method: "POST", body: JSON.stringify({ text }),
@@ -383,45 +395,55 @@ describe("permission decision receipts", () => {
         expect(sent.status).toBe(200)
         const { turn } = await sent.json<{ turn: { id: string } }>()
         await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
-        const store = new ConversationStore(runtime.storage)
-        expect((await store.get()).pending[permission.id]).toBe(permission.sessionID)
-        const approve = () => instance.fetch(new Request("https://conversation/permission", {
-          method: "POST", headers: API_APPROVAL_HEADERS, body: JSON.stringify({ requestID: permission.id, decision: "once" }),
-        }))
-        const response = await approve()
-        expect(response.status).toBe(lost ? 503 : 200)
-        expect(await response.json()).toEqual(lost ? { error: "permission_dispatch_unknown" } : { ok: true })
-        expect(approved).toBe(true)
-        const receipts = await storedReceipts(runtime)
-        expect(receipts).toHaveLength(1)
-        const receipt = receipts[0]
-        if (lost) {
-          expect((await store.get()).pending[permission.id]).toBe(permission.sessionID)
-          expect(receipt).toMatchObject({ decision: "allow_once", outcome, reasonCode })
-          expect(sdk.liveGets()).toBe(1)
-          expect(sdk.replies()).toBe(1)
-          const duplicate = await approve()
-          expect(duplicate.status).toBe(409)
-          expect(await duplicate.json()).toEqual({ error: "not_pending" })
-          expect((await store.get()).pending).toEqual({})
-          expect(await storedReceipts(runtime)).toEqual(receipts)
-        }
-        const reservation = (await store.get()).budgetReservation
-        if (!receipt || !reservation?.dispatched) throw new Error("Missing decision or dispatched hold")
-        return { receipt, reservation, turnID: turn.id }
+        const { pending, budgetReservation } = await new ConversationStore(runtime.storage).get()
+        expect(pending[permission.id]).toBe(permission.sessionID)
+        if (!budgetReservation?.dispatched) throw new Error("Missing dispatched hold")
+        return { reservation: budgetReservation, turnID: turn.id }
       })
-      const actor = { kind: "api_key", id: null }
-      const decision = {
-        requestID: permission.id, turnID, sessionID: permission.sessionID, route: "api",
-        decision: "allow_once", outcome, reasonCode,
-        policyRevision: { settingsVersion: policy.version, policyDigest: null },
-      }
-      expect(receipt).toMatchObject({ ...decision, actor, conversationID, action: permission.action, decidedAt: now })
       const { reservationID, date } = reservation
       if (!date) throw new Error("Missing hold date")
       expect(date).toBe(timestamp.slice(0, 10))
       const before = await ledger()
       qualificationLedger(before, { conversationID, reservationID, date }, "held")
+
+      const receipt = await runInDurableObject(stub, async (instance, runtime) => {
+        instance.transport = sdk.transport
+        const store = new ConversationStore(runtime.storage)
+        const message = reply === "reject" ? "CANARY_PRIVATE_DENIAL_FEEDBACK" : undefined
+        const answer = () => instance.fetch(new Request("https://conversation/permission", {
+          method: "POST", headers: API_APPROVAL_HEADERS, body: JSON.stringify({ requestID: permission.id, decision: reply, message }),
+        }))
+        const response = await answer()
+        expect(response.status).toBe(lost ? 503 : 200)
+        expect(await response.json()).toEqual(lost ? { error: "permission_dispatch_unknown" } : { ok: true })
+        expect(replies).toEqual([reply])
+        const receipts = await storedReceipts(runtime)
+        expect(receipts).toHaveLength(1)
+        const original = receipts[0]
+        if (!original) throw new Error("Missing permission decision")
+        expect(original).toMatchObject({ decision: expectedDecision, outcome, reasonCode })
+        if (lost) {
+          expect((await store.get()).pending[permission.id]).toBe(permission.sessionID)
+          expect(sdk.liveGets()).toBe(1)
+          expect(sdk.replies()).toBe(1)
+          const duplicate = await answer()
+          expect(duplicate.status).toBe(409)
+          expect(await duplicate.json()).toEqual({ error: "not_pending" })
+          expect(await storedReceipts(runtime)).toEqual(receipts)
+        }
+        const state = await store.get()
+        expect(state.pending).toEqual({})
+        expect(state.budgetReservation).toEqual(reservation)
+        return original
+      })
+      assertNoAccountingWrite(before, await ledger())
+      const actor = { kind: "api_key", id: null }
+      const decision = {
+        requestID: permission.id, turnID, sessionID: permission.sessionID, route: "api",
+        decision: expectedDecision, outcome, reasonCode,
+        policyRevision: { settingsVersion: policy.version, policyDigest: null },
+      }
+      expect(receipt).toMatchObject({ ...decision, actor, conversationID, action: permission.action, decidedAt: now })
 
       // Restart the active Conversation without waiting for the turn to settle.
       await expect(runInDurableObject(stub, (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
@@ -470,7 +492,6 @@ describe("permission decision receipts", () => {
       expect(unexpectedRuntime).not.toHaveBeenCalled()
       expect(outbound.mock.calls.length).toBe(0)
     } finally {
-      vi.useRealTimers()
       outbound.mockRestore()
     }
   })
