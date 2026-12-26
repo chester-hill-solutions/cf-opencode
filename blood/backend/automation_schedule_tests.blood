@@ -1,0 +1,31 @@
+namespace aboiteau.backend
+
+test "schedule validates cron, compiles compact clocks and searches both ways" {
+    assert schedule_pattern("bad", 0, 0).error == ATM_INVALID_CRON_ERROR
+    let p = schedule_pattern("0,30,59 0,23 * * *", 0, 0)
+    assert p.hours == 8388609 && p.low == 1 && p.high == 536870913
+    let next = schedule_minute(p.hours, p.low, p.high, 0.0, 0.0, 0.0, 0.0, true, std.f64.NAN)
+    assert next == 1800000.0
+    assert schedule_minute(p.hours, p.low, p.high, 0.0, 0.0, 0.0, 0.0, true, next) == 3540000.0
+    assert schedule_minute(p.hours, p.low, p.high, 0.0, 0.0, SCH_DAY, 0.0, false, std.f64.NAN) == 86340000.0
+    let daily = schedule_pattern("", 9, 30)
+    assert daily.hours == 512 && daily.high == 1
+}
+
+test "schedule cursors, disabled and end gates, bounded calendar and skipped day" {
+    assert schedule_start(true, true, true, true, 0.0) == 60000.0
+    assert schedule_start(true, true, false, true, 0.0) == SCH_DAY
+    assert !std.f64.is_finite(schedule_start(true, false, true, true, 0.0))
+    assert schedule_day(4095, 2147483647, 127, false, 0.0, 0.0, 0.0, true, SCH_DAY) == 2.0 * SCH_DAY
+    assert !std.f64.is_finite(schedule_day(2, 1073741824, 127, false, 0.0, 0.0, 0.0, true, std.f64.NAN))
+    assert !std.f64.is_finite(schedule_day(4095, 2147483647, 127, false, SCH_LAST, 0.0, SCH_LAST + 1.0, true, std.f64.NAN))
+}
+
+test "schedule rejects first fold before activation and classifies lateness inclusively" {
+    assert schedule_disposition(0.0, 1.0, 2.0, false, true) == 0
+    assert schedule_disposition(SCH_LAST + 1.0, 0.0, SCH_LAST, true, false) == 0
+    assert schedule_disposition(1.0, 0.0, 0.0, true, false) == 1
+    assert schedule_disposition(0.0, 0.0, 300000.0, false, true) == 2
+    assert schedule_disposition(0.0, 0.0, 300001.0, false, true) == 3
+    assert schedule_disposition(0.0, 0.0, 300001.0, false, false) == 4
+}

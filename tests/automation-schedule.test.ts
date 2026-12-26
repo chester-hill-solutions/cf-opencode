@@ -184,3 +184,27 @@ describe("five-field cron planner", () => {
     expect(planDailySchedule(schedule, { now: later, processedThrough: "2026-01-15T09:45" }).due).toBeNull()
   })
 })
+
+test("validates timezone, cron, evaluation and cursor in order before pausing", () => {
+  const paused = rule({ schemaVersion: 2, scheduleEnabled: false })
+  const invalid = { now: -1, processedThrough: "2026-02-29" }
+  expect(() => planDailySchedule({ ...paused, cron: "!", timeZone: "Mars/Test" }, invalid))
+    .toThrow("Invalid daily schedule time zone")
+  expect(() => planDailySchedule({ ...paused, cron: "!" }, invalid)).toThrow("Invalid five-field cron expression")
+  expect(() => planDailySchedule(paused, invalid)).toThrow("Invalid schedule evaluation time")
+  expect(() => planDailySchedule(paused, { ...invalid, now: 0 })).toThrow("Invalid processed schedule date")
+})
+
+test("an edit between folds cannot activate the second copy of a consumed minute", () => {
+  const schedule = rule({ localTime: "01:30", effectiveAt: instant("2026-11-01T06:00Z") })
+  const plan = planDailySchedule(schedule, { now: instant("2026-11-01T06:45Z") })
+  expect(plan).toEqual({ next: { localDate: "2026-11-02", dueAt: instant("2026-11-02T06:30Z") }, due: null })
+})
+
+test("the final UTC minute runs once and its cron cursor exhausts the calendar", () => {
+  const schedule = rule({ schemaVersion: 2, cron: "* * * * *", timeZone: "UTC" })
+  const now = instant("9999-12-31T23:59:59.999Z")
+  const plan = planDailySchedule(schedule, { now })
+  expect(plan).toEqual({ next: null, due: { localDate: "9999-12-31", dueAt: now - 59999, disposition: "due" } })
+  expect(planDailySchedule(schedule, { now, processedThrough: "9999-12-31T23:59" })).toEqual({ next: null, due: null })
+})
