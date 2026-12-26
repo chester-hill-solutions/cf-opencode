@@ -954,7 +954,34 @@ identity preservation, account seeding and startup serialization.
 The RC5 image replaced only the Stow executable in the stable image.
 The temporary smoke script changed only the expected executable digest.
 Each run used its own disposable stores and restored its own archives.
-Cross-version controller restore and production migration remain unqualified.
+### Cross-version controller and offline migration rehearsal
+
+At `62cbe3c3` on native AMD64, two runs of the smoke fixture changed
+the recipient image and expected binary digest at cold restore. The
+0.4.4 source stopped before recovery. Both runs restored its workspace
+and state archives to fresh RC5 containers, wrote a new marker and
+captured a second pair of archives. Fresh RC5 and 0.4.4 recipients each
+restored the second pair, including the marker. Each recipient survived
+SIGKILL and restart with the original workspace ID, file and S3 bytes
+and content type. In both runs a fresh 0.4.4 recipient restored the
+original pair without the later marker. Both original archive hashes
+matched before and after rollback. These were local, sequential tests.
+
+Separately, a disposable AMD64 filesystem store contained a 1,048,832-byte
+binary object and a pending upload with one part. After stopping 0.4.4,
+RC5 ran `migrate --from copy --to converted` on a copy in a private
+directory. Signed reads on the read-only Blood destination and a fresh
+read-only 0.4.4 rollback copy matched object bytes, SHA-256 response
+header, ETag, content type, custom metadata, part number, size and ETag.
+All original backup files retained their hashes.
+
+Keep the stable pin pending release and a per-store eligibility review.
+[RC5 restrictions](https://github.com/chester-hill-solutions/stow-s3/releases/tag/0.5.0-rc.5)
+exclude capacity bindings, guarded saves, retained receipts and recovery
+holds. Each framed record or part must fit in 512 MiB. Never convert or
+roll back in place. Preserve later writes for reconciliation. The
+workspace archive test does not establish filesystem format compatibility.
+No production data, remote R2 restore or live cutover was tested.
 
 On Linux ARM64, a disposable 0.4.4 filesystem store held one binary
 object with custom metadata and one pending multipart upload. With all
