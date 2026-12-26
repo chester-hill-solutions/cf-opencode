@@ -5822,3 +5822,29 @@ mocked TCP configuration and discovery pair across 11 alternating batches
 of 10,000: 4.14 µs original, 7.09 µs with Blood. No live browser connections.
 Zero-import Wasm: 18,346,838 bytes, SHA-256
 `503ab10236db7032d78f1289953a71ea8f8e2b887c8c1546de6e36490ddac849`.
+
+### Browser tunnel supervision
+
+`blood/backend/browser_tunnel.blood` selects the environment action, validates
+the DNS name, port and credential facts, and supplies command defaults and
+ordered effects through `src/blood/api-browser-tunnel.ts`. DNS labels share
+the Internet policy predicate. Tunnel suffixes must be alphabetic and at
+least two letters; internal suffixes are allowed. The command keeps the
+original case. Only the hostname, flags and counts enter Wasm. The host
+measures UTF-8 token bytes and UTF-16 Access lengths and scans for C0 and
+DEL locally. Calling the shared `printable` export would copy credentials
+into Wasm memory.
+
+The host writes the token, chmods it to `0600`, then spawns before reading
+the clock. The attachment retry predicate checks the deadline before each
+probe, preserving unordered comparisons. A failed probe waits the full
+100 ms. Timeout kills before throwing. A rejected probe propagates directly.
+Files, sockets, child handles, native exceptions and all credentials stay
+on the host. The existing controller image includes the portal and Wasm.
+
+Against `750525df`, 2,918 synthetic spec/environment comparisons and 32
+mocked lifecycle traces matched, including probe and kill exceptions.
+Median warm spec time with paired Access credentials across 11 alternating
+batches of 10,000 was 0.31 µs for both versions (Bun, no I/O). No live
+tunnels. Zero-import Wasm: 18,349,543 bytes, SHA-256
+`dcaca153ee9fe4ef3cd8c1875d00d177b52c1347daef7058d15ea9e06c21d863`.

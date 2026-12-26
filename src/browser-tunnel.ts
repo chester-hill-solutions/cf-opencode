@@ -19,14 +19,15 @@ import { connect } from "node:net"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { BROWSER_TUNNEL_ENV } from "./browser-mcp"
-import { printable } from "./printable"
+import { tunnel } from "./blood/api-browser-tunnel.js"
+
+const { plan } = tunnel
 
 export { BROWSER_TUNNEL_ENV }
 
-export const DEFAULT_BROWSER_TUNNEL_PORT = 18_765
-export const DEFAULT_BROWSER_TUNNEL_BINARY = "/usr/local/bin/cloudflared"
-export const DEFAULT_BROWSER_TUNNEL_WAIT_MS = 15_000
-const MIN_TOKEN_BYTES = 16
+export const DEFAULT_BROWSER_TUNNEL_PORT = plan.port
+export const DEFAULT_BROWSER_TUNNEL_BINARY = plan.binary
+export const DEFAULT_BROWSER_TUNNEL_WAIT_MS = plan.wait
 
 export type BrowserTunnelInput = Readonly<{
   hostname: string
@@ -57,14 +58,16 @@ type Environment = Record<string, string | undefined>
  */
 export function browserTunnelFromEnv(env: Environment): BrowserTunnelSpec | undefined {
   const hostname = env.CRAB_BROWSER_TUNNEL_HOSTNAME?.trim()
-  if (!hostname) {
-    if (env.CRAB_BROWSER_TCP_TOKEN || env.CRAB_BROWSER_ACCESS_CLIENT_ID || env.CRAB_BROWSER_ACCESS_CLIENT_SECRET) {
+  const credentials = !hostname && Boolean(
+    env.CRAB_BROWSER_TCP_TOKEN || env.CRAB_BROWSER_ACCESS_CLIENT_ID || env.CRAB_BROWSER_ACCESS_CLIENT_SECRET,
+  )
+  switch (tunnel.environment(Boolean(hostname), credentials)) {
+    case "missing":
       throw new Error("CRAB_BROWSER_TUNNEL_HOSTNAME is required when tunnel credentials are set")
-    }
-    return
+    case "disabled": return
   }
   return browserTunnelSpec({
-    hostname,
+    hostname: hostname ?? "",
     port: env.CRAB_BROWSER_TUNNEL_PORT === undefined ? undefined : Number(env.CRAB_BROWSER_TUNNEL_PORT),
     accessClientId: env.CRAB_BROWSER_ACCESS_CLIENT_ID,
     accessClientSecret: env.CRAB_BROWSER_ACCESS_CLIENT_SECRET,
@@ -81,17 +84,19 @@ export function browserTunnelSpec(input: BrowserTunnelInput): BrowserTunnelSpec 
     hostname,
     port,
     binary: input.binary ?? DEFAULT_BROWSER_TUNNEL_BINARY,
-    args: ["access", "tcp", "--hostname", hostname, "--url", `127.0.0.1:${port}`],
+    args: [...plan.command, hostname, plan.url, `${plan.loopback}:${port}`],
     env: Object.freeze(access),
-    tokenFile: input.tokenFile ?? join(tmpdir(), "crab-browser-tcp.token"),
+    tokenFile: input.tokenFile ?? join(tmpdir(), plan.file),
     token,
   })
 }
 
 /** Write the bearer token where the attachment expects it, and nowhere else. */
 export function writeBrowserTunnelToken(spec: BrowserTunnelSpec): void {
-  writeFileSync(spec.tokenFile, spec.token, { mode: 0o600 })
-  chmodSync(spec.tokenFile, 0o600)
+  for (const action of plan.token) {
+    if (action === "write") writeFileSync(spec.tokenFile, spec.token, { mode: plan.mode })
+    else chmodSync(spec.tokenFile, plan.mode)
+  }
 }
 
 export type BrowserTunnel = Readonly<{
@@ -115,13 +120,20 @@ export async function startBrowserTunnel(
   spec: BrowserTunnelSpec,
   dependencies: TunnelDependencies,
 ): Promise<BrowserTunnel> {
-  writeBrowserTunnelToken(spec)
-  const child = dependencies.spawn(spec)
+  const start = { token: () => writeBrowserTunnelToken(spec), spawn: () => dependencies.spawn(spec) }
+  start[plan.start[0]]()
+  const child = start[plan.start[1]]()
   const probe = dependencies.probe ?? probePort
   const ready = await waitForPort(spec.port, dependencies.waitMs ?? DEFAULT_BROWSER_TUNNEL_WAIT_MS, probe)
   if (!ready) {
-    child.kill()
-    throw new Error(`browser tunnel ${spec.hostname} did not open 127.0.0.1:${spec.port}`)
+    const timeout = {
+      kill: () => child.kill(),
+      reject(): never {
+        throw new Error(`browser tunnel ${spec.hostname} did not open ${plan.loopback}:${spec.port}`)
+      },
+    }
+    timeout[plan.timeout[0]]()
+    return timeout[plan.timeout[1]]()
   }
   return Object.freeze({ spec, stop: () => child.kill() })
 }
@@ -136,15 +148,15 @@ async function waitForPortInner(
   deadline: number,
   probe: (port: number) => Promise<boolean>,
 ): Promise<boolean> {
-  if (Date.now() >= deadline) return false
+  if (!tunnel.retry(Date.now(), deadline)) return false
   if (await probe(port)) return true
-  await new Promise(resolve => setTimeout(resolve, 100))
+  await new Promise(resolve => setTimeout(resolve, plan.delay))
   return waitForPortInner(port, deadline, probe)
 }
 
 function probePort(port: number): Promise<boolean> {
   return new Promise((resolve) => {
-    const socket = connect({ host: "127.0.0.1", port })
+    const socket = connect({ host: plan.loopback, port })
     const done = (open: boolean) => {
       socket.destroy()
       resolve(open)
@@ -155,35 +167,30 @@ function probePort(port: number): Promise<boolean> {
 }
 
 function requireHostname(value: string): string {
-  if (!/^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/.test(value)) {
+  if (!tunnel.hostname(value)) {
     throw new Error("browser tunnel hostname must be a DNS name without a scheme or port")
   }
   return value
 }
 
 function requirePort(value: number): number {
-  if (!Number.isInteger(value) || value < 1024 || value > 65_535) {
+  if (!tunnel.port(value)) {
     throw new Error("browser tunnel port must be an integer between 1024 and 65535")
   }
   return value
 }
 
 function requireToken(value: string): string {
-  if (Buffer.byteLength(value, "utf8") < MIN_TOKEN_BYTES) {
-    throw new Error(`browser TCP token must be at least ${MIN_TOKEN_BYTES} bytes`)
+  if (!tunnel.token(Buffer.byteLength(value, "utf8"))) {
+    throw new Error("browser TCP token must be at least 16 bytes")
   }
   return value
 }
 
 function requireAccess(id: string | undefined, secret: string | undefined): Record<string, string> {
-  if ((id === undefined) !== (secret === undefined)) {
-    throw new Error("browser Access client id and secret must be set together")
-  }
-  if (id === undefined || secret === undefined) return {}
-  for (const [name, value] of [["id", id], ["secret", secret]] as const) {
-    if (!value || value.length > 512 || !printable(value) || value.includes("\n") || value.includes("\t")) {
-      throw new Error(`browser Access client ${name} is invalid`)
-    }
-  }
+  const action = tunnel.access(id, secret)
+  if (action === "partial") throw new Error("browser Access client id and secret must be set together")
+  if (action === "id" || action === "secret") throw new Error(`browser Access client ${action} is invalid`)
+  if (action === "none" || id === undefined || secret === undefined) return {}
   return { TUNNEL_SERVICE_TOKEN_ID: id, TUNNEL_SERVICE_TOKEN_SECRET: secret }
 }

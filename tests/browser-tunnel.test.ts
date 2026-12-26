@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, statSync } from "node:fs"
+import { mkdtempSync, rmSync, statSync, writeFileSync, chmodSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Subprocess } from "bun"
@@ -130,5 +130,49 @@ describe("browser tunnel lifecycle", () => {
       startBrowserTunnel(spec, { spawn: () => fake.child, probe: async () => false, waitMs: 150 }),
     ).rejects.toThrow("did not open")
     expect(fake.killed()).toBe(true)
+  })
+})
+
+describe("browser tunnel policy boundaries", () => {
+  const hostname = "B-2.a.TEST"
+
+  test("preserves case and distinguishes token bytes from Access code units", () => {
+    const input = { hostname, token: "é".repeat(8), accessClientId: "😀".repeat(256), accessClientSecret: "\x80" }
+    expect(browserTunnelSpec(input).args[3]).toBe(hostname)
+    expect(() => browserTunnelSpec({ ...input, accessClientId: `${input.accessClientId}a`, accessClientSecret: "" }))
+      .toThrow("browser Access client id is invalid")
+    for (const accessClientSecret of ["", "\t", "\n", "\r", "\x7f"]) {
+      expect(() => browserTunnelSpec({ ...input, accessClientSecret })).toThrow("browser Access client secret is invalid")
+    }
+  })
+
+  test("writes and chmods before spawn, skips probe at expiry and propagates kill errors", async () => {
+    const spec = browserTunnelSpec({ hostname, token, tokenFile: tokenFile() })
+    writeFileSync(spec.tokenFile, "old")
+    chmodSync(spec.tokenFile, 0o644)
+    const events: string[] = []
+    const failure = new Error("kill")
+    await expect(startBrowserTunnel(spec, {
+      waitMs: 0,
+      spawn() {
+        expect(readFileSync(spec.tokenFile, "utf8")).toBe(token)
+        events.push(`spawn:${statSync(spec.tokenFile).mode & 0o777}`)
+        return { kill() { events.push("kill"); throw failure } }
+      },
+      async probe() { events.push("probe"); return true },
+    })).rejects.toBe(failure)
+    expect(events).toEqual(["spawn:384", "kill"])
+  })
+
+  test("does not kill on probe rejection, even with an unordered deadline", async () => {
+    const spec = browserTunnelSpec({ hostname, token, tokenFile: tokenFile() })
+    const fake = fakeChild()
+    const failure = new Error("probe")
+    await expect(startBrowserTunnel(spec, {
+      waitMs: NaN,
+      spawn: () => fake.child,
+      async probe() { throw failure },
+    })).rejects.toBe(failure)
+    expect(fake.killed()).toBe(false)
   })
 })

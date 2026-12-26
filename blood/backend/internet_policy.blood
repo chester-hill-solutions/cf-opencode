@@ -52,7 +52,7 @@ priv fn is_lower_alnum(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 }
 
-priv fn dns_label_ok(label: str) -> bool {
+pub fn dns_label_ok(label: str) -> bool {
     let n = label.len()
     if n < 1 || n > 63 { return false }
     if !is_lower_alnum(label.byte(0)) || !is_lower_alnum(label.byte(n - 1)) { return false }
