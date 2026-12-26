@@ -68,3 +68,43 @@ export function settleCancellation(cancellation: TurnRecord["cancellation"]) {
     ? { cancellation: { ...cancellation, settled: true } }
     : {}
 }
+
+export const defaultDepth = wasm.default_queue_capacity()
+
+export function queueInsertion(state: ConversationState, replace: boolean, depth: number, limit: number) {
+  const blocked = replace ? state.phase === "admitting" : depth >= limit
+  const command = wasm.state_queue_insert(Boolean(replace), blocked)
+  if (command === 2) return { refusal: "queue_full" as const }
+  if (command === 3) return { refusal: "admission_in_progress" as const }
+  const phase = (state.phase ?? "idle") === "idle" ? "queued" as const : state.phase
+  return { replace: command === 1, phase }
+}
+
+export function validActivityTime(time: number) {
+  return typeof time === "number" && wasm.state_tool_time(0, time, 0)
+}
+
+type Activity = { state: ConversationState; id: string; session: string; turn?: TurnRecord }
+const activityFacts = {
+  1: ({ state }: Activity) => state.phase === "running",
+  2: ({ state, id }: Activity) => state.turnID === id,
+  3: ({ state, session }: Activity) => state.sessionID === session,
+  4: (input: Activity) => {
+    input.turn = turnByID(input.state, input.id)
+    return Boolean(input.turn)
+  },
+  5: ({ turn, session }: Activity) => turn?.sessionID === session,
+  6: ({ turn }: Activity) => turn?.state === "running",
+  7: ({ turn }: Activity) => turn?.state === "dispatched",
+}
+
+export function freshActivity(state: ConversationState, id: string, session: string, time: number) {
+  const input: Activity = { state, id, session }
+  let stage: 0 | keyof typeof activityFacts | 8 = 1
+  while (stage !== 0 && stage !== 8) stage = wasm.state_tool_step(stage, activityFacts[stage](input))
+  if (!stage || !input.turn) return false
+  const start = Math.max(input.turn.startedAt ?? 0, state.runStartedAt ?? 0)
+  if (!wasm.state_tool_time(1, time, start)) return false
+  const last = input.turn.lastToolActivityAt ?? 0
+  return typeof last === "number" ? wasm.state_tool_time(2, time, last) : !(time <= last)
+}

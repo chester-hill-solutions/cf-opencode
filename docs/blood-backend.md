@@ -8036,3 +8036,28 @@ warmup. Median time was 29.99 µs before and 26.00 µs after, excluding real
 storage latency. Focused runs passed 25 native tests, 57 Bun tests and 46
 Workers tests with one worker. Blood build, check and lint, typecheck and
 quality passed. The rebuilt Wasm has zero imports.
+
+### Queue insertion, tool activity and cleanup
+
+Queue insertion reuses the default Blood capacity. Replacement checks the
+admission claim instead of capacity. Scalar tool observations check the
+active turn and session before reading timestamps. The start boundary is
+inclusive and the last observation is exclusive. No tool or message payload
+is passed to the new scalar calls.
+
+Conversation cleanup checks for unresolved work both before draining and
+inside the usage fence. The existing conversation ABI supplies refusals,
+active phases, lazy work probes and ordered deletion effects. Reply and
+access cleanup still run together. Only constant decisions are cached.
+
+Against `67b64fe2`, 5,000 queue and activity traces matched. Against
+`20c0ee48`, 480 cleanup traces matched including refusal paths, injected
+exceptions and ordered calls. Thirteen alternating batches measured 2.95 →
+3.17 µs per mocked queue/activity operation (1,000 per batch) and 3.00 →
+7.29 µs per successful mocked cleanup (500 per batch). The first cleanup
+run was 4.05 → 16.83 µs under load. No real storage latency is included.
+
+The integrated run passed 1,712 Blood tests (1,695 cached), 48 focused Bun
+tests and 44 Workers tests. Typecheck, build, check, lint and quality passed.
+Quality excluded the three unrelated `.eval.*` snapshots. The conversation
+file limit fell by two lines and the active-work complexity allowance was removed.

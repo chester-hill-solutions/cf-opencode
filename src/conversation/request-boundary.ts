@@ -1,5 +1,6 @@
+import type { ConversationState } from "../conversation-state"
 import { workerRoutesBackend } from "../blood/api-worker-routes"
-import { effects, reply } from "../blood/api-conversation-route"
+import { effects, entryPlans, reply } from "../blood/api-conversation-route"
 import { parseOperatorReconciliationProposal, type OperatorReconciliationKind, type OperatorReconciliationProposal } from "../operator-reconciliation"
 import { recoveryRequest, type RecoveryAction } from "../recovery"
 import type { SlackEventRequest } from "./requests"
@@ -102,4 +103,30 @@ export function recover(body: unknown, act: (action: RecoveryAction, id: string)
   const parsed = recoveryRequest(body)
   const action = gate("recover", Boolean(parsed))
   return action === "apply" && parsed ? act(parsed.action, parsed.expectedSnapshotID) : respond(action)
+}
+
+// These stages depend only on the boolean observation. Cache each branch
+// once and construct a fresh response for every refused request.
+const cleanupActions = new Map<string, string>()
+export function cleanupRefusal(stage: string, observed: boolean) {
+  const key = stage + Number(observed)
+  let action = cleanupActions.get(key)
+  if (!action) {
+    action = gate(stage, observed)
+    cleanupActions.set(key, action)
+  }
+  return action === "continue" ? undefined : respond(action)
+}
+
+export function cleanupWork(state: ConversationState, recovering: () => boolean, jobs: () => number) {
+  const active = entryPlans.cleanupPhases.includes(state.phase ?? "idle") || Boolean(state.queue?.length)
+  const work: Record<string, () => boolean> = {
+    pending: () => Boolean(Object.keys(state.pending).length),
+    reservation: () => Boolean(state.budgetReservation),
+    active: () => active,
+    recovery: recovering,
+    jobs: () => jobs() > 0,
+    checkpoint: () => Boolean(state.checkpointPending),
+  }
+  return entryPlans.cleanupWork.some(name => work[name]?.() ?? true) ? respond("workUnresolved") : undefined
 }

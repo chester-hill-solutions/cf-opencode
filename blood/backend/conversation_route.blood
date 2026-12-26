@@ -94,6 +94,19 @@ priv fn cv_effects(stage: str, doc: std.json.Value) -> Vec<str> {
     let method = ca_field_string(doc, "method") ?? ""
     let yes = ca_field_bool(doc, "yes") ?? false
     match stage {
+        "cleanupPhases" => ["admitting", "running", "settling", "queued"],
+        "cleanupWork" => ["pending", "reservation", "active", "recovery", "jobs", "checkpoint"],
+        "cleanupRemove" => ["archives", "checks", "dispatcher", "repair", "repliesAndAccess", "sync", "automation", "scheduler", "finish"],
+        "cleanupUpgrade" => if yes { ["upgradePending"] } else { ["continue"] },
+        "cleanupReview" => if yes { ["reviewPending"] } else { ["continue"] },
+        "cleanupDrain" => if yes { ["continue"] } else { ["drainFailed"] },
+        "cleanupStop" => if yes { ["continue"] } else { ["stopFailed"] },
+        "cleanupRelease" => if yes { ["continue"] } else { ["releaseFailed"] },
+        "cleanupWorkspace" => if yes { ["cleanupPending"] } else { ["continue"] },
+        "cleanupReply" => if yes { ["replyPending"] } else { ["continue"] },
+        "cleanupRepair" => if yes { ["repairBlocked"] } else { ["continue"] },
+        "cleanupCheck" => if yes { ["checkUnresolved"] } else { ["continue"] },
+        "cleanupSealed" => if yes { ["jobsSealed"] } else { ["continue"] },
         "fetch" => ["identity", "account", "passive"],
         "request" => ["identity", "protected"],
         "protected" => ["access", "active"],
@@ -129,6 +142,16 @@ priv fn cv_effects(stage: str, doc: std.json.Value) -> Vec<str> {
 
 priv fn cv_reply(stage: str) -> str {
     match stage {
+        "upgradePending" => r#"{"status":409,"body":{"error":"runtime upgrade is pending"}}"#,
+        "reviewPending" => r#"{"status":409,"body":{"error":"GitHub review accounting is unresolved","code":"GITHUB_REVIEW_ACCOUNTING_UNRESOLVED"}}"#,
+        "drainFailed" => r#"{"status":503,"body":{"ok":false,"error":"runtime stream did not drain; state was kept"}}"#,
+        "stopFailed" => r#"{"status":503,"body":{"ok":false,"error":"container stop was not confirmed; state was kept"}}"#,
+        "releaseFailed" => r#"{"status":503,"body":{"ok":false,"error":"container lease release is pending; state was kept"}}"#,
+        "cleanupPending" => r#"{"status":409,"body":{"error":"workspace cleanup pending","code":"WORKSPACE_DISCARD_PENDING"}}"#,
+        "replyPending" => r#"{"status":409,"body":{"error":"final reply delivery is pending","code":"FINAL_REPLY_PENDING"}}"#,
+        "checkUnresolved" => r#"{"status":409,"body":{"error":"workspace check execution or delivery is unresolved; reconcile the collector before reset/delete","code":"CHECK_EXECUTION_UNRESOLVED"}}"#,
+        "jobsSealed" => r#"{"status":409,"body":{"ok":false,"error":"lifecycle jobs are sealed; inspect recovery and retry before cleanup"}}"#,
+        "workUnresolved" => r#"{"status":409,"body":{"ok":false,"error":"conversation has unresolved work; wait for it to settle before reset or delete"}}"#,
         "missing" => r#"{"status":404,"text":"not found"}"#,
         "ok" => r#"{"status":200,"body":{"ok":true}}"#,
         "empty" => r#"{"status":200,"body":{"messages":[]}}"#,

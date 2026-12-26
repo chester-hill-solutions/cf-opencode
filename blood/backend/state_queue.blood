@@ -57,3 +57,30 @@ pub fn state_queue_head(stage: i32, yes: bool) -> i32 {
 pub fn state_queue_failure(has_tail: bool) -> i32 {
     if has_tail { 1 } else { 0 }
 }
+
+// Replace checks ownership instead of capacity. Only accepted writes read
+// the old phase again to decide whether to wake an idle queue.
+@export("state_queue_insert")
+priv fn state_queue_insert(replace: bool, blocked: bool) -> i32 {
+    if replace { return if blocked { 3 } else { 1 } }
+    if blocked { 2 } else { 0 }
+}
+
+// Tool observations read the active state before looking up the turn.
+// Each transition consumes the next lazy identity or lifecycle observation.
+@export("state_tool_step")
+pub fn state_tool_step(stage: i32, yes: bool) -> i32 {
+    if stage == 6 && !yes { return 7 }
+    if !yes { return 0 }
+    if stage == 6 || stage == 7 { return 8 }
+    if stage >= 1 && stage <= 5 { return stage + 1 }
+    0
+}
+
+@export("state_tool_time")
+pub fn state_tool_time(stage: i32, observed: f64, boundary: f64) -> bool {
+    if stage == 0 { return std.f64.is_finite(observed) && observed > 0.0 }
+    // Malformed legacy boundaries may be NaN. Preserve JS rejection order.
+    if stage == 1 { return !(observed < boundary) }
+    !(observed <= boundary)
+}

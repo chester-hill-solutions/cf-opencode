@@ -22,6 +22,9 @@ export function reply(stage: string): RouteReply {
 
 // Only constant, input-free plans are shared across requests.
 export const entryPlans = {
+  cleanupPhases: Object.freeze(effects("cleanupPhases")),
+  cleanupWork: Object.freeze(effects("cleanupWork")),
+  cleanupRemove: Object.freeze(effects("cleanupRemove")),
   fetch: Object.freeze(effects("fetch")),
   request: Object.freeze(effects("request")),
   protected: Object.freeze(effects("protected")),

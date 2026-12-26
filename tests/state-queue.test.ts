@@ -53,3 +53,25 @@ test("serialized stop observation needs fresh evidence and overrides failure", a
 test("unverified settlement skips observedStop", () => {
   expect(settlement({ requested: true, settled: false, get observedStop(): boolean { throw new Error("unexpected") } }, true)).toBe("failed")
 })
+
+test("queue replacement ignores capacity and preserves a running phase", async () => {
+  const { store } = fixture({ phase: "running", queue: [head] })
+  expect(await store.enqueue(tail, 0, true)).toEqual({ kind: "enqueued", id: "other", position: 1, depth: 1, limit: 0 })
+  const next = await store.get()
+  expect(next.phase).toBe("running")
+  expect(next.queue?.[0]).toBe(tail)
+})
+
+test("tool progress is scoped and starts at the later run boundary", async () => {
+  const { store, calls } = fixture({
+    phase: "running", turnID: "t", sessionID: "s", runStartedAt: 5,
+    turns: [{ ...turn, state: "running", sessionID: "s", startedAt: 3 }],
+  })
+  expect(await store.observeToolActivity("t", "s", Infinity)).toBe(false)
+  expect(calls).toEqual([])
+  expect(await store.observeToolActivity("t", "s", 4)).toBe(false)
+  expect(await store.observeToolActivity("t", "wrong", 5)).toBe(false)
+  expect(await store.observeToolActivity("t", "s", 5)).toBe(true)
+  expect(await store.observeToolActivity("t", "s", 5)).toBe(false)
+  expect(await store.observeToolActivity("t", "s", 6)).toBe(true)
+})

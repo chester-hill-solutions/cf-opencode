@@ -39,3 +39,12 @@ test "conversation protects access after identity and preserves operator validat
     assert cv_test(r#"{"stage":"snapshot","yes":"true"}"#) == "refused"
     assert cv_test(r#"{"stage":"unknown"}"#) == "refused"
 }
+
+test "cleanup requires confirmed stop and release before archive removal" {
+    assert cv_test(r#"{"stage":"cleanupStop","yes":false}"#) == r#"["stopFailed"]"#
+    assert cv_test(r#"{"stage":"cleanupRelease","yes":false}"#) == r#"["releaseFailed"]"#
+    assert cv_test(r#"{"stage":"cleanupRelease","yes":true}"#) == r#"["continue"]"#
+    assert cv_test(r#"{"stage":"cleanupRemove"}"#) == r#"["archives","checks","dispatcher","repair","repliesAndAccess","sync","automation","scheduler","finish"]"#
+    assert cv_test(r#"{"stage":"cleanupCheck","yes":true}"#) == r#"["checkUnresolved"]"#
+    assert cv_test(r#"{"stage":"workUnresolved"}"#).contains("409")
+}

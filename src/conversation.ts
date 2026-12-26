@@ -83,7 +83,7 @@ import { GitHubReviewAutomation } from "./conversation/github-review-automation"
 import type { MessageRequest } from "./conversation/requests"
 export type { MessageRequest, SlackEventRequest } from "./conversation/requests"
 import { effects, entryPlans } from "./blood/api-conversation-route"
-import { applyPlan, dispatch, gate, operatorRequest, ordered, previewKind, reconcile, recover, respond, slackRequest } from "./conversation/request-boundary"
+import { applyPlan, cleanupRefusal, cleanupWork, dispatch, gate, operatorRequest, ordered, previewKind, reconcile, recover, respond, slackRequest } from "./conversation/request-boundary"
 
 const CONTROL_PORT = 4001
 const POLL_MS = 2000
@@ -948,52 +948,50 @@ export class Conversation extends DurableObject<Env> {
   /** Caller holds admission. Publication runs after safety/accounting preflight,
    * before any stop/archive deletion. A frozen retry needs no runtime startup. */
   private async cleanupWorkspaceOwned(operation: "reset" | "delete", beforeCleanup: () => Promise<void>, resume: boolean): Promise<Response> {
-    if (await this.runtimeUpgrades.hasPending()) return Response.json({ error: "runtime upgrade is pending" }, { status: 409 })
-    if (await this.githubReviews.hasUnresolved()) return Response.json({ error: "GitHub review accounting is unresolved", code: "GITHUB_REVIEW_ACCOUNTING_UNRESOLVED" }, { status: 409 })
+    const upgrade = cleanupRefusal("cleanupUpgrade", Boolean(await this.runtimeUpgrades.hasPending()))
+    if (upgrade) return upgrade
+    const review = cleanupRefusal("cleanupReview", Boolean(await this.githubReviews.hasUnresolved()))
+    if (review) return review
     const blocked = await this.blockLifecycleDuringActiveTurn()
     if (blocked) return blocked
-    if (!await this.turnExecution.stopStream()) return Response.json({ ok: false, error: "runtime stream did not drain; state was kept" }, { status: 503 })
+    const drain = cleanupRefusal("cleanupDrain", Boolean(await this.turnExecution.stopStream()))
+    if (drain) return drain
     return this.withUsageLifecycle(async () => {
       const blocked = await this.blockLifecycleDuringActiveTurn()
       if (blocked) return blocked
       await beforeCleanup()
       await this.githubReviews.retireIfIdle()
-      if (!(await this.runtime.stop())) return Response.json({ ok: false, error: "container stop was not confirmed; state was kept" }, { status: 503 })
-      if (!(await this.leases.releaseAfterStop())) return Response.json({ ok: false, error: "container lease release is pending; state was kept" }, { status: 503 })
-      await this.checkpoints.deleteAll()
-      await this.workspaceChecks.clear()
-      await this.checkDispatcher.clear()
-      await this.providerRepair.clear()
-      await Promise.all([this.finalReplies.clear(), this.workspaceAccess.clear()])
-      await this.workspaceSync.clear()
-      await this.automations.clear()
-      await this.scheduler.reset()
-      this.controlPlane.clearCache()
-      this.readiness.resetProviderSync()
-      if (operation === "delete") logEvent("conversation.deleted")
-      return Response.json({ ok: true })
+      const stop = cleanupRefusal("cleanupStop", Boolean(await this.runtime.stop()))
+      if (stop) return stop
+      const release = cleanupRefusal("cleanupRelease", Boolean(await this.leases.releaseAfterStop()))
+      if (release) return release
+      return ordered(entryPlans.cleanupRemove, {
+        archives: () => this.checkpoints.deleteAll(),
+        checks: () => this.workspaceChecks.clear(),
+        dispatcher: () => this.checkDispatcher.clear(),
+        repair: () => this.providerRepair.clear(),
+        repliesAndAccess: async () => { await Promise.all([this.finalReplies.clear(), this.workspaceAccess.clear()]) },
+        sync: async () => { await this.workspaceSync.clear() },
+        automation: () => this.automations.clear(),
+        scheduler: () => this.scheduler.reset(),
+        finish: async () => {
+          this.controlPlane.clearCache()
+          this.readiness.resetProviderSync()
+          if (operation === "delete") logEvent("conversation.deleted")
+          return respond("ok")
+        },
+      })
     }, resume)
   }
 
   /** Do not destroy state or archives while a turn or owned hold is unresolved. */
   private async blockLifecycleDuringActiveTurn(): Promise<Response | undefined> {
-    if (!this.workspaceLifecycle.cleanupActive && await this.workspaceLifecycle.hasPending()) return Response.json({ error: "workspace cleanup pending", code: "WORKSPACE_DISCARD_PENDING" }, { status: 409 })
-    if (await this.finalReplies.hasPending()) return Response.json({ error: "final reply delivery is pending", code: "FINAL_REPLY_PENDING" }, { status: 409 })
-    if (await this.providerRepair.hasPending()) return Response.json({ error: "provider repair pending", code: "PROVIDER_REPAIR_PENDING" }, { status: 409 })
-    if (await this.checkDispatcher.hasUnresolved()) return Response.json({ error: "workspace check execution or delivery is unresolved; reconcile the collector before reset/delete", code: "CHECK_EXECUTION_UNRESOLVED" }, { status: 409 })
-    if (await this.ctx.storage.get<boolean>("lifecycleJobsSealed")) {
-      return Response.json({ ok: false, error: "lifecycle jobs are sealed; inspect recovery and retry before cleanup" }, { status: 409 })
-    }
-    const state = await this.store.get()
-    const phase = state.phase ?? "idle"
-    const active = phase === "admitting" || phase === "running" || phase === "settling" || phase === "queued" || Boolean(state.queue?.length)
-    if (Object.keys(state.pending).length || state.budgetReservation || active || this.recoveryActions.active || this.scheduler.activeCount > 0 || state.checkpointPending) {
-      return Response.json(
-        { ok: false, error: "conversation has unresolved work; wait for it to settle before reset or delete" },
-        { status: 409 },
-      )
-    }
-    return undefined
+    return cleanupRefusal("cleanupWorkspace", !this.workspaceLifecycle.cleanupActive && await this.workspaceLifecycle.hasPending())
+      ?? cleanupRefusal("cleanupReply", await this.finalReplies.hasPending())
+      ?? cleanupRefusal("cleanupRepair", await this.providerRepair.hasPending())
+      ?? cleanupRefusal("cleanupCheck", await this.checkDispatcher.hasUnresolved())
+      ?? cleanupRefusal("cleanupSealed", Boolean(await this.ctx.storage.get<boolean>("lifecycleJobsSealed")))
+      ?? cleanupWork(await this.store.get(), () => this.recoveryActions.active, () => this.scheduler.activeCount)
   }
 
   /** Keep the usage queue locked through cleanup so a late replay cannot resurrect state. */

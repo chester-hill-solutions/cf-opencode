@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { effects, reply } from "../src/blood/api-conversation-route"
-import { applyPlan, dispatch, operatorRequest, ordered, slackRequest } from "../src/conversation/request-boundary"
+import { applyPlan, cleanupRefusal, cleanupWork, dispatch, operatorRequest, ordered, slackRequest } from "../src/conversation/request-boundary"
 
 test("passive access can decline without reading method or probing native checks", async () => {
   const path = "/workspace-access/migrate"
@@ -71,5 +71,19 @@ test("Slack cleanup takes priority, except for the workspace command; failed not
     expect(response.status).toBe(409)
     expect(calls).toEqual(text === "hello" ? ["workspace", "notice"] : ["workspace", "repair", "notice"])
     expect(await response.json()).toEqual(reply(text === "hello" ? "discardBlocked" : "repairBlocked").body)
+  }
+})
+
+test("cleanup skips later work probes once blocked and returns fresh refusals", async () => {
+  const unreachable = (): never => { throw new Error("unexpected probe") }
+  for (const phase of ["admitting", "running", "settling", "queued"] as const) {
+    const response = cleanupWork({ phase, seen: [], pending: {} }, unreachable, unreachable)
+    expect(response?.status).toBe(409)
+  }
+  expect(cleanupRefusal("cleanupRelease", true)).toBeUndefined()
+  for (let i = 0; i < 2; i++) {
+    const refusal = cleanupRefusal("cleanupRelease", false)
+    expect(refusal?.status).toBe(503)
+    expect(await refusal?.json()).toEqual({ ok: false, error: "container lease release is pending; state was kept" })
   }
 })

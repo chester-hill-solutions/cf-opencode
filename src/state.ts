@@ -17,7 +17,7 @@ import {
 import { parseWorkspaceControlEvent, workspaceControlEventKey, type WorkspaceControlEvent } from "./workspace-profile"
 import { clearRequest, rememberBatch, reuseNotification, syncSnapshot, updateNotification } from "./blood/state-permissions.js"
 import { freshWorkspaceRepositoryState, repositoryAcknowledgement, repositorySelection } from "./blood/state-repository.js"
-import { cancellationTarget, claimedHead, eligibleTurn, failurePhase, idleAfterRemoval, ownsHead, recordFailure, settleCancellation, settlement } from "./blood/state-queue.js"
+import { defaultDepth, freshActivity, queueInsertion, validActivityTime, cancellationTarget, claimedHead, eligibleTurn, failurePhase, idleAfterRemoval, ownsHead, recordFailure, settleCancellation, settlement } from "./blood/state-queue.js"
 import { holdDecision, reuseHold } from "./blood/state-holds.js"
 import { commandCode, eventPolicy, validEventID } from "./blood/state-events.js"
 import { benignTombstone, claimedHistory, hasBenignSlackControlHistory, purgeTombstones } from "./state-events.js"
@@ -57,13 +57,6 @@ export interface KeyValueStorage {
 export type WorkspaceRepositorySelectionResult = {
   kind: "selected" | "existing" | "conflict" | "busy"
   binding?: WorkspaceRepositoryBinding
-}
-
-function activeToolObservationTurn(state: ConversationState, turnID: string, sessionID: string): TurnRecord | undefined {
-  if (state.phase !== "running" || state.turnID !== turnID || state.sessionID !== sessionID) return undefined
-  const turn = turnByID(state, turnID)
-  if (!turn || turn.sessionID !== sessionID) return undefined
-  return turn.state === "running" || turn.state === "dispatched" ? turn : undefined
 }
 
 const EVENT_LIMIT = 200
@@ -366,19 +359,16 @@ export class ConversationStore {
   }
 
   /** Append one FIFO entry atomically, or replace the waiting queue explicitly. */
-  async enqueue(entry: QueuedMessage, limit = 10, replace = false): Promise<QueueEnqueueResult> {
+  async enqueue(entry: QueuedMessage, limit = defaultDepth, replace = false): Promise<QueueEnqueueResult> {
     return this.transact<QueueEnqueueResult>((state) => {
       const currentQueue = state.queue ?? []
       const depth = currentQueue.length
-      if (replace && state.phase === "admitting") return { result: { kind: "admission_in_progress", depth, limit } }
-      if (replace) {
-        const from = state.phase ?? "idle"
-        const phase = from === "idle" ? "queued" : state.phase
+      const plan = queueInsertion(state, replace, depth, limit)
+      if (plan.refusal) return { result: { kind: plan.refusal, depth, limit } }
+      const { phase } = plan
+      if (plan.replace) {
         return { next: { ...state, ...cancelWaitingTurns(state), queue: [entry], phase }, result: { kind: "enqueued", id: entry.id, position: 1, depth: 1, limit } }
       }
-      if (depth >= limit) return { result: { kind: "queue_full", depth, limit } }
-      const from = state.phase ?? "idle"
-      const phase = from === "idle" ? "queued" : state.phase
       const queue = [...currentQueue, entry]
       return { next: { ...state, queue, phase }, result: { kind: "enqueued", id: entry.id, position: queue.length, depth: queue.length, limit } }
     })
@@ -413,12 +403,9 @@ export class ConversationStore {
 
   /** Keep only monotonic tool progress observed for the currently running turn/session. */
   async observeToolActivity(turnID: string, sessionID: string, observedAt: number): Promise<boolean> {
-    if (!Number.isFinite(observedAt) || observedAt <= 0) return false
+    if (!validActivityTime(observedAt)) return false
     return this.transact((state) => {
-      const turn = activeToolObservationTurn(state, turnID, sessionID)
-      if (!turn) return { result: false }
-      const startedAt = Math.max(turn.startedAt ?? 0, state.runStartedAt ?? 0)
-      if (observedAt < startedAt || observedAt <= (turn.lastToolActivityAt ?? 0)) return { result: false }
+      if (!freshActivity(state, turnID, sessionID, observedAt)) return { result: false }
       const moved = transitionedTurn(state, turnID, { lastToolActivityAt: observedAt })
       return moved ? { next: moved.next, result: true } : { result: false }
     })

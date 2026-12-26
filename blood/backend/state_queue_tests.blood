@@ -49,3 +49,21 @@ test "state queue head ownership and failure receipt" {
     assert state_queue_failure(false) == 0
     assert state_queue_failure(true) == 1
 }
+
+test "queue insertion distinguishes replacement from capacity refusal" {
+    assert state_queue_insert(false, false) == 0
+    assert state_queue_insert(true, false) == 1
+    assert state_queue_insert(false, true) == 2
+    assert state_queue_insert(true, true) == 3
+}
+
+test "tool activity accepts the start instant but requires strictly newer progress" {
+    assert !state_tool_time(0, 0.0, 0.0)
+    assert state_tool_time(0, 1.0, 0.0)
+    assert state_tool_time(1, 5.0, 5.0)
+    assert !state_tool_time(2, 5.0, 5.0)
+    assert state_tool_step(3, false) == 0
+    assert state_tool_step(6, true) == 8
+    assert state_tool_step(6, false) == 7
+    assert state_tool_step(7, true) == 8
+}
