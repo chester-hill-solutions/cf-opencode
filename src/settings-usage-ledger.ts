@@ -9,9 +9,11 @@ import {
   validUsageLedgerEntry,
 } from "./settings-reservations"
 import { operatorCoverageKey, operatorOverlapWarningKey } from "./operator-reconciliation"
+import { settingsInventoryPages, SettingsInventoryUnavailable } from "./settings-inventory-pages"
 import type { SettingsReservationStorage, SettingsReservationTransaction, ReservationRetirement } from "./settings-reservations"
 
 const SNAPSHOT_LIST_LIMIT = 1000
+const RECONCILIATION_USAGE_LIMIT = 999
 
 export type UsageAmounts = { costUSD: number; input: number; output: number }
 export type UsageRow = UsageAmounts & {
@@ -95,10 +97,16 @@ export type UsageHoldRecord = {
 }
 
 export class UsageLedgerInventoryUnavailable extends Error {
-  constructor() {
-    super("usage accounting inventory exceeds the supported list limit")
+  constructor(reason: "limit" | "incomplete" = "limit") {
+    super(reason === "limit" ? "usage accounting inventory exceeds the supported list limit"
+      : "usage accounting inventory could not be read completely")
     this.name = "UsageLedgerInventoryUnavailable"
   }
+}
+
+export function usageLedgerInventoryError(error: unknown): Response {
+  if (!(error instanceof UsageLedgerInventoryUnavailable)) throw error
+  return Response.json({ error: error.message, code: "USAGE_LEDGER_UNAVAILABLE" }, { status: 503 })
 }
 
 function boundedID(value: unknown): value is string {
@@ -156,17 +164,9 @@ export async function readUsageCutoverSnapshot(
   now = Date.now(),
 ): Promise<UsageCutoverSnapshot> {
   const cutoffDate = new Date(now - SETTINGS_USAGE_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10)
-  const allUsage = await boundedList<UsageRow>(transaction, "usage:")
-  const rows = snapshotRows(allUsage, conversationID, cutoffDate)
+  const { rows, holds, receipt, retirement } = await snapshotUsage(transaction, conversationID, cutoffDate, reservationID)
   const blockers = rows.flatMap(row => row.sourced === true ? [] : invalidAmounts(row))
   const legacyRows = rows.filter(row => row.sourced !== true && positiveUsage(row))
-  const [holds, receipt, retirement] = await Promise.all([
-    cutoverHolds(transaction, allUsage, conversationID),
-    transaction.get<UsageCutoverReceipt>(usageCutoverReceiptKey(conversationID)),
-    reservationID
-      ? transaction.get<ReservationRetirement>(reservationRetirementKey(conversationID, reservationID))
-      : Promise.resolve(undefined),
-  ])
   const canonicalRows = rows.map(row => [
     row.date, canonicalSnapshotValue(row.costUSD), canonicalSnapshotValue(row.input), canonicalSnapshotValue(row.output),
     row.sourced === true, row.legacyOpening ?? null, row.cutoverID ?? null, row.updatedAt ?? null,
@@ -191,33 +191,68 @@ export async function readUsageCutoverSnapshot(
   }
 }
 
-function snapshotRows(allUsage: Map<string, UsageRow>, conversationID: string, cutoffDate: string): UsageCutoverRow[] {
-  const rows: UsageCutoverRow[] = []
-  for (const [key, row] of allUsage) {
-    const snapshotRow = usageSnapshotRow(key, row, conversationID, cutoffDate)
-    if (snapshotRow) rows.push(snapshotRow)
-  }
-  return rows.sort((a, b) => a.date.localeCompare(b.date))
+async function snapshotRecord<T>(transaction: SettingsReservationTransaction, key: string): Promise<T | undefined> {
+  let value: T | undefined
+  try { value = await transaction.get<T>(key) }
+  catch { throw new UsageLedgerInventoryUnavailable("incomplete") }
+  if (value !== undefined && !record(value)) throw new UsageLedgerInventoryUnavailable("incomplete")
+  return value
 }
 
-function usageSnapshotRow(
-  key: string,
-  row: UsageRow,
+type SnapshotUsage = Pick<UsageCutoverSnapshot, "rows" | "holds">
+
+async function snapshotUsage(
+  transaction: SettingsReservationTransaction,
   conversationID: string,
   cutoffDate: string,
-): UsageCutoverRow | undefined {
-  const parsed = usageActualKey(key)
-  if (!parsed || !snapshotRowMatches({ key, row, parsed, conversationID, cutoffDate })) return undefined
-  return makeUsageSnapshotRow(parsed.date, row)
+  reservationID?: string,
+) {
+  const snapshot: SnapshotUsage = { rows: [], holds: [] }
+  try {
+    for await (const page of settingsInventoryPages<UsageRow>(transaction, "usage:")) {
+      for (const [key, value] of page) {
+        collectSnapshotEntry(snapshot, { key, value, conversationID, cutoffDate })
+      }
+    }
+  } catch (error) {
+    if (error instanceof SettingsInventoryUnavailable) throw new UsageLedgerInventoryUnavailable("incomplete")
+    throw error
+  }
+  // Direct lookups share the transaction and consume no usage: inventory slots.
+  const [hold, receipt, retirement] = await Promise.all([
+    snapshotRecord<UsageHoldRecord>(transaction, `reservation:${conversationID}`),
+    snapshotRecord<UsageCutoverReceipt>(transaction, usageCutoverReceiptKey(conversationID)),
+    reservationID
+      ? snapshotRecord<ReservationRetirement>(transaction, reservationRetirementKey(conversationID, reservationID))
+      : Promise.resolve(undefined),
+  ])
+  if (hold) snapshot.holds.push(newReservationHold(hold, conversationID))
+  snapshot.rows.sort((a, b) => a.date.localeCompare(b.date))
+  snapshot.holds.sort((a, b) => a.key.localeCompare(b.key))
+  return { ...snapshot, receipt, retirement }
 }
 
-function snapshotRowMatches(input: {
-  key: string; row: UsageRow; parsed: { date: string; conversationID: string }
-  conversationID: string; cutoffDate: string
-}): boolean {
-  const { key, row, parsed, conversationID, cutoffDate } = input
-  return parsed.conversationID === conversationID && parsed.date >= cutoffDate &&
-    legacyUsageReservationOwner(key) === undefined && row?.reserved !== true
+function collectSnapshotEntry(snapshot: SnapshotUsage, input: {
+  key: string; value: UsageRow; conversationID: string; cutoffDate: string
+}) {
+  const { key, value, conversationID, cutoffDate } = input
+  const legacyOwner = legacyUsageReservationOwner(key)
+  const actual = usageActualKey(key)
+  if ((legacyOwner ?? actual?.conversationID) !== conversationID) return
+  if (!record(value)) throw new UsageLedgerInventoryUnavailable("incomplete")
+  if (legacyOwner !== undefined || value.reserved === true) {
+    requireSnapshotSpace(snapshot)
+    snapshot.holds.push(legacyReservationHold({
+      key, value, conversationID, actualReserved: legacyOwner === undefined, actualDate: actual?.date,
+    }))
+  } else if (actual && actual.date >= cutoffDate) {
+    requireSnapshotSpace(snapshot)
+    snapshot.rows.push(makeUsageSnapshotRow(actual.date, value))
+  }
+}
+
+function requireSnapshotSpace({ rows, holds }: SnapshotUsage) {
+  if (rows.length + holds.length >= RECONCILIATION_USAGE_LIMIT) throw new UsageLedgerInventoryUnavailable()
 }
 
 function makeUsageSnapshotRow(date: string, row: UsageRow): UsageCutoverRow {
@@ -251,25 +286,6 @@ function invalidAmounts(row: UsageCutoverRow): UsageCutoverBlocker[] {
 
 function positiveUsage(row: UsageCutoverRow): boolean {
   return [row.costUSD, row.input, row.output].some(amount => typeof amount === "number" && Number.isFinite(amount) && amount > 0)
-}
-
-async function cutoverHolds(
-  transaction: SettingsReservationTransaction,
-  allUsage: Map<string, UsageRow>,
-  conversationID: string,
-): Promise<UsageCutoverHold[]> {
-  const holds: UsageCutoverHold[] = []
-  const newHold = await transaction.get<UsageHoldRecord>(`reservation:${conversationID}`)
-  if (newHold) holds.push(newReservationHold(newHold, conversationID))
-  for (const [key, value] of allUsage) {
-    const legacyOwner = legacyUsageReservationOwner(key)
-    const actual = usageActualKey(key)
-    const actualReserved = legacyOwner === undefined && actual?.conversationID === conversationID && value?.reserved === true
-    if (legacyOwner !== conversationID && !actualReserved) continue
-    holds.push(legacyReservationHold({ key, value, conversationID, actualReserved, actualDate: actual?.date }))
-  }
-  holds.sort((a, b) => a.key.localeCompare(b.key))
-  return holds
 }
 
 function newReservationHold(newHold: UsageHoldRecord, conversationID: string): UsageCutoverHold {
@@ -749,10 +765,7 @@ async function getUsageCutover(url: URL, storage: SettingsReservationStorage): P
     const snapshot = await storage.transaction(transaction => readUsageCutoverSnapshot(transaction, conversationID, reservationID ?? undefined))
     return Response.json(snapshot)
   } catch (error) {
-    if (error instanceof UsageLedgerInventoryUnavailable) {
-      return Response.json({ error: error.message, code: "USAGE_LEDGER_UNAVAILABLE" }, { status: 503 })
-    }
-    throw error
+    return usageLedgerInventoryError(error)
   }
 }
 

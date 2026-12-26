@@ -46,44 +46,88 @@ export function assertNoAccountingWrite(before: ReadonlyMap<string, unknown>, af
       !isDeepStrictEqual(accountingRows(before), accountingRows(after))) throw new Error("Unverified or changed Settings inventory")
 }
 
-// Distinct scopes for usage and holds: a full first scan must not mask a
-// broken second one. Check all rows and the attempted allocation separately.
-export async function exerciseCapacityScan(
-  kind: "usage" | "reservation",
-  settings: SettingsHandle,
-  seed: (rows: ReadonlyMap<string, unknown>) => Promise<void>,
-  read: (prefix: string) => Promise<Map<string, unknown>>,
-) {
+type CapacityKind = "usage" | "reservation"
+export const capacityCases: [CapacityKind, number][] = [
+  ["usage", 999], ["usage", 1000], ["usage", 1001],
+  ["reservation", 999], ["reservation", 1000], ["reservation", 1001],
+]
+
+interface CapacityAuthority {
+  settings: SettingsHandle
+  seed(rows: ReadonlyMap<string, unknown>): Promise<void>
+  scan(prefix: string): Promise<Map<string, unknown>>
+}
+
+// Read the fixture independently of production paging. Owners 0001–0999
+// and 1000–1001 stay below each adapter's limit, even after a new grant.
+async function verifyCapacityRows(authority: CapacityAuthority, prefix: string, expected: Map<string, unknown>) {
+  const actual = new Map<string, unknown>()
+  for (const part of [prefix + "0", prefix + "1", "reservation:scan-", "reservation-retired:"]) {
+    const rows = await authority.scan(part)
+    if (rows.size >= 1000) throw new Error("Incomplete capacity evidence")
+    for (const [key, value] of rows) actual.set(key, value)
+  }
+  if (!isDeepStrictEqual(actual, expected)) throw new Error("Unexpected capacity ledger change")
+}
+
+async function requestCapacity(settings: SettingsHandle, request: object, status: number) {
+  const response = await settings.fetch("https://settings/usage/reserve", {
+    method: "POST", body: JSON.stringify(request),
+  })
+  const body = await response.json() as { code?: string; ok?: boolean; reservation?: string }
+  if (response.status !== status) throw new Error(`Expected reservation status ${status}, got ${response.status}`)
+  if (status === 503 && (body.ok !== false || body.code !== "reservation_unavailable" || body.reservation !== "unavailable")) {
+    throw new Error("Malformed final row did not fail closed")
+  }
+  return body
+}
+
+// Separate scopes prevent a failed usage scan from masking a failed hold scan.
+export async function exerciseCapacityScan(kind: CapacityKind, count: number, authority: CapacityAuthority) {
   const date = "2026-12-16"
+  const prefix = kind === "usage" ? `usage:${date}:capacity-` : "reservation:capacity-"
   const expected = new Map<string, unknown>()
-  function add(index: number) {
-    const conversationID = `capacity-${String(index).padStart(3, "0")}`
-    const costUSD = index === 998 ? 0.1 : 0
-    const key = kind === "usage" ? `usage:${date}:${conversationID}` : `reservation:${conversationID}`
-    const row = kind === "usage" ? { costUSD, input: 0, output: 0 } :
-      { conversationID, reservationID: `unknown-${index}`, date, costUSD }
-    expected.set(key, row)
-    return [key, row] as const
+  function row(index: number, costUSD: number) {
+    const suffix = String(index).padStart(4, "0")
+    const key = prefix + suffix
+    const entry = kind === "usage" ? { costUSD, input: 0, output: 0 } :
+      { conversationID: "capacity-" + suffix, reservationID: "unknown-" + suffix, date, costUSD }
+    expected.set(key, entry)
+    return [key, entry] as const
   }
-  async function refuse(id: string) {
-    const response = await settings.fetch("https://settings/usage/reserve", {
-      method: "POST", body: JSON.stringify({ conversationID: "scan-attempt", reservationID: id, costUSD: 0.01 }),
-    })
-    const body = await response.json() as { code?: string; spentUSD?: number; reservedUSD?: number }
-    const unchanged = isDeepStrictEqual(await read(kind + ":"), expected)
-    if (!unchanged || (await read("reservation:scan-attempt")).size) throw new Error("Capacity refusal changed accounting")
-    return { status: response.status, ...body }
+  const attempt = { conversationID: "scan-attempt", reservationID: "operation", costUSD: 0.04 }
+  const verify = () => verifyCapacityRows(authority, prefix, expected)
+  async function denied(request: typeof attempt, spentUSD: number, reservedUSD: number) {
+    const body = await requestCapacity(authority.settings, request, 429)
+    if (!isDeepStrictEqual(body, { ok: false, code: "budget_exceeded", spentUSD, reservedUSD, budgetUSD: 0.1 })) {
+      throw new Error("Incorrect budget totals across capacity scan")
+    }
+    await verify()
   }
-  for (let index = 0; index < 999; index++) add(index)
-  await seed(expected)
-  const below = await refuse("below-bound")
-  const counted = kind === "usage" ? below.spentUSD : below.reservedUSD
-  if (below.status !== 429 || below.code !== "budget_exceeded" || counted !== 0.1) {
-    throw new Error("Last below-capacity row was not accounted")
+
+  // Neither the first nor the final charge may be skipped or counted twice.
+  row(1, 0.02)
+  for (let index = 2; index < count; index++) row(index, 0)
+  row(count, 0.08)
+  await authority.seed(expected)
+  await denied(attempt, kind === "usage" ? 0.1 : 0, kind === "usage" ? 0 : 0.1)
+
+  await authority.seed(new Map([row(count, -1)]))
+  await requestCapacity(authority.settings, attempt, 503)
+  await verify()
+
+  // Repair just the last row. The remaining budget fits the original hold exactly once.
+  await authority.seed(new Map([row(count, 0.04)]))
+  for (let index = 0; index < 2; index++) {
+    const grant = await requestCapacity(authority.settings, attempt, 200)
+    if (!isDeepStrictEqual(grant, { ok: true, reservationID: attempt.reservationID, date })) {
+      throw new Error("Unexpected capacity grant")
+    }
+    expected.set("reservation:" + attempt.conversationID, { ...attempt, date })
+    await verify()
   }
-  await seed(new Map([add(999)]))
-  const full = await refuse("at-bound")
-  if (full.status !== 503 || full.code !== "reservation_unavailable") throw new Error("Full scan did not fail closed")
+  await denied({ ...attempt, conversationID: "scan-contender", reservationID: "contender" },
+    kind === "usage" ? 0.06 : 0, kind === "usage" ? 0.04 : 0.1)
 }
 
 // Dedicated synthetic scope only. Compare identities before redacting; never

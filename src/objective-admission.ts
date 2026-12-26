@@ -5,7 +5,7 @@ import type { ObjectiveRecord } from "./objective-record"
 import { modelReservationUSD, type ModelHold } from "./provider-channel/model"
 import { channelHoldPricing } from "./provider-channel/pricing"
 import { channelModel } from "./provider-channel/types"
-import { reserveUsageHold, type SettingsReservationTransaction, type StoredReservationHold } from "./settings-reservations"
+import { reserveUsageHold, settingsReservationTransaction, type SettingsReservationTransaction, type StoredReservationHold } from "./settings-reservations"
 import { validHoldPricing } from "./spend-catalog"
 import type { HarnessSettings } from "./settings"
 
@@ -45,10 +45,7 @@ export function dispatchBlock(record: ObjectiveRecord, settings: HarnessSettings
 const output = (value: StoredObjective, status = 200) => Response.json(value, { status })
 
 export function budgetPort(txn: DurableObjectTransaction): SettingsReservationTransaction {
-  return {
-    get: key => txn.get(key), put: (key, value) => txn.put(key, value),
-    list: options => txn.list(options), delete: async key => { await txn.delete(key) },
-  }
+  return settingsReservationTransaction(txn, "startAfter")
 }
 
 type Scope = {

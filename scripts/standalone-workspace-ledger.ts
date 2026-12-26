@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import { closeSync, constants, fsyncSync, openSync } from "node:fs"
 import { lstat, open } from "node:fs/promises"
 import { join } from "node:path"
+import type { SettingsInventoryPage } from "../src/settings-inventory-pages"
 import type { WorkspaceToolsPluginOptions } from "../src/conversation/workspace-file-tools"
 import {
   acquireLease, acquireLedgerLock, assertTransactionOwner, currentUID, isPrivate, normalizeExpectedFence,
@@ -79,6 +80,7 @@ type LedgerTransaction = {
 export interface StandaloneLedgerTransaction extends LedgerTransaction {
   delete(key: string): Promise<boolean>
   list<T = unknown>(options?: { prefix?: string; limit?: number }): Promise<Map<string, T>>
+  listPage?<T = unknown>(options: SettingsInventoryPage): Promise<Map<string, T>>
 }
 
 const DATABASE_NAME = "workspace-tools.sqlite"
@@ -304,6 +306,33 @@ function parseListedRows<T>(rows: Array<{ key: unknown; value: unknown }>): Map<
     catch { throw new Error("Standalone ledger row contains malformed JSON") }
   }
   return result
+}
+
+// Bound the final seek before later scopes, even when this prefix has no rows.
+function prefixEnd(prefix: string): string | undefined {
+  const points = Array.from(prefix)
+  while (points.length) {
+    const code = points.pop()?.codePointAt(0)
+    if (code !== undefined && code < 0x10ffff) return points.join("") + String.fromCodePoint(code === 0xd7ff ? 0xe000 : code + 1)
+  }
+  return undefined
+}
+
+function listLedgerPage<T>(db: Database, options: SettingsInventoryPage) {
+  if (typeof options.prefix !== "string" || !Number.isSafeInteger(options.limit)) throw new TypeError("Invalid ledger page")
+  const { prefix, prefixLength, limit } = standaloneListBounds(options)
+  const { startAfter } = options
+  if (startAfter !== undefined && (!validKey(startAfter) || !startAfter.startsWith(prefix))) {
+    throw new TypeError("Standalone ledger cursor is outside the requested prefix")
+  }
+  const end = prefixEnd(prefix)
+  const rows = db.query(`SELECT key, value FROM kv
+    WHERE key >= ? COLLATE BINARY AND key != ? COLLATE BINARY ${end ? "AND key < ? COLLATE BINARY" : ""}
+    AND lower(substr(key, 1, ?)) != ? COLLATE BINARY
+    AND substr(key, 1, ?) COLLATE BINARY = ? COLLATE BINARY
+    ORDER BY key COLLATE BINARY LIMIT ?`)
+    .all(startAfter ?? prefix, startAfter ?? "", ...(end ? [end] : []), OWNER_PREFIX.length, OWNER_PREFIX.toLowerCase(), prefixLength, prefix, limit)
+  return parseListedRows<T>(rows as Array<{ key: unknown; value: unknown }>)
 }
 
 interface LedgerInternalAccess {
@@ -598,6 +627,10 @@ export async function openStandaloneWorkspaceLedger(
           .all(OWNER_PREFIX.length, OWNER_PREFIX.toLowerCase(), prefixLength, prefix, limit + 1) as Array<{ key: unknown; value: unknown }>
         if (rows.length > limit) throw new Error(`Standalone conversation list cap exceeded (${limit})`)
         return parseListedRows<TValue>(rows)
+      },
+      async listPage<TValue>(options: SettingsInventoryPage): Promise<Map<string, TValue>> {
+        if (!active) throw new Error("Standalone ledger transaction has ended")
+        return listLedgerPage<TValue>(db, options)
       },
     }
     let committed = false

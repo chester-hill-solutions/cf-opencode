@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
+import { settingsReservationTransaction } from "../src/settings-reservations"
+import { readUsageCutoverSnapshot, UsageLedgerInventoryUnavailable } from "../src/settings-usage-ledger"
 
 const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 const today = () => new Date().toISOString().slice(0, 10)
@@ -25,6 +27,14 @@ function apply(body: Record<string, unknown>): Promise<Response> {
 
 async function reset(): Promise<void> {
   await runInDurableObject(settings(), async (_instance, state) => state.storage.deleteAll())
+}
+
+async function seedUsage(keys: string[]) {
+  await runInDurableObject(settings(), async (_, { storage }) => {
+    for (let start = 0; start < keys.length; start += 100) {
+      await storage.put(Object.fromEntries(keys.slice(start, start + 100).map(key => [key, { costUSD: 1 }])))
+    }
+  })
 }
 
 async function stored(key: string): Promise<any> {
@@ -59,6 +69,71 @@ function sourceReport(conversationID: string, sourceID: string, patch = {}) {
 
 describe("usage ledger cutover", () => {
   beforeEach(reset)
+
+  it("binds late usage and both forms of old holds without hashing unrelated inventory", async () => {
+    const conversationID = "paged-cutover"
+    const date = today()
+    const actual = `usage:${date}:${conversationID}`
+    const legacy = `usage:2001-01-01:reserve:${conversationID}`
+    const flagged = `usage:2002-01-01:${conversationID}`
+    await seedUsage([actual, legacy, `usage:2003-01-01:${conversationID}`])
+    await runInDurableObject(settings(), (_, { storage }) => storage.put(flagged, { reserved: true, costUSD: 2 }))
+    const original = await preview(conversationID)
+    expect(original.rows).toEqual([{ date, costUSD: 1, input: 0, output: 0 }])
+    expect(original.holds).toMatchObject([{ key: legacy, costUSD: 1 }, { key: flagged, costUSD: 2 }])
+    await seedUsage(Array.from({ length: 1001 }, (_, index) => `usage:2000-01-01:reserve:${conversationID}-${index}`))
+    expect(await preview(conversationID)).toEqual(original)
+    expect((await apply(applicationFor(original, conversationID))).status).toBe(409)
+    expect(await stored(actual)).toEqual({ costUSD: 1 })
+    expect(await stored(legacy)).toEqual({ costUSD: 1 })
+    expect(await stored(flagged)).toEqual({ reserved: true, costUSD: 2 })
+  })
+
+  it("allows 999 relevant usage entries beside a modern hold and refuses the 1,000th before writes", async () => {
+    const conversationID = "cutover-bound"
+    const reservationID = "held"
+    const date = today()
+    const hold = { conversationID, reservationID, date, costUSD: 1 }
+    const legacy = Array.from({ length: 998 }, (_, index) =>
+      `usage:${new Date(Date.UTC(2000, 0, index + 1)).toISOString().slice(0, 10)}:reserve:${conversationID}`)
+    const actual = `usage:${date}:${conversationID}`
+    await seedUsage([...legacy, actual])
+    await runInDurableObject(settings(), (_, { storage }) => storage.put(`reservation:${conversationID}`, hold))
+    const snapshot = await preview(conversationID)
+    expect(snapshot.rows).toHaveLength(1)
+    expect(snapshot.holds).toHaveLength(999)
+    expect(snapshot.holds[0]).toMatchObject({ kind: "reservation", reservationID })
+    await seedUsage([`usage:2010-01-01:reserve:${conversationID}`])
+    const responses = [
+      await settings().fetch(`https://settings/usage/cutover?conversationID=${conversationID}`),
+      await apply(applicationFor(snapshot, conversationID)),
+      await post("/usage/cancel", { conversationID, reservationID, expectedSnapshotID: snapshot.snapshotID }),
+    ]
+    for (const response of responses) {
+      expect(response.status).toBe(503)
+      expect(await response.json()).toMatchObject({ code: "USAGE_LEDGER_UNAVAILABLE" })
+    }
+    expect(await stored(actual)).toEqual({ costUSD: 1 })
+    expect(await stored(`reservation:${conversationID}`)).toEqual(hold)
+    expect(await stored(`usage-cutover:${conversationID}`)).toBeUndefined()
+    expect(await stored(`reservation-retired:${JSON.stringify([conversationID, reservationID])}`)).toBeUndefined()
+  })
+
+  it.each(["failure", "repeat"])("refuses a partial snapshot after a short first page and a cursor %s", async fault => {
+    const conversationID = "cutover-read"
+    await seedUsage([`usage:${today()}:${conversationID}`])
+    await runInDurableObject(settings(), async (_, { storage }) => {
+      const transaction = settingsReservationTransaction(storage, "startAfter")
+      const cursors: (string | undefined)[] = []
+      transaction.listPage = ({ prefix, startAfter }) => {
+        cursors.push(startAfter)
+        if (startAfter && fault === "failure") throw new Error("Interrupted read")
+        return storage.list({ prefix, limit: 1 })
+      }
+      await expect(readUsageCutoverSnapshot(transaction, conversationID)).rejects.toBeInstanceOf(UsageLedgerInventoryUnavailable)
+      expect(cursors).toEqual([undefined, `usage:${today()}:${conversationID}`])
+    })
+  })
 
   it("previews a deterministic snapshot without writing anything", async () => {
     const conversationID = "cutover-preview"

@@ -81,6 +81,67 @@ async function proposalFor(
 describe("operator usage reconciliation", () => {
   beforeEach(reset)
 
+  it("binds late budget evidence across 1,001 other rows and replays only the approved import", async () => {
+    const conversationID = "operator-paged"
+    const sessionID = "session-paged"
+    const reservationID = "reservation-paged"
+    const date = today()
+    await reserve(conversationID, reservationID)
+    const stale = await proposalFor(await preview(conversationID, sessionID, reservationID))
+    await runInDurableObject(settings(), async (_, { storage }) => {
+      const rows = Array.from({ length: 1001 }, (_, index) => [`usage:${date}:a-${index}`, { costUSD: 0 }])
+      for (let start = 0; start < rows.length; start += 100) {
+        await storage.put(Object.fromEntries(rows.slice(start, start + 100)))
+      }
+      await storage.put(`usage:${date}:z-spend`, { costUSD: 0.5 })
+      await storage.put(`usage:${date}:reserve:z-old`, { costUSD: 0.25, reserved: true })
+    })
+    expect((await post("/usage/reconciliation", stale)).status).toBe(409)
+    expect(await stored(`reservation:${conversationID}`)).toMatchObject({ reservationID })
+    const snapshot = await preview(conversationID, sessionID, reservationID)
+    for (const basis of [snapshot.projectedDayBasis, snapshot.currentBudgetBasis]) {
+      expect(basis.actualUSD).toBe(0.5)
+      expect(basis.reservedUSD).toBeCloseTo(0.35)
+    }
+    const proposal = await proposalFor(snapshot)
+    expect((await post("/usage/reconciliation", proposal)).status).toBe(200)
+    const retry = await post("/usage/reconciliation", proposal)
+    expect(await retry.json()).toMatchObject({ replayed: true, receipt: { receiptID: proposal.receiptID } })
+    expect(await stored(`usage:${date}:${conversationID}`)).toMatchObject({ costUSD: proposal.actualCostUSD })
+    expect(await stored(`usage:${date}:reserve:z-old`)).toEqual({ costUSD: 0.25, reserved: true })
+  })
+
+  it("refuses operator preview and apply without retiring the hold on snapshot overflow", async () => {
+    const conversationID = "operator-bound"
+    const sessionID = "session-bound"
+    const reservationID = "reservation-bound"
+    await reserve(conversationID, reservationID)
+    const proposal = await proposalFor(await preview(conversationID, sessionID, reservationID))
+    const hold = await stored(`reservation:${conversationID}`)
+    await runInDurableObject(settings(), async (_, { storage }) => {
+      const rows = Array.from({ length: 1000 }, (_, index) => {
+        const day = new Date(Date.UTC(2000, 0, index + 1)).toISOString().slice(0, 10)
+        return [`usage:${day}:${conversationID}`, { costUSD: 1, reserved: true }]
+      })
+      for (let start = 0; start < rows.length; start += 100) {
+        await storage.put(Object.fromEntries(rows.slice(start, start + 100)))
+      }
+    })
+    const query = new URLSearchParams({ conversationID, sessionID, reservationID })
+    for (const response of [
+      await settings().fetch(`https://settings/usage/reconciliation?${query}`),
+      await post("/usage/reconciliation", proposal),
+    ]) {
+      expect(response.status).toBe(503)
+      expect(await response.json()).toMatchObject({ code: "USAGE_LEDGER_UNAVAILABLE" })
+    }
+    expect(await stored(`reservation:${conversationID}`)).toEqual(hold)
+    expect(await stored(`reservation-retired:${JSON.stringify([conversationID, reservationID])}`)).toBeUndefined()
+    expect(await stored(`operator-reconciliation:receipt:${proposal.receiptID}`)).toBeUndefined()
+    expect(await stored(`operator-reconciliation:owner:${JSON.stringify([conversationID, reservationID])}`)).toBeUndefined()
+    expect(await stored(`usage:${today()}:${conversationID}`)).toBeUndefined()
+  })
+
   it("imports exact observed actuals once, preserves receipt on lost-ack retry, and retires only its hold", async () => {
     const conversationID = "operator-observed"
     const sessionID = "session-observed"

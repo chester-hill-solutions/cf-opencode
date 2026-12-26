@@ -16,7 +16,9 @@ import { conversationKey } from "../src/tenancy"
 import { agentSettingsName, type SettingsHandle } from "../src/vault"
 import { usageLogResponse } from "../test/helpers/usage-log"
 import { input } from "./fixtures/fetch-session"
-import { allocationReceipt, assertNoAccountingWrite, exerciseAccounting, exerciseCapacityScan, qualificationLedger } from "../test/helpers/qualification-ledger"
+import {
+  allocationReceipt, assertNoAccountingWrite, capacityCases, exerciseAccounting, exerciseCapacityScan, qualificationLedger,
+} from "../test/helpers/qualification-ledger"
 
 async function sqliteAuthority(directory: string, stores: Set<StandaloneConversationStorage>,
   name: string, dailyBudgetUSD?: number) {
@@ -100,14 +102,14 @@ test("blocks missing authority, a success-only Settings substitute and unexpecte
   expect(() => qualificationLedger(rows, owner, "held")).toThrow("Extra Settings evidence")
 })
 
-test.each(["usage", "reservation"] as const)("accounts for row 999 and refuses a full SQLite Settings %s scan without writes", async kind => {
+test.each(capacityCases)("enforces the remaining SQLite Settings budget across %s rows (count %i)", async (kind, count) => {
   const directory = await mkdtemp(join(tmpdir(), "accounting-capacity-"))
   const stores = new Set<StandaloneConversationStorage>()
   try {
     await provisionStandaloneConversationStorage(directory)
     setSystemTime(started)
     const authority = await sqliteAuthority(directory, stores, "qualification-capacity-scan", 0.1)
-    await exerciseCapacityScan(kind, authority.settings, authority.seed, authority.scan)
+    await exerciseCapacityScan(kind, count, authority)
   } finally {
     setSystemTime()
     for (const store of stores) await store.close()
