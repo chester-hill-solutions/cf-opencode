@@ -5668,3 +5668,26 @@ Median µs/call over 11 alternating warm batches of 10,000 (original → port):
 factory 2.673 → 4.312, cookie detection 0.132 → 0.125. These measurements
 exclude real provider setup and I/O. Zero-import Wasm: 18,298,615 bytes,
 SHA-256 `e4da38ea1cec47375714f6d6dd6d972845b0a2de19d6c25590b2aac984d9cb9f`.
+
+### Vault access
+
+`blood/backend/vault_access.blood` receives only flags. `vault_access_open`
+selects vault passthrough or the missing-key 503. `vault_access_failure`
+plans a 500, adding `VAULT_UNREADABLE` only for reads. A null message slot
+requests the native `Error.message` (including an empty string); other throws
+use the fallback. `vault_access_projection` supplies the `keys` and `value`
+field names once per isolate through `src/blood/api-vault-access.ts`.
+
+`src/vault-access.ts` keeps construction, storage, workspace and key names,
+decrypted values, exceptions and HTTP on the host. It awaits each read once
+and serializes inside the same try block, so a serialization failure follows
+the corresponding read or construction path.
+
+Against `55840d05`, 392 Bun mock comparisons matched across vault identity,
+argument order, sync throws, rejected reads, message getters, JSON edge cases
+and injected response failures. Median µs/call over 11 alternating warm batches
+(original → port): open 0.021 → 0.141 (50,000 calls/batch); missing 0.232 →
+0.420, unreadable 0.469 → 0.811, list 0.356 → 0.532, secret 0.337 → 0.785
+(4,000 each). These measure mock calls and response construction without
+storage, decryption or network I/O. Zero-import Wasm: 18,301,315 bytes,
+SHA-256 `438b86204daa4703f7b360ad103477b77b6f5564a5015884660395c4fcc35f36`.
