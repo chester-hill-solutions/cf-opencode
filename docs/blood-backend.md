@@ -8250,3 +8250,15 @@ runs after the Slack probe. No live Slack requests were made.
 
 Passed 18 native tests, 13 Bun tests, 15 Workers tests, build, check, lint,
 typecheck and quality.
+
+### Slack destination token projection
+
+For two string tokens, the adapter now replaces the pair with equality
+markers on a detached snapshot. The Blood fence still compares the team,
+token and bot. Missing or malformed tokens retain the isolated fallback.
+The test checks that the input is unchanged and memory excludes the marker
+after both paths. All 768 comparisons matched the original direct ABI,
+including nulls, malformed fields and lone surrogates. Nine alternating
+batches of 20 comparisons measured 1,655 → 5.34 µs for string tokens versus
+the isolated implementation. Six Bun and 15 Workers tests passed, along
+with typecheck and quality (excluding pre-existing `.board/rb-diff.ts`).
