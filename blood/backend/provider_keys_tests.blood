@@ -1,0 +1,43 @@
+namespace aboiteau.backend
+
+test "provider key mutation validates before revision, capability, credential and capacity" {
+    let m = PkFacts { stage: "mutate", method: "POST", valid: true, mode: "model", count: 10, revisionLength: 64, nameLength: 48, days: 90.0, limit: 100.5 }
+    assert pk_plan(m).status == 400
+    m.limit = 100.0
+    assert pk_plan(m).status == 409
+    m.matched = true
+    assert pk_plan(m).status == 403
+    m.setting = "brokered-both"
+    assert pk_plan(m).message == "Connect an OpenAI API key first."
+    m.available = true
+    assert pk_plan(m).message == "Revoke a key before creating another."
+    m.count = 9
+    assert pk_plan(m).action == "issue"
+    m.mode = "agent"
+    assert pk_plan(m).action == "isolate"
+    m.method = "DELETE"
+    assert pk_plan(m).action == "revoke"
+}
+
+test "provider key broker binding and grant forwarding" {
+    let a = PkFacts { stage: "access", setting: "brokered-agent", mode: "agent", available: true }
+    assert pk_plan(a).status == 401
+    a.brokered = true
+    assert pk_plan(a).action == "meter"
+    assert pk_plan(PkFacts { stage: "grant", status: 429 }).action == "forward"
+    assert pk_plan(PkFacts { stage: "grant", status: 500 }).status == 401
+}
+
+test "provider key expiry and daily admission boundaries" {
+    let t = PkFacts { stage: "active", now: 86400000.0, window: 1.0, count: 1, limit: 1.0, matched: true, expiresAt: 86400000.0 }
+    assert pk_plan(t).action == "prune"
+    t.stage = "meter"
+    t.matched = false
+    assert pk_plan(t).status == 429
+    t.matched = true
+    assert pk_plan(t).action == "grant"
+    t.window = 2.0
+    assert pk_plan(t).action == "grant"
+    t.window = 0.0
+    assert pk_plan(t).action == "reset"
+}

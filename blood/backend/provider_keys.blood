@@ -1,0 +1,140 @@
+namespace aboiteau.backend
+
+@derive(Copy, std.Json)
+pub struct PkModes {
+    model: bool
+    agent: bool
+    brokered: bool
+}
+
+pub fn pk_modes(setting: str) -> PkModes {
+    let both = setting == "both" || setting == "brokered-both"
+    PkModes {
+        model: both || setting == "model",
+        agent: both || setting == "agent" || setting == "brokered-agent",
+        brokered: setting == "brokered-agent" || setting == "brokered-both",
+    }
+}
+
+// No stored records, identities, secret material or admission IDs.
+@derive(std.Json)
+pub struct PkFacts {
+    stage: str
+    method: str = ""
+    setting: str = ""
+    mode: str = ""
+    valid: bool = false
+    matched: bool = false
+    available: bool = false
+    brokered: bool = false
+    count: u64 = 0
+    revisionLength: u64 = 0
+    nameLength: u64 = 0
+    days: f64 = 0.0
+    limit: f64 = 0.0
+    now: f64 = 0.0
+    window: f64 = 0.0
+    expiresAt: f64 = 0.0
+    status: u64 = 0
+}
+
+@derive(std.Json)
+pub struct PkPlan {
+    action: str
+    status: u64 = 200
+    message: str = ""
+    code: str = ""
+    window: f64 = 0.0
+    expiresAt: f64 = 0.0
+    usedToday: u64 = 0
+}
+
+priv fn pk_error(status: u64, message: str) -> PkPlan {
+    PkPlan { action: "reject", status, message: message.clone() }
+}
+
+priv fn pk_invalid() -> PkPlan {
+    PkPlan { action: "reject", status: 401, code: "invalid_api_key", message: "A current provider key is required." }
+}
+
+priv fn pk_enabled(f: PkFacts) -> bool {
+    let modes = pk_modes(f.setting)
+    if f.mode == "model" { modes.model } else { f.mode == "agent" && modes.agent }
+}
+
+priv fn pk_isolated(f: PkFacts) -> bool {
+    f.mode == "agent" && pk_modes(f.setting).brokered
+}
+
+priv fn pk_mutation(f: PkFacts) -> PkPlan {
+    let remove = f.method == "DELETE"
+    let valid = f.valid && f.revisionLength > 0 && f.revisionLength <= 64
+    if remove {
+        if !valid { return pk_error(400, "Choose the key to revoke.") }
+    } else if f.method != "POST" || !valid || f.nameLength == 0 || f.nameLength > 48 || f.days < 1.0 || f.days > 90.0 ||
+        f.limit < 1.0 || f.limit > 100.0 || std.f64.floor(f.days) != f.days || std.f64.floor(f.limit) != f.limit {
+        return pk_error(400, "Check key settings.")
+    }
+    if !f.matched || (remove && f.count == 0) {
+        return pk_error(409, "The key list changed. Refresh before trying again.")
+    }
+    if remove { return PkPlan { action: "revoke" } }
+    if !pk_enabled(f) { return pk_error(403, "This capability is disabled.") }
+    if f.mode == "model" && !f.available { return pk_error(400, "Connect an OpenAI API key first.") }
+    if f.count >= 10 { return pk_error(400, "Revoke a key before creating another.") }
+    PkPlan { action: if pk_isolated(f) { "isolate" } else { "issue" } }
+}
+
+priv fn pk_meter(f: PkFacts, window: f64) -> PkPlan {
+    // A future window is not reset. Replays still succeed at capacity.
+    let reset = f.window < window
+    if !reset && f.matched { return PkPlan { action: "grant" } }
+    let used = if reset { 0.0 } else { f.count.to_f64() }
+    if used >= f.limit {
+        return PkPlan { action: "reject", status: 429, code: "rate_limit_exceeded", message: "Daily key limit reached." }
+    }
+    PkPlan { action: if reset { "reset" } else { "append" }, window }
+}
+
+pub fn pk_plan(f: PkFacts) -> PkPlan {
+    let day = 86_400_000.0
+    let window = std.f64.floor(f.now / day)
+    match f.stage {
+        "manage" => {
+            if f.valid && f.matched {
+                if f.method == "GET" { return PkPlan { action: "list" } }
+                if f.method == "POST" || f.method == "DELETE" { return PkPlan { action: "manage" } }
+            }
+            pk_error(403, "Workspace owner required.")
+        },
+        "owner" => if f.matched { PkPlan { action: "allow" } } else { pk_error(403, "Workspace owner required.") },
+        "snapshot" => if f.matched && f.available { PkPlan { action: "inspect" } } else { PkPlan { action: "skip" } },
+        "credential" => if f.count == 1 && f.valid {
+            PkPlan { action: "use" }
+        } else { PkPlan { action: "skip" } },
+        "bearer" => if f.valid { PkPlan { action: "check" } } else { pk_invalid() },
+        "grant" => if f.valid { PkPlan { action: "grant" } }
+            else if f.status == 429 { PkPlan { action: "forward" } }
+            else { pk_invalid() },
+        "mutate" => pk_mutation(f),
+        "active" => PkPlan { action: if f.matched && f.expiresAt > f.now { "keep" } else { "prune" } },
+        "issue" => PkPlan { action: "store", window, expiresAt: f.now + f.days * day },
+        "list" => PkPlan { action: "list", usedToday: if f.window == window { f.count } else { 0 } },
+        "access" => if !pk_enabled(f) || f.brokered != pk_isolated(f) { pk_invalid() }
+            else { PkPlan { action: if f.available { "meter" } else { "grant" } } },
+        "meter" => pk_meter(f, window),
+        _ => pk_invalid(),
+    }
+}
+
+@export("provider_keys_modes")
+pub fn wasm_provider_keys_modes(input: [u8], mut out: [u8]) -> i32 {
+    let setting = try { std.json.decode_bytes<str>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<PkModes>(pk_modes(setting)), mut out)
+}
+
+@export("provider_keys_plan")
+pub fn wasm_provider_keys_plan(input: [u8], mut out: [u8]) -> i32 {
+    let facts = try { std.json.decode_bytes<PkFacts>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<PkPlan>(pk_plan(facts)), mut out)
+}
