@@ -1,7 +1,7 @@
 import { backend } from "./blood/backend"
 import type { Env } from "./env"
 import type { AgentRef } from "./tenancy"
-import { sha256Hex } from "./control-auth"
+import { hashOpaqueToken } from "@chester-hill-solutions/auth"
 
 function requireAuthority(binding: Env["TENANCY"]): asserts binding is NonNullable<Env["TENANCY"]> {
   const error = backend.workspaceOwnerError(Boolean(binding))
@@ -18,7 +18,7 @@ export async function ownerIdentity(env: Pick<Env, "TENANCY">, agent: AgentRef) 
     .bind(agent.tenantID, agent.agentID).first<{ userID: string; userCreated: number; tenantCreated: number; agentCreated: number }>()
   const fields = backend.workspaceOwnerFields(row)
   if (!fields || !row) return
-  const hash = await sha256Hex(JSON.stringify(fields.map(key =>
+  const hash = hashOpaqueToken(JSON.stringify(fields.map(key =>
     key === "tenantID" || key === "agentID" ? agent[key] : row[key],
   )))
   return { userID: row.userID, hash }

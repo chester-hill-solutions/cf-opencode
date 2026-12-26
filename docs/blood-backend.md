@@ -5724,3 +5724,20 @@ awaits `text()` before posting. IDs and proxy segments use `safeDecode` once,
 preserving malformed escape refusal, UTF-8 replacement and leading BOM removal.
 IDs use `encode_uri_component` for forwarding. Proxy segments reject decoded
 dots and separators, retain empty strings and stop at the first refusal.
+
+### Provider channel keys
+
+`src/provider-channel/keys.ts` calls `provider_keys_modes` and `provider_keys_plan`
+through `src/blood/api-provider-keys.ts`. The plan checks management headers and
+method before the owner lookup, then checks snapshot eligibility before selecting
+a credential. The store prunes replaced owners and expired keys before routing
+checks or management. A mutation checks shape and bounds, revision (and revoke
+target), capability, model availability and capacity in that order.
+
+The host owns Zod shape, UUID and Unicode checks, bearer and credential syntax,
+owner and constant-time hash comparisons, alias construction, randomness, clocks,
+storage, and HTTP serialization. Only facts such as lengths, counts, timestamps,
+mode and equality flags enter Blood. The access plan runs before reading the
+admission clock. Older windows reset, future windows remain intact, and replays
+succeed without a write even at capacity. Only new admissions persist. Provider
+errors use the existing `providerError` envelope; management errors stay private.
