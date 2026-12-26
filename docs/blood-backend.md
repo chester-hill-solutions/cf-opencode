@@ -5758,3 +5758,21 @@ Only the protocol and flags cross for URLs. The host normalizes origins, echoes
 the original origin on refusal and retains the original proxy on success.
 Proxy errors omit its value. Node path operations, native exceptions, shallow
 freezing, Docker execution and discovery stay on the host.
+
+### Tenancy administration
+
+`src/tenancy-admin.ts` asks `tenancy_admin_step` for the route scope before
+authorization. Only authorized calls with a database proceed to detail routing.
+The literal browser grant precedes tenant decoding. Channel routes check path
+shape and method before validating the decoded agent ID. Budget writes check
+membership and Settings availability before consuming the body.
+
+`src/blood/api-tenancy-admin.ts` exposes the staged decisions and caches
+`tenancy_admin_layout`: ordered public columns, optional-field omission,
+agent replay comparisons and error responses. The host applies these plans
+to original values, preserving null Slack teams, UTF-16 strings and numeric
+precision. Slack IDs reuse the tenant alphabet. Tenant creation also checks
+the existing default-agent derivation. Secret validation sends only allowlist
+membership and UTF-16 length. Passwords, bearer and reset tokens, vault values,
+raw bodies, SQL, Settings calls, Better Auth, clocks, logs and exception handling
+stay on the host.
