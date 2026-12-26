@@ -5937,3 +5937,28 @@ return values, field access order and thrown error names/messages. Bun 1.4.4
 median µs/call over five 3,000-call batches after one warmup batch, including
 Wasm: enabled runtime 3.20 → 3.76, unlisted preflight 6.34 → 7.51, valid
 report token 0.037 → 0.066.
+
+### Harness feedback routes
+
+`harness_feedback_routes.blood` decides method, JSON media type, webhook
+dispatch, verification readiness, authorization and event outcomes, replay,
+conversation key and working branch, lookup disposition, selection failure
+and registration. It shares the GitHub webhook media parser and feedback
+work key formatter. `src/blood/wasm-harness-feedback-routes.ts` declares
+the ABI. Only length, presence and verification results represent secrets.
+The host uses `node:crypto` timing-safe comparison for the full bearer
+header because the shared control-auth helper copies tokens into Wasm.
+
+`src/harness-feedback-routes.ts` keeps report authorization before rate
+limiting and body reads. It checks signature syntax before reading the
+webhook, verifies raw bytes before event filtering and decodes JSON only for
+issues. It returns prior responses except 404, cancels that body before
+GitHub lookup, cancels successful workspace selection before admission or
+deferral, and schedules registration only for successful queue responses.
+Payloads, signatures, GitHub credentials and retry details stay in the host.
+
+Against `86f55944`, 220 local fixture comparisons matched status, headers,
+body consumption, binding reads, fetch arguments, cancellation and scheduling
+order. Bun 1.4.4 median µs/call across five 3,000-call batches after one
+warmup batch (reused requests, including Wasm): wrong method 0.49 → 0.49,
+missing media type 0.20 → 0.39, disabled report 0.42 → 0.95.
