@@ -38,3 +38,35 @@ export const credential = {
     return JSON.parse(callOut((p, n) => wasm.credential_write(Number(Boolean(ok)), p, n))) as WriteFailure | null
   },
 }
+
+type VaultNamespace = {
+  prefix: string
+  segment: string
+  separator: string
+  pattern: string
+  fallback: string
+  onboarding: string
+  invalid: string
+  unbound: string
+}
+
+export const vaultNamespace = JSON.parse(callOut(wasm.vault_namespace)) as VaultNamespace
+
+export function vaultConfigured(kind: "workspace" | "master", value: string | undefined): value is string {
+  return wasm.vault_configured(Number(kind === "master"), Number(value !== undefined && value !== null), Number(Boolean(value))) === 1
+}
+
+const routes = ["agent", "legacy", "default", "refuse", "mode"] as const
+
+export function vaultRoute(
+  target: "settings" | "seed",
+  bound: boolean,
+  key: string | undefined,
+  strict: () => boolean,
+) {
+  const decide = (mode: number) => routes[wasm.vault_route(
+    Number(target === "seed"), Number(bound), Number(key === vaultNamespace.onboarding), mode,
+  )]
+  const route = decide(-1)
+  return route === "mode" ? decide(Number(strict())) : route
+}

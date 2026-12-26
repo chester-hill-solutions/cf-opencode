@@ -5713,3 +5713,28 @@ read 0.194 → 0.352, refused read 0.633 → 1.715, write 0.195 → 0.361,
 refused write 1.023 → 2.482. These omit network, storage and log output.
 Zero-import Wasm: 18,303,250 bytes, SHA-256
 `4f1385a598d6d0f719f5a4da81fc0c94ece89667f17b28238d69f0525125985c`.
+
+### Vault namespace and account seed
+
+`blood/backend/vault.blood` supplies the Settings name grammar, workspace
+separator, migration default, onboarding key and refusal messages once per
+isolate. The portal imports only the Wasm runtime. Existing tenancy parsing
+and validation stay in their original order. The new exports receive flags
+only; the host matches Settings names case-insensitively and binds the
+original ID spelling. It keeps DO handles, archive fingerprints, master
+keys, CHS Vault construction, storage and native exceptions.
+
+`vault_route` selects bound agents before requesting tenancy mode. Exact
+onboarding bypasses that read for Settings only. Other unbound Settings
+requests need legacy mode; strict mode throws before opening any handle.
+Unbound seeds select the shared default agent in strict mode and undefined
+in legacy mode. `vault_configured` preserves an empty workspace override
+and disables construction for an empty master key.
+
+Against `cb524cde`, 1,706 Bun mock comparisons matched, including throwing
+mode getters, default-agent identity, malformed names and key errors. Median
+µs/call across 11 alternating warm batches of 10,000 (original → port,
+shared tenancy runtime): bound Settings name 1.255 → 1.122, strict onboarding
+seed 1.087 → 1.106, scoped Settings workspace 1.018 → 1.088. No storage or
+network I/O. Zero-import Wasm: 18,306,592 bytes, SHA-256
+`0639b49138fe55e6c48e7f04b048c7f10c89ab447c374b2f168fa7adcf58202b`.

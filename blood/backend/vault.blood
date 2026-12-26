@@ -1,0 +1,48 @@
+namespace aboiteau.backend
+
+// Static namespace grammar. The host binds the original case-sensitive IDs
+// and runs the case-insensitive Settings matcher, then tenancy validates IDs.
+@derive(std.Json)
+priv struct VaultNamespace {
+    prefix: str
+    segment: str
+    separator: str
+    pattern: str
+    fallback: str
+    onboarding: str
+    invalid: str
+    unbound: str
+}
+
+@export("vault_namespace")
+pub fn wasm_vault_namespace(mut out: [u8]) -> i32 {
+    let id = "([a-z0-9][a-z0-9_-]{0,63})"
+    let policy = VaultNamespace {
+        prefix: TENANT_PREFIX.clone(),
+        segment: AGENT_SEGMENT.clone(),
+        separator: ":",
+        pattern: "^${TENANT_PREFIX}${id}${AGENT_SEGMENT}${id}$$",
+        fallback: "default",
+        onboarding: "onboarding",
+        invalid: INVALID_AGENT_ID_ERROR.clone(),
+        unbound: "conversation is not bound to an agent; strict tenancy refuses global settings",
+    }
+    write_text(std.json.encode<VaultNamespace>(policy), mut out)
+}
+
+// 0: bound agent, 1: global settings / legacy seed, 2: default seed,
+// 3: refuse global settings, 4: request tenancy mode from the host.
+@export("vault_route")
+pub fn wasm_vault_route(seed: i32, bound: i32, onboarding: i32, strict: i32) -> i32 {
+    if bound == 1 { return 0 }
+    if seed == 0 && onboarding == 1 { return 1 }
+    if strict == -1 { return 4 }
+    if strict == 0 { return 1 }
+    if seed == 1 { 2 } else { 3 }
+}
+
+// An empty workspace is explicit. An empty master key disables the vault.
+@export("vault_configured")
+pub fn wasm_vault_configured(master: i32, present: i32, truthy: i32) -> i32 {
+    if master == 1 { truthy } else { present }
+}

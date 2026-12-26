@@ -14,6 +14,7 @@ import {
   type VaultKeyValueStorage,
 } from "@chester-hill-solutions/vault/core"
 import { parseConversationKey, tenancyMode, validAgentRef, type AgentRef, type TenancyEnv } from "./tenancy"
+import { vaultConfigured, vaultNamespace, vaultRoute } from "./blood/api-vault-access"
 
 /** Only the environment fields credentials storage needs. */
 export interface VaultEnv {
@@ -35,13 +36,13 @@ export const GITHUB_LOGIN_KEY = "github.login"
 
 /** The one pre-tenancy Settings DO: onboarding, administration, check collector. */
 const LEGACY_SETTINGS_NAME = "global"
-/** The only conversation allowed to own the global DO once tenancy is strict. */
-const PRE_TENANT_CONVERSATION = "onboarding"
 /** Default agent the legacy global scope maps to during migration. */
-export const DEFAULT_AGENT: AgentRef = { tenantID: "default", agentID: "default" }
+export const DEFAULT_AGENT: AgentRef = {
+  tenantID: vaultNamespace.fallback, agentID: vaultNamespace.fallback,
+}
 // Same id alphabet as validTenantID(), which accepts upper case: a case
 // mismatch here would silently send two agents to the shared default vault.
-const AGENT_SETTINGS_NAME = /^tenant:([a-z0-9][a-z0-9_-]{0,63}):agent:([a-z0-9][a-z0-9_-]{0,63})$/i
+const AGENT_SETTINGS_NAME = new RegExp(vaultNamespace.pattern, "i")
 
 /**
  * Public identity of the archive key for one master secret: a fingerprint, never
@@ -59,7 +60,8 @@ export async function archiveKeyId(master: string, workspaceID: string): Promise
  * scope). Single-tenant today; agent-scoped callers use {@link agentVaultWorkspace}.
  */
 export function workspaceID(env: VaultEnv): string {
-  return env.WORKSPACE_ID ?? "default"
+  const id = env.WORKSPACE_ID
+  return vaultConfigured("workspace", id) ? id : vaultNamespace.fallback
 }
 
 /**
@@ -72,14 +74,14 @@ export function legacySettings(env: SettingsEnv): SettingsHandle {
 
 /** Settings DO name for one agent: `tenant:<tenant>:agent:<agent>`. */
 export function agentSettingsName(agent: AgentRef): string {
-  if (!validAgentRef(agent)) throw new Error("invalid tenant/agent id")
-  return `tenant:${agent.tenantID}:agent:${agent.agentID}`
+  if (!validAgentRef(agent)) throw new Error(vaultNamespace.invalid)
+  return `${vaultNamespace.prefix}${agent.tenantID}${vaultNamespace.segment}${agent.agentID}`
 }
 
 /** Vault workspace id for one agent: `<tenant>:<agent>`. */
 export function agentVaultWorkspace(agent: AgentRef): string {
-  if (!validAgentRef(agent)) throw new Error("invalid tenant/agent id")
-  return `${agent.tenantID}:${agent.agentID}`
+  if (!validAgentRef(agent)) throw new Error(vaultNamespace.invalid)
+  return `${agent.tenantID}${vaultNamespace.separator}${agent.agentID}`
 }
 
 /** The agent a Settings DO name belongs to, or undefined for an unscoped DO. */
@@ -103,11 +105,10 @@ export function settingsNameForConversation(
   key: string | undefined,
 ): string {
   const agent = parseConversationKey(key)
-  if (agent) return agentSettingsName(agent)
-  // Onboarding is pre-tenant by design; everything else must carry an agent
-  // once tenancy is strict instead of silently reading the global DO.
-  if (key === PRE_TENANT_CONVERSATION || tenancyMode(env) === "legacy") return LEGACY_SETTINGS_NAME
-  throw new Error("conversation is not bound to an agent; strict tenancy refuses global settings")
+  const route = vaultRoute("settings", Boolean(agent), key, () => tenancyMode(env) === "strict")
+  if (route === "agent" && agent) return agentSettingsName(agent)
+  if (route === "legacy") return LEGACY_SETTINGS_NAME
+  throw new Error(vaultNamespace.unbound)
 }
 
 /** Settings DO handle for one conversation. */
@@ -129,7 +130,9 @@ export function seedAgent(
   env: Pick<TenancyEnv, "TENANCY" | "TENANCY_MODE">,
   key: string | undefined,
 ): AgentRef | undefined {
-  return parseConversationKey(key) ?? (tenancyMode(env) === "strict" ? DEFAULT_AGENT : undefined)
+  const agent = parseConversationKey(key)
+  const route = vaultRoute("seed", Boolean(agent), key, () => tenancyMode(env) === "strict")
+  return route === "default" ? DEFAULT_AGENT : agent
 }
 
 /**
@@ -139,12 +142,12 @@ export function seedAgent(
  */
 export function settingsVaultWorkspace(name: string | undefined): string {
   const agent = settingsAgent(name)
-  return agent ? agentVaultWorkspace(agent) : "default"
+  return agent ? agentVaultWorkspace(agent) : vaultNamespace.fallback
 }
 
 export function accountVault(env: VaultEnv, storage: VaultKeyValueStorage): Vault | undefined {
   const key = env.VAULT_MASTER_KEY
-  if (!key) return undefined
+  if (!vaultConfigured("master", key)) return undefined
   // The 0.2.0 vault validates the master key in its constructor and derives
   // the workspace key from it (HKDF input keying material).
   return new Vault(createKeyValueVaultStore(storage), key)
