@@ -295,6 +295,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-runtime-quiescence.ts` | Evidence checks, proof fields and deadline bounds (typed portal) |
 | `src/blood/api-provider-egress.ts` | Proxy grant, request limits, authorization and response policy (typed portal) |
 | `src/blood/api-onboarding.ts` | GitHub verification gates and refusal policy (typed portal) |
+| `src/blood/api-objective-plan.ts` | Manifest validation and branch projection (typed portal) |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -630,6 +631,7 @@ listed decisions are resolved inside Blood.
 | `src/provider-egress.ts` | `provider_egress.blood` | Proxy grant, request limits, authorization and response policy | Credentials, digest comparison, streams, parsing and upstream IO |
 | `src/provider-proxy-config.ts` | `provider_egress.blood` | Model and token guards, configuration constants | Secret shape, SDK object assembly |
 | `src/onboarding-github-token.ts` | `onboarding.blood` | GitHub verification gates and refusal policy | Credential, network and Settings writes |
+| `src/objective-plan.ts` | `objective_plan.blood` | Manifest validation and branch projection | Property snapshots, hashing and turn digest |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -7203,7 +7205,7 @@ read failures cancel the reader before releasing its lock. On success the
 content-type read precedes the 204/205 checks. On failure cancellation precedes
 the final status read that distinguishes 429 from 502.
 
-The host owns URL parsing, random bytes, CHS `hashOpaqueToken`, constant-time
+The host owns URL parsing, random bytes, Web Crypto through `sha256Hex`, constant-time
 digest comparison, credential syntax, UTF-8 decoding, JSON parsing and transport.
 Only numeric observations and booleans enter the new exports. The separate
 review webhook MIME validator receives a bounded media type without parameters.
@@ -7311,6 +7313,9 @@ before `src/objective-plan.ts` uses `JSON.stringify`, CHS `hashOpaqueToken`
 and the existing queued `turnDigest`. Absent fields remain absent.
 
 Against f4539d3c, 671 local comparisons matched on errors, deep equality
-and serialized order. Bun 1.4.4, median of five 500-call batches after
-100 warmups: fixture preparation 80.09 → 62.15 µs; blank goal rejection
-3.99 → 6.61 µs. These timings include hashing and the Wasm boundary.
+and serialized order on the feature branch. Its CHS auth import brought
+Node-only crypto into the browser receipt page. Integration restored the
+original Web Crypto calls and concurrent turn hashing. With this correction,
+Bun 1.4.4 measured fixture preparation at 86.49 → 80.88 µs and blank goal
+rejection at 5.10 → 6.31 µs (median of five 500-call batches after 100
+warmups, including hashing and the Wasm boundary).

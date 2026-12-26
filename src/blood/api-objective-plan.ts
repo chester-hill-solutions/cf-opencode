@@ -1,11 +1,9 @@
 import type { BranchTarget } from "../branch-grant"
 import type { ObjectivePlan } from "../objective-plan"
-import { callJson, wasm } from "./runtime.js"
+import { callJson, scalarText, wasm } from "./runtime.js"
 
-declare module "./wasm-exports.js" {
-  interface BloodExports {
-    objective_plan(input: number, length: number, out: number, outLength: number): number
-  }
+export interface ObjectivePlanWasmExports {
+  objective_plan(input: number, length: number, out: number, outLength: number): number
 }
 
 type Projection = { input: ObjectivePlan; contract: BranchTarget; consumer: BranchTarget }
@@ -41,7 +39,7 @@ function snapshot(value: unknown, fields: Shape): Record<string, unknown> | null
 // UTF-16 units over the span Blood selected before hashing in JS.
 function restore(text: string, original: unknown) {
   if (typeof original !== "string") return text
-  const start = original.replace(/[\ud800-\udfff]/gu, "\ufffd").indexOf(text)
+  const start = scalarText(original).indexOf(text)
   return original.slice(start, start + text.length)
 }
 

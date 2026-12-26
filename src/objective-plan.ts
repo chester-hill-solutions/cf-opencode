@@ -1,4 +1,4 @@
-import { hashOpaqueToken } from "@chester-hill-solutions/auth"
+import { sha256Hex } from "./control-auth"
 import { projectObjective } from "./blood/api-objective-plan"
 import type { BranchTarget } from "./branch-grant"
 import { turnDigest } from "./turns"
@@ -25,8 +25,10 @@ export type ObjectivePlan = {
 async function child(slot: ObjectiveSlot, target: BranchTarget, input: ObjectivePlan, fingerprint: string) {
   const workOrder = input.orders[slot]
   const order = { slot, ...workOrder }
-  const digest = hashOpaqueToken(JSON.stringify([fingerprint, slot, order]))
-  const expectedTurn = await turnDigest({ text: order.goal, delivery: "queue", workOrder })
+  const [digest, expectedTurn] = await Promise.all([
+    sha256Hex(JSON.stringify([fingerprint, slot, order])),
+    turnDigest({ text: order.goal, delivery: "queue", workOrder }),
+  ])
   return { target, order, digest, expectedTurn }
 }
 
@@ -34,7 +36,7 @@ async function child(slot: ObjectiveSlot, target: BranchTarget, input: Objective
 export async function prepareObjective(value: ObjectivePlan) {
   const projection = projectObjective(value)
   const { input } = projection
-  const fingerprint = hashOpaqueToken(JSON.stringify(["objective-plan-v1", input]))
+  const fingerprint = await sha256Hex(JSON.stringify(["objective-plan-v1", input]))
   const [contract, consumer] = await Promise.all([
     child("contract", projection.contract, input, fingerprint), child("consumer", projection.consumer, input, fingerprint),
   ])
