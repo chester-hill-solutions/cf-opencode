@@ -5602,3 +5602,27 @@ and thrown error names/messages. Bun 1.4.4 median µs/request before → after:
 verify 3.83 → 4.01. These are medians of three runs, each with three warmup
 and 21 alternating measured batches of 200. Local timings varied with load
 and include mock setup and recording, with no real storage latency.
+
+### Email authentication
+
+`auth_email.blood` selects ordered plans from exact route and method matches.
+The five limited POSTs check the durable limiter before configuration or body
+reads. Verification bypasses body rewriting. Only a 200 email sign-up becomes
+the pending response. Session hooks attempt provisioning before binding and
+log each failure independently.
+
+`api-auth-email.ts` passes scalar facts to Wasm. The host keeps credentials,
+tokens, URLs, request and response bodies, CHS redirect validation, Better Auth,
+mail, SHA-256, SQL and the clock. The verification insert must win before a
+claimed link is forwarded. Throws, HTTP errors, redirect errors and parsed JSON
+without `status: true` request best-effort release. Location takes precedence
+over JSON; unparseable responses retain the claim. Missing database or token
+still delegates directly to Better Auth.
+
+A temporary mocked differential against `16185a5d` matched 4,000 cases on
+response status, headers, bytes, thrown errors, body consumption, forwarded
+requests and ordered effects including SQL bindings. No mail was sent.
+Bun 1.4.4 median µs/request before → after: sign-up 5.91 → 6.28, ordinary
+JSON POST 5.14 → 5.81, claimed verification 10.99 → 10.99 (three warmups,
+21 alternating batches of 150). Timings include mock recording and exclude
+network and database latency.
