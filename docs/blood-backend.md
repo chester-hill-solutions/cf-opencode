@@ -755,21 +755,26 @@ transports. Relative to the open tickets:
   alert source fan-out cap/concurrency/validation/legacy/aggregate decisions,
   conversation readiness, control-plane and conversation-automation decisions
   now run in Blood alongside accounting and reservations; `recovery-actions`
-  is already covered by `recovery_actions.blood`. GitHub review preview is also covered. Entry routing, authentication,
-  settings and provider channels still need review.
+  is covered by `recovery_actions.blood`. GitHub review preview, Worker routing,
+  authentication, settings and provider channels also use Blood plans.
+  Transport parsing, SDK schema declarations and some host guards remain in TypeScript.
 
 ## Build and test
 
-Prerequisites: Blood 0.0.19 or newer (`https://github.com/anomalyco/blood`) and
+Verified toolchain: Blood 0.0.22 (`https://github.com/anomalyco/blood`) and
 Clang 16+ for the compiler's native tools. On this machine Blood is installed at
 `~/.blood/bin/blood`.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+BLOOD_DB=$(mktemp -d) || exit 1
+export BLOOD_DB
+(cd blood && blood load .)
 bun run build:blood     # blood build aboiteau.backend.main --target wasm32-unknown-unknown --emit cdylib
 bun run test:blood      # blood test in blood/backend (Blood's own suite)
 bun run check:blood     # blood check + blood lint in blood/backend
-bun test tests          # unit suite through the TypeScript wrappers
+rm -r "$BLOOD_DB" && unset BLOOD_DB
+bun test tests runtime/opencode/secret-request/broker.test.ts # unit suite through the TypeScript wrappers
 bun run test:workers    # workerd integration suite through the TypeScript wrappers
 ```
 
@@ -780,24 +785,32 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 ## Verification record
 
-Integrated commit `ca1717a5` on macOS arm64. The individual measurements below
+Integrated commit `d80fd24a` on macOS arm64. The individual measurements below
 were taken on their respective branches and can differ from this build.
 
 | Check | Result |
 | --- | --- |
 | Blood build, check and lint | Passed, zero lint findings |
-| Blood tests | 1,737 passed |
-| Bun tests | 1,658 passed in 225 files |
-| Workers integration | 1,198 passed in 166 files |
+| Blood tests | 1,763 passed |
+| Bun tests | 1,695 passed in 226 files |
+| Workers integration | 1,207 passed in 167 files |
 | Typecheck, quality and configuration | Passed |
 | UI build and client bundle | Passed |
 
-The workspace-access, turn-reply-delivery, workspace-checks and container-image
-files ran separately with one worker. The other 162 files ran in batches of
-up to twelve with two workers. Timeouts stayed unchanged. The lint run
-excluded the three unrelated `.eval.*` scratch snapshots. Two clean Blood
-0.0.22 workspace loads produced the same artifact. The incremental build
-was one byte larger with the same export names and kinds.
+The package has 549 Blood files, including 254 test suites, and
+185,916 lines. There are 2,539 `@export` declarations and 2,544
+Wasm exports, including memory and runtime symbols. The artifact has zero imports.
+
+Four suites (workspace access, turn reply delivery,
+workspace checks and container image) ran separately with one worker. The
+other files ran in batches of up to twelve with two workers. Timeouts were
+unchanged. ESLint excluded only the three unrelated `.eval.*` snapshots.
+Two independent clean builds with Blood 0.0.22 matched byte for byte.
+
+The remaining inventory includes 18 TypeScript files (456 lines)
+under `src/` outside the Blood directory without a direct Blood import. This is
+a search aid: type declarations, runtime adapters and modules that delegate
+indirectly are included. Some files with an import still contain decisions.
 
 ### Runtime and validation follow-up
 
@@ -910,15 +923,6 @@ metadata and the pending part number and ETag. Starting 0.4.4 read-only
 on another copy of the untouched backup reproduced the same results.
 No live store was involved. This does not qualify guarded or capacity-bound
 stores.
-
-The package has 549 Blood files, including 254 test suites, and
-185,043 lines. There are 2,510 `@export` declarations and 2,515
-Wasm exports, including memory and runtime symbols. The artifact has zero imports.
-
-The remaining inventory includes 20 TypeScript files (495 lines)
-under `src/` outside the Blood directory without a direct Blood import. This is
-a search aid: type declarations, runtime adapters and modules that delegate
-indirectly are included. Some files with an import still contain decisions.
 
 ## Performance
 
@@ -3678,10 +3682,10 @@ exited 0; `bun run test:workers` was left to parent integration.
 
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 19,467,581 bytes raw, 5,201,935 bytes gzip (`gzip -n -c`).
-- SHA-256: `d8aa88a6dfb2f083bb8aec9c7f809691d6ccdeac0dc396bc6c795f602ea03cd4`.
+- `blood/backend/aboiteau_backend.wasm`: 19,602,990 bytes raw, 5,239,643 bytes gzip (`gzip -n -c`).
+- SHA-256: `a0e850f753d7d1ff0ae8fbc41831d8f318ca8311f2f369e2729dd61e9f759aa4`.
 - Fresh Bun process import and instantiation of `src/blood/backend.ts`:
-  166.8 ms median over seven runs (163.6–193.9 ms).
+  169.0 ms median over seven runs (167.0–170.3 ms).
   This measures the module import inside Bun, excluding process launch.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
