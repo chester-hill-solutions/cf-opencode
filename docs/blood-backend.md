@@ -5645,3 +5645,26 @@ requests per route case, effect and audit order, response bodies, headers
 0.715 → 0.925, identity 0.117 → 0.115. No external services were contacted.
 Zero-import Wasm: 18,296,053 bytes, SHA-256
 `1ae2e81cf7259d3be627c272fd5d03256b9ef4d20828ea5ceec3069af1e5070c`.
+
+### Better Auth factory
+
+`auth_factory.blood` supplies the session, cookie, password, verification,
+limiter and hardening settings. It selects the first missing binding error
+(TENANCY, APP_ORIGIN, BETTER_AUTH_SECRET), accepts either session cookie
+name and translates the signup and limiter flags into Better Auth options.
+`src/blood/api-auth-factory.ts` decodes the static defaults once. Its Wasm
+calls take only presence or match flags and output buffers.
+
+`src/auth.ts` builds fresh options and hooks per call. It retains native
+`AuthConfigError`, HTTP parsing, URL normalization and trusted-origin
+matching, CHS validation and hardening, Drizzle, Better Auth, mail and logs.
+`signupEnabled` in `src/auth-config.ts` remains the source of signup eligibility.
+The factory ABI receives no cookies, credentials, user data or origins.
+
+Against `e079b2d0`, 3,289 Bun comparisons matched, covering configuration
+and getter failures, option order, callback effects, cookies and origins.
+Drizzle, Better Auth, mail and logs were mocked; CHS validation ran locally.
+Median µs/call over 11 alternating warm batches of 10,000 (original → port):
+factory 2.673 → 4.312, cookie detection 0.132 → 0.125. These measurements
+exclude real provider setup and I/O. Zero-import Wasm: 18,298,615 bytes,
+SHA-256 `e4da38ea1cec47375714f6d6dd6d972845b0a2de19d6c25590b2aac984d9cb9f`.

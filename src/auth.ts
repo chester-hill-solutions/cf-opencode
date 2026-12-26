@@ -13,6 +13,7 @@
  * that survives 8 hours is rejected even though Better Auth refreshed it.
  */
 
+import { authFactory, defaults } from "./blood/api-auth-factory"
 import { betterAuth } from "better-auth"
 import type { BetterAuthOptions } from "better-auth"
 import { drizzle } from "drizzle-orm/d1"
@@ -30,32 +31,26 @@ import { logEvent } from "./log"
  * Better Auth refreshes the expiry on every request (updateAge 0), which is
  * exactly a sliding idle window.
  */
-export const SESSION_IDLE_SECONDS = 30 * 60
+export const SESSION_IDLE_SECONDS = defaults.session.expiresIn
 /** Absolute cap: no session is accepted 8 hours after it was created. */
-export const SESSION_ABSOLUTE_SECONDS = 8 * 60 * 60
+export const SESSION_ABSOLUTE_SECONDS = defaults.absolute
 
 /** Minimum password length; longer than Better Auth's default of 8. */
-export const MIN_PASSWORD_LENGTH = 12
+export const MIN_PASSWORD_LENGTH = defaults.password.minPasswordLength
 /** Verification links expire after one hour. */
-export const EMAIL_VERIFICATION_TOKEN_SECONDS = 60 * 60
+export const EMAIL_VERIFICATION_TOKEN_SECONDS = defaults.verification.expiresIn
 /** Password-reset links expire after one hour. */
-export const RESET_PASSWORD_TOKEN_SECONDS = 60 * 60
+export const RESET_PASSWORD_TOKEN_SECONDS = defaults.password.resetPasswordTokenExpiresIn
 /** Better Auth limiter: base budget per address and path. */
-export const AUTH_LIMITER_MAX = 100
+export const AUTH_LIMITER_MAX = defaults.limiter.max
 /** Better Auth limiter: rolling window in seconds. */
-export const AUTH_LIMITER_WINDOW_SECONDS = 60
+export const AUTH_LIMITER_WINDOW_SECONDS = defaults.limiter.window
 /**
  * Tighter budgets for the endpoints that mint credentials or send mail. The
  * defaults in Better Auth are 3 per 10 seconds for sign-in/up, which is too
  * tight for a real client retry; these are still small enough to matter.
  */
-export const AUTH_LIMITER_RULES = {
-  "/sign-up/email": { window: 60, max: 10 },
-  "/sign-in/email": { window: 60, max: 10 },
-  "/request-password-reset": { window: 60, max: 5 },
-  "/reset-password": { window: 60, max: 5 },
-  "/send-verification-email": { window: 60, max: 5 },
-} as const
+export const AUTH_LIMITER_RULES = defaults.limiter.customRules
 
 /**
  * Exact session cookie name. Better Auth 1.7 always prefixes secure cookies
@@ -63,9 +58,9 @@ export const AUTH_LIMITER_RULES = {
  * advanced.cookies; we set the base name and Better Auth produces this one.
  * Attributes are HttpOnly, Secure, SameSite=Lax, Path=/ (no Domain).
  */
-export const SESSION_COOKIE_NAME = "__Secure-aboiteau_session"
+export const SESSION_COOKIE_NAME = defaults.secureCookie
 /** The base name handed to Better Auth (it adds the `__Secure-` prefix). */
-export const SESSION_COOKIE_BASE_NAME = "aboiteau_session"
+export const SESSION_COOKIE_BASE_NAME = defaults.cookie
 
 /**
  * True when the request carries a session cookie this deployment could read:
@@ -76,7 +71,7 @@ export function hasSessionCookie(request: Pick<Request, "headers">): boolean {
   const cookies = request.headers.get("cookie") ?? ""
   return cookies.split(";").some((part) => {
     const name = part.trim().split("=")[0]
-    return name === SESSION_COOKIE_NAME || name === SESSION_COOKIE_BASE_NAME
+    return authFactory.cookie(name)
   })
 }
 
@@ -137,18 +132,8 @@ function emailOptions(
   const sender = override ?? emailSender(env)
   return {
     emailAndPassword: {
-      enabled: true,
-      minPasswordLength: MIN_PASSWORD_LENGTH,
-      // Sign-up answers pending verification and creates no session; a
-      // duplicate address gets the same synthetic body, so the response is
-      // not an existence oracle. Sign-in of an unverified user is the
-      // EMAIL_NOT_VERIFIED error Better Auth raises.
-      requireEmailVerification: true,
-      autoSignIn: false,
-      // A reset is the recovery path: it must not leave old sessions alive.
-      revokeSessionsOnPasswordReset: true,
-      resetPasswordTokenExpiresIn: RESET_PASSWORD_TOKEN_SECONDS,
-      disableSignUp: !signupEnabled(env, override),
+      ...defaults.password,
+      disableSignUp: authFactory.disableSignup(signupEnabled(env, override)),
       sendResetPassword: async ({ user, token }) => {
         try {
           await sender.send(passwordResetEmail(env, { to: user.email, token, name: user.name ?? undefined }))
@@ -170,10 +155,7 @@ function emailOptions(
           logEvent("auth.email.failed", { kind: "verification" })
         }
       },
-      sendOnSignUp: true,
-      // The verification link is the sign-in: it establishes the session.
-      autoSignInAfterVerification: true,
-      expiresIn: EMAIL_VERIFICATION_TOKEN_SECONDS,
+      ...defaults.verification,
     },
   }
 }
@@ -181,11 +163,8 @@ function emailOptions(
 /** Better Auth's in-isolate limiter; AUTH_RATE_LIMIT is the durable bound. */
 function limiterOptions(env: AuthEnv): NonNullable<BetterAuthOptions["rateLimit"]> {
   return {
-    enabled: env.AUTH_LIMITER_ENABLED !== "false",
-    window: AUTH_LIMITER_WINDOW_SECONDS,
-    max: AUTH_LIMITER_MAX,
-    storage: "memory",
-    customRules: AUTH_LIMITER_RULES,
+    enabled: authFactory.limiter(env.AUTH_LIMITER_ENABLED),
+    ...defaults.limiter,
   }
 }
 
@@ -218,17 +197,22 @@ function databaseHooks(hooks: AuthHooks): BetterAuthOptions["databaseHooks"] {
   }
 }
 
+function assertAuthBindings(env: AuthEnv): asserts env is AuthEnv & {
+  TENANCY: NonNullable<AuthEnv["TENANCY"]>
+  APP_ORIGIN: string
+  BETTER_AUTH_SECRET: string
+} {
+  const error = authFactory.required(env)
+  if (error) throw new AuthConfigError(error)
+}
+
 /**
  * Build the auth instance. Throws AuthConfigError when the secret or origins
  * are missing, so an unconfigured deployment fails closed at request time
  * instead of issuing unsigned sessions.
  */
 export function createAuth(env: AuthEnv, hooks: AuthHooks = {}) {
-  if (!env.TENANCY) throw new AuthConfigError("TENANCY D1 binding is required for auth")
-  if (!env.APP_ORIGIN) throw new AuthConfigError("APP_ORIGIN is required for auth (https origin)")
-  if (!env.BETTER_AUTH_SECRET) {
-    throw new AuthConfigError("BETTER_AUTH_SECRET is required for auth (at least 32 characters)")
-  }
+  assertAuthBindings(env)
   const development = localDevelopmentOrigin(env.APP_ORIGIN)
   const trustedOrigins = trustedAuthOrigins(env)
   const hooksForDatabase = databaseHooks(hooks)
@@ -238,16 +222,13 @@ export function createAuth(env: AuthEnv, hooks: AuthHooks = {}) {
   const db = drizzle(env.TENANCY as D1Database, { schema: authSchema })
 
   const options: BetterAuthOptions = {
-    appName: "Aboiteau",
-    database: drizzleAdapter(db, { provider: "sqlite", schema: authSchema }),
+    appName: defaults.appName,
+    database: drizzleAdapter(db, { provider: defaults.provider, schema: authSchema }),
     ...emailOptions(env, hooks.emailSender),
     rateLimit: limiterOptions(env),
     session: {
-      expiresIn: SESSION_IDLE_SECONDS,
-      updateAge: 0,
-      freshAge: SESSION_IDLE_SECONDS,
-      // Stateless cookie cache would hide a revocation until it expires.
-      cookieCache: { enabled: false },
+      ...defaults.session,
+      cookieCache: { ...defaults.session.cookieCache },
     },
     ...(hooksForDatabase ? { databaseHooks: hooksForDatabase } : {}),
   }
@@ -263,14 +244,11 @@ export function createAuth(env: AuthEnv, hooks: AuthHooks = {}) {
       advanced: {
         // Cloudflare's authoritative client address for the limiter, not a
         // spoofable forwarded header.
-        ipAddress: { ipAddressHeaders: ["cf-connecting-ip"] as string[] },
+        ipAddress: { ipAddressHeaders: [defaults.ipHeader] as string[] },
         cookies: { session_token: { name: SESSION_COOKIE_BASE_NAME } },
       },
     },
-    {
-      mode: development ? "development" : "production",
-      allowInsecureLocalhostDevFallback: development,
-    },
+    { ...(development ? defaults.development : defaults.production) },
   )
   return betterAuth({ ...options, ...secured })
 }
