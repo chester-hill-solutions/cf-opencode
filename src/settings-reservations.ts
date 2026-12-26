@@ -1,10 +1,10 @@
 import { defaultSettings, normalizeSettings, type HarnessSettings, type SettingsDefaults } from "./settings"
+import { settingsInventoryPages, SettingsInventoryUnavailable, type SettingsInventoryReader } from "./settings-inventory-pages"
 import { holdPricingCoversCost, parseHoldPricing, sameHoldPricing, validHoldPricing, type HoldPricing } from "./spend-catalog"
 
 /** Storage operations available to the portable settings reservation policy. */
-export interface SettingsReservationTransaction {
+export interface SettingsReservationTransaction extends SettingsInventoryReader {
   get<T = unknown>(key: string): Promise<T | undefined>
-  list<T = unknown>(options: { prefix?: string; limit?: number }): Promise<Map<string, T>>
   put(key: string, value: unknown): Promise<void>
   delete(key: string): Promise<void>
 }
@@ -126,10 +126,6 @@ function validRetirementState(entry: Record<string, unknown>): boolean {
   return validReason && validTime && typeof entry.released === "boolean" && validReceipt
 }
 
-function isListLimitError(error: unknown): boolean {
-  return error instanceof Error && /list cap exceeded/i.test(error.message)
-}
-
 type ReserveHoldInput = {
   conversationID: string; reservationID: string; costUSD: number; budgetUSD: number; pricing?: HoldPricing; now?: number
 }
@@ -236,30 +232,51 @@ async function priorReservation(
 type ReservationTotals = { kind: "totals"; actualUSD: number; reservedUSD: number }
 type TotalsResult = ReservationTotals | Exclude<ReserveUsageHoldResult, { kind: "granted" | "retired" | "owner_conflict" | "amount_conflict" | "denied" | "invalid_pricing" }>
 
+// Neumaier summation for validated nonnegative charges. Keep the correction
+// across page boundaries, including the transition from legacy to modern holds.
+class UsageSum {
+  private sum = 0
+  private correction = 0
+
+  add(amount: number) {
+    const next = this.sum + amount
+    if (!Number.isFinite(next)) throw new SettingsInventoryUnavailable()
+    this.correction += this.sum >= amount ? (this.sum - next) + amount : (amount - next) + this.sum
+    this.sum = next
+  }
+
+  get value() {
+    return this.sum + this.correction
+  }
+}
+
 export async function reservationTotals(
   transaction: SettingsReservationTransaction,
   conversationID: string,
   date: string,
   now: number,
 ): Promise<TotalsResult> {
-  let rows: Map<string, UsageEntry>
-  try { rows = await transaction.list<UsageEntry>({ prefix: "usage:", limit: 1000 }) }
-  catch (error) { if (isListLimitError(error)) return { kind: "unavailable" }; throw error }
-  if (rows.size >= 1000) return { kind: "unavailable" }
-  const totals: ReservationTotals = { kind: "totals", actualUSD: 0, reservedUSD: 0 }
+  const totals = { actual: new UsageSum(), reserved: new UsageSum() }
   const cutoff = new Date(now - SETTINGS_USAGE_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10)
-  for (const [key, entry] of rows) {
-    const result = collectUsageRow({ totals, key, entry, conversationID, date, cutoff })
-    if (result) return result
+  try {
+    for await (const rows of settingsInventoryPages<UsageEntry>(transaction, "usage:")) {
+      const failure = collectUsagePage(rows, { totals, conversationID, date, cutoff })
+      if (failure) return failure
+    }
+    const failure = await collectReservationHolds(transaction, totals.reserved)
+    if (failure) return failure
+    const actualUSD = totals.actual.value
+    const reservedUSD = totals.reserved.value
+    if (!Number.isFinite(actualUSD + reservedUSD)) return { kind: "unavailable" }
+    return { kind: "totals", actualUSD, reservedUSD }
+  } catch (error) {
+    if (error instanceof SettingsInventoryUnavailable) return { kind: "unavailable" }
+    throw error
   }
-  const holds = await reservationHolds(transaction)
-  if (holds.kind !== "totals") return holds
-  totals.reservedUSD += holds.amount
-  return totals
 }
 
 type UsageRowInput = {
-  totals: ReservationTotals
+  totals: { actual: UsageSum; reserved: UsageSum }
   key: string
   entry: UsageEntry
   conversationID: string
@@ -267,6 +284,14 @@ type UsageRowInput = {
   cutoff: string
 }
 type UsageRowFailure = { kind: "unavailable" | "legacy_owner" | "legacy_usage" }
+
+function collectUsagePage(rows: Map<string, UsageEntry>, context: Omit<UsageRowInput, "key" | "entry">) {
+  for (const [key, entry] of rows) {
+    const failure = collectUsageRow({ ...context, key, entry })
+    if (failure) return failure
+  }
+  return undefined
+}
 
 function collectUsageRow(input: UsageRowInput): UsageRowFailure | undefined {
   if (!validUsageLedgerEntry(input.entry)) return { kind: "unavailable" }
@@ -280,7 +305,7 @@ function collectLegacyUsage(input: UsageRowInput): true | UsageRowFailure | unde
   const owner = legacyReservationOwner(input.key)
   if (owner === input.conversationID) return { kind: "legacy_owner" }
   if (owner === undefined) return undefined
-  input.totals.reservedUSD += positive(input.entry.costUSD)
+  input.totals.reserved.add(positive(input.entry.costUSD))
   return true
 }
 
@@ -298,27 +323,25 @@ function isRetainedLegacyUsage(input: UsageRowInput): boolean {
 
 function addCurrentSpend(input: UsageRowInput): void {
   if (input.key.startsWith(`usage:${input.date}:`) && input.entry.reserved !== true) {
-    if (typeof input.entry.costUSD === "number") input.totals.actualUSD += input.entry.costUSD
+    if (typeof input.entry.costUSD === "number") input.totals.actual.add(input.entry.costUSD)
   }
 }
 
-async function reservationHolds(transaction: SettingsReservationTransaction): Promise<{ kind: "totals"; amount: number } | { kind: "unavailable" }> {
-  let holds: Map<string, { costUSD?: number }>
-  try { holds = await transaction.list<{ costUSD?: number }>({ prefix: "reservation:", limit: 1000 }) }
-  catch (error) { if (isListLimitError(error)) return { kind: "unavailable" }; throw error }
-  if (holds.size >= 1000) return { kind: "unavailable" }
-  let amount = 0
-  for (const entry of holds.values()) {
-    if (!validHold(entry)) return { kind: "unavailable" }
-    amount += positive(entry.costUSD)
+async function collectReservationHolds(transaction: SettingsReservationTransaction, reserved: UsageSum): Promise<{ kind: "unavailable" } | undefined> {
+  for await (const holds of settingsInventoryPages(transaction, "reservation:")) {
+    for (const entry of holds.values()) {
+      if (!validHold(entry)) return { kind: "unavailable" }
+      reserved.add(entry.costUSD)
+    }
   }
-  return { kind: "totals", amount }
+  return undefined
 }
 
 function budgetDenial(actualUSD: number, reservedUSD: number, costUSD: number, budgetUSD: number): ReserveUsageHoldResult | undefined {
   const admittedUSD = actualUSD + reservedUSD + costUSD
+  if (!Number.isFinite(admittedUSD)) return { kind: "unavailable" }
   const toleranceUSD = Number.EPSILON * Math.max(Math.abs(admittedUSD), Math.abs(budgetUSD)) * 2
-  return budgetUSD > 0 && (!Number.isFinite(admittedUSD) || admittedUSD - budgetUSD > toleranceUSD)
+  return budgetUSD > 0 && admittedUSD - budgetUSD > toleranceUSD
     ? { kind: "denied", spentUSD: actualUSD, reservedUSD, budgetUSD }
     : undefined
 }
@@ -472,7 +495,7 @@ export function reserveUsageResponse(result: ReserveUsageHoldResult): Response {
     }, { status: 409 })
     case "denied": return Response.json({ ok: false, code: "budget_exceeded", spentUSD: result.spentUSD,
       reservedUSD: result.reservedUSD, budgetUSD: result.budgetUSD }, { status: 429 })
-    case "unavailable": return Response.json({ ok: false, code: "reservation_unavailable", error: "usage accounting inventory exceeds the supported reservation scan limit", reservation: "unavailable" }, { status: 503 })
+    case "unavailable": return Response.json({ ok: false, code: "reservation_unavailable", error: "usage accounting inventory could not be verified", reservation: "unavailable" }, { status: 503 })
   }
 }
 
@@ -522,9 +545,8 @@ export async function handleSettingsReservationRequest(
   return undefined
 }
 
-interface ReservationSource {
+interface ReservationSource extends SettingsInventoryReader {
   get<T>(key: string): Promise<T | undefined>
-  list<T>(options: { prefix?: string; limit?: number }): Promise<Map<string, T>>
   put(key: string, value: unknown): Promise<void>
   delete(key: string): Promise<boolean>
 }
@@ -533,19 +555,23 @@ interface ReservationStorage {
   transaction<T>(callback: (transaction: ReservationSource) => Promise<T>): Promise<T>
 }
 
-export function settingsReservationTransaction(storage: ReservationSource): SettingsReservationTransaction {
-  return {
+export function settingsReservationTransaction(storage: ReservationSource, paging?: "startAfter"): SettingsReservationTransaction {
+  const transaction: SettingsReservationTransaction = {
     get: <T>(key: string) => storage.get<T>(key),
     list: async <T>({ prefix, limit }: { prefix?: string; limit?: number }) =>
       storage.list<T>({ ...(prefix === undefined ? {} : { prefix }), ...(limit === undefined ? {} : { limit }) }),
     put: (key, value) => storage.put(key, value),
     delete: async (key) => { await storage.delete(key) },
   }
+  // Only native Durable Object callers opt into exclusive cursors on list itself.
+  if (paging === "startAfter") transaction.listPage = page => storage.list(page)
+  else if (storage.listPage) transaction.listPage = storage.listPage.bind(storage)
+  return transaction
 }
 
-export function settingsReservationStorage(storage: ReservationStorage) {
+export function settingsReservationStorage(storage: ReservationStorage, paging?: "startAfter") {
   return {
     transaction: <T>(callback: (transaction: SettingsReservationTransaction) => Promise<T>) =>
-      storage.transaction(transaction => callback(settingsReservationTransaction(transaction))),
+      storage.transaction(transaction => callback(settingsReservationTransaction(transaction, paging))),
   }
 }

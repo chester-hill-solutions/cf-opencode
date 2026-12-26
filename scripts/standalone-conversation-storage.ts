@@ -1,4 +1,5 @@
 import type { KeyValueStorage } from "../src/state"
+import type { SettingsInventoryPage } from "../src/settings-inventory-pages"
 import {
   conversationKeyPrefix, conversationScopeHash, createWakeIndexWriter, WAKE_INDEX_TRANSACTION,
   type WakeIndexAware,
@@ -16,6 +17,7 @@ const MAX_LIST_LIMIT = 1000
 
 export interface StandaloneConversationTransaction extends KeyValueStorage {
   list<T = unknown>(options?: { prefix?: string; limit?: number }): Promise<Map<string, T>>
+  listPage?<T = unknown>(options: SettingsInventoryPage): Promise<Map<string, T>>
 }
 
 export interface StandaloneConversationStorage {
@@ -53,6 +55,22 @@ function checkedKey(key: string): string {
   return key
 }
 
+function listPrefix(prefix: string) {
+  if (typeof prefix !== "string" || prefix.length > 4000 || prefix.includes("\0")) {
+    throw new TypeError("Standalone conversation list prefix is invalid")
+  }
+  return prefix
+}
+
+function scopedRows<T>(rows: Map<string, T>, keyPrefix: string) {
+  const result = new Map<string, T>()
+  for (const [key, value] of rows) {
+    if (!key.startsWith(keyPrefix)) throw new Error("Standalone conversation scope check failed")
+    result.set(key.slice(keyPrefix.length), value)
+  }
+  return result
+}
+
 function scopedTransaction(transaction: StandaloneLedgerTransaction, keyPrefix: string, hash: string, fence: StandaloneLedgerFence): StandaloneConversationTransaction {
   const databaseKey = (key: string) => keyPrefix + checkedKey(key)
   const scoped: StandaloneConversationTransaction & WakeIndexAware = {
@@ -66,23 +84,23 @@ function scopedTransaction(transaction: StandaloneLedgerTransaction, keyPrefix: 
       return transaction.delete(databaseKey(key))
     },
     list<T>(options: { prefix?: string; limit?: number } = {}): Promise<Map<string, T>> {
-      const prefix = options.prefix ?? ""
-      if (typeof prefix !== "string" || prefix.length > 4000 || prefix.includes("\0")) {
-        throw new TypeError("Standalone conversation list prefix is invalid")
-      }
+      const prefix = listPrefix(options.prefix ?? "")
       const limit = options.limit ?? DEFAULT_LIST_LIMIT
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
         throw new RangeError(`Standalone conversation list limit must be between 1 and ${MAX_LIST_LIMIT}`)
       }
-      return transaction.list<T>({ prefix: keyPrefix + prefix, limit }).then(rows => {
-        const scopedRows = new Map<string, T>()
-        for (const [key, value] of rows) {
-          if (!key.startsWith(keyPrefix)) throw new Error("Standalone conversation scope check failed")
-          scopedRows.set(key.slice(keyPrefix.length), value)
-        }
-        return scopedRows
-      })
+      return transaction.list<T>({ prefix: keyPrefix + prefix, limit }).then(rows => scopedRows(rows, keyPrefix))
     },
+  }
+  const page = transaction.listPage?.bind(transaction)
+  if (page) {
+    scoped.listPage = async <T>({ prefix, limit, startAfter }: SettingsInventoryPage) => {
+      const rows = await page<T>({
+        prefix: keyPrefix + listPrefix(prefix), limit,
+        ...(startAfter === undefined ? {} : { startAfter: databaseKey(startAfter) }),
+      })
+      return scopedRows(rows, keyPrefix)
+    }
   }
   scoped[WAKE_INDEX_TRANSACTION] = createWakeIndexWriter(transaction, hash, fence)
   return scoped

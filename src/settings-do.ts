@@ -35,7 +35,7 @@ import {
   usageCutoverReceiptKey as usageCutoverKey,
   validUsageDate,
   handleSettingsAccountingRequest,
-  readUsageCutoverSnapshot,
+  readUsageCutoverSnapshot, usageLedgerInventoryError,
   type OperatorCoverage,
   type UsageAmounts,
   type UsageCutoverReceipt,
@@ -103,7 +103,7 @@ export class Settings extends DurableObject<Env> {
       return response
     })
     this.tail = run.then(() => undefined, () => undefined)
-    return run
+    return run.catch(usageLedgerInventoryError)
   }
 
   override async alarm(): Promise<void> {
@@ -113,7 +113,7 @@ export class Settings extends DurableObject<Env> {
 
   private async handle(request: Request): Promise<Response> {
     const url = new URL(request.url)
-    const accountingResponse = await handleSettingsAccountingRequest(request, settingsReservationStorage(this.ctx.storage), this.env)
+    const accountingResponse = await handleSettingsAccountingRequest(request, settingsReservationStorage(this.ctx.storage, "startAfter"), this.env)
     if (accountingResponse) return accountingResponse
     if (url.pathname === "/slack/canary-thread" && request.method === "POST") return canaryThreadRoute(this.ctx.storage, request)
     if (url.pathname === "/check-conversations" && request.method === "GET") {
@@ -499,7 +499,7 @@ export class Settings extends DurableObject<Env> {
     sessionID: string,
     reservationID: string,
   ): Promise<OperatorReconciliationSnapshot> {
-    const ledger = await settingsReservationStorage(this.ctx.storage).transaction(transaction =>
+    const ledger = await settingsReservationStorage(this.ctx.storage, "startAfter").transaction(transaction =>
       readUsageCutoverSnapshot(transaction, conversationID, reservationID))
     const hold = await this.ctx.storage.get<ReservationHold>(`reservation:${conversationID}`)
     const ownerReceiptID = await this.ctx.storage.get<string>(operatorOwnerKey(conversationID, reservationID))
@@ -743,8 +743,8 @@ export class Settings extends DurableObject<Env> {
     reservationID: string
     expectedSnapshotID: string
   }): Promise<Response> {
-    const result = await this.ctx.storage.transaction(async () => {
-      const transaction = settingsReservationTransaction(this.ctx.storage)
+    const result = await this.ctx.storage.transaction(async txn => {
+      const transaction = settingsReservationTransaction(txn, "startAfter")
       const retiredKey = retiredReservationKey(input.conversationID, input.reservationID)
       const priorRetirement = await transaction.get<ReservationRetirement>(retiredKey)
       // Lost acknowledgements are safe to retry even after the snapshot changed.
@@ -797,8 +797,8 @@ export class Settings extends DurableObject<Env> {
     sessionID: string
     throughSeq: number
   }): Promise<Response> {
-    const result = await this.ctx.storage.transaction(async () => {
-      const transaction = settingsReservationTransaction(this.ctx.storage)
+    const result = await this.ctx.storage.transaction(async txn => {
+      const transaction = settingsReservationTransaction(txn, "startAfter")
       const key = usageCutoverKey(input.conversationID)
       const existing = await transaction.get<UsageCutoverReceipt>(key)
       if (existing) {

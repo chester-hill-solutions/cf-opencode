@@ -46,6 +46,19 @@ phase, cached usage/execution/error details, blockers and allowed actions. Label
 cached provider evidence as last observed, not a fresh completion proof. No provider
 startup, prompt, cursor update, ledger write or conversation-registry write.
 
+**Snapshot capacity.** Admission scans the agent's usage and reservation pages
+within its transaction. The reconciliation snapshot separately bounds the
+evidence retained for one conversation. Its 999 `usage:` entries include
+daily rows in the retention window, legacy `reserve:` keys and daily rows
+marked `reserved: true`. Both hold forms remain relevant across all dates.
+The current hold, cutover receipt and requested retirement are direct reads
+outside this count. The snapshot keeps the same sort order and hash inputs
+across page boundaries. The 1,000th relevant entry or an incomplete scan
+causes Settings to return `503 USAGE_LEDGER_UNAVAILABLE` before a new decision
+can change ownership or balances. A recorded decision still follows its
+existing replay checks. Exposure reports and accountability exports retain
+their independent inventory limits.
+
 **Act:** propose `POST` on that path with
 `{ "action": "retry" | "cancel_before_dispatch", "expectedSnapshotID": "..." }`.
 Validate before forwarding; recompute the relevant snapshot under the admission

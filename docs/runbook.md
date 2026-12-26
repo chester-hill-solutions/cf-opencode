@@ -1383,6 +1383,20 @@ Reset or delete returns `409` while dispatched work or its usage remains unresol
 reconcile the turn before retrying the destructive action. A timeout alone does not
 prove that model work stopped.
 
+**Reservation and reconciliation limits.** For new reservations, Settings pages
+through usage and outstanding holds in one transaction. More than 1,000 rows
+can contribute to admission. An incomplete scan refuses the reservation with
+HTTP `503` and `reservation_unavailable`. A budget denial still returns `429`.
+
+The Settings snapshot for cutover, cancellation and operator reconciliation
+allows up to 999 matching `usage:` entries per conversation. These include
+retained daily amounts and legacy holds of any age. Other conversations and
+the separately read `reservation:` hold consume no slots. On the 1,000th
+matching entry or an incomplete read, Settings returns HTTP `503` with
+`USAGE_LEDGER_UNAVAILABLE`. Preserve holds, receipts and balances. Investigate
+the read failure or escalate the capacity limit before requesting a fresh
+preview. Never delete evidence to make the snapshot fit.
+
 **Foreground accounting policy.** OpenCode starts with fixed runtime config
 `compaction.background: false` and `agents.title.disabled: true`.
 Foreground automatic compaction remains available. Request-derived session titles

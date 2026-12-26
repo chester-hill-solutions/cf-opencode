@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
+import type { SettingsInventoryPage } from "../src/settings-inventory-pages"
 import {
   effectiveDailyBudgetUSD,
   handleSettingsReservationRequest,
@@ -67,7 +68,7 @@ test("portable reservation policy reuses defaults, survives reopen, and retires 
   }
 })
 
-test("portable reservation policy refuses malformed accounting rows and capped inventories", async () => {
+test("portable reservation policy refuses malformed rows and saturated or overflowing strict lists", async () => {
   const directory = await mkdtemp(join(tmpdir(), "settings-reservation-invalid-"))
   await provisionStandaloneConversationStorage(directory)
   const storage = await openStandaloneConversationStorage(directory, "settings-global")
@@ -103,17 +104,23 @@ test("portable reservation policy refuses malformed accounting rows and capped i
         await tx.put(`usage:2026-12-02:row-${index}`, { costUSD: 0 })
       }
     })
-    const capped = await txStorage.transaction(tx => reserveUsageHold(tx, {
+    const reserve = () => txStorage.transaction(tx => reserveUsageHold(tx, {
       conversationID: "new", reservationID: "capped", costUSD: 0.1, budgetUSD: 1,
     }))
-    expect(capped).toEqual({ kind: "unavailable" })
+    expect(await reserve()).toEqual({ kind: "unavailable" })
+    await storage.storage.put("usage:2026-12-02:overflow", { costUSD: 0 })
+    expect(await reserve()).toEqual({ kind: "unavailable" })
+    expect(await storage.storage.get("reservation:new")).toBeUndefined()
+    await storage.storage.delete("usage:2026-12-02:overflow")
+    await storage.storage.delete("usage:2026-12-02:row-999")
+    expect(await reserve()).toMatchObject({ kind: "granted" })
   } finally {
     await storage.close()
     await rm(directory, { recursive: true, force: true })
   }
 })
 
-test("concurrent budget contenders share the transaction that checks and writes holds", async () => {
+test("concurrent SQLite budget contenders check multiple pages and write holds in one transaction", async () => {
   const directory = await mkdtemp(join(tmpdir(), "settings-reservation-race-"))
   await provisionStandaloneConversationStorage(directory)
   const ledger = await openStandaloneConversationStorage(directory, "settings-global")
@@ -126,7 +133,10 @@ test("concurrent budget contenders share the transaction that checks and writes 
   }
   const adapter = settingsReservationStorage(storage)
   try {
-    await storage.put("settings", { dailyBudgetUSD: 0.2 })
+    await adapter.transaction(async tx => {
+      await tx.put("settings", { dailyBudgetUSD: 0.2 })
+      for (let i = 0; i < 1001; i++) await tx.put(`usage:2026-12-02:history-${i}`, { costUSD: 0 })
+    })
     const contender = (suffix: string) => adapter.transaction(async transaction => reserveUsageHold(transaction, {
       conversationID: `concurrent-${suffix}`,
       reservationID: `hold-${suffix}`,
@@ -257,25 +267,27 @@ test("portable accounting replays a durable usage report after reopen without do
   }
 })
 
-test("portable accounting snapshots fail closed when the scoped ledger list is capped", async () => {
+test("cutover allows 999 matching legacy holds across dates despite more than 1000 unrelated rows", async () => {
   const directory = await mkdtemp(join(tmpdir(), "settings-accounting-cap-"))
   await provisionStandaloneConversationStorage(directory)
   const storage = await openStandaloneConversationStorage(directory, "settings-global")
-  const txStorage: SettingsReservationStorage = {
-    transaction: callback => storage.transaction(transaction => callback({
-      get: key => transaction.get(key),
-      list: options => transaction.list(options),
-      put: (key, value) => transaction.put(key, value),
-      delete: async key => { await transaction.delete(key) },
-    })),
-  }
+  const txStorage = settingsReservationStorage(storage)
+  const snapshot = () => handleSettingsAccountingRequest(
+    new Request("https://settings/usage/cutover?conversationID=cap"), txStorage, {},
+  )
+  const holdKey = (index: number) => "usage:" + new Date(Date.UTC(2000, 0, 1 + index)).toISOString().slice(0, 10) + ":reserve:cap"
   try {
     await txStorage.transaction(async tx => {
-      for (let index = 0; index < 1000; index++) await tx.put(`usage:2026-12-02:cap-${index}`, { costUSD: 0 })
+      for (let index = 0; index < 1001; index++) await tx.put(`usage:1999-12-02:cap-${index}`, { costUSD: 0 })
+      for (let index = 0; index < 999; index++) await tx.put(holdKey(index), { costUSD: 1 })
+      await tx.put("reservation:cap", { conversationID: "cap", reservationID: "current", date: "2026-12-02", costUSD: 1 })
     })
-    const response = await handleSettingsAccountingRequest(
-      new Request("https://settings/usage/cutover?conversationID=cap", { method: "GET" }), txStorage, {},
-    )
+    const complete = await snapshot()
+    expect(complete?.status).toBe(200)
+    const body = await complete?.json() as { holds: { key: string }[] }
+    expect(body.holds.map(hold => hold.key)).toEqual(["reservation:cap", ...Array.from({ length: 999 }, (_, index) => holdKey(index))])
+    await storage.storage.put(holdKey(999), { costUSD: 1 })
+    const response = await snapshot()
     expect(response?.status).toBe(503)
     expect(await response?.json()).toEqual({
       error: new UsageLedgerInventoryUnavailable().message,
@@ -295,6 +307,144 @@ const holdPricing = {
   worstCaseUSD: 0.265572,
   basis: "catalog-worst-case-v1" as const,
 }
+
+const pageRequest = {
+  conversationID: "target", reservationID: "attempt", costUSD: 0.25, budgetUSD: 1, now: Date.UTC(2026, 11, 18),
+}
+const oldHold = { conversationID: "first", reservationID: "hold", date: "2025-01-01", costUSD: 0.25 }
+
+for (const inventory of ["usage", "reservation"]) {
+  test(`distributed ${inventory} charges allow an exact fit but reject excess and overflow`, async () => {
+    const { directory, storage } = await portableStorage("settings-distributed-")
+    const adapter = settingsReservationStorage(storage)
+    const reserve = (costUSD: number, budgetUSD = 1.01) =>
+      adapter.transaction(tx => reserveUsageHold(tx, { ...pageRequest, costUSD, budgetUSD }))
+    try {
+      await adapter.transaction(async tx => {
+        for (let i = 0; i < 1000; i++) {
+          const conversationID = "source-" + String(i).padStart(3, "0")
+          if (inventory === "usage") {
+            await tx.put("usage:2026-12-18:" + conversationID, { costUSD: 0.001, sourced: true })
+          } else {
+            await tx.put("reservation:" + conversationID, { ...oldHold, conversationID, reservationID: "hold-" + i, costUSD: 0.001 })
+          }
+        }
+      })
+      expect(await reserve(0.011)).toEqual({
+        kind: "denied", spentUSD: inventory === "usage" ? 1 : 0, reservedUSD: inventory === "reservation" ? 1 : 0, budgetUSD: 1.01,
+      })
+      expect(await storage.storage.get("reservation:target")).toBeUndefined()
+      expect(await reserve(0.01)).toEqual({ kind: "granted", date: "2026-12-18", reservationID: "attempt" })
+      expect(await storage.storage.get("reservation:target")).toMatchObject({ costUSD: 0.01 })
+
+      await adapter.transaction(async tx => {
+        await tx.delete("reservation:target")
+        for (const suffix of ["000", "999"]) {
+          const key = (inventory === "usage" ? "usage:2026-12-18:" : "reservation:") + "source-" + suffix
+          const row = await tx.get<object>(key)
+          await tx.put(key, { ...row, costUSD: Number.MAX_VALUE })
+        }
+      })
+      expect(await reserve(0.01)).toEqual({ kind: "unavailable" })
+      expect(await reserve(0.01, 0)).toEqual({ kind: "unavailable" })
+      expect(await storage.storage.get("reservation:target")).toBeUndefined()
+    } finally {
+      await storage.close()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+}
+
+test("small old holds remain liabilities alongside a larger legacy reservation", async () => {
+  const { directory, storage } = await portableStorage("settings-mixed-holds-")
+  const adapter = settingsReservationStorage(storage)
+  try {
+    await adapter.transaction(async tx => {
+      await tx.put("usage:2025-01-01:reserve:legacy", { costUSD: 1 })
+      for (let i = 0; i < 1000; i++) {
+        const conversationID = "old-" + i
+        await tx.put("reservation:" + conversationID, { ...oldHold, conversationID, reservationID: "hold-" + i, costUSD: 1e-17 })
+      }
+    })
+    const result = await adapter.transaction(tx => reserveUsageHold(tx, { ...pageRequest, costUSD: 0.01, budgetUSD: 1.01 }))
+    expect(result).toEqual({ kind: "denied", spentUSD: 0, reservedUSD: 1.00000000000001, budgetUSD: 1.01 })
+    expect(await storage.storage.get("reservation:target")).toBeUndefined()
+  } finally {
+    await storage.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a failed or stalled successor page refuses admission without writing even after a short first page", async () => {
+  const { directory, storage } = await portableStorage("settings-page-failure-")
+  const adapter = settingsReservationStorage(storage)
+  try {
+    await storage.storage.put("usage:2026-12-18:first", { costUSD: 0.25 })
+    await storage.storage.put("reservation:first", oldHold)
+    for (const prefix of ["usage:", "reservation:"]) {
+      for (const fault of ["repeat", "throw"]) {
+        let injected = 0
+        const result = await adapter.transaction(tx => {
+          const page = tx.listPage?.bind(tx)
+          if (!page) throw new Error("Expected scoped paging")
+          tx.listPage = async <T>(options: SettingsInventoryPage) => {
+            if (options.prefix !== prefix || !options.startAfter) return page<T>(options)
+            injected++
+            if (fault === "throw" || injected > 1) throw new Error("unreadable continuation")
+            return page<T>({ prefix, limit: options.limit })
+          }
+          return reserveUsageHold(tx, pageRequest)
+        })
+        expect(injected).toBe(1)
+        expect(result).toEqual({ kind: "unavailable" })
+        expect(await storage.storage.get("reservation:target")).toBeUndefined()
+      }
+    }
+    expect(await storage.storage.get("reservation:first")).toEqual(oldHold)
+  } finally {
+    await storage.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("later pages enforce legacy ownership, retained usage, valid prices and all-date holds", async () => {
+  const { directory, storage } = await portableStorage("settings-page-policy-")
+  const adapter = settingsReservationStorage(storage)
+  const reserve = () => adapter.transaction(tx => {
+    const page = tx.listPage?.bind(tx)
+    if (!page) throw new Error("Expected scoped paging")
+    tx.listPage = <T>(options: SettingsInventoryPage) => page<T>({ ...options, limit: 1 })
+    return reserveUsageHold(tx, pageRequest)
+  })
+  try {
+    await storage.storage.put("usage:2025-01-01:first", { costUSD: 50 })
+    await storage.storage.put("usage:2026-12-18:first", { costUSD: 0.25 })
+    await storage.storage.put("reservation:first", oldHold)
+    const cases = [
+      ["usage:2025-01-02:reserve:target", { costUSD: 1 }, "legacy_owner"],
+      ["usage:2026-12-17:target", { input: 1 }, "legacy_usage"],
+      ["usage:2026-12-18:last", { costUSD: -1 }, "unavailable"],
+      ["reservation:last", { ...oldHold, conversationID: "last", pricing: holdPricing }, "unavailable"],
+    ] as const
+    for (const [key, value, kind] of cases) {
+      await storage.storage.put(key, value)
+      expect(await reserve()).toEqual({ kind })
+      expect(await storage.storage.get("reservation:target")).toBeUndefined()
+      await storage.storage.delete(key)
+    }
+    await storage.storage.put("usage:2025-01-02:reserve:other", { costUSD: 0.25 })
+    await storage.storage.put("reservation:last", { ...oldHold, conversationID: "last" })
+    expect(await reserve()).toEqual({ kind: "denied", spentUSD: 0.25, reservedUSD: 0.75, budgetUSD: 1 })
+    expect(await storage.storage.get("reservation:target")).toBeUndefined()
+    await storage.storage.delete("reservation:last")
+    const grant = await reserve()
+    expect(grant).toEqual({ kind: "granted", date: "2026-12-18", reservationID: "attempt" })
+    expect(await reserve()).toEqual(grant)
+  } finally {
+    await storage.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
 
 async function portableStorage(prefix: string) {
   const directory = await mkdtemp(join(tmpdir(), prefix))
