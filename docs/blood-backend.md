@@ -7767,3 +7767,36 @@ limit, it took 1.947 seconds. Typecheck, Blood lint and quality checks passed.
 The lint ratchet also captured earlier improvements in Slack interaction
 handling and the preflight test fixture. The 40-token duplication limit fell
 from 37 to 32 clones and from 309 to 272 duplicated lines.
+
+### Conversation budget hold transitions
+
+Blood decides whether to reuse a proposal, acknowledge a repeated date,
+write a change or refuse it. The scalar step interface asks for one observation
+at a time. Dispatch checks truthiness before asking for a queue ID. Denial
+and cancellation require literal false; operator reconciliation requires
+literal true. Release compares only the ID and origin day.
+
+ConversationStore still serializes the read, decision and write. The host
+compares original JavaScript values, keeps markers and proposals by reference,
+and spreads records only on writes. Cancellation reads phase again after the
+spread so an absent phase stays absent. Successful dispatch uses the existing
+turn helper, including its clock and queue updates.
+
+Against `f8740690`, 5,653 transaction callback traces matched across the seven
+methods, including injected getter failures, missing and malformed flags,
+queue heads, phase changes, property ownership and reference identity.
+Another 735 traces compared paired concurrent operations with storage faults
+at each read or write, including recovery on the next transaction.
+The zero-import module grew by 619 bytes to 19,422,783 bytes (SHA-256
+`e2557db90b26128b43cddf7449adfad2c11fa85620c61770e5f2bbeeee102277`).
+
+Median process CPU time per call in Bun, in µs (original → port): reuse
+0.374 → 0.470, repeated date 0.592 → 0.816, dispatch 10.636 → 10.928,
+release 0.802 → 1.107, reconciliation 0.874 → 1.690, denial 0.868 → 1.343,
+cancellation 0.805 → 1.454. Each path used the serialized store with a
+fixed in-memory snapshot, no-op writes and a fixed clock. Five warmups
+preceded 15 alternating batches of 2,000. Concurrent host load made wall
+time noisy; these numbers exclude real storage latency.
+
+Three focused native Blood tests, 45 Bun tests and 60 Workers tests across
+nine Workers files passed. Workers ran with `--maxWorkers=1`.

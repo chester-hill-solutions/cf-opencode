@@ -404,3 +404,55 @@ describe("ConversationStore", () => {
     expect((await store.get()).seen).toEqual(["evt_1"])
   })
 })
+
+describe("budget hold transactions", () => {
+  test("concurrent retries share the persisted proposal and repeated dates skip writes", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const [first, retry] = await Promise.all([store.ensureBudgetReservation("r\ud800"), store.ensureBudgetReservation("other")])
+    expect(retry).toBe(first)
+    expect(Object.hasOwn(first, "date")).toBe(false)
+    expect(await store.setBudgetReservationDate("r\ufffd", "day")).toBe(false)
+    expect(await store.setBudgetReservationDate(first.reservationID, "day")).toBe(true)
+    const saved = storage.map.get("state")
+    expect(await store.setBudgetReservationDate(first.reservationID, "day")).toBe(true)
+    expect(storage.map.get("state")).toBe(saved)
+    expect(await store.clearUndispatchedBudgetProposal(first)).toBe(false)
+  })
+
+  test("strict dispatch flags and failed ownership checks leave later getters untouched", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const late = new Error("late read")
+    const hold = { reservationID: "r", dispatched: 0, get date(): string { throw late } }
+    const before = { budgetReservation: hold }
+    storage.map.set("state", before)
+    expect(await store.setBudgetReservationDate("r", "day")).toBe(false)
+    expect(await store.clearDeniedBudgetProposal("r")).toBe(false)
+    expect(await store.markBudgetReservationDispatched("other", "day", undefined, {
+      get queueID(): string { throw late },
+    })).toBe(false)
+    await expect(store.clearBudgetReservation("r", "day")).rejects.toBe(late)
+    expect(storage.map.get("state")).toBe(before)
+    expect(Object.is(await store.ensureBudgetReservation("retry"), hold)).toBe(true)
+  })
+
+  test("clears preserve absent phase and exact reconciliation marker", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const proposal = await store.ensureBudgetReservation("r")
+    expect(await store.clearUndispatchedBudgetProposal(proposal)).toBe(true)
+    expect(Object.hasOwn(await store.get(), "phase")).toBe(false)
+    expect(Object.hasOwn(await store.get(), "budgetReservation")).toBe(true)
+    const marker = { receiptID: "ack", reservationID: "r", kind: "observed_actual" as const,
+      createdAt: Number.MAX_SAFE_INTEGER, usageDate: "day", actualCostUSD: Number.MIN_VALUE }
+    const input = { reservationID: "r", date: "day", sessionID: "s", marker }
+    for (const dispatched of [1, true]) {
+      storage.map.set("state", { sessionID: "s", budgetReservation: { reservationID: "r", date: "day", dispatched } })
+      expect(await store.clearOperatorReconciledReservation(input)).toBe(dispatched === true)
+    }
+    const state = await store.get()
+    expect(state.operatorReconciliation).toBe(marker)
+    expect(Object.hasOwn(state, "settlementError")).toBe(true)
+  })
+})
