@@ -1,11 +1,10 @@
 import { expect, test } from "bun:test"
-import { AUTOMATION_PAGE_SIZE } from "../src/automation-index"
 import { backend } from "../src/blood/backend"
 
 test("agent automation registry gates reject oversized pages and mismatched continuations", () => {
   expect(backend.agentAutomationsCursor(2, true)).toBe(false)
-  expect(backend.agentAutomationsSize(null, AUTOMATION_PAGE_SIZE)).toBe(false)
-  expect(backend.agentAutomationsSize(Array(AUTOMATION_PAGE_SIZE + 1), AUTOMATION_PAGE_SIZE)).toBe(false)
+  expect(backend.agentAutomationsSize(null, 3)).toBe(false)
+  expect(backend.agentAutomationsSize(Array(4), 3)).toBe(false)
   expect(backend.agentAutomationsRegistry(true, "a", true, "b")).toBe(false)
   expect(backend.agentAutomationsRegistry(false, null, false)).toBe(false)
   expect(backend.agentAutomationsRegistry(true, "a", true, "a")).toBe(true)
