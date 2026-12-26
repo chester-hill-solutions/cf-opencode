@@ -1,3 +1,4 @@
+import { matchesAgentTool } from "./api-worker-routes.js"
 import { bearerFacts } from "./device-credentials.js"
 import { bool, callJson, callText, jsonForBlood, wasm, writeText } from "./runtime.js"
 import { callFlag } from "./stored-json.js"
@@ -182,6 +183,9 @@ export type AgentToolsPublishResultJson =
   | (AgentToolReplyJson & { action: "publish" })
 
 export const agentToolsBackend = {
+  agentToolRouteMatches(path: string): boolean {
+    return matchesAgentTool(path)
+  },
   agentToolRouteKey(raw: string): { key: string } | { status: 400; body: { error: string } } {
     return JSON.parse(callText(wasm.agent_tool_route_key, raw))
   },

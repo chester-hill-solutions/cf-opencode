@@ -8,6 +8,10 @@ import { backend } from "./blood/backend"
 import type { Env } from "./env"
 import { conversationStub } from "./worker-routes"
 
+export function isAgentToolRoute(path: string): boolean {
+  return backend.agentToolRouteMatches(path)
+}
+
 export function agentToolRoute(request: Request, env: Env): Promise<Response> {
   const plan = backend.agentToolRouteKey(request.headers.get("x-aboiteau-conversation") ?? "")
   if ("status" in plan) return Promise.resolve(Response.json(plan.body, { status: plan.status }))

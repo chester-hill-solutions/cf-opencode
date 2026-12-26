@@ -1,5 +1,5 @@
-import { beforeAuth, conversationEffects, interactionPlan, workerAccess, workerDestination } from "../src/blood/api-worker-routes"
-import { wasm } from "../src/blood/runtime"
+import { preAuthProbes, conversationEffects, interactionPlan, workerAccess, workerDestination } from "../src/blood/api-worker-routes"
+import { wasm, writeText } from "../src/blood/runtime"
 import { expect, test } from "bun:test"
 import { backend } from "../src/blood/backend"
 
@@ -71,13 +71,27 @@ test("conversation effects match exact methods and segment counts", () => {
 
 test("bounded routes preserve exact agent paths and pre-auth probe order", () => {
   for (const name of ["triage", "publish", "code-chat", "commit", "credential-use", "workspace-status"]) {
-    expect(workerDestination("/api/agent/" + name)).toBe("agent")
-    expect(workerDestination("/api/agent/" + name + "/")).toBe("api")
+    const path = "/api/agent/" + name
+    for (const candidate of [path, path + "/", path.slice(4), "/api/agent/unknown"]) {
+      const matches = candidate === path
+      const { pointer, length } = writeText(candidate)
+      expect(Boolean(wasm.agent_tool_route_matches(pointer, length))).toBe(matches)
+      expect(backend.agentToolRouteMatches(candidate)).toBe(matches)
+    }
+    expect(workerDestination(path)).toBe("api")
+    expect(preAuthProbes("api", new URL("https://test" + path))).toEqual(["agent"])
   }
-  expect(workerDestination("/api/agent/unknown")).toBe("api")
-  expect(beforeAuth.api).toEqual(["config", "auth", "transfer", "tenancy"])
-  expect(beforeAuth.mcp).toEqual(["config", "auth", "transfer", "mcp", "tenancy"])
-  for (const route of ["provider", "agent", "automation", "branches"] as const) expect(beforeAuth[route]).toEqual([route])
+  const url = new URL("https://test/api/agent/unknown")
+  expect(preAuthProbes("api", url)).toEqual(["config", "auth", "transfer", "tenancy"])
+  expect(preAuthProbes("mcp", url)).toEqual(["config", "auth", "transfer", "mcp", "tenancy"])
+  for (const route of ["provider", "automation", "branches"] as const) expect(preAuthProbes(route, url)).toEqual([route])
+})
+
+test("public route-step contracts remain callable", () => {
+  const step = backend.workerRouteStep
+  expect(step("setupAuthority", "", 0)).toEqual({ status: 403, error: "operator authorization required" })
+  expect(step("interactionAuthority", "", 1)).toEqual({ status: 401, error: "unauthorized" })
+  expect(step("cancel", "a/b")).toEqual({ effect: "recordForward", url: "https://conversation/turns/a%2Fb/cancel" })
 })
 
 test("setup precedes MCP restrictions and exact session selection defers method reads", () => {

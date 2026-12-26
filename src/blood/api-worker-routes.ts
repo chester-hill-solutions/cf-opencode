@@ -3,10 +3,14 @@ import { callOut, wasm, writePair } from "./runtime.js"
 type Failure = { status: 400 | 401 | 503; error: string }
 type Read = { effect: "fetch" | "recordFetch"; url: string }
 type Bounded = "provider" | "agent" | "automation" | "api" | "branches" | "mcp"
-type Destination = Bounded | "health" | "collector" | "feedback" | "tickets" | "github" | "callback" | "connect" | "slack"
+type Interaction = { effect: "recordForward"; url: string }
+
+type Destination = "health" | "collector" | "feedback" | "tickets" | "github" | "callback" |
+  "provider" | "automation" | "api" | "branches" | "mcp" | "connect" | "slack"
 type Probe = Exclude<Bounded, "api"> | "config" | "auth" | "transfer" | "tenancy"
 type Authority = "api" | "mcp" | "session"
 type Access = {
+  agentPaths: string[]
   beforeAuth: Record<Bounded, Probe[]>
   actors: Record<Authority, { githubCI: boolean; browser: boolean; gates: ("setup" | "restricted")[] }>
   conversation: string
@@ -30,6 +34,9 @@ interface WorkerSteps {
     ready: 200; unavailable: 503; headers: { "cache-control": "no-store" }
   }
   access: Access
+  setupAuthority: { status: 403; error: string } | null
+  interactionAuthority: { status: 401; error: string } | null
+  restrictedDelete: boolean
   apiResource: ({ action: "health" | "usage" | "models" | "check" | "settings" | "onboarding" } |
     { action: "fetch"; path: string; query: boolean }) & { method?: "GET" | "POST" } | null
   settingsTarget: { url: string; method?: "POST" } | { status: 404; error: string }
@@ -58,6 +65,8 @@ interface WorkerSteps {
   workspaceProxy: MethodRefusal | { url: string; body: boolean } | null
   dispatch: DispatchTable
   manualAdmission: boolean
+  operatorPath: boolean
+  reviewAuthority: boolean
   ticketConversation: string
   workspaceHeaders: Record<string, string>
   authProvider: "email" | "slack" | null
@@ -76,6 +85,16 @@ interface WorkerSteps {
   turnAction: "reply" | null
   detail: Read | Failure
   reply: Read | Failure
+  prefix: boolean
+  interaction: "length" | "decode" | null
+  questionLength: "kind" | null
+  questionList: Interaction | null
+  post: "questionSize" | "cancelSize" | null
+  questionSize: "answer" | null
+  cancelSize: "action" | null
+  cancelAction: "cancel" | null
+  answer: Interaction | null
+  cancel: Interaction | null
   forward: "fetch" | { effect: "textFetch"; method: "POST"; headers: { "content-type": string } }
   segment: boolean
 }
@@ -108,7 +127,16 @@ export function workerDestination(pathname: string): Destination {
 }
 
 const access = workerRoutesBackend.workerRouteStep("access")
+export function matchesAgentTool(path: string): boolean {
+  return typeof path === "string" && access.agentPaths.includes(path)
+}
+
 export const beforeAuth = access.beforeAuth
+
+export function preAuthProbes(destination: Exclude<Bounded, "agent">, url: URL) {
+  const route = destination === "api" && matchesAgentTool(url.pathname) ? "agent" : destination
+  return beforeAuth[route]
+}
 
 /** Preserve safeDecode's single leading BOM removal without sharing IDs with Wasm. */
 export function interactionPlan(method: string, suffix: string[]) {
@@ -125,6 +153,12 @@ export function interactionPlan(method: string, suffix: string[]) {
   }
 }
 
+export function conversationPath(pathname: string) {
+  const parts = pathname.split("/").filter(Boolean)
+  const scoped = parts.slice(0, 2).join("/") === access.conversation && Boolean(parts[2])
+  return { scoped, suffix: parts.slice(3) }
+}
+
 function restricted(request: Pick<Request, "method">, scoped: boolean, suffix: string[], path: string) {
   if (scoped && interactionPlan(request.method, suffix)) return true
   return request.method === access.restricted.method && path === access.restricted.suffix
@@ -133,9 +167,7 @@ function restricted(request: Pick<Request, "method">, scoped: boolean, suffix: s
 function deniedAccess(request: Pick<Request, "method">, pathname: string, authority: Authority) {
   const { gates } = access.actors[authority]
   if (!gates.length) return
-  const parts = pathname.split("/").filter(Boolean)
-  const scoped = parts.slice(0, 2).join("/") === access.conversation && Boolean(parts[2])
-  const suffix = parts.slice(3)
+  const { scoped, suffix } = conversationPath(pathname)
   const path = "/" + suffix.join("/")
   for (const gate of gates) {
     if (gate === "setup") {

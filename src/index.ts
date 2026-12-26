@@ -5,7 +5,7 @@ import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
 import { providerChannel, providerIngressError } from "./provider-channel/routes"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
-import { beforeAuth, conversationEffects, workerAccess, workerDestination } from "./blood/api-worker-routes"
+import { preAuthProbes, conversationEffects, workerAccess, workerDestination } from "./blood/api-worker-routes"
 import { backend } from "./blood/backend"
 import { annotate, traceId } from "./telemetry"
 import { checkAlerts } from "./alert-scheduling"
@@ -104,7 +104,7 @@ function isManualAdmission(parts: string[]): boolean {
   return backend.workerRouteStep("manualAdmission", "/" + parts.slice(3).join("/"), Number(parts[1] === "conversations"))
 }
 
-async function apiRoute(request: Request, env: Env, url: URL, { ctx, destination }: { ctx: ExecutionContext; destination: keyof typeof beforeAuth }): Promise<Response> {
+async function apiRoute(request: Request, env: Env, url: URL, { ctx, destination }: { ctx: ExecutionContext; destination: Parameters<typeof preAuthProbes>[0] }): Promise<Response> {
   const handlers = {
     provider: () => providerChannel(request, env, url),
     agent: () => agentToolRoute(request, env),
@@ -116,7 +116,7 @@ async function apiRoute(request: Request, env: Env, url: URL, { ctx, destination
     mcp: () => mcpRoute(request, env, ctx),
     tenancy: () => tenancyAdminRoute(request, env, url),
   }
-  const probes = beforeAuth[destination]
+  const probes = preAuthProbes(destination, url)
   async function next(index: number): Promise<Response> {
     const probe = probes[index]
     if (!probe) return authorizedApi(request, env, url, ctx)

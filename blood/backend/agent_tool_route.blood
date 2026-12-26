@@ -1,5 +1,20 @@
 namespace aboiteau.backend
 
+pub fn public_agent_tool_paths() -> Vec<str> {
+    let paths: Vec<str> = []
+    for suffix in agent_tools_paths() {
+        paths.push("/api$suffix")
+    }
+    paths.push("/api$WA_STATUS_AGENT_PATH")
+    paths
+}
+
+@export("agent_tool_route_matches")
+pub fn agent_tool_route_matches(input: [u8]) -> bool {
+    let .Some(path) = read_text(input) else { return false }
+    public_agent_tool_paths().contains(path)
+}
+
 priv fn agent_tool_route_key_plan(raw: str) -> str {
     let invalid = r#"{"status":400,"body":{"error":"invalid conversation key"}}"#
     let .Some(decoded) = safe_decode_text(raw) else { return invalid }

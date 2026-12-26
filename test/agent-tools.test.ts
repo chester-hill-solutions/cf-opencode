@@ -1,3 +1,5 @@
+import { isAgentToolRoute } from "../src/agent-tool-route"
+import { isConversationInteractionRequest } from "../src/worker-routes"
 import { afterEach, describe, expect, test } from "vitest"
 import { agentToolToken } from "../src/agent-tool-token"
 import { handleAgentTool } from "../src/conversation/agent-tools"
@@ -184,4 +186,14 @@ describe("triage publishing", () => {
     const result = await response.json() as { priority: string }
     expect(result.priority).toBe("failed")
   })
+})
+
+test("public Worker route predicates preserve exact tool and interaction boundaries", () => {
+  expect(isAgentToolRoute("/api/agent/workspace-status")).toBe(true)
+  expect(isAgentToolRoute("/api/agent/workspace-status/")).toBe(false)
+  const request = new Request("https://test", { method: "POST" })
+  const matches = (path: string) => isConversationInteractionRequest(request, new URL("https://test" + path))
+  expect(matches("/api//conversations/key/turns/a%2Fb/cancel")).toBe(true)
+  expect(matches("/api/conversations/key/questions/%EF%BB%BF")).toBe(false)
+  expect(matches("/api/other/key/questions/x")).toBe(false)
 })

@@ -6140,10 +6140,11 @@ and mock I/O. The 18,137,946-byte Wasm has zero imports and SHA-256
 
 ### Public agent tool route
 
-The Worker dispatch table matches `/api` plus one of the five shared
-`agent_tools_paths()` entries or `WA_STATUS_AGENT_PATH`. Direct calls to
-`src/agent-tool-route.ts` skip this check. The handler uses three UTF-8
-exports through `api-agent-tools.ts`. `agent_tool_route_key` runs `safe_decode_text`,
+The Worker classifies agent tools as `api` and checks the exact path after
+body admission. Blood's `public_agent_tool_paths()` supplies both the cached
+access table and the `agent_tool_route_matches` Wasm export. The host uses
+the cached list for `isAgentToolRoute` and `backend.agentToolRouteMatches`.
+Direct calls to `agentToolRoute` skip this check. `agent_tool_route_key` runs `safe_decode_text`,
 consumes one leading BOM as the previous host decoder did, then applies
 `is_conversation_key`. It returns JSON containing `key` or the 400 status
 and error body. Invalid keys resolve before URL parsing or binding access.
@@ -8222,8 +8223,12 @@ credential to Wasm. The interaction rules also supply forwarding targets.
 Only GET selects session context; agent selection delegates method checks
 to its handler. Other requests reach the browser boundary before the API.
 
-Against `f8a970f6`, 6,192 mocked traces matched for handler order, method
+In the initial migration, 6,192 mocked traces against `f8a970f6` matched for handler order, method
 reads, refusals, exceptions, authority flags and cookie merging. Median
 mocked MCP question denial took 3.79 → 1.25 µs over thirteen alternating
-batches of 1,000. Focused tests passed: 21 native, 12 Bun and 80 Workers
-with one worker. The rebuilt Wasm is 19,456,583 bytes.
+batches of 1,000. The compatibility follow-up retained all original
+`workerRouteStep` operations and the `isConversationInteractionRequest`
+predicate, which shares the host matcher with forwarding. All 2,509 Wasm
+export names and kinds matched `f8a970f6`, as did 960 route-step comparisons,
+84 agent paths and 1,152 interaction cases. The rebuilt Wasm is 19,462,325
+bytes. Focused checks passed: 22 native, 13 Bun and 81 Workers tests.

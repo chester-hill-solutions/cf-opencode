@@ -10,19 +10,14 @@ test "worker turn reads delay ID handling and record only details" {
     assert worker_step("reply", "a/b", 0) == r#"{"effect":"fetch","url":"https://conversation/turns/a%2Fb/reply"}"#
 }
 
-test "worker access orders account probes before MCP and tenancy" {
-    let plan = worker_step("access", "", 0)
-    assert plan.contains(r#""mcp":["config","auth","transfer","mcp","tenancy"]"#)
-    assert plan.contains(WORKSPACE_PROJECT_SETUP_INTENT_PATH)
-    assert plan.contains(AM_AUTOMATION_PATH)
-    assert plan.contains(r#""gates":["setup","restricted"]"#)
-    assert plan.contains(r#""session":{"path":"/api/session","method":"GET"}"#)
-    for name in ["triage", "publish", "code-chat", "commit", "credential-use", "workspace-status"] {
-        assert worker_dispatch_table().contains("\"/api/agent/$name\":\"agent\"")
-    }
-}
-
-test "worker proxy segments reject path escapes" {
+test "worker interactions and proxy segments have distinct escape rules" {
+    assert worker_step("prefix", "api/conversations", 0) == "false"
+    assert worker_step("interaction", "POST", 0) == r#""decode""#
+    assert worker_step("post", "turns", 1) == r#""cancelSize""#
+    assert worker_step("cancelSize", "", 3) == r#""action""#
+    assert worker_step("cancelAction", "reply", 0) == "null"
+    assert worker_step("cancel", "a/b", 0) == r#"{"effect":"recordForward","url":"https://conversation/turns/a%2Fb/cancel"}"#
+    assert worker_step("answer", "", 0) == "null"
     assert worker_step("segment", "", 0) == "true"
     assert worker_step("segment", "%2F", 0) == "true"
     for part in [".", "..", "a/b", "a\\b"] {
@@ -63,6 +58,9 @@ test "worker ingress distinguishes exact overrides and manual admission paths" {
     assert worker_step("manualAdmission", "/messages/replay", 1) == "true"
     assert worker_step("manualAdmission", "/messages-old", 1) == "false"
     assert worker_step("manualAdmission", WR_GITHUB_CI_PATH, 0) == "false"
+    assert worker_step("operatorPath", WORKSPACE_PROJECT_SETUP_INTENT_PATH, 1) == "true"
+    assert worker_step("reviewAuthority", "bearer", 0) == "false"
+    assert worker_step("reviewAuthority", "session", 0) == "true"
     assert worker_step("workspaceHeaders", "HEAD", 3) == r#"{"x-work-review-github-ci":"1"}"#
     assert worker_step("ticketConversation", "../bad", 0) == r#""ticket-intake""#
 }
@@ -91,6 +89,9 @@ test "worker operator route flags distinguish passive reads and writes" {
 
 test "worker readiness excludes optional GitHub and guards administrative requests" {
     assert worker_step("health", "", 0).contains(r#""required":["apiToken","vault","checkpoints","settings","identity"]"#)
+    assert worker_step("setupAuthority", "", 0).contains("403")
+    assert worker_step("interactionAuthority", "", 1).contains("401")
+    assert worker_step("restrictedDelete", AM_AUTOMATION_PATH, 0) == "true"
     assert worker_step("conversationKey", "", 0).contains("404")
     assert worker_step("conversationKey", "../", 1).contains("400")
     assert worker_step("conversationKey", "a:b", 1) == "null"
@@ -104,4 +105,14 @@ test "worker forwarding plan includes event cursors and success-only recording" 
     assert plan.contains(r#""cursor":"last-event-id""#)
     assert plan.contains(r#""recordOnSuccess":"PUT""#)
     assert plan.contains(r#""cleanup":"/conversations/delete""#)
+}
+
+test "worker access orders account probes before MCP and tenancy" {
+    let plan = worker_step("access", "", 0)
+    assert plan.contains(r#""mcp":["config","auth","transfer","mcp","tenancy"]"#)
+    assert plan.contains(WORKSPACE_PROJECT_SETUP_INTENT_PATH)
+    assert plan.contains(AM_AUTOMATION_PATH)
+    assert plan.contains(r#""gates":["setup","restricted"]"#)
+    assert plan.contains(r#""session":{"path":"/api/session","method":"GET"}"#)
+    assert plan.contains(std.json.encode<Vec<str>>(public_agent_tool_paths()))
 }
