@@ -5646,3 +5646,21 @@ and exclude remote I/O.
 
 Wasm: 18,101,390 bytes (+26,591), zero imports, SHA-256
 `9068f29988e571de5481d33e38d0a8eb2c57315ffc8c3def1293d280219dff52`.
+
+### Automation schedule
+
+`automation_schedule.blood` compiles the validated local clock or five-field
+cron into calendar and clock masks. It shares the cron parser and matching
+rules, the automation timing error text and the Gregorian civil date helper.
+Only the compact pattern crosses as JSON. The remaining exports take scalars:
+`schedule_start` advances the processed cursor or pauses the search;
+`schedule_day` and `schedule_minute` resume after the previous result
+(NaN starts a pass and marks exhaustion); `schedule_disposition` applies
+activation, end-of-year-9999, direction and five-minute lateness gates.
+
+`src/automation-schedule.ts` retains Zod, native date validation and Intl.
+It runs the forward pass before the backward pass, samples offsets around
+each requested day and submits only the first successful round trip in
+descending offset order. A rejected first fold consumes that minute; a gap
+or skipped day resumes the search. No timezone database, host imports or
+per-search mutable state are required in Wasm.

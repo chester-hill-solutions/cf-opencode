@@ -1,0 +1,108 @@
+namespace aboiteau.backend
+
+// The host supplies validated instants and Gregorian wall clocks in milliseconds.
+// No persistent Wasm state: a search resumes with its previous day or local minute.
+priv const SCH_DAY: f64 = 86400000.0
+priv const SCH_LAST: f64 = 253402300799999.0
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct SchedulePattern {
+    error: str = ""
+    months: u32 = 4095
+    days: u32 = 2147483647
+    week: u32 = 127
+    either: bool = false
+    hours: u32 = 0
+    low: u32 = 0
+    high: u32 = 0
+}
+
+priv fn schedule_pattern(cron: str, hour: u32, minute: u32) -> SchedulePattern {
+    let pattern = SchedulePattern {}
+    if cron.is_empty() {
+        if hour >= 24 || minute >= 60 { return SchedulePattern { error: ATM_INVALID_CRON_ERROR } }
+        pattern.hours = 1u32 << hour
+        if minute < 30 { pattern.low = 1u32 << minute }
+        else { pattern.high = 1u32 << (minute - 30) }
+        return pattern
+    }
+    let .Some(fields) = parse_fields(cron) else { return SchedulePattern { error: ATM_INVALID_CRON_ERROR } }
+    let (months, days, week) = masks_from_fields(fields)
+    pattern.months = months
+    pattern.days = days
+    pattern.week = week
+    pattern.either = fields.either
+    for h in fields.hours { pattern.hours |= 1u32 << h.to_u32() }
+    for m in fields.minutes {
+        if m < 30 { pattern.low |= 1u32 << m.to_u32() }
+        else { pattern.high |= 1u32 << (m - 30).to_u32() }
+    }
+    pattern
+}
+
+@export("schedule_pattern")
+pub fn wasm_schedule_pattern(input: [u8], hour: u32, minute: u32, mut out: [u8]) -> i32 {
+    let .Some(cron) = read_text(input) else { return -2 }
+    write_text(std.json.encode<SchedulePattern>(schedule_pattern(cron, hour, minute)), mut out)
+}
+
+priv fn schedule_midnight(local: f64) -> f64 {
+    std.f64.floor(local / SCH_DAY) * SCH_DAY
+}
+
+// A missing cursor is -Infinity. A paused rule returns NaN only after validation.
+@export("schedule_start")
+priv fn schedule_start(enabled: bool, scheduled: bool, cron: bool, timed: bool, cursor: f64) -> f64 {
+    if !enabled || !scheduled { return std.f64.NAN }
+    if cron && timed { cursor + 60000.0 } else { schedule_midnight(cursor) + SCH_DAY }
+}
+
+// NaN starts a pass and signals exhaustion. Keep the original horizon even
+// when a matching day fails every Intl round trip (e.g. Apia, 2011-12-30).
+@export("schedule_day")
+priv fn schedule_day(months: u32, days: u32, week: u32, either: bool, now_local: f64, active_local: f64, earliest: f64, future: bool, previous: f64) -> f64 {
+    let today = schedule_midnight(now_local)
+    let first = schedule_midnight(if earliest > active_local { earliest } else { active_local })
+    let last = schedule_midnight(SCH_LAST)
+    let start = if future {
+        if first > today { first } else { today }
+    } else {
+        if today < last { today } else { last }
+    }
+    let step = if future { SCH_DAY } else { -SCH_DAY }
+    let day = if std.f64.is_finite(previous) { previous + step } else { start }
+    while day >= first && day <= last && std.f64.abs(day - start) <= 3294.0 * SCH_DAY {
+        let index = (day / SCH_DAY).to_i64()
+        let (_, month, date) = civil_from_days(index)
+        if matches_masks(months, days, week, either, month, date, (index + 4) % 7) { return day }
+        day += step
+    }
+    std.f64.NAN
+}
+
+// The most permissive offset bounds the search before any round trips.
+@export("schedule_minute")
+priv fn schedule_minute(hours: u32, low: u32, high: u32, day: f64, earliest: f64, now: f64, offset: f64, future: bool, previous: f64) -> f64 {
+    let step = if future { 60000.0 } else { -60000.0 }
+    let local = if std.f64.is_finite(previous) { previous + step }
+        else if future { day } else { day + SCH_DAY - 60000.0 }
+    while local >= day && local < day + SCH_DAY {
+        if local >= earliest && (local - offset > now) == future {
+            let index = ((local - day) / 60000.0).to_u32()
+            let minute = index % 60
+            let mask = if minute < 30 { low } else { high }
+            if ((hours >> (index / 60)) & 1) != 0 && ((mask >> (minute % 30)) & 1) != 0 { return local }
+        }
+        local += step
+    }
+    std.f64.NAN
+}
+
+// Only the first successful round trip reaches this gate, even on rejection.
+@export("schedule_disposition")
+priv fn schedule_disposition(candidate: f64, active: f64, now: f64, future: bool, catch_up: bool) -> i32 {
+    if candidate < active || candidate > SCH_LAST || (candidate > now) != future { return 0 }
+    if future { return 1 }
+    if now - candidate <= 300000.0 { return 2 }
+    if catch_up { 3 } else { 4 }
+}
