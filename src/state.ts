@@ -20,7 +20,7 @@ import { clearRequest, rememberBatch, reuseNotification, syncSnapshot, updateNot
 import { freshWorkspaceRepositoryState, repositoryAcknowledgement, repositorySelection } from "./blood/state-repository.js"
 import { defaultDepth, freshActivity, queueInsertion, validActivityTime, cancellationTarget, claimedHead, eligibleTurn, failurePhase, idleAfterRemoval, ownsHead, recordFailure, settleCancellation, settlement } from "./blood/state-queue.js"
 import { holdDecision, reuseHold } from "./blood/state-holds.js"
-import { commandCode, eventPolicy, validEventID } from "./blood/state-events.js"
+import { archiveCandidate, commandCode, eventPolicy, hasTurnOutput, latestReply, validEventID } from "./blood/state-events.js"
 import { benignTombstone, claimedHistory, hasBenignSlackControlHistory, purgeTombstones } from "./state-events.js"
 export { hasBenignSlackControlHistory, isBenignSlackControlTombstones } from "./state-events.js"
 import type { WorkOrder } from "./work-order"
@@ -60,16 +60,15 @@ export type WorkspaceRepositorySelectionResult = {
   binding?: WorkspaceRepositoryBinding
 }
 
-const EVENT_LIMIT = 200
 export const TURN_REPLY_PREFIX = "turnReply:"
 const TURN_WORK_ORDER_PREFIX = "turnWorkOrder:"
 type ArchivedWorkOrder = { turnID: string; order: WorkOrder }
 
 function removedTurnArchiveKeys(previous: readonly TurnRecord[] = [], next: readonly TurnRecord[] = []): string[] {
   const retained = new Set(next.map(turn => turn.id))
-  return previous.filter(turn => !retained.has(turn.id)).flatMap(turn => [
+  return previous.filter(turn => eventPolicy.discard(retained.has(turn.id))).flatMap(turn => [
     TURN_REPLY_PREFIX + turn.id,
-    ...(turn.hasWorkOrder ? [TURN_WORK_ORDER_PREFIX + turn.id] : []),
+    ...(eventPolicy.discardWorkOrder(Boolean(turn.hasWorkOrder)) ? [TURN_WORK_ORDER_PREFIX + turn.id] : []),
   ])
 }
 
@@ -164,12 +163,9 @@ export class ConversationStore {
       // Workspace controls can destroy resettable state. Their intake identity
       // therefore survives reset, including failures before a discard POST.
       const command = commandCode(benignControl)
-      if (command === 2) {
+      if (eventPolicy.workspace(command)) {
         const key = workspaceControlEventKey(eventID), prior = await this.storage.get(key)
-        if (prior !== undefined) {
-          if (parseWorkspaceControlEvent(prior).eventID !== eventID) throw new Error("Invalid workspace event identity")
-          return false
-        }
+        if (eventPolicy.replay(command, prior !== undefined, () => parseWorkspaceControlEvent(prior).eventID === eventID)) return false
         await this.storage.put(key, { schemaVersion: 1, eventID, at: Date.now() } satisfies WorkspaceControlEvent)
       }
       if (await this.isTombstoned(eventID)) return false
@@ -228,8 +224,8 @@ export class ConversationStore {
   async advance(to: ConversationPhase): Promise<boolean> {
     return this.transact((state) => {
       const from = state.phase ?? "idle"
-      if (from === to) return { result: true }
-      if (!canTransition(from, to)) return { result: false }
+      const action = eventPolicy.advance(from === to, () => canTransition(from, to))
+      if (action !== 2) return { result: action === 1 }
       return { next: { ...state, phase: to }, result: true }
     })
   }
@@ -515,11 +511,11 @@ export class ConversationStore {
       const seq = (current ?? 0) + 1
       const log = stored ?? []
       log.push({ seq, event })
-      const replies = await this.evictedReplies(log.slice(0, -EVENT_LIMIT))
+      const replies = await this.evictedReplies(log.slice(0, -eventPolicy.window))
       // Move replies into storage keyed by turn in the same batch as trimming the log.
       await Promise.all([
         this.storage.put("seq", seq),
-        this.storage.put("events", log.slice(-EVENT_LIMIT)),
+        this.storage.put("events", log.slice(-eventPolicy.window)),
         ...[...replies].map(([id, reply]) => this.storage.put(TURN_REPLY_PREFIX + id, reply)),
       ])
       return seq
@@ -529,12 +525,12 @@ export class ConversationStore {
   private async evictedReplies(entries: StoredEventEntry[]): Promise<Map<string, string>> {
     const replies = new Map<string, string>()
     for (const { event } of entries) {
-      if (event.type === "assistant" && event.turnID) replies.set(event.turnID, event.text)
+      if (archiveCandidate(event)) replies.set(event.turnID, event.text)
     }
     if (replies.size) {
       const retained = new Set((await this.read()).turns?.map(turn => turn.id))
       for (const id of replies.keys()) {
-        if (!retained.has(id)) replies.delete(id)
+        if (eventPolicy.discard(retained.has(id))) replies.delete(id)
       }
     }
     return replies
@@ -548,9 +544,9 @@ export class ConversationStore {
       if (!turn) return undefined
       const [events, workOrder] = await Promise.all([this.eventsAfter(0), includeWorkOrder ? this.turnWorkOrder(turn) : undefined])
       const cursor = events.at(-1)?.seq ?? 0
-      const latest = events.reverse().find(({ event }) => event.turnID === id && event.type === "assistant")?.event
-      const reply = latest?.type === "assistant" ? latest.text : await this.storage.get<string>(TURN_REPLY_PREFIX + id)
-      const hasOutput = reply !== undefined || events.some(({ event }) => event.turnID === id)
+      const latest = latestReply(events, id)
+      const reply = latest ? latest.text : await this.storage.get<string>(TURN_REPLY_PREFIX + id)
+      const hasOutput = hasTurnOutput(reply, events, id)
       return { state, turn, reply, cursor, hasOutput, workOrder }
     })
   }

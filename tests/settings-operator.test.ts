@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import {
-  operatorAggregate, operatorBlockers, operatorPreview, projectedDay, replayOperator,
+  operatorAggregate, operatorBlockers, operatorGuard, operatorOwns, operatorPreview, projectedDay, replayOperator,
 } from "../src/blood/api-settings-operator.js"
 import type { OperatorReconciliationProposal } from "../src/operator-reconciliation.js"
 
@@ -85,4 +85,33 @@ test("aggregate preserves opening identity and rejects overflow before opening i
   expect(operatorAggregate({ ...amounts, input: Number.MAX_VALUE }, { ...proposal, input: Number.MAX_VALUE })).toBeUndefined()
   expect(operatorAggregate({ ...amounts, input: JSON.parse('"1"') }, proposal)).toBeUndefined()
   expect(() => operatorAggregate({ ...amounts, input: JSON.parse("1", () => 1n) }, proposal)).toThrow(TypeError)
+})
+
+test("live ownership stops at the first mismatch and import guards preserve truthiness", () => {
+  const hold = { conversationID: "c", reservationID: "r", date, costUSD: 0 }
+  expect(operatorOwns(hold, proposal)).toBe(true)
+  expect(operatorOwns({ ...hold, reservationID: "other", get date(): never { return unreachable() } }, proposal)).toBe(false)
+  expect(operatorOwns({ ...hold, date: "other", get costUSD(): never { return unreachable() } }, proposal)).toBe(false)
+  expect(operatorGuard("hold", false)).toEqual({ conflict: "hold-owner" })
+  expect(operatorGuard("retirement", {})).toEqual({ conflict: "retired" })
+  expect(operatorGuard("aggregate", true)).toEqual({ conflict: "legacy-source" })
+  expect(operatorGuard("source", 0)).toBeUndefined()
+  expect(operatorGuard("source", {})).toEqual({ conflict: "source-exists" })
+  expect(operatorGuard("coverage", "yes")).toEqual({ conflict: "coverage-exists" })
+  expect(operatorGuard("overflow", undefined)).toEqual({ conflict: "overflow" })
+})
+
+test("historical openings skip serialization for sourced rows and follow JS addition order", () => {
+  const reads: string[] = []
+  const row = { ...amounts, sourced: true, legacyOpening: amounts, toJSON: unreachable } as const
+  const next = operatorAggregate(row, {
+    ...proposal,
+    get actualCostUSD() { reads.push("cost"); return 4 },
+    get input() { reads.push("input"); return 5 },
+    get output() { reads.push("output"); return 6 },
+  })
+  expect(reads).toEqual(["cost", "input", "output"])
+  expect(next).toEqual({ ...row, costUSD: 5, input: 7, output: 9 })
+  expect(operatorAggregate({ ...amounts, sourced: false, costUSD: 0, input: 0, output: 0, legacyOpening: amounts },
+    proposal)?.legacyOpening).toBe(amounts)
 })

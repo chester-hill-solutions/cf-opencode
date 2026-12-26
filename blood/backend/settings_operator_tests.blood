@@ -9,7 +9,7 @@ test "settings_operator projected attribution and finite aggregate" {
 }
 
 test "settings_operator guard priority and ordered effects" {
-    assert OPERATOR_POLICY.contains(r#"[["changed","snapshot"],["blocked","blocked"],["date","date"]]"#)
+    assert OPERATOR_POLICY.contains(r#"[["changed","snapshot"],["blocked","blocked","blockers"],["date","date"]]"#)
     assert OPERATOR_POLICY.contains(r#"["aggregate","source","coverage"]"#)
     assert OPERATOR_POLICY.contains(r#"["release","retirement","receipt","owner"]"#)
 }
@@ -19,4 +19,10 @@ test "settings_operator replay compares only fields not covered by the lookup" {
     assert operator_replay(false, false) == "null"
     assert operator_replay(true, true) == r#"["receiptID"]"#
     assert operator_replay(false, true) == r#"["conversationID","reservationID"]"#
+}
+
+test "settings_operator live hold, import polarity and lazy historical reads" {
+    assert OPERATOR_POLICY.contains(r#""owned":["present","owner","origin","cost"]"#)
+    assert OPERATOR_POLICY.contains(r#""rejectWhen":{"hold":false,"retirement":true,"aggregate":true,"source":true,"coverage":true,"overflow":false}"#)
+    assert OPERATOR_POLICY.contains(r#""historical":[["sourced",false],["positive",true]]"#)
 }

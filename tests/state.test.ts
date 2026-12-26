@@ -229,7 +229,7 @@ describe("ConversationStore", () => {
     for (let i = 0; i < 250; i++) await store.appendEvent({ type: "settled" })
     const all = await store.eventsAfter(0)
     expect(all.length).toBe(200)
-    expect(all[all.length - 1]!.seq).toBe(250)
+    expect(all.at(-1)?.seq).toBe(250)
   })
 
   test("caps the dedupe list", async () => {
@@ -520,4 +520,61 @@ test("legacy state normalization keeps native identities and patch refusal order
     .rejects.toThrow("Slack control provenance requires a claimed control event")
   await expect(store.patch({ workspaceRepositoryImport: undefined }))
     .rejects.toThrow("Workspace repository binding conflicts with existing workspace state.")
+})
+
+describe("state history decisions", () => {
+  test("rollover retains only the last reply per surviving turn without inspecting skipped fields", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const id = "a"
+    const text = "\ud800\0private"
+    storage.map.set("state", { turns: [{ id }] })
+    storage.map.set("events", [
+      { event: { type: "reset", get turnID() { throw new Error("wrong kind") } } },
+      { event: { type: "assistant", turnID: "", get text() { throw new Error("missing turn") } } },
+      { event: { type: "assistant", turnID: "gone", text: "expired" } },
+      { event: { type: "assistant", turnID: id, text: "old" } },
+      { event: { type: "assistant", turnID: id, text } },
+      ...Array.from({ length: 199 }, (_, i) => ({ seq: i + 1, event: { type: "reset" } })),
+    ])
+    storage.map.set("seq", 199)
+    await store.appendEvent({ type: "settled" })
+    expect(storage.map.has("turnReply:gone")).toBe(false)
+    expect(await store.readTurnOutput(id)).toMatchObject({ cursor: 200, reply: text, hasOutput: true })
+    await store.appendEvent({ type: "assistant", turnID: id, text: "" })
+    await store.appendEvent({ type: "settled", turnID: id })
+    expect(await store.readTurnOutput(id)).toMatchObject({ cursor: 202, reply: "", hasOutput: true })
+  })
+
+  test("reads live identity before kind and rechecks kind before touching text", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    storage.map.set("state", { turns: [{ id: "a" }, { id: "b" }] })
+    let kinds = 0
+    storage.map.set("events", [
+      { seq: 1, event: { turnID: "a", get type() { return ++kinds === 1 ? "assistant" : "reset" },
+        get text() { throw new Error("changed kind") } } },
+      { seq: 2, event: { turnID: "other", get type() { throw new Error("wrong turn") } } },
+    ])
+    expect(await store.readTurnOutput("a")).toMatchObject({ hasOutput: true, reply: undefined })
+    expect(kinds).toBe(2)
+    expect(await store.readTurnOutput("b")).toMatchObject({ hasOutput: false })
+  })
+
+  test("equal phases and workspace retries leave storage intact; mismatches fail closed", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const state = { phase: "settling" }
+    storage.map.set("state", state)
+    expect(await store.advance("settling")).toBe(true)
+    expect(storage.map.get("state")).toBe(state)
+    expect(await store.claimEvent("E1", "workspace")).toBe(true)
+    const key = [...storage.map.keys()].find(name => name !== "state")
+    if (!key) throw new Error("missing workspace record")
+    const prior = storage.map.get(key)
+    expect(await store.claimEvent("E1", "workspace")).toBe(false)
+    expect(storage.map.get(key)).toBe(prior)
+    storage.map.set(key, { schemaVersion: 1, eventID: "E2", at: Date.now() })
+    await expect(store.claimEvent("E1", "workspace")).rejects.toThrow("Invalid workspace event identity")
+  })
 })

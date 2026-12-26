@@ -25,6 +25,8 @@ it("prunes expired rows and consumes OAuth state exactly once, including at expi
         "oauth:old": now - 1, "oauth:equal": now, "oauth:bad": "old",
       })
     })
+    expect(await post("oauth-state")).toEqual({ error: "state is required" })
+    expect(await post("oauth-state/consume", "")).toEqual({ error: "state is required" })
     expect(await post("oauth-state", "fresh")).toEqual({ ok: true })
     expect(await post("alerts/check")).toMatchObject({ pruned: 4 })
     const rows = await runInDurableObject(stub, async (_, state) => Object.fromEntries(await state.storage.list()))

@@ -8250,3 +8250,54 @@ runs after the Slack probe. No live Slack requests were made.
 
 Passed 18 native tests, 13 Bun tests, 15 Workers tests, build, check, lint,
 typecheck and quality.
+
+### Settings OAuth state
+
+Blood selects refusal, issue or consumption from two booleans, and supplies
+the storage prefix and missing-state error. The host retains the state value,
+key coercion and storage. Consumption deletes before the existing expiry
+check samples the clock, including on replay and at the expiry boundary.
+
+Against `61294f24`, 2,366 traces matched including coercions, clock order and
+injected failures. Thirteen alternating batches of 1,000 successful mocked
+calls measured 0.90 → 0.67 µs per call. Four native, 57 Settings Bun and six
+Workers tests passed. Build, check, lint, typecheck and quality passed with
+the pre-existing `.board/rb-diff.ts` excluded in scratch configuration.
+
+### Conversation reply archives and history
+
+`state_events.blood` shares the 200-entry window and selects archive
+deletions, reply candidates, workspace replay outcomes and phase no-ops.
+Changed phases still use `canTransition`; turn records still use `turnByID`.
+The new calls receive only command codes and scalar observations. The host
+keeps maps, sets, strict ID comparisons, text and ordered storage operations.
+Eviction reads kind first. Live history reads identity first, rechecks the
+selected kind and scans for other output only when the reply is undefined.
+The host caches the two Blood outcomes per scan step, never event data.
+
+Against `e788db49`, 526 differential cases matched, including injected
+getter and storage exceptions. In 13 alternating batches of 3,000 mocked
+reads of a 200-entry log, median time rose from 6.80 to 8.89 µs for the
+newest hit and from 9.30 to 9.81 µs for the oldest.
+
+Ten native, 85 Bun and 32 Workers tests passed. Build, check, lint,
+typecheck and quality passed with the pre-existing `.board/rb-diff.ts`
+excluded by a temporary ESLint config. The event window test no longer
+needs a non-null assertion, removing one lint allowance.
+
+### Settings operator import and historical opening (2026-12-26)
+
+The existing `settings_operator_policy` export now specifies the live hold
+checks, rejection conditions for retirement and each measured import stage,
+amount field pairs, blocker requirements and preview evidence. Historical
+opening and observation blockers share the same ordered unsourced/positive
+test. The host keeps storage and clock reads lazy, preserves opening object
+identity, and performs spread and JS addition before the finite check.
+The policy requires no new Wasm parameters or private records.
+
+Against `93b9ff8e`, 874 comparisons over 23 scenarios matched getter, storage
+and clock traces, responses, blocker lists and errors, including injected
+failures. Successful measured applies took 3.49 µs before and 3.82 µs after
+in Bun (median of nine alternating 10,000-call batches after two warmups;
+mock storage, snapshot, keys, digest and clock; no response body read).
+The committed Wasm grew by 396 bytes to 19,462,407 bytes.
