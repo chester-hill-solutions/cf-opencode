@@ -5622,3 +5622,26 @@ session window 0.020 → 0.048, stored binding 0.484 → 0.380, API bearer
 0.278 → 0.560. These measurements exclude network and storage latency.
 Zero-import Wasm: 18,289,934 bytes, SHA-256
 `d288c8c389b5174045425f7c3e8102139ef22cb5d56ffa43681770cbb8d584db`.
+
+### Slack OpenID Connect sign-in
+
+`auth_slack.blood` plans route and method precedence, redirect and profile
+validation, nonce reservation, callback checks, consumption, exchange, tenant
+lookup, user resolution and session binding. `src/blood/api-auth-slack.ts`
+passes flags, lengths and public status labels. A pending check uses `-1`;
+the consume outcome distinguishes replay, success and storage failure.
+
+`src/auth-slack.ts` keeps URL and cookie parsing, private field matching,
+Web Crypto, vault access, Better Auth, SQL, HTTP, exceptions and audit data
+on the host. The callback verifies the signature before parsing the payload,
+then checks expiry, redirects and browser binding before consuming. Provider
+errors and missing codes spend the nonce. Binding failure is audited before
+sign-in success and does not invalidate the session.
+
+Against `ac3152f4`, 1,100 mocked Bun comparisons matched, including two
+requests per route case, effect and audit order, response bodies, headers
+(random state nonce normalized) and thrown errors. Median µs/call across
+11 alternating warm batches of 10,000 (original → port): configuration
+0.715 → 0.925, identity 0.117 → 0.115. No external services were contacted.
+Zero-import Wasm: 18,296,053 bytes, SHA-256
+`1ae2e81cf7259d3be627c272fd5d03256b9ef4d20828ea5ceec3069af1e5070c`.
