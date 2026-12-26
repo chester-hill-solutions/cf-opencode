@@ -39,7 +39,7 @@ describe("archive crypto", () => {
       ArchiveCryptoError,
     )
     const tampered = sealed.slice()
-    tampered[tampered.length - 20] ^= 1
+    tampered[tampered.length - 20] = Number(tampered[tampered.length - 20]) ^ 1
     await expect(decryptBytes(tampered, key)).rejects.toBeInstanceOf(ArchiveCryptoError)
   })
 
@@ -75,4 +75,17 @@ describe("archive crypto", () => {
     const sealed = await encryptBytes(plain, key)
     expect(new TextDecoder().decode(sealed)).not.toContain("unique-plaintext-marker")
   })
+})
+
+test("archive readers preserve distinct chunk size and short header rules", async () => {
+  const key = await keyFor()
+  const bytes = await encryptBytes(new Uint8Array([7]), key)
+  const stream = (data: Uint8Array<ArrayBuffer>) =>
+    new Response(new Blob([data]).stream().pipeThrough(decryptTransform(key))).arrayBuffer()
+  const zero = bytes.slice()
+  zero.fill(0, 4, 8)
+  await expect(decryptBytes(zero, key)).rejects.toThrow("archive has an invalid chunk size")
+  expect(new Uint8Array(await stream(zero))).toEqual(new Uint8Array([7]))
+  await expect(decryptBytes(zero.slice(0, 7), key)).rejects.toThrow("archive is truncated")
+  await expect(stream(zero.slice(0, 7))).rejects.toThrow("archive is empty")
 })

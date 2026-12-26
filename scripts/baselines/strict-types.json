@@ -19,7 +19,6 @@
     "tsconfig.tests.json:scripts/workspace-repository.ts:TS2532:Object is possibly 'undefined'.": 1,
     "tsconfig.tests.json:src/slack-images.ts:TS18048:'file' is possibly 'undefined'.": 5,
     "tsconfig.tests.json:src/slack-images.ts:TS2345:Argument of type 'SlackFile | undefined' is not assignable to parameter of type 'SlackFile'.   Type 'undefined' is not assignable to type 'SlackFile'.": 1,
-    "tsconfig.tests.json:tests/archive-crypto.test.ts:TS2532:Object is possibly 'undefined'.": 1,
     "tsconfig.tests.json:tests/fixtures/workspace-check.ts:TS2345:Argument of type 'string | undefined' is not assignable to parameter of type 'string'.   Type 'undefined' is not assignable to type 'string'.": 1,
     "tsconfig.tests.json:tests/fixtures/workspace-check.ts:TS2322:Type 'string | undefined' is not assignable to type 'string'.   Type 'undefined' is not assignable to type 'string'.": 2,
     "tsconfig.tests.json:tests/ui-kit.test.ts:TS2532:Object is possibly 'undefined'.": 1,
