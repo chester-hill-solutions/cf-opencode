@@ -1,0 +1,34 @@
+namespace aboiteau.backend
+
+priv fn manager_result(active: str, role: str, binding: str) -> str {
+    let input = std.bytes.of_str("{\"agent\":{\"tenantID\":\"T\",\"agentID\":\"A\"},\"active\":$active,\"role\":$role,\"binding\":$binding}")
+    let out: [u8; 16] = [0; 16]
+    let n = workspace_manager_abi(input, mut out)
+    assert n > 0
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "workspace manager requires exact active tenant and agent even for a bound admin" {
+    let home = r#"{"tenantID":"T","agentID":"A"}"#
+    for other in [r#"{"tenantID":"t","agentID":"A"}"#, r#"{"tenantID":"T","agentID":"A "}"#] {
+        assert manager_result(other, r#""admin""#, home) == "null"
+        assert manager_result(home, r#""owner""#, other) == "null"
+    }
+}
+
+test "workspace manager prioritizes admin and requires binding for every other role" {
+    let home = r#"{"tenantID":"T","agentID":"A"}"#
+    assert manager_result(home, r#""admin""#, home) == r#""admin""#
+    assert manager_result(home, r#""admin""#, "null") == r#""admin""#
+    for role in ["null", r#""owner""#, r#""member""#, r#""legacy""#, r#""Admin""#] {
+        assert manager_result(home, role, home) == r#""owner""#
+        assert manager_result(home, role, "null") == "null"
+    }
+}
+
+test "workspace manager refuses malformed input and short output" {
+    let out: [u8; 1] = [0; 1]
+    assert workspace_manager_abi(std.bytes.of_str("{}"), mut out) == -2
+    let input = std.bytes.of_str(r#"{"agent":{"tenantID":"T","agentID":"A"},"active":{"tenantID":"T","agentID":"A"},"role":"admin","binding":null}"#)
+    assert workspace_manager_abi(input, mut out) == -1
+}
