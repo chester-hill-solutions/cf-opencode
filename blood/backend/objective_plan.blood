@@ -1,0 +1,131 @@
+namespace aboiteau.backend
+
+// Declaration order is the objective-plan-v1 hash contract.
+@derive(std.Json)
+priv struct PlanOrders {
+    contract: std.json.Value
+    consumer: std.json.Value
+}
+
+@derive(std.Json)
+priv struct PlanInput {
+    runID: str
+    tenantID: str
+    agentID: str
+    repository: str
+    baseBranch: str
+    expectedBaseCommit: str
+    subjectID: str
+    policyRevision: str
+    goal: str
+    checkerSHA256: str
+    spendCeilingUSD: u64
+    orders: PlanOrders
+}
+
+@derive(std.Json)
+priv struct PlanProjection {
+    input: PlanInput
+    contract: BranchTargetEntryOut
+    consumer: BranchTargetEntryOut
+}
+
+priv fn plan_identifier(text: str) -> bool {
+    if text.len() == 0 || text.len() > 128 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if i > 0 && (c == '.' || c == '_' || c == ':' || c == '-') { continue }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+priv fn plan_text(root: std.json.Cursor, key: str, limit: u64) -> Option<str> {
+    let text = trim_js(cursor_string(root, key) ?? "")
+    // Zod 4.6 measures string maxima in Unicode code points.
+    if text.is_empty() { return .None }
+    if text.len() > limit {
+        let count: u64 = 0
+        for _c in text.chars() {
+            count += 1
+            if count > limit { return .None }
+        }
+    }
+    .Some(text)
+}
+
+priv fn plan_order(root: std.json.Cursor) -> Option<std.json.Value> {
+    if !workspace_check_has_exact_fields(root, ["goal", "acceptanceCriteria"], ["context", "constraints"]) { return .None }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for name in ["goal", "acceptanceCriteria", "context", "constraints"] {
+        if cursor_field(root, name).is_none() { continue }
+        keys.push(name.clone())
+        // The portal reserves true for explicit JS undefined.
+        if (name == "context" || name == "constraints") && cursor_bool(root, name) == .Some(true) {
+            values.push(.Null)
+            continue
+        }
+        let limit = if name == "goal" { GOAL_LIMIT } else { DETAIL_LIMIT }
+        let .Some(text) = plan_text(root, name, limit) else { return .None }
+        values.push(.Str { value: text })
+    }
+    .Some(.Object { keys, values })
+}
+
+priv fn plan_parse(root: std.json.Cursor) -> Option<PlanInput> {
+    if !workspace_check_has_exact_fields(root, [
+        "runID", "tenantID", "agentID", "repository", "baseBranch", "expectedBaseCommit",
+        "subjectID", "policyRevision", "goal", "checkerSHA256", "spendCeilingUSD", "orders",
+    ], []) { return .None }
+    let .Some(runID) = cursor_string(root, "runID") else { return .None }
+    let .Some(tenantID) = cursor_string(root, "tenantID") else { return .None }
+    let .Some(agentID) = cursor_string(root, "agentID") else { return .None }
+    let .Some(repository) = cursor_string(root, "repository") else { return .None }
+    let .Some(baseBranch) = cursor_string(root, "baseBranch") else { return .None }
+    let .Some(expectedBaseCommit) = cursor_string(root, "expectedBaseCommit") else { return .None }
+    let .Some(subjectID) = cursor_string(root, "subjectID") else { return .None }
+    let .Some(policyRevision) = cursor_string(root, "policyRevision") else { return .None }
+    let .Some(goal) = plan_text(root, "goal", GOAL_LIMIT) else { return .None }
+    let .Some(checkerSHA256) = cursor_string(root, "checkerSHA256") else { return .None }
+    if !branch_uuid_text(runID) || !valid_tenant_id_text(tenantID) || !valid_tenant_id_text(agentID) ||
+        !workspace_repository_valid_base_commit_text(expectedBaseCommit) { return .None }
+    if !plan_identifier(subjectID) || !plan_identifier(policyRevision) { return .None }
+    if !branch_token_sha256_text(checkerSHA256) || cursor_number(root, "spendCeilingUSD") != .Some(0.0) { return .None }
+    let .Some(orders) = cursor_field(root, "orders") else { return .None }
+    if !workspace_check_has_exact_fields(orders, ["contract", "consumer"], []) { return .None }
+    let .Some(first) = cursor_field(orders, "contract") else { return .None }
+    let .Some(second) = cursor_field(orders, "consumer") else { return .None }
+    let .Some(contract) = plan_order(first) else { return .None }
+    let .Some(consumer) = plan_order(second) else { return .None }
+    .Some(PlanInput {
+        runID, tenantID, agentID, repository, baseBranch, expectedBaseCommit,
+        subjectID, policyRevision, goal, checkerSHA256, spendCeilingUSD: 0, orders: PlanOrders { contract, consumer },
+    })
+}
+
+priv fn plan_target(scope: BranchScopeOut, slot: str) -> Option<BranchTargetEntryOut> {
+    for target in scope.branches {
+        if target.slot == slot { return .Some(target.clone()) }
+    }
+    .None
+}
+
+pub fn objective_plan_result(root: std.json.Cursor) -> str {
+    let .Some(input) = plan_parse(root) else { return "\"objective_invalid_plan\"" }
+    let result = branch_targets_value(BranchGrantOut {
+        tokenSHA256: "", expiresAt: "", runID: input.runID.clone(), tenantID: input.tenantID.clone(),
+        agentID: input.agentID.clone(), repository: input.repository.clone(), baseBranch: input.baseBranch.clone(),
+        expectedBaseCommit: input.expectedBaseCommit.clone(), slots: ["contract", "consumer"],
+    })
+    let .Some(scope) = result.value else { return std.json.encode<str>(result.error) }
+    if scope.repository != input.repository { return "\"objective_noncanonical_repository\"" }
+    let .Some(contract) = plan_target(scope, "contract") else { return "\"objective_target_missing\"" }
+    let .Some(consumer) = plan_target(scope, "consumer") else { return "\"objective_target_missing\"" }
+    std.json.encode<PlanProjection>(PlanProjection { input, contract, consumer })
+}
+
+@export("objective_plan")
+pub fn wasm_objective_plan(input: [u8], mut out: [u8]) -> i32 {
+    write_text(objective_plan_result(std.json.Cursor.new(input)), mut out)
+}

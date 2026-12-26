@@ -1,0 +1,23 @@
+namespace aboiteau.backend
+
+priv fn plan_example(order: str) -> str {
+    let sha = "b".repeat(64)
+    let commit = "a".repeat(40)
+    let text = "{\"runID\":\"00000000-0000-0000-0000-000000000000\",\"tenantID\":\"t\",\"agentID\":\"a\",\"repository\":\"https://github.com/example/repo\",\"baseBranch\":\"main\",\"expectedBaseCommit\":\"${commit}\",\"subjectID\":\"A.:_-\",\"policyRevision\":\"1\",\"goal\":\" g \",\"checkerSHA256\":\"${sha}\",\"spendCeilingUSD\":0,\"orders\":{\"consumer\":${order},\"contract\":${order}}}"
+    objective_plan_result(std.json.Cursor.new(std.bytes.of_str(text)))
+}
+
+test "objective plan projects schema order and trims before code point bounds" {
+    let detail = "😀".repeat(1200)
+    let result = plan_example("{\"constraints\":\" c \",\"acceptanceCriteria\":\" ${detail} \",\"goal\":\" x \"}")
+    assert result.contains("\"contract\":{\"goal\":\"x\",\"acceptanceCriteria\":\"${detail}\",\"constraints\":\"c\"}")
+    assert result.contains("\"slot\":\"consumer\"")
+    assert result.contains("\"goal\":\"g\"")
+    assert plan_example("{\"goal\":\"x\",\"acceptanceCriteria\":\"${detail}a\"}") == "\"objective_invalid_plan\""
+}
+
+test "objective plan requires strict orders and nonblank optional details" {
+    for order in ["null", "{}", "{\"goal\":\"x\",\"acceptanceCriteria\":\"y\",\"context\":\" \"}", "{\"goal\":\"x\",\"acceptanceCriteria\":\"y\",\"extra\":null}"] {
+        assert plan_example(order) == "\"objective_invalid_plan\""
+    }
+}
