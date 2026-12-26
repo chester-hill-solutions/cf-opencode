@@ -6445,3 +6445,103 @@ awaits `text()` before posting. IDs and proxy segments use `safeDecode` once,
 preserving malformed escape refusal, UTF-8 replacement and leading BOM removal.
 IDs use `encode_uri_component` for forwarding. Proxy segments reject decoded
 dots and separators, retain empty strings and stop at the first refusal.
+
+### Vault access
+
+`blood/backend/vault_access.blood` receives only flags. `vault_access_open`
+selects vault passthrough or the missing-key 503. `vault_access_failure`
+plans a 500, adding `VAULT_UNREADABLE` only for reads. A null message slot
+requests the native `Error.message` (including an empty string); other throws
+use the fallback. `vault_access_projection` supplies the `keys` and `value`
+field names once per isolate through `src/blood/api-vault-access.ts`.
+
+`src/vault-access.ts` keeps construction, storage, workspace and key names,
+decrypted values, exceptions and HTTP on the host. It awaits each read once
+and serializes inside the same try block, so a serialization failure follows
+the corresponding read or construction path.
+
+Against `55840d05`, 392 Bun mock comparisons matched across vault identity,
+argument order, sync throws, rejected reads, message getters, JSON edge cases
+and injected response failures. Median µs/call over 11 alternating warm batches
+(original → port): open 0.021 → 0.141 (50,000 calls/batch); missing 0.232 →
+0.420, unreadable 0.469 → 0.811, list 0.356 → 0.532, secret 0.337 → 0.785
+(4,000 each). These measure mock calls and response construction without
+storage, decryption or network I/O. Zero-import Wasm: 18,301,315 bytes,
+SHA-256 `438b86204daa4703f7b360ad103477b77b6f5564a5015884660395c4fcc35f36`.
+
+### Settings credential reads and writes
+
+`credential_read.blood` selects the read path and returns ordered failure
+fields, event names, the non-Error fallback and the write refusal message.
+`src/blood/api-vault-access.ts` passes only success, exception and detail
+flags. Each failure gets fresh fields; the host fills existing slots so a
+missing reason remains absent and an empty native message remains present.
+
+`src/credential-read.ts` keeps Settings HTTP, request serialization, status,
+keys, values, raw details, exceptions and logging on the host. Literal
+`body.value` and `body.error` accesses preserve Bun's null-body diagnostics.
+Only a refused read tolerates a rejected JSON parse. Write transport errors
+propagate; an HTTP refusal logs before throwing.
+
+Against `a78af357`, 748 Bun mock comparisons matched, including getter order,
+own telemetry keys, JSON failures, logger throws and native errors. Median
+µs/call across 11 alternating warm batches of 10,000 (original → port):
+read 0.194 → 0.352, refused read 0.633 → 1.715, write 0.195 → 0.361,
+refused write 1.023 → 2.482. These omit network, storage and log output.
+Zero-import Wasm: 18,303,250 bytes, SHA-256
+`4f1385a598d6d0f719f5a4da81fc0c94ece89667f17b28238d69f0525125985c`.
+
+### Vault namespace and account seed
+
+`blood/backend/vault.blood` supplies the Settings name grammar, workspace
+separator, migration default, onboarding key and refusal messages once per
+isolate. The portal imports only the Wasm runtime. Existing tenancy parsing
+and validation stay in their original order. The new exports receive flags
+only; the host matches Settings names case-insensitively and binds the
+original ID spelling. It keeps DO handles, archive fingerprints, master
+keys, CHS Vault construction, storage and native exceptions.
+
+`vault_route` selects bound agents before requesting tenancy mode. Exact
+onboarding bypasses that read for Settings only. Other unbound Settings
+requests need legacy mode; strict mode throws before opening any handle.
+Unbound seeds select the shared default agent in strict mode and undefined
+in legacy mode. `vault_configured` preserves an empty workspace override
+and disables construction for an empty master key.
+
+Against `cb524cde`, 1,706 Bun mock comparisons matched, including throwing
+mode getters, default-agent identity, malformed names and key errors. Median
+µs/call across 11 alternating warm batches of 10,000 (original → port,
+shared tenancy runtime): bound Settings name 1.255 → 1.122, strict onboarding
+seed 1.087 → 1.106, scoped Settings workspace 1.018 → 1.088. No storage or
+network I/O. Zero-import Wasm: 18,306,592 bytes, SHA-256
+`0639b49138fe55e6c48e7f04b048c7f10c89ab447c374b2f168fa7adcf58202b`.
+
+### Provider channel model
+
+`channel_model_plan` takes structural facts at each effect boundary. The host
+reads the Vault key, requests a grant only on approval, checks authority
+immediately before sending, and records the original upstream status before
+the proxy rewrites it. Only 400, 401, 403, 404, 422 and 429 imply rejection
+on a failed reply. A failed authority check supplies 403. Other failed or
+unreadable replies leave the outcome unknown.
+
+The host retains the bounded JSON reader, typed projection and finish-reason
+enum, measures tool identifiers and checks the escaped secret against the
+serialized public result. Blood checks the choice, assistant, tool, usage and
+secret facts before reporting. No credentials, identifiers, arguments or
+message strings cross this ABI. `channel_model_cost` accepts five binary64
+counts and returns -1 on invalid usage. It shares the accounting count check
+and preserves Luna's cache-write arithmetic, 272,000-token threshold and
+unrounded result. `channel_model_reservation` returns USD 0.266.
+
+Reservation denial returns the ledger status before reading JSON. A successful
+hold needs an acknowledged matching ID and a truthy date. Charged settlement
+requires a usage acknowledgement before release; uncharged settlement goes
+straight to release. The host keeps the ledger bodies, native JSON exceptions
+and transport failures.
+
+Against `2089ba24`, 363 synthetic Bun inference and 195 ledger comparisons matched.
+Median
+µs per mocked call across 11 alternating warm batches of 200: original 411.87,
+Blood 413.92. No live provider or storage calls. Zero-import Wasm: 18,340,831
+bytes, SHA-256 `4d27f1c80de5de5a3bd709026e73ae27508a13fb711af9238b54fa6443fe8375`.

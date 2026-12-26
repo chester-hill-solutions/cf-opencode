@@ -165,14 +165,6 @@ const LEGACY_ALLOWANCES: LegacyAllowance[] = [
         reason: "legacy vault namespace for un-namespaced conversations" },
     ],
   },
-  {
-    legacy: "legacyModeBranch",
-    description: "The explicit TENANCY_MODE=legacy migration branches, never an error fallback.",
-    sites: [
-      { file: "src/vault.ts", line: 'if (key === PRE_TENANT_CONVERSATION || tenancyMode(env) === "legacy") return LEGACY_SETTINGS_NAME',
-        reason: "the explicit backfill window keeps un-namespaced conversations on the global DO" },
-    ],
-  },
 ]
 
 function allowanceFor(legacy: string): LegacyAllowance | undefined {

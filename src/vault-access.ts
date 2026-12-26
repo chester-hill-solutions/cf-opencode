@@ -7,6 +7,7 @@
  */
 import type { Vault, VaultKeyValueStorage } from "@chester-hill-solutions/vault/core"
 
+import { vaultAccess } from "./blood/api-vault-access"
 import type { Env } from "./env"
 import { accountVault } from "./vault"
 
@@ -22,17 +23,18 @@ export function vaultOrErrorResponse(
 ): Vault | Response {
   try {
     const vault = accountVault(env, storage)
-    if (!vault) {
-      return Response.json(
-        { error: "VAULT_MASTER_KEY is not configured; set it before connecting accounts" },
-        { status: 503 },
-      )
-    }
-    return vault
+    const refusal = vaultAccess.open(Boolean(vault))
+    if (refusal) return Response.json(refusal.body, { status: refusal.status })
+    return vault as Vault
   } catch (error) {
-    const message = error instanceof Error ? error.message : "vault unavailable"
-    return Response.json({ error: message }, { status: 500 })
+    return failureResponse(error, false)
   }
+}
+
+function failureResponse(error: unknown, read: boolean): Response {
+  const plan = vaultAccess.failure(read, error instanceof Error)
+  const message = plan.message ?? (error as Error).message
+  return Response.json({ error: message, ...plan.fields }, { status: plan.status })
 }
 
 /**
@@ -44,14 +46,13 @@ export function vaultOrErrorResponse(
  * Name the reason so the operator can replace the record.
  */
 export function vaultUnreadableResponse(error: unknown): Response {
-  const message = error instanceof Error ? error.message : "vault unavailable"
-  return Response.json({ error: message, code: "VAULT_UNREADABLE" }, { status: 500 })
+  return failureResponse(error, true)
 }
 
 /** A workspace's credential names, or why the records cannot be read. */
 export async function vaultKeysResponse(vault: Vault, workspace: string): Promise<Response> {
   try {
-    return Response.json({ keys: await vault.listSecrets(workspace) })
+    return Response.json({ [vaultAccess.listField]: await vault.listSecrets(workspace) })
   } catch (error) {
     return vaultUnreadableResponse(error)
   }
@@ -64,7 +65,7 @@ export async function vaultSecretResponse(
   key: string,
 ): Promise<Response> {
   try {
-    return Response.json({ value: await vault.getSecret(workspace, key) })
+    return Response.json({ [vaultAccess.secretField]: await vault.getSecret(workspace, key) })
   } catch (error) {
     return vaultUnreadableResponse(error)
   }

@@ -1,0 +1,20 @@
+namespace aboiteau.backend
+
+test "channel model usage bounds and Luna context switch" {
+    assert channel_model_cost(272000.0, 1.0, 272001.0, 0.0, 0.0) == 0.0272005
+    assert channel_model_cost(272001.0, 1.0, 272002.0, 0.0, 272001.0) == 0.068001
+    assert channel_model_cost(1045904.0, 4096.0, 1050000.0, 0.0, 1045904.0) < channel_model_reservation()
+    assert channel_model_cost(1.0, 0.0, 1.0, 1.0, 1.0) < 0.0
+    assert channel_model_cost(1.5, 0.0, 1.5, 0.0, 0.0) < 0.0
+    assert channel_model_cost(1.0, 4097.0, 4098.0, 0.0, 0.0) < 0.0
+}
+
+test "channel model response provenance, secret gate and settlement order" {
+    assert channel_model_plan(ChannelModelFacts { stage: "response", status: 422 }) == "rejected"
+    assert channel_model_plan(ChannelModelFacts { stage: "response", status: 502 }) == "unknown"
+    assert channel_model_plan(ChannelModelFacts { stage: "completion", choices: 1, assistant: true, ok: true, secretMatch: true }) == "unknown"
+    assert channel_model_plan(ChannelModelFacts { stage: "settle", charged: true }) == "usage"
+    assert channel_model_plan(ChannelModelFacts { stage: "usage" }) == "Usage write unavailable"
+    assert channel_model_plan(ChannelModelFacts { stage: "usage", ok: true }) == "release"
+    assert channel_model_plan(ChannelModelFacts { stage: "release", ok: true }) == "done"
+}
