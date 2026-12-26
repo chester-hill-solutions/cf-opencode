@@ -391,6 +391,9 @@ export interface BloodExports extends TenantProvisioningWasmExports, AuthEmailWa
   cache_retain_storage(bytes: number): number
   live_cache_entry(input: number, length: number, out: number, outLength: number): number
   is_secret_field(input: number, length: number, out: number, outLength: number): number
+  secret_vault_key(input: number, length: number, out: number, outLength: number): number
+  select_secret_fields(input: number, length: number, out: number, outLength: number): number
+  plan_secret_fields(input: number, length: number, out: number, outLength: number): number
   visible_fields(input: number, length: number, out: number, outLength: number): number
   describe_slack_form(input: number, length: number, out: number, outLength: number): number
   slack_answer_hint(input: number, length: number, out: number, outLength: number): number

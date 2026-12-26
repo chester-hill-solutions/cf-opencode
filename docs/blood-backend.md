@@ -5627,6 +5627,22 @@ JSON POST 5.14 → 5.81, claimed verification 10.99 → 10.99 (three warmups,
 21 alternating batches of 150). Timings include mock recording and exclude
 network and database latency.
 
+### Secret fields
+
+`secret_fields.blood` shares the Slack form secret prefix and predicate.
+`secret_vault_key` validates a raw field key and returns the vault name or
+empty text. `select_secret_fields` takes only keys and hidden flags, rejecting
+hidden secrets before the host reads answers. An empty selection preserves
+the original answer object.
+
+`src/secret-fields.ts` snapshots answers locally. `plan_secret_fields` receives
+only selected keys, required/missing/text flags and UTF-8 byte counts. It checks
+duplicates even for omitted fields and returns either an indexed error or the
+ordered deletions and writes with receipts. TypeScript substitutes the local
+title in required-field errors, throws `SecretFieldError`, and starts writes
+concurrently after validation. A failed write rejects the batch; other writes
+may still complete. Neither answer values nor form defaults cross this ABI.
+
 ### Tenant provisioning
 
 `tenant_provisioning.blood` selects the session, tenant and agent steps from

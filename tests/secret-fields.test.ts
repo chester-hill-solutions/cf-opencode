@@ -102,4 +102,53 @@ describe("secret fields", () => {
     )).rejects.toThrow("vault unavailable")
     expect(answer).toEqual({ "secret:provider:resend:apiKey": "re_secret_value" })
   })
+
+  test("preserves identity without secret fields and never serializes defaults", async () => {
+    const answer = { username: "user" }
+    const plain = form([{ key: "username", type: "string" }])
+    const result = await sealSecretAnswers(plain, answer, async () => {})
+    expect(result.answer).toBe(answer)
+    const key = "secret:provider:a:X"
+    const request = form([{ key, type: "string", get default(): string { throw new Error("read default") } }])
+    const omitted = await sealSecretAnswers(request, answer, async () => {})
+    expect(omitted.answer).not.toBe(answer)
+    expect(omitted.answer).toEqual(answer)
+  })
+
+  test("validates UTF-8 bytes before writes and preserves literal titles", async () => {
+    const key = "secret:provider:a:X"
+    const second = "secret:provider:a:Y"
+    const request = form([{ key, type: "string" }, { key: second, type: "string", required: true, title: "$&" }])
+    const writes: string[] = []
+    const write = async (name: string) => { writes.push(name) }
+    const limit = "😀".repeat(4096)
+    await expect(sealSecretAnswers(request, { [key]: limit }, write)).rejects.toThrow("Enter a value for $&.")
+    await expect(sealSecretAnswers(request, { [key]: limit, [second]: limit + "a" }, write))
+      .rejects.toThrow("That credential is too large.")
+    await expect(sealSecretAnswers(request, { [key]: limit, [second]: false }, write))
+      .rejects.toThrow("Credentials must be entered as text.")
+    expect(writes).toEqual([])
+    await sealSecretAnswers(request, { [key]: limit, [second]: " " }, write)
+    expect(writes).toEqual(["provider:a:X", "provider:a:Y"])
+  })
+
+  test("starts writes together and returns receipts in field order despite reverse completion", async () => {
+    const keys = ["connection:ws:z", "connection:ws:a"]
+    const request = form(keys.map(key => ({ key: `secret:${key}`, type: "string" })))
+    const answer = { "secret:connection:ws:z": "one", "secret:connection:ws:a": "two" }
+    const starts: string[] = []
+    const pending: (() => void)[] = []
+    const result = sealSecretAnswers(request, answer, (key, value) => {
+      starts.push(`${key}=${value}`)
+      for (const field of request.fields) field.key = "changed"
+      return new Promise<void>(resolve => pending.push(resolve))
+    })
+    expect(starts).toEqual(["connection:ws:z=one", "connection:ws:a=two"])
+    expect(pending).toHaveLength(2)
+    for (const resolve of pending.reverse()) resolve()
+    const sealed = await result
+    expect(sealed.stored).toEqual(keys)
+    expect(sealed.answer).toEqual({ "secret:connection:ws:z": "vault:connection:ws:z", "secret:connection:ws:a": "vault:connection:ws:a" })
+    expect(answer["secret:connection:ws:z"]).toBe("one")
+  })
 })

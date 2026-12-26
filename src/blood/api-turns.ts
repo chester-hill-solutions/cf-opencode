@@ -1,3 +1,4 @@
+import { secretFieldsBackend } from "./api-secret-fields.js"
 import type {
   AgentSelectionJson,
   ChannelResolutionJson,
@@ -49,6 +50,7 @@ function workspaceRepositoryInput(value: unknown): string {
 }
 
 export const turnsBackend = {
+  ...secretFieldsBackend,
   workTurnPath(conversation: string, turnID: string): string | undefined {
     const pair = writePair(conversation, turnID)
     try {
