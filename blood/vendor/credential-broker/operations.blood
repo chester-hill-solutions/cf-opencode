@@ -22,3 +22,36 @@ pub fn path_matches(pattern: str, pathname: str) -> bool {
     }
     pathname.len() - offset >= parts[last].len() && pathname.ends_with(parts[last])
 }
+
+/// One ordered rule from the host's provider operation catalog.
+@derive(std.Json)
+pub struct Operation {
+    pub method: str
+    pub path: str
+}
+
+/// Mirrors packages/credential-broker/src/operations.ts. Call only for a
+/// provider enabled by the host. An unknown name grants no operations.
+pub fn default_operations(provider: str) -> Vec<Operation> {
+    let rules: Vec<Operation> = [Operation { method: "GET", path: "*" }]
+    match provider {
+        "resend" => {
+            for path in ["/emails", "/emails/batch", "/emails/*/cancel"] {
+                rules.push(Operation { method: "POST", path: path.clone() })
+            }
+        },
+        "cloudflare" => {
+            for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                rules.push(Operation { method: method.clone(), path: "/client/v4/zones/*" })
+            }
+        },
+        "github" => {
+            for method in ["POST", "PUT", "PATCH"] {
+                rules.push(Operation { method: method.clone(), path: "/repos/*" })
+            }
+        },
+        "google-search-console" => { return rules },
+        _ => { return [] }
+    }
+    rules
+}
