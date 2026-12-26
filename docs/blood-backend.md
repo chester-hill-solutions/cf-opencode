@@ -5663,3 +5663,20 @@ median µs/call before → after: create 6.58 → 7.02, existing 2.82 → 2.78,
 repair 5.32 → 6.37. These are medians of three runs with three warmups and
 21 alternating batches of 300 calls each. Mock timings varied with load and
 exclude D1 latency.
+
+### Vault record migration
+
+`src/vault-records.ts` passes prefix observations, UTF-16 offsets, string
+lengths (`-1` for non-strings, capped at one for timestamps), target absence and counts through
+`src/blood/api-vault-records.ts`. `blood/backend/vault_records.blood` decides
+staleness, legacy identity validity, read eligibility, replay, timestamp
+selection, null metadata, reporting and the final guard. The host inserts
+the original sample key at the guard's NUL slot. Keys, ciphertext and dates
+never enter Wasm.
+
+The host snapshots and filters before starting concurrent reads. Each record
+deletes its legacy key only after a successful put or a read of an existing
+target (including `null`). A failed delete can therefore replay without
+overwriting the target. `Promise.all` retains input order for skips; rejection
+does not roll back siblings. Settings' `blockConcurrencyWhile` guards startup.
+Only a completed migration reaches telemetry and the fresh guard listing.

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { Vault, createKeyValueVaultStore, type VaultKeyValueStorage } from "@chester-hill-solutions/vault/core"
-import { assertNoStaleVaultRecords, migrateLegacyVaultRecords, staleVaultKeys } from "../src/vault-records"
+import { assertNoStaleVaultRecords, migrateLegacyVaultRecords, prepareVaultRecords, staleVaultKeys } from "../src/vault-records"
 
 const MASTER_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -119,4 +119,41 @@ describe("migrateLegacyVaultRecords", () => {
     expect(await migrateLegacyVaultRecords(storage)).toEqual({ migrated: 0, skipped: [] })
     expect(staleVaultKeys(storage.entries.keys())).toEqual([])
   })
+})
+
+test("the guard preserves opaque sample text and counts every non-tuple key", () => {
+  const key = "vault:\ud800:$&\0"
+  expect(() => assertNoStaleVaultRecords(["[", key, key])).toThrow(
+    `Found 2 vault record(s) that predate the package swap; sample key: ${key}. Delete them or re-enter the credential.`,
+  )
+})
+
+test("a failed delete replays without reading timestamps or overwriting the target", async () => {
+  const storage = fakeStorage()
+  const legacy = "vault:w:k"
+  const target = tupleKey("w", "k")
+  storage.entries.set(legacy, { value: " ", createdAt: "", updatedAt: "\ud800" })
+  const failure = new Error("delete")
+  const remove = storage.delete
+  storage.delete = async () => { throw failure }
+  await expect(prepareVaultRecords(storage)).rejects.toBe(failure)
+  expect(storage.entries.get(target)).toMatchObject({ encryptedValue: " ", createdAt: expect.any(String), updatedAt: "\ud800" })
+  storage.entries.set(legacy, { value: "old", get createdAt() { throw failure } })
+  storage.entries.set(target, null)
+  storage.delete = remove
+  expect(await migrateLegacyVaultRecords(storage)).toEqual({ migrated: 1, skipped: [] })
+  expect(storage.entries.get(target)).toBeNull()
+  expect(storage.entries.has(legacy)).toBe(false)
+})
+
+test("failed writes leave the source intact while independent reads start in order", async () => {
+  const storage = fakeStorage()
+  for (const key of ["a", "b"]) storage.entries.set(`vault:w:${key}`, "payload")
+  const reads: string[] = []
+  storage.get = async (key) => { reads.push(key); return undefined }
+  const failure = new Error("put")
+  storage.put = async () => { throw failure }
+  await expect(migrateLegacyVaultRecords(storage)).rejects.toBe(failure)
+  expect(reads).toEqual([tupleKey("w", "a"), tupleKey("w", "b")])
+  expect([...storage.entries.keys()]).toEqual(["vault:w:a", "vault:w:b"])
 })
