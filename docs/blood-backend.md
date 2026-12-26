@@ -5929,3 +5929,29 @@ times in µs (original → port, 29 alternating batches of 500 after three
 warmups, including tracing, no live I/O): reported 0.83 → 1.69, unknown
 0.54 → 1.29, rejected 0.53 → 1.42. Zero-import Wasm: 18,423,544 bytes,
 SHA-256 `cdc1ce5ac5901cd045e04dd499aadc5a74ef1ba1703cf3f2be420bc135a927a3`.
+
+### Provider agent
+
+`provider_agent_plan` supplies the isolated conversation prefix, dispatch
+paths, delivery settings, deadlines, errors and ordered reply checks to
+`src/blood/api-provider-agent.ts`. Admission reuses
+`valid_workspace_access_turn_id`: `turn_` plus 36 lowercase hex digits or
+dashes in any arrangement takes precedence over retry, then the original
+status passes through. Only cancellation accepts a 409 as confirmation.
+
+Observation checks identity and unknown outcome before approval, then
+terminal states. Running turns alone read questions; an unscoped or matching
+question requests input. Only completion without a truthy settlement reads
+the transfer source. The host parses it and checks identity and size before
+hashing. Blood receives bounded admission IDs, state and attention tags,
+flags and HTTP status. Routing handles, raw bodies, hashes, credentials,
+storage and I/O stay on the host.
+
+Against `34136290`, 793 synthetic Bun cases matched results, errors and
+ordered mock traces (target, URL, method, body, deadline, conversation
+header and JSON reads). Median warm µs (original → port, 29 alternating
+batches of 500 after three warmups, mocked timeouts and I/O): start
+2.16 → 2.34, running with question 2.48 → 2.60, completed with digest
+15.67 → 10.72, cancel conflict 2.06 → 2.16, delete 2.05 → 1.96.
+Zero-import Wasm: 18,431,263 bytes, SHA-256
+`f9904b669883f53ac6315bc6492169e0018345be4de120fa2d8434d9ce164db2`.
