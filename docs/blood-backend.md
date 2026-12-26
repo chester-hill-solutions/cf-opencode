@@ -7983,3 +7983,18 @@ decryption rose from 28.92 to 33.09 µs in thirteen alternating batches of
 Blood check and lint, and quality excluding the existing `.board/rb-diff.ts`
 from scratch lint configuration. Two complexity allowances and one strict
 test diagnostic were removed.
+
+### Workspace egress
+
+The Internet policy module supplies the interceptor's scheme/port table,
+method refusals, exact and prefix header exclusions, settings constraints,
+hash domain, manual redirect mode and refusal responses. The host applies
+this cached table to WHATWG URL and Headers observations. Credentials, header
+values and bodies stay out of the table ABI. Existing agent and Internet
+policy helpers still validate the scope and destination.
+
+Against `6eed0c5e`, 4,104 mocked traces matched across six URLs, six methods,
+19 headers and six scope/settings conditions. Median mocked GET rose from
+1.82 to 2.01 µs across thirteen alternating batches of 1,000. Seven native,
+eight Bun and nine Workers tests passed, along with typecheck, Blood check
+and lint, and quality (existing `.board/rb-diff.ts` excluded in scratch).

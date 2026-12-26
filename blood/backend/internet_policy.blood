@@ -395,3 +395,14 @@ pub fn wasm_internet_policy(input: [u8], mut out: [u8]) -> i32 {
     }
     write_text(std.json.encode<Vec<InternetPolicy>>(policies), mut out)
 }
+
+// The workspace interceptor applies this ordered policy to host-only URL,
+// header and scope observations. No request values are needed at startup.
+priv fn workspace_egress_plan() -> str {
+    r#"{"version":1,"minimumPolicies":1,"domain":"workspace-internet-v1","settings":"https://settings/get","unavailable":"Workspace settings unavailable","invalid":"Invalid workspace settings","ports":{"http:":"80","https:":"443"},"upgrade":"upgrade","methods":["connect","trace","track"],"prefixes":["cf-","x-forwarded-","x-original-","x-rewrite-","proxy-"],"headers":["x-real-ip","forwarded","host","via","connection","keep-alive","te","trailer","transfer-encoding","content-length"],"redirect":"manual","blocked":{"message":"Workspace Internet access denied","status":403},"failure":{"message":"Workspace Internet unavailable","status":502},"responseHeaders":{"cache-control":"no-store"}}"#
+}
+
+@export("workspace_egress_plan")
+pub fn wasm_workspace_egress_plan(mut out: [u8]) -> i32 {
+    write_text(workspace_egress_plan(), mut out)
+}

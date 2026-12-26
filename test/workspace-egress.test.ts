@@ -176,7 +176,10 @@ describe("intercepted workspace requests", () => {
     const { scope } = await fixture(filtered)
     const request = new Request("https://API.Example.org:443/data", {
       method: "POST", body: "payload", redirect: "follow",
-      headers: { "x-forwarded-host": "elsewhere.org", "cf-worker": "test", "x-real-ip": "127.0.0.1", authorization: "Bearer fixture" },
+      headers: {
+        "x-forwarded-host": "elsewhere.org", "cf-worker": "test", "x-real-ip": "127.0.0.1", authorization: "Bearer fixture",
+        "x-original-url": "/other", "x-rewrite-url": "/private", "proxy-test": "discard", "via-extra": "keep",
+      },
     })
     const calls: string[] = []
     const result = await interceptWorkspaceRequest(request, scope, env, async outbound => {
@@ -185,6 +188,10 @@ describe("intercepted workspace requests", () => {
       expect(outbound.headers.get("x-forwarded-host")).toBeNull()
       expect(outbound.headers.get("cf-worker")).toBeNull()
       expect(outbound.headers.get("x-real-ip")).toBeNull()
+      expect(outbound.headers.get("x-original-url")).toBeNull()
+      expect(outbound.headers.get("x-rewrite-url")).toBeNull()
+      expect(outbound.headers.get("proxy-test")).toBeNull()
+      expect(outbound.headers.get("via-extra")).toBe("keep")
       expect(outbound.headers.get("authorization")).toBe("Bearer fixture")
       expect(await outbound.text()).toBe("payload")
       return Response.redirect("https://blocked.example.org/", 307)
