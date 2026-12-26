@@ -1,3 +1,7 @@
+import { destinationExpectation } from "../src/blood/api-slack-destination"
+import { slackDestinationExpectation } from "../src/slack-automation-destination-contract"
+import { backend } from "../src/blood/backend"
+import { wasm } from "../src/blood/runtime"
 import { afterEach, expect, spyOn, test } from "bun:test"
 import { resolveSlackDestination, slackDestinationView, verifySlackRoot } from "../src/slack-automation-destination"
 
@@ -72,4 +76,24 @@ test("bad identity stops immediately; transport and JSON failures reject", async
   await expect(verifySlackRoot(target, "t", "", signal)).rejects.toThrow("Slack metadata unavailable")
   await expect(verifySlackRoot(target, "t", "", signal)).rejects.toThrow(SyntaxError)
   expect(slack).toHaveBeenCalledTimes(4)
+})
+
+test("Slack destination comparison never retains bot tokens in reusable Wasm memory", () => {
+  const marker = crypto.randomUUID()
+  const before = { token: marker, target, botUserID: "UBOT" }
+  expect(backend.automationsDestinationSame(before, { ...before })).toBe(true)
+  expect(backend.automationsDestinationSame(before, { ...before, token: marker + "2" })).toBe(false)
+  expect(Buffer.from(wasm.memory.buffer).includes(marker)).toBe(false)
+})
+
+test("Slack destination JSON inputs match the public strict schema", () => {
+  const row = { expectedProfileID: "p", expectedBindingID: null, expectedRuleID: null,
+    expectedRevision: null, expectedDestinationURL: "" }
+  for (const key of [...Object.keys(row), "extra"]) {
+    for (const value of [null, {}, [], true, -1, 0, 1, 0.5, 2 ** 53 - 1, 2 ** 53, "", "x", "\ud800",
+      "😀".repeat(128), "x".repeat(257), "x".repeat(512), "x".repeat(513), undefined]) {
+      const input: unknown = JSON.parse(JSON.stringify({ ...row, [key]: value }))
+      expect(destinationExpectation(input)).toBe(slackDestinationExpectation.safeParse(input).success)
+    }
+  }
 })

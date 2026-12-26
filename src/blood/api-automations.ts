@@ -1,4 +1,4 @@
-import { callJson, wasm } from "./runtime.js"
+import { callJson, isolatedJson, wasm } from "./runtime.js"
 
 export interface AutomationsConstants {
   storageKey: string
@@ -290,7 +290,7 @@ export const automationsBackend = {
     return invoke({ verified }, (p, l, o, ol) => wasm.automations_destination_result(p, l, o, ol))
   },
   automationsDestinationSame(before: unknown, after: unknown): boolean {
-    return invoke({ before, after }, (p, l, o, ol) => wasm.automations_destination_same(p, l, o, ol))
+    return isolatedJson({ before, after }, local => local.automations_destination_same)
   },
   automationsReadyGate(run: unknown): AutomationsReadyGate {
     return invoke({ run }, (p, l, o, ol) => wasm.automations_ready_gate(p, l, o, ol))

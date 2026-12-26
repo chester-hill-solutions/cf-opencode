@@ -96,3 +96,14 @@ priv fn slack_destination(input: [u8], mut out: [u8]) -> i32 {
 pub fn wasm_slack_destination(input: [u8], mut out: [u8]) -> i32 {
     slack_destination(input, mut out)
 }
+
+// The request is parsed JSON. Lengths are UTF-16 code units; -1 denotes
+// null and -2 a missing or wrongly typed field. No IDs or URLs cross here.
+@export("slack_destination_expectation")
+priv fn destination_expectation(fields: i32, profile: f64, binding: f64, rule: f64, revision: f64, url: f64) -> bool {
+    fields == 5 && destination_scope_length(profile) &&
+        (binding == -1.0 || destination_scope_length(binding)) &&
+        (rule == -1.0 || destination_scope_length(rule)) &&
+        (revision == -1.0 || (revision > 0.0 && review_summary_is_safe_integer(revision))) &&
+        url >= 0.0 && url <= 512.0
+}

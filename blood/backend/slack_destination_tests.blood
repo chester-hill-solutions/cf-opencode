@@ -35,3 +35,14 @@ test "Slack destination checks exact bot and permalink" {
     assert destination_test("${link},\"permalink\":\"https://a.slack.com/archives/C01/p12.3\"") == "true"
     assert destination_test("${link},\"permalink\":\"https://a.slack.com/archives/C01/p123\"") == "false"
 }
+
+test "Slack destination expectation accepts only complete request shapes" {
+    assert destination_expectation(5, 1.0, -1.0, -1.0, -1.0, 0.0)
+    assert destination_expectation(5, 256.0, 1.0, 256.0, 9007199254740991.0, 512.0)
+    assert !destination_expectation(6, 1.0, -1.0, -1.0, -1.0, 0.0)
+    assert !destination_expectation(5, 0.0, -1.0, -1.0, -1.0, 0.0)
+    assert !destination_expectation(5, 1.0, -2.0, -1.0, -1.0, 0.0)
+    assert !destination_expectation(5, 1.0, -1.0, -1.0, 0.5, 0.0)
+    assert !destination_expectation(5, 1.0, -1.0, -1.0, 9007199254740992.0, 0.0)
+    assert !destination_expectation(5, 1.0, -1.0, -1.0, -1.0, 513.0)
+}

@@ -17,7 +17,8 @@ import type { WorkspaceRepositoryBinding } from "../workspace-repository"
 import { readWorkspaceRemoteHead } from "../workspace-publication"
 import type { WorkspaceProfile } from "../workspace-profile"
 import { resolveSlackDestination, verifySlackRoot, type SlackDestinationBindings } from "../slack-automation-destination"
-import { slackDestinationExpectation, type SlackAutomationDestination, type SlackDestinationExpectation } from "../slack-automation-destination-contract"
+import { destinationExpectation } from "../blood/api-slack-destination"
+import type { SlackAutomationDestination, SlackDestinationExpectation } from "../slack-automation-destination-contract"
 import { readBoundedJsonResponse } from "../http-json"
 import { formatAutomationSlackDelivery } from "../automation-delivery"
 
@@ -448,14 +449,14 @@ export class ConversationAutomations {
   }
 
   private async verifyDestination(request: Request): Promise<Response> {
-    const input = slackDestinationExpectation.safeParse(await readBoundedJsonResponse(new Response(request.body), 4096, 5000).catch(() => null))
-    if (!input.success) return replyKind("destination_invalid")
+    const input = await readBoundedJsonResponse(new Response(request.body), 4096, 5000).catch(() => null)
+    if (!destinationExpectation(input)) return replyKind("destination_invalid")
 
-    const before = await this.destinationCheck(input.data)
+    const before = await this.destinationCheck(input)
     if (before instanceof Response) return before
     const probe = verifySlackRoot(before.target, before.token, before.botUserID, request.signal).catch(() => false)
     return probe.then(async (verified) => {
-      const after = await this.destinationCheck(input.data)
+      const after = await this.destinationCheck(input)
       if (after instanceof Response || !backend.automationsDestinationSame(before, after)) {
         return replyKind("destination_changed")
       }

@@ -8232,3 +8232,21 @@ predicate, which shares the host matcher with forwarding. All 2,509 Wasm
 export names and kinds matched `f8a970f6`, as did 960 route-step comparisons,
 84 agent paths and 1,152 interaction cases. The rebuilt Wasm is 19,462,325
 bytes. Focused checks passed: 22 native, 13 Bun and 81 Workers tests.
+
+### Slack destination verification
+
+The Worker validates parsed JSON using field count, UTF-16 lengths, nullable
+markers and the revision. The shared browser-facing Zod contract remains
+available. The destination comparison previously left the bot token in
+reusable memory. It now uses the existing private instance helper, which
+clears the input and every memory page in `finally`. A synthetic marker
+test failed before the change and passed afterward.
+
+All 8,000 request checks matched the strict schema, and 400 token comparisons
+matched the previous ABI. Valid request checks measured 0.60 → 0.033 µs
+(thirteen alternating batches of 10,000). Isolation increased the comparison
+from 7.36 µs to 1.40 ms (nine alternating batches of 20). This comparison
+runs after the Slack probe. No live Slack requests were made.
+
+Passed 18 native tests, 13 Bun tests, 15 Workers tests, build, check, lint,
+typecheck and quality.

@@ -1,3 +1,4 @@
+import type { SlackDestinationExpectation } from "../slack-automation-destination-contract.js"
 import { callJson, wasm } from "./runtime.js"
 
 interface Thread { workspaceHost: string; channelID: string; rootTs: string }
@@ -71,4 +72,21 @@ export const slackDestinationBackend = {
       channelID: escaped(target.channelID), workspaceHost: escaped(target.workspaceHost), rootTs: escaped(target.rootTs),
     })
   },
+}
+
+function units(value: unknown) {
+  if (value === null) return -1
+  return typeof value === "string" ? value.length : -2
+}
+
+// Restricted to the result of JSON.parse. Bind numeric -1 separately
+// from the null sentinel so malformed revisions cannot pass as null.
+export function destinationExpectation(value: unknown): value is SlackDestinationExpectation {
+  const raw = fields(value)
+  const revision = raw.expectedRevision
+  return Boolean(wasm.slack_destination_expectation(
+    Object.keys(raw).length, units(raw.expectedProfileID), units(raw.expectedBindingID), units(raw.expectedRuleID),
+    revision === null ? -1 : typeof revision === "number" && revision !== -1 ? revision : -2,
+    units(raw.expectedDestinationURL),
+  ))
 }
