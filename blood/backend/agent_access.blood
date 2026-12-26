@@ -1,0 +1,91 @@
+namespace aboiteau.backend
+
+priv const AA_SESSION: i32 = 1
+priv const AA_ACTIVE: i32 = 2
+priv const AA_HOME: i32 = 3
+priv const AA_SHARED: i32 = 4
+
+@export("agent_bound")
+pub fn agent_bound(found: i32, revoked: i32, session: i32, user: i32, valid: i32) -> bool {
+    choice_bound(found, revoked, session, user, valid) == CHOICE_WRITE
+}
+
+@export("agent_selection")
+pub fn agent_selection(scope: i32, user: i32, same: i32) -> bool {
+    scope == 1 && (user == 0 || same == 1)
+}
+
+// 0: no reads, 1: discovery + optional grant, 2: discovery + required
+// grant, 3: selected team only, 4: selected tenant + required grant.
+@export("agent_reads")
+pub fn agent_reads(purpose: i32, personal: i32, revision: i32, team: i32) -> i32 {
+    if personal != 1 || purpose == AA_HOME { return 0 }
+    if purpose == AA_SESSION { return 1 }
+    if purpose == AA_SHARED { return 2 }
+    if purpose != AA_ACTIVE { return 0 }
+    if revision == 0 || team == 1 { 3 } else { 4 }
+}
+
+// Each row carries strict comparisons: home, default, selector, target.
+// Nonnegative sources index the original rows. -1 absent, -2 home, -3 legacy.
+@export("agent_options")
+pub fn agent_options(rows: [u8], grant: i32, personal: i32, fresh: i32, missing: i32, mut out: [u8]) -> i32 {
+    if rows.len() % 4 != 0 { return -2 }
+    write_text(aa_options(rows, grant, personal, fresh, missing), mut out)
+}
+
+priv fn aa_options(rows: [u8], grant: i32, personal: i32, fresh: i32, missing: i32) -> str {
+    let keep: Vec<u64> = []
+    let legacy = grant == 1
+    let active: i64 = -1
+    let next: i64 = -1
+    for i in 0..(rows.len() / 4) {
+        let start = i * 4
+        if rows[start] == 1 { continue }
+        keep.push(i)
+        if rows[start + 1] == 1 { legacy = false }
+        if active == -1 && rows[start + 2] == 1 { active = i.to_i64() }
+        if next == -1 && rows[start + 3] == 1 { next = i.to_i64() }
+    }
+    if active == -1 {
+        if personal == 1 { active = -2 }
+        else if (legacy && fresh == 1) || (!legacy && missing == 1) { active = -3 }
+    }
+    if next == -1 && legacy { next = -3 }
+    "{\"keep\":${std.json.encode(keep)},\"legacy\":${legacy},\"active\":${active},\"next\":${next}}"
+}
+
+@export("agent_layout")
+pub fn agent_layout(mut out: [u8]) -> i32 {
+    write_text(r#"{"empty":{"agents":[],"agentScope":"initial","active":null},"ref":["tenantID","agentID"],"owner":{"role":"owner","personal":true},"legacy":{"role":"legacy","personal":false,"slack":true},"home":["tenantID","agentID","role","workspaceName","name","slack","personal"],"shared":["tenantID","agentID","role","name","personal","slack"],"session":["active","agents","agentScope"],"active":["active","agentScope"],"member":["active","agentScope","role"],"write":["userID","agentScope","grantRevision"]}"#, mut out)
+}
+
+@export("agent_switch")
+pub fn agent_switch(bound: i32, method: i32) -> i32 {
+    if bound == 1 && method == ACCESS_BROWSER { 1 } else { -1 }
+}
+
+@export("agent_destination")
+pub fn agent_destination(keys: i32, tenant: i32, agent: i32, home: i32) -> i32 {
+    if keys != 2 || tenant != 1 || agent != 1 { return -2 }
+    if home == 1 { AA_HOME } else { AA_SHARED }
+}
+
+@export("agent_commit")
+pub fn agent_commit(session: i32, scope: i32, allowed: i32, personal: i32) -> i32 {
+    if session != 1 || scope != 1 { return -5 }
+    if allowed != 1 { return -3 }
+    if personal == 1 { AA_HOME } else { AA_SHARED }
+}
+
+@export("agent_failure")
+pub fn agent_failure(code: i32, mut out: [u8]) -> i32 {
+    if code == -5 { return choice_failure(code, mut out) }
+    let reply = match code {
+        -1 => r#"{"status":403,"body":{"error":"Browser session required"}}"#,
+        -2 => r#"{"status":400,"body":{"error":"Choose an agent"}}"#,
+        -3 => r#"{"status":403,"body":{"error":"Agent unavailable"}}"#,
+        _ => { return -2 }
+    }
+    write_text(reply, mut out)
+}

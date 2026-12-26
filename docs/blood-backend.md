@@ -5537,3 +5537,30 @@ headers, response bytes, body consumption, exceptions and ordered mock
 storage, UUID and SQL calls. Bun 1.4.4 median µs/request before → after
 (three warmups, 51 alternating batches of 400, mocked storage): initial GET
 2.43 → 2.56, successful POST 5.08 → 5.93. These local timings exclude real I/O.
+
+### Browser agent access and switching
+
+`agent_access.blood` checks binding and selection facts, plans shared reads,
+and chooses the active reference, role source and switch revision. Each team
+row supplies four comparison bytes (home, default, current selector, target).
+The returned indices preserve discovery order and first matches. Home rows
+are removed before deciding whether a default team hides the legacy grant.
+A stale revision leaves the active agent null. An explicit null selects home;
+the old undefined-revision comparison is preserved for missing fields.
+
+`api-agent-access.ts` applies ordered field lists with the grant projection
+helper. Only team selections include a role in active access. The host keeps
+session IDs, headers, credentials, SQL, HTTP, and the actual scope and revision
+values. It verifies ownership and reads the choice concurrently, then starts
+grant and team reads in that order. Session discovery tolerates grant errors
+and individual workspace failures. Personal access needs no shared queue.
+Switching checks freshness before availability and posts a null revision for
+home. The selection store still owns the serialized compare-and-set.
+
+A temporary Bun differential against `fae695e9` matched 8,910 mock cases on
+object keys and order, response bytes and headers, body consumption, errors
+and ordered SQL and Settings calls. Bun 1.4.4 median µs/call before → after
+(three warmups, 51 alternating batches of 400): active home 4.77 → 7.50,
+session with three workspaces 57.52 → 43.94, team switch 110.15 → 140.02.
+These timings include mock construction and recording. They varied across
+runs under local load and exclude network and database latency.
