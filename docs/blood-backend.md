@@ -310,6 +310,9 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-settings-budget.ts` | Budget basis and lease decisions (Wasm signatures) |
 | `src/blood/api-settings-retention.ts` | Retention and OAuth deadlines (typed portal) |
 | `src/blood/wasm-settings-retention.ts` | Retention and OAuth deadlines (Wasm signatures) |
+| `src/blood/wasm-state-holds.ts` | Reservation transitions and dispatch guards (Wasm signatures) |
+| `src/blood/api-settings-cutover.ts` | Cutover replay, cancellation and ordered writes (typed portal) |
+| `src/blood/wasm-settings-cutover.ts` | Cutover replay, cancellation and ordered writes (Wasm signatures) |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -656,10 +659,12 @@ listed decisions are resolved inside Blood.
 | `src/harness-feedback-github.ts` | `harness_feedback_github.blood` | Approval, issue creation and rate limits | GitHub I/O, credentials, clocks and hashing |
 | `src/auth-routes.ts` | `worker_routes.blood` | Auth provider dispatch and path boundaries | URL parsing and provider calls |
 | `src/provider-channel/repository-broker-calls.ts` | `repository_broker_calls.blood` | Claim, dispatch and recovery decisions | Transactions, clocks and provider I/O |
-| `src/index.ts` | `worker_routes.blood` | Ingress precedence, manual admission, setup and permission gates | URL and header access, handler dispatch and streaming |
+| `src/index.ts` | `worker_routes.blood` | Ingress precedence, readiness, API resources, setup and permission gates | URL and header access, handler dispatch and streaming |
 | `src/state-events.ts` | `state_events.blood` | Slack control provenance, dedupe and expiry | Ordered reads, typed rows and tombstone updates |
-| `src/settings-do.ts` | `settings_sources.blood` | Operator reconciliation inventory and amount validation | Storage and locale collation |
+| `src/settings-do.ts` | `settings_sources.blood`, `settings_budget.blood`, `settings_retention.blood`, `settings_cutover.blood` | Reconciliation inventory, budget, leases, retention and cutover | Storage and locale collation |
 | `src/conversation/request-boundary.ts` | `conversation_route.blood` | Dispatch, preview and request decisions | Lazy reads, JSON parsing and HTTP responses |
+| `src/stow-workspace-check-source.ts` | `stow_workspace.blood` | Import verification, history bounds and check publications | Immutable reads, file comparisons and Git snapshots |
+| `src/state.ts` | `state_holds.blood` | Reservation transitions and dispatch guards | Serialized storage, reference comparisons and writes |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -776,28 +781,28 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 ## Verification record
 
-Integrated commit `34c96784` on macOS arm64. The individual measurements below
+Integrated commit `f8740690` on macOS arm64. The individual measurements below
 were taken on their respective branches and can differ from this build.
 
 | Check | Result |
 | --- | --- |
 | Blood build, check and lint | Passed, zero lint findings |
-| Blood tests | 1,671 passed |
-| Bun tests | 1,576 passed in 213 files |
-| Workers integration | 1,184 passed in 163 files |
+| Blood tests | 1,687 passed |
+| Bun tests | 1,595 passed in 217 files |
+| Workers integration | 1,185 passed in 164 files |
 | Typecheck, quality and configuration | Passed |
 | UI build and client bundle | Passed |
 
-The first 144 Workers files passed in batches with two workers. The 3 MiB
-framed-source test timed out in the next batch. The last 19 files passed
-with one worker and the unchanged five-second timeout. The final batch
-logged a network disconnect without a failed assertion.
+The container image batch reported a pending console RPC during teardown.
+A retry under load timed out in three tests. Running the image suite alone
+(35 tests) and the other eleven files together (52 tests) passed without
+teardown errors. All runs kept the original timeouts.
 
-The package has 517 Blood files, including 238 test suites, and
-182,725 lines. There are 2,419 `@export` declarations and 2,424
+The package has 527 Blood files, including 243 test suites, and
+183,467 lines. There are 2,454 `@export` declarations and 2,459
 Wasm exports, including memory and runtime symbols. The artifact has zero imports.
 
-The remaining inventory includes 27 TypeScript files (4,126 lines)
+The remaining inventory includes 24 TypeScript files (945 lines)
 under `src/` outside the Blood directory without a direct Blood import. This is
 a search aid: type declarations, runtime adapters and modules that delegate
 indirectly are included. Some files with an import still contain decisions.
@@ -3560,10 +3565,10 @@ exited 0; `bun run test:workers` was left to parent integration.
 
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 19,368,776 bytes raw, 5,169,357 bytes gzip (`gzip -n -c`).
-- SHA-256: `6815f21836fe762bbd6230daf0297717971f244f0bc215b0d96c11306f79084f`.
+- `blood/backend/aboiteau_backend.wasm`: 19,422,164 bytes raw, 5,186,547 bytes gzip (`gzip -n -c`).
+- SHA-256: `7e263cde170414e528449a98cb76f9cad4393d6d85e62c72a21cc7488a0735d5`.
 - Fresh Bun process import and instantiation of `src/blood/backend.ts`:
-  166.1 ms median over seven runs (161.5–170.4 ms).
+  176.6 ms median over seven runs (170.1–233.6 ms).
   This measures the module import inside Bun, excluding process launch.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
