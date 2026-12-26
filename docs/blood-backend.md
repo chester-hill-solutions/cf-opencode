@@ -5440,3 +5440,31 @@ The extra JSON crossings cost up to about 10 µs in these measurements.
 
 The 18,131,589-byte Wasm has zero imports and SHA-256
 `19daaf726ab08907303b9353c8de4843673d673014796b5148897d39f978638f`.
+
+### Agent Internet bounds route
+
+`agent_internet_route` consumes UTF-8 JSON and returns a JSON action plan
+(`-2` for malformed envelopes or unknown steps, `-1` for short output).
+`operator` gates the tenant lookup, `access` checks membership before the
+settings binding, and `dispatch` selects GET or a 16,384-byte, 5,000-ms read.
+`forward` uses the host's JavaScript truthiness flag. The host reserializes
+truthy JSON, including arrays and primitives, for the private PUT.
+
+`gate` reuses the agent preferences scope and method checks. `validate`
+requires exactly two keys and a safe integer `expectedVersion`; `compare`
+checks the current version before the existing `parse_internet_policy`
+export runs. `policy` maps its errors to 400. `finish` consumes the host's
+ordered `JSON.stringify` equality flag, so a no-op avoids the clock and
+write. On change, `increment` reuses preferences version arithmetic after
+the host copies settings. Only scalar facts reach the route export.
+The host retains opaque settings, the ordered `version`, `internetBounds`,
+`internet` projection, HTTP, database access, clock and serialized storage.
+
+A Bun differential against `f2218d2e` matched 1,024 mocked cases, including
+response bytes, settings reads, binding access, forwarded bodies, writes and
+rejections. Median local microseconds per request (original → port, seven
+warm batches) were 1.78 → 3.79 for private GET, 3.14 → 9.78 for unchanged
+PUT, 3.40 → 12.52 for a save, 1.88 → 5.88 for operator GET and 13.69 →
+16.39 for operator PUT. These measurements include request construction
+and mock I/O. The 18,137,946-byte Wasm has zero imports and SHA-256
+`6997e1865c639c582a8e037d95b2658cf2c7f5ebd1bc4f24214a76039ec10afd`.

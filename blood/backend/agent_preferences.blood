@@ -2,13 +2,13 @@ namespace aboiteau.backend
 
 // Only scalar facts cross this boundary. The host projects the public view,
 // resolves repository defaults and retains all credentials and storage handles.
-priv fn pref_error(status: u64, error: str, field: str) -> str {
+pub fn pref_error(status: u64, error: str, field: str) -> str {
     let body = ca_member("{", "error", ca_str_json(error))
     if field != "" { body = ca_member(body, "field", ca_str_json(field)) }
     "{\"action\":\"reply\",\"status\":${status},\"body\":${body}}}"
 }
 
-priv fn pref_gate(input: std.json.Value) -> Option<str> {
+pub fn pref_gate(input: std.json.Value) -> Option<str> {
     let .Some(agent) = ca_field_bool(input, "agent") else { return .None }
     if !agent { return .Some(r#"{"action":"reply","status":403,"body":null}"#) }
     let .Some(valid) = ca_field_bool(input, "valid") else { return .None }
@@ -85,6 +85,10 @@ priv fn pref_finish(input: std.json.Value) -> Option<str> {
         let .Some(after) = json_get(next, key) else { return .None }
         if !ca_strict_json_eq(before, after) { same = false }
     }
+    pref_version_plan(same, version)
+}
+
+pub fn pref_version_plan(same: bool, version: f64) -> Option<str> {
     if same { return .Some(r#"{"action":"view"}"#) }
     .Some("{\"action\":\"save\",\"version\":${js_number_to_string(version + 1.0)}}")
 }
