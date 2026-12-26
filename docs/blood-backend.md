@@ -8126,3 +8126,23 @@ time rose from 0.41 to 1.16 µs per call with a fixed clock and mocked I/O.
 Focused runs passed 11 native, 20 Bun and 27 Workers tests (one worker).
 Blood build, check and lint, typecheck and quality passed. The Wasm has
 zero imports.
+
+### Settings request validation and writes (2026-12-26)
+
+`settings_validation.blood` supplies page and recovery patterns, ordered
+guards, owner effects, proof and secret gates, combined permission limits,
+errors and write fields. The dedicated ABI takes flags and counts only.
+The host retains cursor text, IDs, proposals, proof bytes, vault keys and
+values. Existing collector, proposal, settings and bounds helpers retain
+their own contracts.
+
+The host captures cutover fields before checking them, hashes only parsed
+proposals, and checks vault availability before reading the body. Settings
+PUT starts both reads together and bumps the version after checking merged
+rules. Onboarding reads the patch first, merges it and keeps the version.
+
+Against `d8758ff3`, 1,124 mocked handler comparisons matched responses,
+errors and effect traces with a fixed clock. Successful cutover validation
+in Bun took 0.227 µs before and 0.293 µs after (median of seven 30,000-call
+batches after warmup, excluding JSON parsing and storage). The Wasm grew
+2,957 bytes to 19,460,555 bytes and has zero imports.
