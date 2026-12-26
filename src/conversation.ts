@@ -36,7 +36,7 @@ import { containerStartupEnvironment, feedbackPreflightCapability, feedbackVerif
 import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_INTAKE_PATH } from "./harness-feedback-contract"
 import { ConversationMemoryShadow, memoryShadowFor } from "./conversation/memory-shadow"
 import { memoryServices } from "./conversation/memory-port"
-import { cancelTurn, passiveReadRoute } from "./conversation/turn-replies"
+import { cancelTurn, passiveReadRoute, storedTurnDeadline } from "./conversation/turn-replies"
 import { continueTurn, turnObservation } from "./conversation/caller-continuation"
 import { queueCapacity, queueRetryDelay } from "./queue"
 import { projectSlackObservation } from "./conversation/turn-deadline-observation"
@@ -668,7 +668,7 @@ export class Conversation extends DurableObject<Env> {
     if (isSourceCheckpointPath(path)) return this.checkpoints.source.request(request, () => this.admissions.withLock(() => this.runtimeAccess.useWarm(() => this.checkpoints.captureSourceWhenQuiescent(async () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? "")))))
     const workspace = this.passiveWorkspaceRoute(request, path)
     if (workspace) return workspace
-    const passive = await passiveReadRoute(request, this.store, { nativeUsage: this.nativeUsage, storage: this.ctx.storage, deadline: async () => (await turnObservation(this.store, this.ctx.storage)).deadlinePreview, turnCheckObservation: id => this.checkDispatcher.turnObservation(id, this.nativeUsage), ...this.controlPlane.questionHandlers(request),
+    const passive = await passiveReadRoute(request, this.store, { nativeUsage: this.nativeUsage, storage: this.ctx.storage, deadline: state => storedTurnDeadline(this.ctx.storage, state), turnCheckObservation: id => this.checkDispatcher.turnObservation(id, this.nativeUsage), ...this.controlPlane.questionHandlers(request),
       recent: () => recentProjection(request, this.key, this.store, this.ctx.storage), cancel: (id, caller) => cancelTurn(this.deliveryControls, id, { storage: this.ctx.storage, caller }),
       continue: (id, key) => continueTurn(this.store, this.scheduler, id, key) })
     if (passive) return passive
