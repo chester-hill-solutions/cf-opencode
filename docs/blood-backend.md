@@ -785,20 +785,20 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 ## Verification record
 
-Integrated commit `d80fd24a` on macOS arm64. The individual measurements below
+Integrated commit `2365da89` on macOS arm64. The individual measurements below
 were taken on their respective branches and can differ from this build.
 
 | Check | Result |
 | --- | --- |
 | Blood build, check and lint | Passed, zero lint findings |
-| Blood tests | 1,763 passed |
-| Bun tests | 1,695 passed in 226 files |
-| Workers integration | 1,207 passed in 167 files |
+| Blood tests | 1,781 passed |
+| Bun tests | 1,701 passed in 226 files |
+| Workers integration | 1,221 passed in 168 files |
 | Typecheck, quality and configuration | Passed |
 | UI build and client bundle | Passed |
 
 The package has 549 Blood files, including 254 test suites, and
-185,916 lines. There are 2,539 `@export` declarations and 2,544
+186,922 lines. There are 2,576 `@export` declarations and 2,581
 Wasm exports, including memory and runtime symbols. The artifact has zero imports.
 
 Four suites (workspace access, turn reply delivery,
@@ -817,7 +817,10 @@ indirectly are included. Some files with an import still contain decisions.
 The build with SHA-256 `233aa654496b05713663366d8f101f611ee6fc99726444f16afb8e8238ca8070`
 added 37 Wasm exports and preserved all prior names and kinds. Against
 `d80fd24a`, 57 proof-store traces (including storage keys and ordering),
-198 offline fixture cases and 440 issuer responses matched. Proof bytes,
+198 offline fixture cases and 440 issuer responses matched. Another 3,926
+outbox comparisons covered equal timestamps, pruning, acknowledgements,
+capacity and wake times. All 7,200 graph comparisons matched the original
+object ID, size, depth, duplicate and path predicates. Proof bytes,
 hashing and storage calls remain on the host. Blood supplies the ordered
 chunk ranges, validation decisions and refusal messages. Saving and
 reading a 1 KiB synthetic proof in memory took 200 → 236 µs median over
@@ -3702,10 +3705,10 @@ exited 0; `bun run test:workers` was left to parent integration.
 
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 19,602,990 bytes raw, 5,239,643 bytes gzip (`gzip -n -c`).
-- SHA-256: `a0e850f753d7d1ff0ae8fbc41831d8f318ca8311f2f369e2729dd61e9f759aa4`.
+- `blood/backend/aboiteau_backend.wasm`: 19,673,827 bytes raw, 5,265,618 bytes gzip (`gzip -n -c`).
+- SHA-256: `233aa654496b05713663366d8f101f611ee6fc99726444f16afb8e8238ca8070`.
 - Fresh Bun process import and instantiation of `src/blood/backend.ts`:
-  169.0 ms median over seven runs (167.0–170.3 ms).
+  165.2 ms median over seven runs (164.1–198.2 ms).
   This measures the module import inside Bun, excluding process launch.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
