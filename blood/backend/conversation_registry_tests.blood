@@ -1,0 +1,24 @@
+namespace aboiteau.backend
+
+test "registry projects global reads and passes scoped rows through" {
+    assert registry_route(1, 0, 1, 0) == 1
+    assert registry_route(1, 0, 1, 1) == 2
+    assert registry_route(1, 0, 0, 1) == 405
+    assert registry_route(0, 0, 1, 1) == 405
+    assert registry_route(0, 1, 0, 0) == 3
+    assert registry_route(0, 1, 1, 1) == 3
+    assert registry_order(2.5) < 0.0
+    assert registry_order(0.0) == 0.0
+    assert registry_order(-1.0) > 0.0
+}
+
+test "registry requires keys before delete and verifies only explicit branches" {
+    assert registry_write(0, 1, 1) == 400
+    assert registry_write(0, 0, 0) == 400
+    assert registry_write(1, 1, 1) == 4
+    assert registry_write(1, 0, 0) == 5
+    assert registry_write(1, 0, 1) == 6
+    let out = Vec.filled<u8>(64, 0)
+    assert registry_fields(false, mut out) == r#"["key","lastSeenAt"]"#.len().to_i32()
+    assert registry_fields(true, mut out) == r#"["key","lastSeenAt","branch"]"#.len().to_i32()
+}

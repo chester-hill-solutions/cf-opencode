@@ -1,0 +1,36 @@
+namespace aboiteau.backend
+
+priv const REG_SUMMARY: i32 = 1
+priv const REG_FULL: i32 = 2
+priv const REG_POST: i32 = 3
+priv const REG_DELETE: i32 = 4
+priv const REG_RETAIN: i32 = 5
+priv const REG_VERIFY: i32 = 6
+
+@export("registry_route")
+pub fn registry_route(get: i32, post: i32, list: i32, scoped: i32) -> i32 {
+    if get == 1 && list == 1 { return if scoped == 1 { REG_FULL } else { REG_SUMMARY } }
+    if post == 1 { REG_POST } else { 405 }
+}
+
+@export("registry_write")
+pub fn registry_write(key: i32, delete: i32, supplied: i32) -> i32 {
+    if key != 1 { return 400 }
+    if delete == 1 { return REG_DELETE }
+    if supplied == 1 { REG_VERIFY } else { REG_RETAIN }
+}
+
+// Host subtraction preserves JS coercion. NaN compares as a tie in Array.sort.
+@export("registry_order")
+pub fn registry_order(delta: f64) -> f64 { -delta }
+
+@export("registry_fields")
+pub fn registry_fields(label: bool, mut out: [u8]) -> i32 {
+    let fields = if label { r#"["key","lastSeenAt","branch"]"# } else { r#"["key","lastSeenAt"]"# }
+    write_text(fields, mut out)
+}
+
+@export("registry_layout")
+pub fn registry_layout(mut out: [u8]) -> i32 {
+    write_text(r#"{"list":"/conversations","delete":"/conversations/delete","scope":"agentPrefix","prefix":"conversation:","missing":{"error":"key is required"},"success":{"ok":true}}"#, mut out)
+}

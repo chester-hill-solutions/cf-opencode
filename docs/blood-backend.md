@@ -5577,3 +5577,28 @@ The host reads bindings lazily and uses `tenancyMode`, `authConfigured` and
 Blood requests the routing schema first and only requests the account schema
 after routing succeeds on an account deployment. SQL, secrets and exceptions
 stay on the host. The readiness endpoint retains its aggregate 200/503 status.
+
+### Settings conversation registry
+
+`conversation_registry.blood` selects summary, full list, body read or empty
+405 from method, path and scope facts. An empty `agentPrefix` lists the
+whole registry with just `key` and `lastSeenAt`. A nonempty prefix returns
+stored rows intact. The host uses native stable sort with Blood choosing the
+direction of the numeric timestamp difference. This keeps storage order on
+ties and JS coercion for malformed timestamps.
+
+`registry_write` checks key truthiness before delete, retain or verify.
+Delete ignores branch input. Only an omitted branch reads the old label;
+explicit values including null go through `branchReference` before the clock
+or put. The portal applies Blood's field lists using the access grant projection
+helper. Raw keys, labels and rows stay in JS, including non-string keys that
+undergo native concatenation for storage. Storage and validation errors
+propagate through the Settings queue.
+
+A temporary mocked differential against `affda8ad` matched 2,688 cases on
+body consumption, ordered storage calls, response bytes, headers, status
+and thrown error names/messages. Bun 1.4.4 median µs/request before → after:
+32 rows global 6.82 → 6.90, scoped 7.76 → 8.41, retain 1.72 → 1.85,
+verify 3.83 → 4.01. These are medians of three runs, each with three warmup
+and 21 alternating measured batches of 200. Local timings varied with load
+and include mock setup and recording, with no real storage latency.
