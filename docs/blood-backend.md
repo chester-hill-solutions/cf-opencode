@@ -5620,3 +5620,29 @@ the boundary adds encoding and plan allocation.
 Blood check and lint passed with zero findings, 1,441 Blood tests passed
 (four new), and three targeted Bun suites passed 50 tests. Typecheck and
 quality passed without ratchet increases.
+
+### Slack policy store
+
+`slack_policy_plan` in `blood/backend/slack_policy_store.blood` uses the tenancy
+ID validator and Slack allowlist matcher. The host runs D1, Durable Object
+storage, environment reads, UUID generation, hashing and HTTP responses.
+Internal reads without a save skip D1. A saved policy must pass strict shape
+checks before the internal scope comparison. Only writes require uniqueness,
+mode consistency, exact DM agreement and bound IDs, all before checking the
+revision. Browser reads hide stale bindings; internal scope changes return 409.
+
+The host supplies `JSON.stringify` scope strings and hashes the original
+`[bound, channels, revision, operator]` tuple. Blood returns selected row indices
+in database order. The write receipt preserves submitted ID order and uses
+schema field order, while reads use binding order and put `userIDs` first.
+
+Against `git show 1dcb6adb:src/slack-policy-store.ts`, 1,793 mocked cases
+matched on response bytes, status, headers, thrown errors and ordered D1,
+storage, UUID and digest calls. Bun 1.4.4 median µs/call before → after
+(two warm-ups, seven alternating batches of 500, four bindings, real SHA-256):
+missing internal 1.10 → 2.85, configured internal 2.93 → 17.29,
+browser read 22.45 → 41.83, save 45.53 → 69.48. These include the JSON ABI
+and exclude remote I/O.
+
+Wasm: 18,101,390 bytes (+26,591), zero imports, SHA-256
+`9068f29988e571de5481d33e38d0a8eb2c57315ffc8c3def1293d280219dff52`.

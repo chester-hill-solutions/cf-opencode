@@ -1,0 +1,181 @@
+namespace aboiteau.backend
+
+priv const SP_DENIED: str = r#"{"action":"reply","status":403,"body":{"error":"Slack access unavailable"}}"#
+priv const SP_INVALID: str = r#"{"action":"reply","status":400,"body":{"error":"Invalid Slack policy"}}"#
+priv const SP_STALE: str = r#"{"action":"reply","status":409,"body":{"error":"Reload the Slack channels and review your selections."}}"#
+
+// Schema order differs from read order.
+@derive(std.Json)
+priv struct SpPolicy {
+    mode: str
+    channelIDs: Vec<str>
+    userIDs: Vec<str>
+    allowDMs: bool
+}
+
+priv fn sp_ids(ids: Vec<str>, users: bool) -> bool {
+    if ids.len() > 100 { return false }
+    for id in ids {
+        if id.len() < 2 || id.len() > 32 || !valid_channel(id) { return false }
+        if users {
+            if !id.starts_with("U") && !id.starts_with("W") { return false }
+        } else if !id.starts_with("C") && !id.starts_with("D") && !id.starts_with("G") { return false }
+    }
+    true
+}
+
+priv fn sp_exact(value: std.json.Value) -> Option<SpPolicy> {
+    if !grpv_strict_keys(value, ["mode", "channelIDs", "userIDs", "allowDMs"]) { return .None }
+    let mode = ca_field_string(value, "mode") ?? ""
+    if mode != "members" && mode != "selected" && mode != "disabled" { return .None }
+    let .Some(channels) = oa_string_list(value, "channelIDs") else { return .None }
+    let .Some(users) = oa_string_list(value, "userIDs") else { return .None }
+    let .Some(dm) = ca_field_bool(value, "allowDMs") else { return .None }
+    if !sp_ids(channels, false) || !sp_ids(users, true) { return .None }
+    .Some(SpPolicy { mode, channelIDs: channels, userIDs: users, allowDMs: dm })
+}
+
+priv fn sp_unique(ids: Vec<str>) -> bool {
+    let seen: Set<str> = Set.new()
+    for id in ids {
+        if !seen.insert(id.clone()) { return false }
+    }
+    true
+}
+
+priv fn sp_has_dm(ids: Vec<str>) -> bool {
+    for id in ids {
+        if id.starts_with("D") { return true }
+    }
+    false
+}
+
+priv fn sp_write(doc: std.json.Value) -> str {
+    let value = ca_opt_field(doc, "value") ?? .Null
+    if !grpv_strict_keys(value, ["expectedRevision", "policy"]) { return SP_INVALID }
+    let .Some(expected) = ca_field_string(value, "expectedRevision") else { return SP_INVALID }
+    let .Some(policy) = sp_exact(ca_opt_field(value, "policy") ?? .Null) else { return SP_INVALID }
+    let ids = policy.channelIDs
+    if !sp_unique(ids) || !sp_unique(policy.userIDs) ||
+        (policy.mode == "selected") != (policy.userIDs.len() > 0) ||
+        (policy.mode == "disabled") != ids.is_empty() ||
+        policy.allowDMs != sp_has_dm(ids) { return SP_INVALID }
+    let bound = oa_string_list(doc, "ids") ?? []
+    for id in ids {
+        if !bound.contains(id) { return SP_INVALID }
+    }
+    if expected != (ca_field_string(doc, "revision") ?? "") { return SP_STALE }
+    // Preserve D1 row identity and order in storage.
+    let selected: Vec<u64> = []
+    for i in 0..bound.len() {
+        if ids.contains(bound[i]) { selected.push(i) }
+    }
+    "{\"action\":\"put\",\"policy\":${std.json.encode(policy)},\"selected\":${std.json.encode(selected)}}"
+}
+
+@derive(std.Json)
+priv struct SpChannel {
+    id: str
+    dm: bool
+    allowed: bool
+}
+
+@derive(std.Json)
+priv struct SpOperator {
+    teamID: str
+    teamAllowed: bool
+    userLimit: bool
+    channels: Vec<SpChannel>
+}
+
+priv fn sp_gate(doc: std.json.Value) -> str {
+    let team = ca_field_string(doc, "teamID") ?? ""
+    if ca_truthy_field(doc, "internal") {
+        if team == "" || sp_exact(ca_opt_field(doc, "policy") ?? .Null).is_none() { return SP_DENIED }
+        return r#"{"action":"check"}"#
+    }
+    let role = ca_field_string(doc, "role") ?? ""
+    if role != "owner" && role != "admin" { return r#"{"action":"reply","status":200,"body":{"role":"restricted"}}"# }
+    if team == "" { return r#"{"action":"reply","status":200,"body":{"role":"unlinked"}}"# }
+    r#"{"action":"operator"}"#
+}
+
+priv fn sp_operator(doc: std.json.Value) -> str {
+    let team = ca_field_string(doc, "teamID") ?? ""
+    let allowed = ca_field_string(doc, "allowedChannels")
+    let channels: Vec<SpChannel> = []
+    for id in oa_string_list(doc, "ids") ?? [] {
+        channels.push(SpChannel { id: id.clone(), dm: id.starts_with("D"), allowed: listed(allowed, .Some(id.clone())) })
+    }
+    let operator = SpOperator {
+        teamID: team.clone(),
+        teamAllowed: listed(ca_field_string(doc, "allowedTeams"), .Some(team.clone())),
+        userLimit: ca_truthy_field(doc, "userLimit"),
+        channels
+    }
+    "{\"action\":\"hash\",\"operator\":${std.json.encode(operator)}}"
+}
+
+priv fn sp_current(row: std.json.Value, saved: Vec<std.json.Value>) -> bool {
+    for item in saved {
+        if ca_field_string(row, "id") == ca_field_string(item, "id") &&
+            ca_strict_option_eq(ca_opt_field(row, "created"), ca_opt_field(item, "created")) &&
+            ca_field_string(row, "teamID") == ca_field_string(item, "teamID") { return true }
+    }
+    false
+}
+
+priv fn sp_view(doc: std.json.Value) -> str {
+    let internal = ca_truthy_field(doc, "internal")
+    let configured = ca_truthy_field(doc, "configured")
+    let current = !configured || ca_field_string(doc, "scope") == ca_field_string(doc, "bound")
+    if internal && !current { return SP_STALE }
+    let rows = war_list_field(doc, "channels") ?? []
+    let prior = war_list_field(doc, "savedChannels")
+    if current && configured && !rows.is_empty() && prior.is_none() { return r#"{"action":"badChannels"}"# }
+    let saved = prior ?? []
+    let ids: Vec<str> = []
+    let bindings: Vec<str> = []
+    for row in rows {
+        let id = ca_field_string(row, "id") ?? ""
+        bindings.push(id.clone())
+        if current && (!configured || sp_current(row, saved)) { ids.push(id.clone()) }
+    }
+    let mode = ca_opt_field(doc, "mode") ?? .Null
+    let users = ca_opt_field(doc, "userIDs") ?? .Null
+    let mode_json = if wp_is_null(mode) { r#""members""# } else { ca_raw_json(mode) }
+    let users_json = if wp_is_null(users) { "[]" } else { ca_raw_json(users) }
+    let view = "{\"mode\":${mode_json},\"userIDs\":${users_json},\"channelIDs\":${std.json.encode(ids)},\"allowDMs\":${ca_bool_json(sp_has_dm(ids))}}"
+    if internal {
+        let team = ca_str_json(ca_field_string(doc, "teamID") ?? "")
+        return "{\"action\":\"reply\",\"status\":200,\"body\":{\"teamID\":${team},\"bindings\":${std.json.encode(bindings)},\"policy\":${view}}}"
+    }
+    let action = if ca_truthy_field(doc, "write") { "write" } else { "read" }
+    "{\"action\":\"${action}\",\"configured\":${ca_bool_json(configured)},\"policy\":${view}}"
+}
+
+priv fn sp_plan(doc: std.json.Value) -> str {
+    match ca_field_string(doc, "step") ?? "" {
+        "key" => {
+            let id = ca_field_string(doc, "agentID") ?? ""
+            if !valid_tenant_id_text(id) { return SP_DENIED }
+            "{\"action\":\"get\",\"key\":\"slack-policy:${id}\"}"
+        },
+        "load" => if ca_truthy_field(doc, "internal") && !ca_truthy_field(doc, "configured") {
+            r#"{"action":"reply","status":200,"body":{"policy":null}}"#
+        } else { r#"{"action":"scope"}"# },
+        "gate" => sp_gate(doc),
+        "operator" => sp_operator(doc),
+        "view" => sp_view(doc),
+        "write" => sp_write(doc),
+        _ => ""
+    }
+}
+
+@export("slack_policy_plan")
+pub fn wasm_slack_policy_plan(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = ca_input_object(input) else { return -2 }
+    let result = sp_plan(doc)
+    if result == "" { return -2 }
+    write_text(result, mut out)
+}

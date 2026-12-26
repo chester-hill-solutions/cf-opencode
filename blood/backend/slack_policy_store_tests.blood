@@ -1,0 +1,26 @@
+namespace aboiteau.backend
+
+priv fn sp_test(text: str) -> str {
+    let .Some(doc) = ca_input_object(std.bytes.of_str(text)) else { return "" }
+    sp_plan(doc)
+}
+
+test "policy store admits missing internal state but rejects malformed configured policy" {
+    assert sp_test(r#"{"step":"load","internal":true,"configured":false}"#).contains(r#""policy":null"#)
+    assert sp_test(r#"{"step":"gate","internal":true,"teamID":"T","policy":null}"#) == SP_DENIED
+    assert sp_test(r#"{"step":"gate","internal":true,"teamID":"T","policy":{"mode":"members","channelIDs":[],"userIDs":[],"allowDMs":false}}"#).contains("check")
+    assert sp_test(r#"{"step":"gate","internal":true,"teamID":"T","policy":{"mode":"members","channelIDs":[],"userIDs":[],"allowDMs":false,"extra":null}}"#) == SP_DENIED
+}
+
+test "policy store validates writes before comparing revisions" {
+    assert sp_test(r#"{"step":"write","ids":["D1"],"revision":"r","value":{"expectedRevision":"x","policy":{"mode":"members","channelIDs":["D1"],"userIDs":[],"allowDMs":false}}}"#) == SP_INVALID
+    assert sp_test(r#"{"step":"write","ids":["D1"],"revision":"r","value":{"expectedRevision":"x","policy":{"mode":"members","channelIDs":["D1"],"userIDs":[],"allowDMs":true}}}"#) == SP_STALE
+    assert sp_test(r#"{"step":"write","ids":["G1","D1"],"revision":"r","value":{"expectedRevision":"r","policy":{"userIDs":["W1"],"mode":"selected","channelIDs":["D1","G1"],"allowDMs":true}}}"#) ==
+        r#"{"action":"put","policy":{"mode":"selected","channelIDs":["D1","G1"],"userIDs":["W1"],"allowDMs":true},"selected":[0,1]}"#
+}
+
+test "policy store rejects stale scope and filters recreated bindings" {
+    assert sp_test(r#"{"step":"view","configured":true,"internal":true,"scope":"a","bound":"b"}"#) == SP_STALE
+    assert sp_test(r#"{"step":"view","configured":true,"channels":[{"id":"D1","created":1,"teamID":"T"}],"savedChannels":[{"id":"D1","created":2,"teamID":"T"}]}"#) ==
+        r#"{"action":"read","configured":true,"policy":{"mode":"members","userIDs":[],"channelIDs":[],"allowDMs":false}}"#
+}
