@@ -1,5 +1,6 @@
 /** Wasm export signatures for workspace team-store decisions. */
 export interface WorkspaceTeamStoreWasmExports {
+  workspace_manager(input: number, length: number, out: number, outLength: number): number
   workspace_team_constants(input: number, length: number, out: number, outLength: number): number
   workspace_team_names(input: number, length: number, out: number, outLength: number): number
   workspace_team_action(input: number, length: number, out: number, outLength: number): number

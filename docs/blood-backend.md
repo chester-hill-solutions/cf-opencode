@@ -5693,3 +5693,33 @@ range of three run medians (two warm-ups then seven alternating batches of
 
 These local timings were noisy and exclude network latency. Standalone build
 on that base: 18,111,370 bytes (+1,132), zero imports.
+
+### Workspace manager authority
+
+`src/workspace-authority.ts` skips non-session actors and calls
+`activeBrowserAgent` once for a session. Responses and missing selections
+return `undefined`; thrown lookup errors propagate. The team portal sends
+only the requested, active and optional bound tenant/agent ID pairs and the
+selected role to `workspace_manager`. Requests, environment bindings, cookies
+and actor metadata stay on the host.
+
+`workspace_authority.blood` uses tenancy's exact `AgentRef` equality. The
+active pair must match before admin can win. Every other role requires a
+matching personal binding for owner. The host maps a null decision to
+`undefined`. The standalone Wasm build has zero imports and is 18,128,330
+bytes (+16,960 from `e5c07f27`).
+
+Against that revision, 198 mocked cases matched on return or thrown error
+and lookup count and arguments. The harness also checked for secret markers
+in portal inputs. Bun 1.4.4 timings below are ranges of three run medians
+in microseconds per call, with two warm-up and nine measured batches of
+3,000 calls per implementation, alternating order. The mock excludes
+storage and network time. JSON and Wasm add overhead for active selections.
+
+| Case | Original | Blood |
+| --- | ---: | ---: |
+| Bearer | 0.082–0.113 | 0.085–0.098 |
+| Missing active | 0.113–0.737 | 0.110–0.155 |
+| Bound admin | 0.117–0.300 | 2.194–9.504 |
+| Bound owner | 0.120–0.124 | 1.470–7.678 |
+| Tenant mismatch | 0.112–0.121 | 1.800–2.292 |

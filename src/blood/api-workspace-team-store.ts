@@ -1,3 +1,5 @@
+import type { TeamRole } from "../workspace-team.js"
+import type { TenantAgentRefJson } from "./types.js"
 import { callJson, wasm } from "./runtime.js"
 
 export interface WorkspaceTeamConstantsJson {
@@ -115,6 +117,14 @@ export type WorkspaceTeamIndexPlanJson =
   }
 
 export const workspaceTeamStoreBackend = {
+  workspaceManager(input: {
+    agent: TenantAgentRefJson
+    active: TenantAgentRefJson
+    binding: TenantAgentRefJson | null
+    role: TeamRole | null
+  }): "admin" | "owner" | null {
+    return callJson(input, (p, l, o, ol) => wasm.workspace_manager(p, l, o, ol))
+  },
   workspaceTeamConstants(): WorkspaceTeamConstantsJson {
     return callJson({}, (p, l, o, ol) => wasm.workspace_team_constants(p, l, o, ol))
   },
