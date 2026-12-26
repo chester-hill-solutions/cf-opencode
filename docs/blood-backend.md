@@ -5962,3 +5962,24 @@ body consumption, binding reads, fetch arguments, cancellation and scheduling
 order. Bun 1.4.4 median µs/call across five 3,000-call batches after one
 warmup batch (reused requests, including Wasm): wrong method 0.49 → 0.49,
 missing media type 0.20 → 0.39, disabled report 0.42 → 0.95.
+
+### Harness feedback GitHub issues
+
+`harness_feedback_github.blood` sets issue limits, request headers, deadlines
+and formatting constants. It checks the marker digest, repository, link and
+label facts, compares live issue identity, classifies writes and receipts,
+and selects retry conditions and delays. The dedicated ABI is
+`src/blood/wasm-feedback-github.ts`.
+
+`src/harness-feedback-github.ts` keeps Zod parsing and stripping, JS string
+comparisons and formatting, Web Crypto, authorization, fetch and bounded
+reads. Only the candidate digest, digest bytes and scalar facts cross into
+Wasm. Failed responses are cancelled before classification completes.
+Transient failures read only Retry-After; reset and clock reads require
+an exhausted rate limit. Malformed reset values retain the 60 s fallback.
+
+Against `2211f43d`, 2,283 offline comparisons matched results, exceptions,
+request fields, cancellation and header reads. Bun 1.4.4 median µs/call
+over five alternating 2,000-call batches after warmup (including Wasm):
+valid approval 1.67 → 2.16, mocked 403 lookup 1.74 → 1.99, mocked 403
+creation 2.92 → 2.84.
