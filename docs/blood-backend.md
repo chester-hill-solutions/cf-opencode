@@ -277,7 +277,7 @@ listed decisions are resolved inside Blood.
 | `src/alerts.ts` | `alerts.blood` | counter table and labels, high-water marks, 80% budget threshold, message formatting, severities | types only |
 | `src/alert-aggregation.ts` | `alert_aggregation.blood` (reusing `alerts.blood` `format_number`, `abi.blood` JSON/UTF helpers and `conversation_admissions.blood` ordered-object helpers) | source cap/concurrency/legacy-DO constants, fan-out limit decision and exact error message, concurrency default/floor/floor-min clamp, Settings response-error text, `metricsRecord` and `amount` finite-nonnegative validation with exact error precedence and nullish defaults, legacy global-DO nullish fallback projection preserving raw values and property-access throw targets, strict read aggregation summing metrics/spend/budget in agent order with ordered failures, metric first-seen key order, sources, rejected count and global residual | Durable Object fetch/json I/O and catch fallbacks, bounded async fan-out scheduling, tenancy enumeration/dedupe, `AlertSourceLimitError` construction, `Error` message coercion, native property-access TypeError mapping and orchestration |
 | `src/archive-policy.ts` | `archive_policy.blood` | plaintext opt-out (`ALLOW_PLAINTEXT_ARCHIVES=1` and no master key), encryption requirement | environment field reads |
-| `src/conversation/archive-keys.ts` | `archive_keys.blood` (reusing `abi.blood` `trim_js`/JSON helpers) | active-first/trimmed-CSV/deduped master parsing, configured-ring empty error, identity selection order/ambiguity/unknown-id error precedence | key fingerprints and derivation via WebCrypto/vault, error-class throwing and async ring orchestration |
+| `src/conversation/archive-keys.ts` | `archive_keys.blood` (reusing `abi.blood` `trim_js`/JSON helpers) | active-first ordering and deduplication of temporary identifiers, configured-ring empty error, identity selection order/ambiguity/unknown-id error precedence | secret CSV splitting, JS trimming, temporary identifiers, key fingerprints and derivation via WebCrypto/vault, error-class throwing and async ring orchestration |
 | `src/automation-cron.ts` | `automation_cron.blood` | five-field parser, names, ranges, lists, steps, weekday 7→0, traditional day OR, description, minute expansion, bit masks and mask matching | `Date.getUTC*` extraction |
 | `src/automation-timing.ts` | `automation_timing.blood` (reusing `automation_cron.blood` `cron_parse`, `conversation_admissions.blood` ordered-object and JS-string helpers, `provider_catalog_cache.blood` number projection and `abi.blood` JSON/trim helpers) | cron text trim/uppercase/space-collapse normalization (including common special-casing expansions), cadence v1/v2 selection and key order, nine-field same-schedule comparison with nullish/default handling, saved-rule plan (unchanged gate, revision increment, effectiveAt reuse/now, ruleID reuse vs generation descriptor, default missed-run policy, cron-next validation gate and exact error), preview rule plan/count, and preview result field order/description/cron error precedence | zod schema declarations/structural validation, Intl schedule planning/validation and cursor computation, `crypto.randomUUID`, planner loop orchestration and error throwing |
 | `src/backoff.ts` | `backoff.blood` | JavaScript-Number subset for Retry-After (incl. `0x`/`0o`/`0b`), fallback 1, non-finite/negative refusal, cap | `null` → `""` |
@@ -6570,3 +6570,17 @@ The isolated zero-import Wasm probe matched JS on 1,112,064 scalar
 whitespace tests, 7,739 prefix boundaries, 1,005 lengths, and 2,522
 trim and URI component results. The upstream regression suite covers BOM,
 NEXT LINE, combining marks and astral characters at the limit.
+
+### Archive master keys stay on the host
+
+The archive portal assigns a temporary numeric string to each distinct
+master. Only these identifiers and empty slots cross the Wasm boundary.
+The host trims retained entries and preserves active-key whitespace. Blood
+orders the identifiers, drops duplicates and refuses an empty ring. This
+keeps master values out of both reusable buffers.
+
+The previous implementation left synthetic keys in linear memory after
+return. The regression test now checks both portal methods. Against
+`f9768ce2`, 18,522 synthetic comparisons matched, including unpaired
+surrogates, commas, empty entries and Unicode whitespace. Seven rounds of
+10,000 two-key plans measured a median 5.48 → 4.95 µs per call under load.
