@@ -1,21 +1,24 @@
+import { backend } from "./blood/backend"
+
 /** Retry an async operation with linear backoff. */
 export async function withRetries<T>(
   fn: () => Promise<T>,
   options: { attempts?: number; delayMs?: number } = {},
 ): Promise<T> {
-  const attempts = options.attempts ?? 3
-  const delayMs = options.delayMs ?? 500
+  const attempts = options.attempts ?? backend.linearRetryAttempts()
+  const delayMs = options.delayMs
   let lastError: unknown
 
-  for (let attempt = 0; attempt < attempts; attempt++) {
+  for (let attempt = 0; ; attempt++) {
+    const step = backend.linearRetryStep(attempt, attempts)
+    if (step === "stop") throw lastError
     try {
       return await fn()
     } catch (error) {
       lastError = error
-      if (attempt < attempts - 1) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs * (attempt + 1)))
+      if (step === "callAndWaitOnFailure") {
+        await new Promise((resolve) => setTimeout(resolve, backend.linearRetryDelay(attempt, delayMs)))
       }
     }
   }
-  throw lastError
 }

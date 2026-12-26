@@ -170,6 +170,9 @@ export interface BloodExports extends ConversationTurnObservationWasmExports, Bu
   to_millis(value: number): number
   messages_observe(input: number, length: number, out: number, outLength: number): number
   turn_retry_limit(): number
+  linear_retry_attempts(): number
+  linear_retry_step(attempt: number, attempts: number): number
+  linear_retry_delay(attempt: number, delayMs: number, useDefault: number): number
   turn_retry_delay(attempt: number): number
   turn_retry_reason(message: number, messageLength: number, out: number, outLength: number): number
   is_retryable_turn_failure(message: number, messageLength: number): number

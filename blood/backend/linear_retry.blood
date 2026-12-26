@@ -1,0 +1,18 @@
+namespace aboiteau.backend
+
+// Linear retries for host callbacks are independent of the turn retry budget.
+// Preserve the original floating-point tests for entry and timer scheduling.
+@export("linear_retry_attempts")
+pub fn linear_retry_attempts() -> f64 { 3.0 }
+
+@export("linear_retry_step")
+pub fn linear_retry_step(attempt: f64, attempts: f64) -> i32 {
+    if !(attempt < attempts) { return 0 }
+    if attempt < attempts - 1.0 { 2 } else { 1 }
+}
+
+@export("linear_retry_delay")
+pub fn linear_retry_delay(attempt: f64, delay_ms: f64, use_default: bool) -> f64 {
+    let base = if use_default { 500.0 } else { delay_ms }
+    base * (attempt + 1.0)
+}

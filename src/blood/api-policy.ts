@@ -233,6 +233,16 @@ export const policyBackend = {
   turnRetryLimit(): number {
     return wasm.turn_retry_limit()
   },
+  linearRetryAttempts(): number {
+    return wasm.linear_retry_attempts()
+  },
+  linearRetryStep(attempt: number, attempts: number): "stop" | "call" | "callAndWaitOnFailure" {
+    const step = wasm.linear_retry_step(attempt, attempts)
+    return step === 0 ? "stop" : step === 1 ? "call" : "callAndWaitOnFailure"
+  },
+  linearRetryDelay(attempt: number, delayMs?: number): number {
+    return wasm.linear_retry_delay(attempt, delayMs ?? 0, Number(delayMs === undefined || delayMs === null))
+  },
   turnRetryDelay(attempt: number): number {
     return wasm.turn_retry_delay(attempt)
   },

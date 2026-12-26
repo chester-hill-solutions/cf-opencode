@@ -6187,3 +6187,17 @@ cases against `0790589e`. The route now checks scope before reading storage,
 reads the method after storage succeeds, and accesses `next.revision` first
 so a null body produces the original native TypeError. All 72 traces matched
 after the fix. Only method flags cross the ABI.
+
+### Linear callback retries
+
+`src/retry.ts` uses the policy portal and three scalar exports in
+`linear_retry.blood` for the default budget, attempt and wait gates, and
+linear delay. This differs from the fixed delays for turn failures. The
+host invokes the callback, schedules timers and preserves the thrown value,
+including `undefined` when no attempt runs.
+
+Against the original helper, all 630 combinations of budgets, delays and
+success positions matched on callback counts, timer values and return or
+throw identity. Cases included fractions, infinities, NaN and nullish
+options. With an isolated Wasm build, seven warmed rounds of 10,000 first
+successes measured 0.45 → 0.54 µs median per call.

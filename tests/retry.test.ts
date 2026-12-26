@@ -2,6 +2,23 @@ import { describe, expect, test } from "bun:test"
 import { withRetries } from "../src/retry"
 
 describe("withRetries", () => {
+  test("does not invoke a callback for empty and NaN budgets", async () => {
+    let calls = 0
+    for (const attempts of [0, -1, NaN]) {
+      const result = withRetries(async () => ++calls, { attempts })
+      expect(await result.catch(error => error)).toBeUndefined()
+    }
+    expect(calls).toBe(0)
+  })
+
+  test("preserves the last thrown object for a fractional attempt budget", async () => {
+    const errors = [{}, {}]
+    let calls = 0
+    const result = withRetries(async () => { throw errors[calls++] }, { attempts: 1.5, delayMs: 0 })
+    expect(await result.catch(error => error)).toBe(errors[1])
+    expect(calls).toBe(2)
+  })
+
   test("returns the first success", async () => {
     let calls = 0
     const result = await withRetries(async () => {
