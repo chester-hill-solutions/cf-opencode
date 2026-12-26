@@ -6680,3 +6680,14 @@ mode and equality flags enter Blood. The access plan runs before reading the
 admission clock. Older windows reset, future windows remain intact, and replays
 succeed without a write even at capacity. Only new admissions persist. Provider
 errors use the existing `providerError` envelope; management errors stay private.
+
+### Browser environment projection
+
+The attachment portal chooses disabled, OpenCode or container scope, decides
+when the tunnel needs the default bridge path and gates plugin activation.
+`src/browser-mcp.ts` retains the exported name tuples, ordered reads and
+local value copies. No token, path or hostname enters Wasm.
+
+An isolated Wasm comparison exercised all 4,096 field-presence combinations
+for three functions. All 12,288 results and read traces matched. Seven
+50,000-call rounds measured median container projection at 0.17 → 0.19 µs.

@@ -46,3 +46,17 @@ test "browser attachment only remaps an absent exact mount" {
     assert plans.contains(r#"["absolute","stat","file","private"]"#)
     assert plans.contains(r#""mount","inside","stat","socket","canonical""#)
 }
+
+test "browser environment separates attachment paths from tunnel credentials" {
+    assert browser_environment_scope(0, 1) == 0
+    assert browser_environment_scope(0, 0) == 0
+    assert browser_environment_scope(1, 0) == 1
+    assert browser_environment_scope(1, 1) == 2
+    assert !browser_environment_default(0, 1, 0)
+    assert !browser_environment_default(1, 1, 0)
+    assert browser_environment_default(2, 1, 0)
+    assert !browser_environment_default(2, 1, 1)
+    assert !browser_environment_default(2, 0, 0)
+    assert !browser_mcp_configured(0.0)
+    assert browser_mcp_configured(1.0)
+}

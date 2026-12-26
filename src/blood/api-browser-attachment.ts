@@ -1,6 +1,9 @@
 import { bool, callOut, wasm } from "./runtime.js"
 
 export interface BrowserAttachmentWasmExports {
+  browser_environment_scope(enabled: number, container: number): 0 | 1 | 2
+  browser_environment_default(scope: number, tunnel: number, binary: number): number
+  browser_mcp_configured(length: number): number
   browser_attachment_plans(out: number, length: number): number
   browser_attachment_start(enabled: number, present: number, required: number): 0 | 1 | 2 | 3
   browser_attachment_mode(empty: number, headless: number, headed: number): 0 | 1 | 2
@@ -21,6 +24,7 @@ type Plans = {
   support: PathCheck[]
   token: PathCheck[]
   discovery: ("version" | "scope" | "pid" | "absolute" | "mount" | "inside" | "stat" | "socket" | "canonical")[]
+  defaultMcp: string
   supportFlag: string
   tcpFlag: string
   tokenFlag: string
@@ -31,6 +35,15 @@ for (const plan of Object.values(plans)) Object.freeze(plan)
 
 export const attachment = Object.freeze({
   plans: Object.freeze(plans),
+  configured(length: number) {
+    return bool(wasm.browser_mcp_configured(length))
+  },
+  environmentScope(enabled: boolean, container: boolean) {
+    return wasm.browser_environment_scope(+enabled, +container)
+  },
+  environmentDefault(scope: number, tunnel: boolean, binary: boolean) {
+    return bool(wasm.browser_environment_default(scope, +tunnel, +binary))
+  },
   start(enabled: boolean, present: boolean, required: boolean) {
     const actions = ["disabled", "inspect", "missing", "required"] as const
     return actions[wasm.browser_attachment_start(+enabled, +present, +required)]

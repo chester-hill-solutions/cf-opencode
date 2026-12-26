@@ -14,6 +14,8 @@
  * runtime can import it; the runtime plugin validates paths and permissions.
  */
 
+import { attachment } from "./blood/api-browser-attachment.js"
+
 export const BROWSER_MCP_ENV = [
   "CRAB_BROWSER_MCP",
   "CRAB_BROWSER_SUPPORT_DIR",
@@ -39,10 +41,7 @@ export const BROWSER_CONTAINER_ENV = [
   "CRAB_BROWSER_ENABLED",
   "CRAB_BROWSER_REQUIRED",
   "CRAB_BROWSER_MODE",
-  "CRAB_BROWSER_MCP",
-  "CRAB_BROWSER_SUPPORT_DIR",
-  "CRAB_BROWSER_TCP",
-  "CRAB_BROWSER_TOKEN_FILE",
+  ...BROWSER_MCP_ENV,
   ...BROWSER_TUNNEL_ENV,
 ] as const
 
@@ -52,7 +51,21 @@ export type BrowserMcpEnvironment = Record<string, string | undefined>
 
 /** A configured binary is enough to load the plugin; the plugin then validates the mode. */
 export function browserMcpConfigured(env: BrowserMcpEnvironment): boolean {
-  return (env.CRAB_BROWSER_MCP?.length ?? 0) > 0
+  return attachment.configured(env.CRAB_BROWSER_MCP?.length ?? 0)
+}
+
+function projectBrowserEnvironment(source: BrowserMcpEnvironment, container: boolean): Record<string, string> {
+  const scope = attachment.environmentScope(source.CRAB_BROWSER_ENABLED === "1", container)
+  const env: Record<string, string> = {}
+  if (!scope) return env
+  for (const name of scope === 1 ? BROWSER_MCP_ENV : BROWSER_CONTAINER_ENV) {
+    const value = source[name]
+    if (value !== undefined && value !== "") env[name] = value
+  }
+  if (attachment.environmentDefault(scope, Boolean(env.CRAB_BROWSER_TUNNEL_HOSTNAME), Boolean(env.CRAB_BROWSER_MCP))) {
+    env.CRAB_BROWSER_MCP = attachment.plans.defaultMcp
+  }
+  return env
 }
 
 /**
@@ -61,16 +74,7 @@ export function browserMcpConfigured(env: BrowserMcpEnvironment): boolean {
  * with the derived attachment values before OpenCode starts.
  */
 export function browserContainerEnvironment(source: BrowserContainerSource): Record<string, string> {
-  if (source.CRAB_BROWSER_ENABLED !== "1") return {}
-  const env: Record<string, string> = {}
-  for (const name of BROWSER_CONTAINER_ENV) {
-    const value = source[name]
-    if (value !== undefined && value !== "") env[name] = value
-  }
-  if (env.CRAB_BROWSER_TUNNEL_HOSTNAME && !env.CRAB_BROWSER_MCP) {
-    env.CRAB_BROWSER_MCP = "/usr/local/bin/crab-mcp"
-  }
-  return env
+  return projectBrowserEnvironment(source, true)
 }
 
 /**
@@ -79,11 +83,5 @@ export function browserContainerEnvironment(source: BrowserContainerSource): Rec
  * this environment, so the token stays in a `0600` file.
  */
 export function browserMcpEnvironment(source: BrowserMcpEnvironment): Record<string, string> {
-  const env: Record<string, string> = {}
-  if (source.CRAB_BROWSER_ENABLED !== "1") return env
-  for (const name of BROWSER_MCP_ENV) {
-    const value = source[name]
-    if (value !== undefined && value !== "") env[name] = value
-  }
-  return env
+  return projectBrowserEnvironment(source, false)
 }
