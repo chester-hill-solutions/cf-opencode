@@ -206,3 +206,15 @@ describe("credential broker", () => {
     expect(denied.status).toBe(403)
   })
 })
+
+test("broker checks the method before the path and never overlaps wildcard literals", async () => {
+  const { broker, reads } = deps({ [RESEND_KEY]: RESEND_SECRET }, undefined, () => [
+    { method: "PUT", get path(): string { throw new Error("unreachable") } },
+    { method: "post", path: "/a*ab*bc" },
+  ])
+  const input = { provider: "resend", method: "POST", path: "/aabc" }
+  await expect(useCredential(input, broker)).rejects.toMatchObject({ status: 403 })
+  expect(reads).toEqual([])
+  await useCredential({ ...input, path: "/aabbc" }, broker)
+  expect(reads).toEqual([RESEND_KEY])
+})

@@ -2,6 +2,6 @@ Package {
     name: "aboiteau_backend"
     version: "0.1.0"
     entry: "aboiteau.backend.main"
-    deps: [Dep { name: "chs.encoding" }]
+    deps: [Dep { name: "chs.encoding" }, Dep { name: "chs.credential_broker" }]
     ffi: Ffi { symbols: ["*"] }
 }

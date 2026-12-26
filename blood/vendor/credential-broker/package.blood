@@ -1,0 +1,4 @@
+Package {
+    name: "chs.credential_broker"
+    version: "0.1.0"
+}

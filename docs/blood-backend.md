@@ -6998,3 +6998,27 @@ use the existing Work URL helper after SDK envelope validation.
 
 `tests/mcp-policy.test.ts` compares synthetic gate outcomes and read order,
 route and field layouts, and polling against the existing turn predicate.
+
+### Credential broker operations
+
+[CHS PR #394](https://github.com/chester-hill-solutions/chester-hill-solutions/pull/394)
+provides the method and pathname matcher. The offline package pins `f040975`
+with no source changes. Wildcards span directories and cannot reuse bytes
+consumed by earlier literals. Only the serialized pathname reaches the
+matcher. Query strings, authorization values, bodies and vault data stay
+in TypeScript. The host retains URL parsing, ordered property reads, secret
+lookup, header construction, streams, timers, CHS redaction and audit IO.
+Aboiteau supplies its own limits, OAuth2 refusal before operation lookup,
+redirect checks, error tuples and request guards through Blood.
+
+The isolated Wasm matcher agreed with the original TypeScript on 165,165
+path/pattern pairs. All 3,481 mocked calls matched `9367e950` on outcomes,
+audit fields excluding times, credential reads and fetch arguments. Median
+successful calls took 11.03 → 22.27 µs in eleven batches of 500 with synthetic
+credentials and local responses. Alternating implementations over 21 measured
+batches of 500 after three warmups reduced the effect of load variation:
+GET 6.72 → 8.21 µs, POST 6.20 → 7.99 µs, refusal 2.44 → 3.05 µs. A separate
+host method shortcut slowed POST in a three-way comparison and was discarded.
+The Settings adapter uses the same policy
+for request sizes, refusal responses and history limits. All 261 synthetic
+audit-storage traces matched, including fractional and NaN limits.

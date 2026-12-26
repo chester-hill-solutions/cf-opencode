@@ -1,3 +1,4 @@
+import { credentialPolicy as policy } from "./blood/api-credential-broker.js"
 import { providerCredentialCatalog } from "@chester-hill-solutions/credential-catalog"
 import type { Vault } from "@chester-hill-solutions/vault/core"
 import { credentialUseResponse, type CredentialAudit, type CredentialAuditEvent } from "./credential-broker"
@@ -5,6 +6,11 @@ import { recordCredentialAudit, type CredentialAuditStorage } from "./settings-c
 import { credentialOperations } from "./credential-operations"
 import { decideSecretRead } from "./secret-read-policy"
 import { vaultSecretResponse } from "./vault-access"
+
+function refusal(reason: keyof typeof policy.defaults.routeErrors) {
+  const [status, error] = policy.defaults.routeErrors[reason]
+  return Response.json({ error }, { status })
+}
 
 interface AuditSink {
   storage: CredentialAuditStorage
@@ -20,14 +26,14 @@ export async function credentialUse(
 ): Promise<Response> {
   if (vault instanceof Response) return vault
   const text = await request.text()
-  if (new TextEncoder().encode(text).byteLength > 300 * 1024) {
-    return Response.json({ error: "request is too large" }, { status: 413 })
+  if (new TextEncoder().encode(text).byteLength > policy.defaults.envelope) {
+    return refusal("large")
   }
   let value: unknown
   try {
     value = JSON.parse(text)
   } catch {
-    return Response.json({ error: "invalid json" }, { status: 400 })
+    return refusal("json")
   }
   const audit: CredentialAudit | undefined = state
     ? (event: CredentialAuditEvent) => { state.waitUntil(recordCredentialAudit(state.storage, event)) }
@@ -45,7 +51,7 @@ export async function credentialUse(
 export async function readNamedSecret(request: Request, workspaceId: string, vaultOrError: () => Vault | Response): Promise<Response> {
   const body = (await request.json()) as { key?: string }
   const decision = decideSecretRead(body.key)
-  if (!decision.allowed) return Response.json({ error: "credential is not readable by name" }, { status: 404 })
+  if (!decision.allowed) return refusal("name")
   const vault = vaultOrError()
   if (vault instanceof Response) return vault
   return vaultSecretResponse(vault, workspaceId, decision.key)

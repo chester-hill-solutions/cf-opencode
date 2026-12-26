@@ -1,0 +1,24 @@
+namespace chs.credential_broker
+
+/// Both methods must already be uppercased by the host. Test before reading
+/// the path rule: a mismatched method skips the rule entirely.
+pub fn method_matches(rule: str, method: str) -> bool {
+    rule == "*" || rule == method
+}
+
+/// Match the complete serialized URL pathname. Only '*' is special; it may
+/// span slashes. Each literal must consume distinct bytes, including the tail.
+pub fn path_matches(pattern: str, pathname: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return pattern == pathname }
+    if !pathname.starts_with(parts[0]) { return false }
+    let offset = parts[0].len()
+    let last = parts.len() - 1
+    for i in 1..last {
+        if parts[i].is_empty() { continue }
+        let found = pathname.find_from(parts[i], offset) ?? std.u64.MAX
+        if found == std.u64.MAX { return false }
+        offset = found + parts[i].len()
+    }
+    pathname.len() - offset >= parts[last].len() && pathname.ends_with(parts[last])
+}
