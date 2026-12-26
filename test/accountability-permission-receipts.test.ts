@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it, onTestFinished, vi } from "vitest"
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import { ConversationControlPlane } from "../src/conversation/control-plane"
 import { ConversationStore } from "../src/state"
@@ -325,7 +325,17 @@ describe("permission decision receipts", () => {
     { label: "non-producer pair", headers: { [APPROVAL_ROUTE_HEADER]: "browser", [APPROVAL_ACTOR_HEADER]: "session" }, route: "unknown", actor: "unknown" },
   ]
 
+  // Both groups leave active turns. Keep their native alarms ahead of the host
+  // clock so an earlier turn won't observe a later case's one-hour clock jump.
+  function usePermissionClock() {
+    const now = vi.getRealSystemTime() + 3_600_000
+    onTestFinished(() => { vi.useRealTimers() })
+    vi.setSystemTime(now)
+    return now
+  }
+
   it.each(provenanceCases)("records /permission provenance for $label", async ({ label, headers, route, actor }) => {
+    usePermissionClock()
     const stub = env.CONVERSATION.getByName("C1:permission-headers-" + label.replaceAll(" ", "-"))
     const receipt = await runInDurableObject(stub, async (instance, runtime) => {
       const replies: Array<Record<string, unknown>> = []
@@ -353,6 +363,7 @@ describe("permission decision receipts", () => {
     { reply: "reject", outcome: "sent", reasonCode: "operator_deny", suffix: "deny" },
     { reply: "reject", outcome: "unknown", reasonCode: "dispatch_unknown", suffix: "deny-lost-ack" },
   ])("exports API $reply outcome $outcome with its active hold after abrupt Conversation restart", async ({ reply, outcome, reasonCode, suffix }) => {
+    const now = usePermissionClock()
     const lost = outcome === "unknown"
     const expectedDecision = reply === "reject" ? "deny" : "allow_once"
     const key = "C1:accountability-permission-" + suffix
@@ -361,8 +372,6 @@ describe("permission decision receipts", () => {
     const conversationID = stub.id.toString()
     const scope = { tenantID: "default", agentID: "default", conversationKey: key, accountingConversationID: conversationID,
       contentMode: "metadata" as const }
-    // Keep native alarms ahead of the host clock across restart. Drive only turn:observe.
-    const now = vi.getRealSystemTime() + 3_600_000
     const timestamp = new Date(now).toISOString()
     const policy = { ...defaultSettings({}), streaming: false, version: 7, updatedAt: now }
     const text = "CANARY_PRIVATE_PROMPT"
@@ -376,7 +385,6 @@ describe("permission decision receipts", () => {
     const ledger = () => runInDurableObject(settings(), async (_, { storage }) =>
       scopedAccountingRows(await storage.list({ limit: 1000 }), conversationID))
     const outbound = vi.spyOn(globalThis, "fetch").mockImplementation(() => { throw new Error("Unexpected outbound request") })
-    vi.setSystemTime(now)
     try {
       await runInDurableObject(settings(), (_, { storage }) => storage.put("settings", policy))
       const { reservation, turnID } = await runInDurableObject(stub, async (instance, runtime) => {
@@ -484,7 +492,6 @@ describe("permission decision receipts", () => {
       expect(unexpectedRuntime).not.toHaveBeenCalled()
       expect(outbound.mock.calls.length).toBe(0)
     } finally {
-      vi.useRealTimers()
       outbound.mockRestore()
     }
   })
