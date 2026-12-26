@@ -1,3 +1,4 @@
+import { SLACK_CANARY_CHANNEL } from "../slack-canary.js"
 import { callJson, wasm } from "./runtime.js"
 
 export interface ConversationRouteWasmExports {
@@ -37,6 +38,7 @@ export enum RouteStep {
   Canonical, Forwarded, CanonicalMatch, Current, Compare, CurrentMatch, Bound, Candidate,
   Container = 20, Transport, Url, Onboarding, Native, Running, Intent, Renewal,
   Session = 30, MissingTurn = 40, Turn, SlackDisabled,
+  Check = 50, Inactive, Steering, Outcome, Cold, Failed, Idle, Accepted, Unknown, Refused,
 }
 
 export const boundary = wasm.conversation_boundary
@@ -60,4 +62,42 @@ export function nativeLease(container: boolean, transport: () => boolean, url: (
   if (step === RouteStep.Url) step = boundary(step, url())
   if (step === RouteStep.Onboarding) step = boundary(step, onboarding())
   return step === RouteStep.Enabled
+}
+
+interface CommandPolicy {
+  coldCode: string
+  cold: string
+  failed: string
+  inactive: string
+  idle: string
+  accepted: string
+  ambiguous: string
+  unknown: string
+  refused: string
+  usage: string
+  provider: string
+  providerBytes: number
+  threadPattern: string
+}
+
+export const commands = Object.freeze(callJson<CommandPolicy>({ stage: "commands" }, wasm.conversation_route))
+
+export function checkFailure(error: unknown) {
+  const cold = error instanceof Error && "code" in error && error.code === commands.coldCode
+  return boundary(RouteStep.Check, cold) === RouteStep.Cold ? commands.cold : commands.failed
+}
+
+export function steerNotice(result: { error?: string; ok: boolean; outcome?: string }) {
+  let step = boundary(RouteStep.Inactive, result.error === commands.inactive)
+  if (step === RouteStep.Idle) return commands.idle
+  step = boundary(step, Boolean(result.ok))
+  if (step === RouteStep.Accepted) return commands.accepted
+  const prefix = boundary(step, result.outcome === commands.ambiguous) === RouteStep.Unknown
+    ? commands.unknown : commands.refused
+  return `${prefix}${result.error}`
+}
+
+const threadPattern = new RegExp(commands.threadPattern.replace("{channel}", SLACK_CANARY_CHANNEL))
+export function repairEnabled(channel: string | undefined, key: () => string | undefined) {
+  return channel === SLACK_CANARY_CHANNEL && Boolean(key()) && threadPattern.test(key() as string)
 }

@@ -8219,3 +8219,20 @@ injected failures. Thirteen alternating batches of 1,000 successful mocked
 calls measured 0.90 → 0.67 µs per call. Four native, 57 Settings Bun and six
 Workers tests passed. Build, check, lint, typecheck and quality passed with
 the pre-existing `.board/rb-diff.ts` excluded in scratch configuration.
+
+### Conversation command notices
+
+The route ABI now supplies check refusals, steering outcomes, the provider
+repair thread pattern, the provider response limit and source failure text.
+The host checks native Error identity, compares against the exported canary
+channel and applies the pattern locally. It reads the original error again
+only when formatting a failed steering response, preserving unpaired UTF-16
+surrogates. No callback error text or thread key enters Wasm.
+
+Against `f8a970f6`, 9,456 comparisons matched, including changing thread keys
+and injected getter failures. In thirteen alternating batches of 100,000
+steering notices, the median increased from 15 to 107 ns per notice; a
+repeat under load measured 14 to 164 ns. The integrated build passed 1,732
+Blood tests (eight cached), 35 focused Bun tests and 43 Workers tests.
+Build, check, lint, typecheck and quality passed with the three unrelated
+`.eval.*` snapshots excluded. Constructor and file limits fell by nine lines.

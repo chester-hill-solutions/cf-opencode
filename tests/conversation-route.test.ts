@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { effects, reply } from "../src/blood/api-conversation-route"
+import { checkFailure, effects, repairEnabled, reply, steerNotice } from "../src/blood/api-conversation-route"
 import { applyPlan, cleanupRefusal, cleanupWork, dispatch, operatorRequest, ordered, slackRequest } from "../src/conversation/request-boundary"
 
 test("passive access can decline without reading method or probing native checks", async () => {
@@ -86,4 +86,28 @@ test("cleanup skips later work probes once blocked and returns fresh refusals", 
     expect(refusal?.status).toBe(503)
     expect(await refusal?.json()).toEqual({ ok: false, error: "container lease release is pending; state was kept" })
   }
+})
+
+test("Slack check refusals distinguish native errors from code-shaped values", () => {
+  const code = "WORKSPACE_CHECK_RUNTIME_NOT_WARM"
+  expect(checkFailure(Object.assign(new Error(), { code }))).toStartWith("Check not queued:")
+  expect(checkFailure({ code })).toStartWith("Check could not be queued.")
+})
+
+test("steer notices preserve lazy observations and the original error text", () => {
+  const idle = { error: "no_active_turn", get ok(): never { throw Error("unexpected") } }
+  expect(steerNotice(idle)).toStartWith("No running turn to steer.")
+  expect(steerNotice({ ok: true, get outcome(): never { throw Error("unexpected") } })).toStartWith("Guidance accepted;")
+  const error = "private\ud800"
+  expect(steerNotice({ ok: false, error, outcome: "ambiguous" }))
+    .toBe(`Steering outcome is unknown; do not resend automatically: ${error}`)
+  expect(steerNotice({ ok: false })).toBe("Steering was refused: undefined")
+})
+
+test("provider repair checks the canary channel before reading a thread key", () => {
+  const channel = "C0A5YNXLP6C"
+  expect(repairEnabled("other", () => { throw Error("unexpected") })).toBe(false)
+  expect(repairEnabled(channel, () => channel + ":1.2")).toBe(true)
+  expect(repairEnabled(channel, () => channel + ":1x2")).toBe(false)
+  expect(repairEnabled(channel, () => "other:1.2")).toBe(false)
 })

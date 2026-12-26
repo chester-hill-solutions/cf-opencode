@@ -82,7 +82,7 @@ import { slackChannelAllowlisted } from "./slack-auth"
 import { GitHubReviewAutomation } from "./conversation/github-review-automation"
 import type { MessageRequest } from "./conversation/requests"
 export type { MessageRequest, SlackEventRequest } from "./conversation/requests"
-import { boundary, effects, entryPlans, identity, nativeLease, reply, RouteStep } from "./blood/api-conversation-route"
+import { boundary, checkFailure, commands, effects, entryPlans, identity, nativeLease, repairEnabled, reply, RouteStep, steerNotice } from "./blood/api-conversation-route"
 import { applyPlan, cleanupRefusal, cleanupWork, dispatch, gate, operatorRequest, ordered, previewKind, reconcile, recover, respond, slackRequest } from "./conversation/request-boundary"
 
 const CONTROL_PORT = 4001
@@ -486,22 +486,13 @@ export class Conversation extends DurableObject<Env> {
         workspace: request => this.workspaceLifecycle.fetch(request),
         check: async (argv, target, eventID, checkTarget) => {
           try { return await this.checkDispatcher.queue(argv, target, eventID, checkTarget) }
-          catch (error) {
-            if (error instanceof Error && "code" in error && error.code === "WORKSPACE_CHECK_RUNTIME_NOT_WARM") {
-              return "Check not queued: the workspace is not warm. Restore it in Work Review if a checkpoint is available, or start it from its conversation. When the workspace is idle, retry the same check command. This command did not start a runtime or model."
-            }
-            return "Check could not be queued. A bound, idle, warm workspace and the configured trusted collector are required. Inspect !repo and !checks; no check execution was authorized by this refusal."
-          }
+          catch (error) { return checkFailure(error) }
         },
         ...slackWorkspaceReviewCommands(this.store, () => this.workspaceChecks, () => this.checkDispatcher, ctx.storage),
       },
       observation: () => this.turnObservation(),
       controls: {
-        steer: async (text) => {
-          const result = await this.deliveryControls.steer(text)
-          if (result.error === "no_active_turn") return "No running turn to steer. Send a normal message to start or queue work."
-          return result.ok ? "Guidance accepted; the running turn may use it at its next step. No new budget hold was created." : `Steering ${result.outcome === "ambiguous" ? "outcome is unknown; do not resend automatically" : "was refused"}: ${result.error}`
-        },
+        steer: async (text) => steerNotice(await this.deliveryControls.steer(text)),
         stop: (followUp, target) => this.deliveryControls.stop(followUp, {
           replaceQueue: true, slack: target }),
       },
@@ -526,7 +517,7 @@ export class Conversation extends DurableObject<Env> {
       memory: memoryServices(() => this.settingsDO),
       usageToday: async () => {
         const response = await this.settingsDO.fetch("https://settings/usage/today")
-        if (!response.ok) throw new Error("Usage is temporarily unavailable")
+        if (!response.ok) throw new Error(commands.usage)
         return await response.json() as { date: string; costUSD: number; reservedUSD: number; input: number; output: number; historicalUsageUnreconciled?: boolean; unknownReconciliationCount?: number }
       },
       deliver: (event, options) => this.deliver(event, options),
@@ -588,15 +579,15 @@ export class Conversation extends DurableObject<Env> {
     connectOperatorNativeChecks({ usage: this.nativeUsage, embedded, grants: nativeCheckGrants, storage: ctx.storage, store: this.store, checks: this.workspaceChecks, dispatcher: this.checkDispatcher, env, admission: task => this.admissions.withLock(task) })
     this.providerRepair = new ConversationProviderRepair({
       id: ctx.id.toString(), storage: ctx.storage, store: this.store, bucket: env.CHECKPOINTS, checkpoints: this.checkpoints,
-      enabled: () => Boolean(env.SLACK_CANARY_CHANNEL === "C0A5YNXLP6C" && this.key && /^C0A5YNXLP6C:\d+\.\d+$/.test(this.key)),
+      enabled: () => repairEnabled(env.SLACK_CANARY_CHANNEL, () => this.key),
       admission: task => this.admissions.withLock(task), usage: task => this.usage.serialize(task), exclusive: task => this.runtimeAccess.exclusive(task),
       warmPort: () => this.runtime.ready && this.runtime.generation && (this.transport || env.CONTAINER_URL || this.ctx.container?.running === true) ? this.runtime.apiPort : undefined,
       prepareOwned: () => this.ensureReadyOwned(), stopStream: () => this.turnExecution.stopStream(),
       blocked: async () => this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active || this.scheduler.activeCount > 0 || await this.runtimeUpgrades.hasPending(),
       source: async () => {
         const response = await env.CONVERSATION.getByName("onboarding").fetch("https://conversation/provider-credentials", { headers: { "x-conversation-key": "onboarding" } })
-        if (!response.ok) throw new Error("Provider source unavailable")
-        return JSON.parse(new TextDecoder().decode(await readWorkspaceCheckBytes(response.body, 64 * 1024)))
+        if (!response.ok) throw new Error(commands.provider)
+        return JSON.parse(new TextDecoder().decode(await readWorkspaceCheckBytes(response.body, commands.providerBytes)))
       },
     })
     this.workspaceLifecycle = new ConversationWorkspaceLifecycle({
