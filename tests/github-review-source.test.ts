@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import { GitHubReviewSourceError, readGitHubReviewDiff, readGitHubReviewRepository, readGitHubReviewSnapshot, type GithubFetch } from "../src/github-review-source"
 
+import { backend } from "../src/blood/backend"
+import { wasm } from "../src/blood/runtime"
+
 const repository = "octo-org/project"
 const payload = {
   number: 12,
@@ -235,4 +238,43 @@ describe("readGitHubReviewDiff", () => {
     await expect(readGitHubReviewDiff({ repository, baseSHA: "bad", headSHA, fetcher })).rejects.toBeInstanceOf(GitHubReviewSourceError)
     expect(calls).toBe(0)
   })
+})
+
+test("GitHub request plans restore bearer credentials only on the host", () => {
+  const token = crypto.randomUUID()
+  const source = { repository, token, pullNumber: 12 }
+  const plan = backend.githubReviewSourceRequestPlan("snapshot", source)
+  expect(plan.ok && plan.authorization).toBe(`Bearer ${token}`)
+  expect(Buffer.from(wasm.memory.buffer).includes(token)).toBe(false)
+  const workflow = backend.githubWorkflowRunsRequestPlan({
+    repository: `https://github.com/${repository}`, commit: "a".repeat(40), token,
+  })
+  expect(workflow.ok && workflow.authorization).toBe(`Bearer ${token}`)
+  expect(Buffer.from(wasm.memory.buffer).includes(token)).toBe(false)
+  expect(backend.githubReviewSourceValidSnapshotInput(source)).toBe(true)
+  expect(Buffer.from(wasm.memory.buffer).includes(token)).toBe(false)
+  backend.githubReviewSourceParseSnapshot(payload, source)
+  expect(Buffer.from(wasm.memory.buffer).includes(token)).toBe(false)
+})
+
+test("agent and report authorization omit only the credential field from Wasm", () => {
+  const token = crypto.randomUUID()
+  const body = { token: "ordinary body field" }
+  const request = backend.agentToolsGithubRequest({ method: "POST", url: "https://example.test", token, hasBody: true, body })
+  expect(request.headers.authorization).toBe(`Bearer ${token}`)
+  expect(request.body).toBe(JSON.stringify(body))
+  expect(Buffer.from(wasm.memory.buffer).includes(token)).toBe(false)
+  const report = backend.githubReviewReportRequestPlan({ model: "m", token, task: "t", content: "c" })
+  expect(report.headers.authorization).toBe(`Bearer ${token}`)
+  expect(Buffer.from(wasm.memory.buffer).includes(token)).toBe(false)
+})
+
+test("review parsing reads the response before taking a credential snapshot", () => {
+  const reads: string[] = []
+  const token = crypto.randomUUID()
+  const value = { get id() { reads.push("id"); return 1 }, full_name: repository }
+  const input = { repository, get token() { reads.push("token"); return token } }
+  expect(backend.githubReviewSourceParseRepository(value, input).ok).toBe(true)
+  expect(reads).toEqual(["id", "token"])
+  expect(Buffer.from(wasm.memory.buffer).includes(token)).toBe(false)
 })

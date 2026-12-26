@@ -282,6 +282,18 @@ messages) live in `blood/backend/`.
 | `src/blood/api-browser-attachment.ts` | Attachment configuration, discovery and retries (typed portal) |
 | `src/blood/api-provider-keys.ts` | Key eligibility, quota, admissions and operation order (typed portal) |
 | `src/blood/wasm-provider-keys.ts` | Key eligibility, quota, admissions and operation order (Wasm signatures) |
+| `src/blood/api-browser-host.ts` | Browser container defaults, validation and command templates (typed portal) |
+| `src/blood/api-browser-tunnel.ts` | Tunnel configuration, startup ordering and failure handling (typed portal) |
+| `src/blood/api-tenancy-admin.ts` | Operator routes, refusals and tenant, agent and channel projections (typed portal) |
+| `src/blood/api-channel-routes.ts` | Endpoint, response action, polling, MIME, limit and failure policy (typed portal) |
+| `src/blood/api-channel-jobs.ts` | Command and alarm lifecycle, recovery, settlement and polling (typed portal) |
+| `src/blood/api-provider-broker.ts` | Eligibility, proof expiry, grant and admission order (typed portal) |
+| `src/blood/api-provider-agent.ts` | Agent lifecycle and observation policy (typed portal) |
+| `src/blood/api-mcp.ts` | Connector gate, routes, polling and result fields (typed portal) |
+| `src/blood/api-branch-mcp.ts` | Branch tool routes, result projection and errors (typed portal) |
+| `src/blood/api-credential-broker.ts` | Operation matching, request limits, target and response checks (typed portal) |
+| `src/blood/api-runtime-quiescence.ts` | Evidence checks, proof fields and deadline bounds (typed portal) |
+| `src/blood/api-provider-egress.ts` | Proxy grant, request limits, authorization and response policy (typed portal) |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -595,6 +607,26 @@ listed decisions are resolved inside Blood.
 | `src/provider-channel/keys.ts` | `provider_keys.blood` | Key eligibility, quota, admissions and operation order | Hashes, credentials, storage and clocks |
 | `stow-workspace.ts` | `stow_workspace.blood` | Workspace ID grammar and loopback endpoint validation | Ordered identity reads, paths, private credentials and frozen output |
 | `src/browser-mcp.ts` | `browser_attachment.blood` | Browser plugin visibility, scope and bridge fallback | Ordered environment bindings and secret values |
+| `src/browser-host.ts` | `browser_host.blood` | Browser container defaults, validation and command templates | URL parsing, path resolution and container invocation |
+| `src/browser-tunnel.ts` | `browser_tunnel.blood` | Tunnel configuration, startup ordering and failure handling | Private credentials, token file, child process and loopback socket |
+| `src/tenancy-admin.ts` | `tenancy_admin.blood` | Operator routes, refusals and tenant, agent and channel projections | Authorization effects, bindings, SQL, secrets and HTTP |
+| `src/provider-channel/routes.ts` | `channel_routes.blood` | Endpoint, response action, polling, MIME, limit and failure policy | Request streams, credential scope, IO and serialization |
+| `src/provider-channel/types.ts` | `channel_routes.blood` | Provider error classification | Public types, model name and JSON response |
+| `src/provider-channel/jobs.ts` | `channel_jobs.blood` | Command and alarm lifecycle, recovery, settlement and polling | Private input, Settings storage, transactions and provider IO |
+| `src/provider-channel/broker.ts` | `provider_broker.blood` | Eligibility, proof expiry, grant and admission order | Storage, credentials, proxy grant and Settings access |
+| `src/provider-channel/broker-key.ts` | `channel_routes.blood` | Private turn isolation and broker response identity | Agent namespace and identity projection |
+| `src/provider-channel/broker-egress.ts` | `provider_broker.blood` | Egress checks and settlement decisions | Private provider requests, inference, billing and IO |
+| `src/provider-channel/agent.ts` | `provider_agent.blood` | Agent lifecycle and observation policy | Private payloads, grants and Durable Object calls |
+| `src/mcp.ts` | `mcp.blood` | Connector gate, routes, polling and result fields | Token comparison, SDK schemas and IO |
+| `src/branch-mcp.ts` | `branch_mcp.blood` | Branch tool routes, result projection and errors | SDK registration, grants, URL and IO |
+| `src/credential-broker.ts` | `credential_broker.blood` | Operation matching, request limits, target and response checks | Ordered reads, vault access, authorization, fetch, redaction and audit |
+| `src/settings-credentials.ts` | `credential_broker.blood` | Request envelope and route errors | Vault and request IO, JSON parsing and audit scheduling |
+| `src/settings-credential-audit.ts` | `credential_broker.blood` | History limits and retention | Clock, UUIDs and storage |
+| `src/provider-channel/repository-broker.ts` | `repository_broker.blood` | Startup isolation, expiry and ordered guards | Interception, grants, persistence and model IO |
+| `src/provider-channel/repository-broker-authority.ts` | `repository_broker.blood` | Selection, live authority and budget checks | Parallel reads, proof hashing and settings |
+| `src/runtime-quiescence.ts` | `runtime_quiescence.blood` | Evidence checks, proof fields and deadline bounds | SDK calls, session data, cancellation and hashing |
+| `src/ticket-intake-webhook.ts` | `ticket_intake.blood` | Delivery policy with shared review MIME, signature and forwarding checks | HMAC, bounded reads, decoding and forwarding |
+| `src/provider-egress.ts` | `provider_egress.blood` | Proxy grant, request limits, authorization and response policy | Credentials, digest comparison, streams, parsing and upstream IO |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -7203,3 +7235,40 @@ boundaries and nonfinite values. Warm median time per successful mock
 authorization rose from 1.78 to 4.69 µs (four warmups, 21 alternating
 batches of 1,000, no external I/O). Zero-import Wasm: 18,440,856 bytes,
 SHA-256 `66bef87bdfb2aeee10e4b73dff460fbef4326c57a3946c7f86e60748723f7c92`.
+
+### Controller startup and upstream status
+
+The staged controller fixture failed all seven preflight cases after the proxy
+adapter began loading Worker authentication through its constants import.
+Reading the same constants from the Blood portal restores the controller's
+dependency boundary. All 12 preflight and proxy configuration tests passed.
+
+Both CHS pull requests ([#371](https://github.com/chester-hill-solutions/chester-hill-solutions/pull/371)
+and [#394](https://github.com/chester-hill-solutions/chester-hill-solutions/pull/394))
+were open with eight successful checks each. Stow [#208](https://github.com/chester-hill-solutions/stow-s3/pull/208)
+merged as `e64f7b83`. The only changed file relative to the checkout used for
+the local probes was a concurrency test. The latest stable release was still
+`v0.4.4`; `0.5.0-rc.3` offered Darwin ARM64 only. Linux qualification remains
+open, and both image pins are unchanged.
+
+### Credential isolation in request plans
+
+The GitHub review source, workflow runs, report, agent tools, Slack alerts
+and check notification adapters replace a nonempty string token with a
+single character. They restore it in the authorization header on the host.
+The snapshot covers the designated slot only. Nested body fields named
+`token` retain their original meaning. Review response parsing projects
+the request lazily so that the response is serialized first and only once.
+
+Transfer routing receives a capped UTF-16 length surrogate. Repository
+import validation receives a bounded length surrogate or a line break,
+and request assembly restores the peer token after a successful binding
+check. Five synthetic retention tests failed before these changes;
+they now pass. These checks cover the specified slots in Wasm memory,
+without making guarantees about JS heap erasure or other request data.
+
+All 4,512 differential cases matched. Repository request planning for
+GitHub reviews measured 4.42 → 4.94 µs (11 batches of 1,000). The initial
+approach copied the entire response and increased 1 MB parsing from
+0.81 to 1.51 ms. Lazy projection measured 0.85 → 0.95 ms in a separate
+19-call comparison.

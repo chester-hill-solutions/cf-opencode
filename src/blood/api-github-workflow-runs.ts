@@ -1,3 +1,4 @@
+import { bearerFacts } from "./device-credentials.js"
 import { callFlag } from "./stored-json.js"
 import { callJson, wasm } from "./runtime.js"
 
@@ -56,8 +57,10 @@ export const githubWorkflowRunsBackend = {
     return callJson({}, (p, l, o, ol) => wasm.github_workflow_runs_constants(p, l, o, ol))
   },
   githubWorkflowRunsRequestPlan(input: unknown): GitHubWorkflowRunsRequestPlanJson {
-    return callJson({ input: input ?? null }, (p, l, o, ol) =>
-      wasm.github_workflow_runs_request_plan(p, l, o, ol))
+    const { facts, restore } = bearerFacts({ input: input ?? null }, "input")
+    const plan = callJson<GitHubWorkflowRunsRequestPlanJson>(facts, wasm.github_workflow_runs_request_plan)
+    if (plan.ok && plan.authorization !== null) plan.authorization = restore(plan.authorization)
+    return plan
   },
   githubWorkflowRunsRepositoryGate(input: { repository: unknown; repositoryID: unknown; slug: string }): boolean {
     return callFlag({

@@ -1,3 +1,4 @@
+import { bearerFacts } from "./device-credentials.js"
 import { callJson, wasm } from "./runtime.js"
 
 export interface WorkspaceCheckRegistrationSettingsGateInput {
@@ -57,7 +58,10 @@ export const workspaceCheckRegistrationBackend = {
     return callJson(input, (p, l, o, ol) => wasm.workspace_check_registration_register_plan(p, l, o, ol))
   },
   workspaceCheckRegistrationNotifyPlan(input: WorkspaceCheckRegistrationNotifyPlanInput): WorkspaceCheckRegistrationNotifyPlan {
-    return callJson(input, (p, l, o, ol) => wasm.workspace_check_registration_notify_plan(p, l, o, ol))
+    const { facts, restore } = bearerFacts(input, "root")
+    const plan = callJson<WorkspaceCheckRegistrationNotifyPlan>(facts, wasm.workspace_check_registration_notify_plan)
+    plan.authorization = restore(plan.authorization)
+    return plan
   },
   workspaceCheckRegistrationNotifyResult(input: { responseOk: boolean; json: unknown }): boolean {
     return (callJson<WorkspaceCheckRegistrationNotifyResult>(input,

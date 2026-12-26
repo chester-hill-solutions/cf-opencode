@@ -1,3 +1,5 @@
+import { backend } from "../src/blood/backend"
+import { wasm } from "../src/blood/runtime"
 import { expect, test } from "bun:test"
 import { ConversationStore, hasBenignSlackControlHistory, isBenignSlackControlTombstones, type ConversationState, type KeyValueStorage } from "../src/state"
 import {
@@ -375,4 +377,13 @@ test("pinned bindings reject malformed, missing or mismatched commit evidence", 
   expect(await store.acknowledgeWorkspaceRepository({ ...receipt, expectedBaseCommit, baseCommit: "b".repeat(40) })).toBe(false)
   expect((await store.get()).workspaceRepository).toEqual({ ...pending, expectedBaseCommit })
   expect(await store.acknowledgeWorkspaceRepository({ ...receipt, expectedBaseCommit })).toBe(true)
+})
+
+test("import validation and request planning leave the peer token on the host", () => {
+  const peerToken = crypto.randomUUID()
+  expect(backend.repositoryImportValidPeerToken({ peerToken }).valid).toBe(true)
+  expect(Buffer.from(wasm.memory.buffer).includes(peerToken)).toBe(false)
+  const plan = backend.repositoryImportRequestPlan({ peerToken, binding: pending, tenantID: "tenant", conversationID: "work" })
+  expect(plan.authorization).toBe(`Bearer ${peerToken}`)
+  expect(Buffer.from(wasm.memory.buffer).includes(peerToken)).toBe(false)
 })

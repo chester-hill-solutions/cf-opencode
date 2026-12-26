@@ -1,3 +1,4 @@
+import { bearerFacts } from "./device-credentials.js"
 import { wasm } from "./runtime.js"
 import { callDecodedJson, encodeBloodUndefined as encodeUndefined } from "./stored-json.js"
 
@@ -114,8 +115,10 @@ export const githubReviewReportBackend = {
   githubReviewReportRequestPlan(input: {
     model: string; token: string; task: string; content: string
   }): GitHubReviewReportRequestPlanJson {
-    return callDecodedJson<GitHubReviewReportRequestPlanJson>(encodeUndefined(input), (p, l, o, ol) =>
-      wasm.github_review_report_request_plan(p, l, o, ol))
+    const { facts, restore } = bearerFacts(encodeUndefined(input), "root")
+    const plan = callDecodedJson<GitHubReviewReportRequestPlanJson>(facts, wasm.github_review_report_request_plan)
+    plan.headers.authorization = restore(plan.headers.authorization)
+    return plan
   },
   githubReviewReportFailurePlan(input: { contacted: boolean }): GitHubReviewReportFailurePlanJson {
     return callDecodedJson<GitHubReviewReportFailurePlanJson>(encodeUndefined(input), (p, l, o, ol) =>

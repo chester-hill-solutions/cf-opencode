@@ -1,3 +1,4 @@
+import { bearerFacts } from "./device-credentials.js"
 import { callJson, wasm } from "./runtime.js"
 import { callFlag } from "./stored-json.js"
 
@@ -77,6 +78,15 @@ export interface GitHubReviewSourceParseResultJson<T> {
   value: T | null
 }
 
+// Serialize the potentially large response only once. JSON reads it before
+// the request, including any getters and toJSON methods.
+function sourceResponse(value: unknown, input: unknown) {
+  return {
+    value: value ?? null,
+    get input() { return bearerFacts({ input: input ?? null }, "input").facts.input },
+  }
+}
+
 export const githubReviewSourceBackend = {
   githubReviewSourceConstants(): GitHubReviewSourceConstantsJson {
     return callJson({}, (p, l, o, ol) => wasm.github_review_source_constants(p, l, o, ol))
@@ -85,10 +95,10 @@ export const githubReviewSourceBackend = {
     return callFlag({ repository: repository ?? null }, wasm.github_review_source_valid_repository)
   },
   githubReviewSourceValidSnapshotInput(input: unknown): boolean {
-    return callFlag({ input: input ?? null }, wasm.github_review_source_valid_snapshot_input)
+    return callFlag(bearerFacts({ input: input ?? null }, "input").facts, wasm.github_review_source_valid_snapshot_input)
   },
   githubReviewSourceValidDiffInput(input: unknown): boolean {
-    return callFlag({ input: input ?? null }, wasm.github_review_source_valid_diff_input)
+    return callFlag(bearerFacts({ input: input ?? null }, "input").facts, wasm.github_review_source_valid_diff_input)
   },
   githubReviewSourceHunkRange(header: unknown): GitHubReviewSourceHunkRangeJson {
     return callJson({ header: header ?? null }, (p, l, o, ol) => wasm.github_review_source_hunk_range(p, l, o, ol))
@@ -103,27 +113,30 @@ export const githubReviewSourceBackend = {
     return callFlag({ status, hasLocation }, wasm.github_review_source_response_gate)
   },
   githubReviewSourceRequestPlan(kind: string, input: unknown): GitHubReviewSourceRequestPlanJson {
-    return callJson({ kind, input: input ?? null }, (p, l, o, ol) => wasm.github_review_source_request_plan(p, l, o, ol))
+    const { facts, restore } = bearerFacts({ kind, input: input ?? null }, "input")
+    const plan = callJson<GitHubReviewSourceRequestPlanJson>(facts, wasm.github_review_source_request_plan)
+    if (plan.ok && plan.authorization !== null) plan.authorization = restore(plan.authorization)
+    return plan
   },
   githubReviewSourceParseRepository(
     value: unknown,
     input: unknown,
   ): GitHubReviewSourceParseResultJson<GitHubReviewSourceRepositoryJson> {
-    return callJson({ value: value ?? null, input: input ?? null }, (p, l, o, ol) =>
+    return callJson(sourceResponse(value, input), (p, l, o, ol) =>
       wasm.github_review_source_parse_repository(p, l, o, ol))
   },
   githubReviewSourceParseSnapshot(
     value: unknown,
     input: unknown,
   ): GitHubReviewSourceParseResultJson<GitHubReviewSourceSnapshotJson> {
-    return callJson({ value: value ?? null, input: input ?? null }, (p, l, o, ol) =>
+    return callJson(sourceResponse(value, input), (p, l, o, ol) =>
       wasm.github_review_source_parse_snapshot(p, l, o, ol))
   },
   githubReviewSourceParseComparison(
     value: unknown,
     input: unknown,
   ): GitHubReviewSourceParseResultJson<GitHubReviewSourceDiffJson> {
-    return callJson({ value: value ?? null, input: input ?? null }, (p, l, o, ol) =>
+    return callJson(sourceResponse(value, input), (p, l, o, ol) =>
       wasm.github_review_source_parse_comparison(p, l, o, ol))
   },
 }

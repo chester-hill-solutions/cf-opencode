@@ -74,7 +74,9 @@ export const workRunTransferRouteBackend = {
     tenancy: boolean
     secret: string
   }): WorkRunTransferRoutePlanJson {
-    return callJson(input, (p, l, o, ol) => wasm.work_run_transfer_route_plan(p, l, o, ol))
+    const facts = { ...input }
+    if (typeof facts.secret === "string") facts.secret = "x".repeat(Math.min(facts.secret.length, 32))
+    return callJson(facts, wasm.work_run_transfer_route_plan)
   },
   workRunTransferAuthGate(input: {
     recipient: boolean

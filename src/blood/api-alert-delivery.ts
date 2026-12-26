@@ -1,3 +1,4 @@
+import { bearerFacts } from "./device-credentials.js"
 import { callJson, wasm } from "./runtime.js"
 
 export interface AlertDeliveryConstantsJson {
@@ -48,9 +49,12 @@ export const alertDeliveryBackend = {
     return callJson({ severity }, (p, l, o, ol) => wasm.alert_delivery_escalates(p, l, o, ol))
   },
   alertDeliveryRoute(input: AlertDeliveryRouteInput): AlertDeliveryRouteJson {
-    return callJson(input, (p, l, o, ol) => wasm.alert_delivery_route(p, l, o, ol))
+    return callJson(bearerFacts(input, "root").facts, wasm.alert_delivery_route)
   },
   alertDeliveryPayload(input: AlertDeliveryPayloadInput): AlertDeliveryPayloadJson {
-    return callJson(input, (p, l, o, ol) => wasm.alert_delivery_payload(p, l, o, ol))
+    const { facts, restore } = bearerFacts(input, "root")
+    const plan = callJson<AlertDeliveryPayloadJson>(facts, wasm.alert_delivery_payload)
+    plan.authorization = restore(plan.authorization)
+    return plan
   },
 }

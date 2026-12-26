@@ -33,3 +33,16 @@ export function credentialSlots(entries: unknown) {
     },
   }
 }
+
+// Only the designated credential slot is private. Preserve JSON getter order,
+// nested fields with the same name, and the absent/empty/nonempty distinction.
+export function bearerFacts<T>(document: T, location: "root" | "input") {
+  const facts = credentialSnapshot(document)
+  const record = fields(location === "root" ? facts : fields(facts).input)
+  const token = record.token
+  if (typeof token === "string" && token !== "") {
+    record.token = "x"
+    return { facts, restore: (header: string) => header.slice(0, -1) + token }
+  }
+  return { facts, restore: (header: string) => header }
+}

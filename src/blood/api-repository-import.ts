@@ -1,4 +1,14 @@
+import { credentialSnapshot } from "./device-credentials.js"
 import { callJson, callOut, wasm } from "./runtime.js"
+
+// Blood checks UTF-16 length and CR/LF. A single newline represents any
+// forbidden line break; otherwise only the bounded length matters.
+function peerFacts<T extends { peerToken: unknown }>(input: T) {
+  const facts = credentialSnapshot(input)
+  const token = facts.peerToken
+  if (typeof token === "string") facts.peerToken = /[\r\n]/.test(token) ? "\n" : "x".repeat(Math.min(token.length, 4097))
+  return facts
+}
 
 export interface RepositoryImportConstantsJson {
   importPath: string
@@ -105,7 +115,7 @@ export const repositoryImportBackend = {
     return callJson(input, (p, l, o, ol) => wasm.repository_import_valid_scope(p, l, o, ol))
   },
   repositoryImportValidPeerToken(input: { peerToken: unknown }): RepositoryImportValidJson {
-    return callJson(input, (p, l, o, ol) => wasm.repository_import_valid_peer_token(p, l, o, ol))
+    return callJson(peerFacts(input), wasm.repository_import_valid_peer_token)
   },
   repositoryImportParseResponse(input: { value: unknown }): RepositoryImportParseResponseJson {
     return callJson(input, (p, l, o, ol) => wasm.repository_import_parse_response(p, l, o, ol))
@@ -125,7 +135,7 @@ export const repositoryImportBackend = {
     conversationID: unknown
     peerToken: unknown
   }): RepositoryImportStateGateJson {
-    return callJson(input, (p, l, o, ol) => wasm.repository_import_state_gate(p, l, o, ol))
+    return callJson(peerFacts(input), wasm.repository_import_state_gate)
   },
   repositoryImportIdentityGate(input: { binding: unknown; identity: unknown }): RepositoryImportIdentityGateJson {
     return callJson(input, (p, l, o, ol) => wasm.repository_import_identity_gate(p, l, o, ol))
@@ -138,7 +148,12 @@ export const repositoryImportBackend = {
   repositoryImportRequestPlan(input: {
     tenantID: string; conversationID: string; peerToken: string; binding: unknown
   }): RepositoryImportRequestPlanJson {
-    return callJson(input, (p, l, o, ol) => wasm.repository_import_request_plan(p, l, o, ol))
+    const facts = credentialSnapshot(input)
+    const token = facts.peerToken
+    if (typeof token === "string") facts.peerToken = ""
+    const plan = callJson<RepositoryImportRequestPlanJson>(facts, wasm.repository_import_request_plan)
+    if (plan.ok && typeof token === "string") plan.authorization += token
+    return plan
   },
   repositoryImportRevisionInput(input: {
     binding: unknown; commit: string; tree: string; snapshotSHA256: string

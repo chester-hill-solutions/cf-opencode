@@ -1,3 +1,4 @@
+import { bearerFacts } from "./device-credentials.js"
 import { bool, callJson, callText, jsonForBlood, wasm, writeText } from "./runtime.js"
 import { callFlag } from "./stored-json.js"
 
@@ -222,7 +223,10 @@ export const agentToolsBackend = {
     return callJson(input, (p, l, o, ol) => wasm.agent_tools_code_chat_plan(p, l, o, ol))
   },
   agentToolsGithubRequest(input: unknown): AgentToolsGithubRequestJson {
-    return callJson(input, (p, l, o, ol) => wasm.agent_tools_github_request(p, l, o, ol))
+    const { facts, restore } = bearerFacts(input, "root")
+    const plan = callJson<AgentToolsGithubRequestJson & { headers: { authorization: string } }>(facts, wasm.agent_tools_github_request)
+    plan.headers.authorization = restore(plan.headers.authorization)
+    return plan
   },
   agentToolsTreePlan(input: unknown): { url: string } {
     return callJson(input, (p, l, o, ol) => wasm.agent_tools_tree_plan(p, l, o, ol))

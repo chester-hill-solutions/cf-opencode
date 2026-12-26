@@ -48,3 +48,21 @@ test("conversation runtime and internet gates keep token values on the host", ()
   }).error).toBe("")
   expect(Buffer.from(wasm.memory.buffer).includes(token)).toBe(false)
 })
+
+test("Slack notification and alert plans keep bot tokens on the host", () => {
+  const token = crypto.randomUUID()
+  const input = { token, alertChannel: "C1", channel: "C1", message: "notice", escalate: false }
+  expect(backend.alertDeliveryRoute(input).action).toBe("post")
+  expect(Buffer.from(wasm.memory.buffer).includes(token)).toBe(false)
+  expect(backend.alertDeliveryPayload(input).authorization).toBe(`Bearer ${token}`)
+  expect(Buffer.from(wasm.memory.buffer).includes(token)).toBe(false)
+  const notify = backend.workspaceCheckRegistrationNotifyPlan({ token, target: null, text: "notice" })
+  expect(notify.authorization).toBe(`Bearer ${token}`)
+  expect(Buffer.from(wasm.memory.buffer).includes(token)).toBe(false)
+})
+
+test("work transfer routing uses only the secret length", () => {
+  const secret = crypto.randomUUID()
+  backend.workRunTransferRoutePlan({ pathname: "/", method: "GET", hasQuery: false, tenancy: true, secret })
+  expect(Buffer.from(wasm.memory.buffer).includes(secret)).toBe(false)
+})
