@@ -3,8 +3,9 @@ import type { StatelessMcpHandler } from "agents/mcp"
 import { McpServer } from "@modelcontextprotocol/server"
 import type { Env } from "./env"
 import { conversationStub, KEY_PATTERN } from "./worker-routes"
-import { GITHUB_REVIEW_PREVIEW_PATH, githubReviewPreviewInput, githubReviewPreviewOutput } from "./github-review-preview-contract"
-import { waitCanReturn, type WorkAttention } from "./work-progress"
+import { backend } from "./blood/backend"
+import type { McpCall } from "./blood/api-mcp"
+import { githubReviewPreviewInput, githubReviewPreviewOutput } from "./github-review-preview-contract"
 import { workTurnURL } from "./work-turn-link"
 import { WORK_ORDER_DETAIL_LIMIT } from "./work-order"
 
@@ -70,29 +71,36 @@ class ContractError extends Error {
   }
 }
 
-async function call(env: Env, key: string, path: string, body?: unknown): Promise<unknown> {
+function conversationPath(plan: McpCall, id?: string): string {
+  return plan.path + (id === undefined ? "" : encodeURIComponent(id)) + (plan.suffix ?? "")
+}
+
+async function call(env: Env, key: string, plan: McpCall, { id, input, requestURL }: {
+  id?: string; input?: unknown; requestURL?: string
+} = {}): Promise<unknown> {
+  const path = conversationPath(plan, id)
   const response = await conversationStub(env, key).fetch(`https://conversation${path}`, {
-    method: body === undefined ? "GET" : "POST",
-    ...(body === undefined ? {} : {
+    method: plan.method,
+    ...(plan.body === "none" ? {} : {
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify(plan.body === "empty" ? {} : input),
     }),
   })
   const payload = await response.json().catch(() => undefined) as { error?: string } | undefined
-  if (!response.ok) throw new ContractError(response.status, payload?.error ?? "request_failed")
-  return payload
+  const result = backend.mcpResult(response.ok, payload !== undefined, Boolean(requestURL), "timeoutMs" in plan)
+  if (result.action === "error") throw new ContractError(response.status, payload?.error ?? result.fallback)
+  if (result.action === "receipt" && requestURL !== undefined) return submitReceipt(payload, key, requestURL)
+  return result.action === "default" ? result.value : payload
 }
 
-function structured(payload: unknown) {
-  const value = payload === undefined ? { ok: true } : payload
+function structured(value: unknown) {
   return {
     content: [{ type: "text" as const, text: JSON.stringify(value) }],
     structuredContent: value as Record<string, unknown>,
   }
 }
 
-function submitReceipt(payload: unknown, conversation: string, requestURL?: string): unknown {
-  if (!requestURL) return payload
+function submitReceipt(payload: unknown, conversation: string, requestURL: string): unknown {
   const receipt = TURN_ENVELOPE.safeParse(payload)
   if (!receipt.success) return payload
   const workURL = workTurnURL(new URL(requestURL), conversation, receipt.data.turn.id)
@@ -100,12 +108,12 @@ function submitReceipt(payload: unknown, conversation: string, requestURL?: stri
 }
 
 /** Bounded polling; recursion keeps the wait out of a loop the auditor rejects. */
-async function waitForTurn(env: Env, key: string, turnID: string, deadline: number): Promise<unknown> {
-  const status = await call(env, key, `/turns/${encodeURIComponent(turnID)}`) as { turn?: { state?: string; attention?: WorkAttention | null } }
-  if (waitCanReturn(status.turn)) return { ...status, timedOut: false }
-  if (Date.now() >= deadline) return { ...status, timedOut: true }
-  await new Promise((resolve) => setTimeout(resolve, 1000))
-  return waitForTurn(env, key, turnID, deadline)
+async function waitForTurn(env: Env, key: string, turnID: string, plan: McpCall & { deadline: number }): Promise<unknown> {
+  const status = await call(env, key, plan, { id: turnID }) as { turn?: { state?: string; attention?: unknown } }
+  const poll = backend.mcpPoll(status.turn?.state, Boolean(status.turn?.attention), () => Date.now() >= plan.deadline)
+  if ("timedOut" in poll) return { ...status, timedOut: poll.timedOut }
+  await new Promise((resolve) => setTimeout(resolve, poll.delayMs))
+  return waitForTurn(env, key, turnID, plan)
 }
 
 /** The isolate's bindings, set by the route before the handler runs. */
@@ -122,7 +130,7 @@ function server(requestURL?: string): McpServer {
     annotations: { readOnlyHint: true },
     inputSchema: githubReviewPreviewInput.extend({ conversation: conversation.regex(KEY_PATTERN) }),
     outputSchema: githubReviewPreviewOutput,
-  }, async ({ conversation: key, ...input }) => structured(await call(env, key, GITHUB_REVIEW_PREVIEW_PATH, input)))
+  }, async ({ conversation: key, ...input }) => structured(await call(env, key, backend.mcpTool("preview_github_review"), { input })))
 
   mcp.registerTool("submit", {
     title: "Submit a turn",
@@ -138,14 +146,14 @@ function server(requestURL?: string): McpServer {
       model: z.string().max(192).optional().describe("Optional provider/model for this queued turn"),
     }),
     outputSchema: SUBMIT_ENVELOPE,
-  }, async (input) => structured(submitReceipt(await call(env, input.conversation, "/message", input), input.conversation, requestURL)))
+  }, async (input) => structured(await call(env, input.conversation, backend.mcpTool("submit"), { input, requestURL })))
 
   mcp.registerTool("status", {
     title: "Turn status",
     description: "Lifecycle, accounting state, cancellation and output availability for one turn.",
     inputSchema: z.object({ conversation, turn }),
     outputSchema: TURN_ENVELOPE,
-  }, async (input) => structured(await call(env, input.conversation, `/turns/${encodeURIComponent(input.turn)}`)))
+  }, async (input) => structured(await call(env, input.conversation, backend.mcpTool("status"), { id: input.turn })))
 
   mcp.registerTool("wait", {
     title: "Wait for a turn",
@@ -156,30 +164,32 @@ function server(requestURL?: string): McpServer {
       timeoutSeconds: z.number().int().min(1).max(45).optional(),
     }),
     outputSchema: WAIT_ENVELOPE,
-  }, async (input) => structured(await waitForTurn(
-    env, input.conversation, input.turn, Date.now() + (input.timeoutSeconds ?? 45) * 1000,
-  )))
+  }, async (input) => {
+    const now = Date.now()
+    const plan = backend.mcpWait(input.timeoutSeconds)
+    return structured(await waitForTurn(env, input.conversation, input.turn, { ...plan, deadline: now + plan.timeoutMs }))
+  })
 
   mcp.registerTool("read", {
     title: "Read the reply",
     description: "Assistant output produced by one turn, when the conversation still retains it.",
     inputSchema: z.object({ conversation, turn }),
     outputSchema: REPLY,
-  }, async (input) => structured(await call(env, input.conversation, `/turns/${encodeURIComponent(input.turn)}/reply`)))
+  }, async (input) => structured(await call(env, input.conversation, backend.mcpTool("read"), { id: input.turn })))
 
   mcp.registerTool("cancel", {
     title: "Cancel a turn",
     description: "Cancel exactly one turn. Reports requested, queuedCleared, observedStop and settled independently.",
     inputSchema: z.object({ conversation, turn }),
     outputSchema: CANCELLATION,
-  }, async (input) => structured(await call(env, input.conversation, `/turns/${encodeURIComponent(input.turn)}/cancel`, {})))
+  }, async (input) => structured(await call(env, input.conversation, backend.mcpTool("cancel"), { id: input.turn })))
 
   mcp.registerTool("questions", {
     title: "Pending questions",
     description: "Permissions and form questions currently blocking the conversation.",
     inputSchema: z.object({ conversation }),
     outputSchema: QUESTION_LIST,
-  }, async (input) => structured(await call(env, input.conversation, "/questions")))
+  }, async (input) => structured(await call(env, input.conversation, backend.mcpTool("questions"))))
 
   mcp.registerTool("answer", {
     title: "Answer a question",
@@ -187,10 +197,10 @@ function server(requestURL?: string): McpServer {
     inputSchema: ANSWER,
     outputSchema: ACK,
   }, async (input) => {
-    const answer = input.decision
-      ? { decision: input.decision, ...(input.decision === "reject" && input.message ? { message: input.message } : {}) }
-      : { answer: input.answer }
-    return structured(await call(env, input.conversation, `/questions/${encodeURIComponent(input.questionID)}`, { ...answer, turnID: input.turn }))
+    const plan = backend.mcpAnswer(input.decision, Boolean(input.message))
+    const values = { ...input, turnID: input.turn }
+    const body = Object.fromEntries(plan.fields.map(field => [field, values[field]]))
+    return structured(await call(env, input.conversation, plan, { id: input.questionID, input: body }))
   })
 
   return mcp
@@ -199,22 +209,20 @@ function server(requestURL?: string): McpServer {
 let handlerFlight: Promise<StatelessMcpHandler> | undefined
 
 /** Built on first use: loading the MCP runtime must not slow every Worker. */
-function mcpHandler(): Promise<StatelessMcpHandler> {
+function mcpHandler(route: "/mcp"): Promise<StatelessMcpHandler> {
   handlerFlight ??= import("agents/mcp").then(({ createMcpHandler }) =>
-    createMcpHandler(({ requestInfo }) => server(requestInfo?.url), { route: "/mcp" }))
+    createMcpHandler(({ requestInfo }) => server(requestInfo?.url), { route }))
   return handlerFlight
 }
 
 /** `POST /mcp`: opt-in and bearer-authenticated. Built once per isolate. */
 export async function mcpRoute(request: Request, env: Env, ctx: ExecutionContext): Promise<Response | undefined> {
-  if (!env.MCP_ENABLED) return undefined
-  const token = env.MCP_TOKEN ?? env.API_TOKEN
-  if (!token) return Response.json({ error: "MCP_TOKEN is not configured" }, { status: 503 })
-  if (request.headers.get("authorization") !== `Bearer ${token}`) {
-    return Response.json({ error: "unauthorized" }, { status: 401 })
-  }
+  const gate = backend.mcpGate(Boolean(env.MCP_ENABLED), () => env.MCP_TOKEN, () => env.API_TOKEN,
+    token => request.headers.get("authorization") === `Bearer ${token}`)
+  if (gate.action === "disabled") return undefined
+  if (gate.action === "reply") return Response.json({ error: gate.error }, { status: gate.status })
   // All requests in one isolate share the same bindings, so the factory can read
   // them without the per-request context; the handler itself still receives env.
   bound = env
-  return (await mcpHandler())(request, env, ctx)
+  return (await mcpHandler(gate.route))(request, env, ctx)
 }

@@ -481,6 +481,7 @@ export interface BloodExports extends ChannelRoutesWasmExports, ConversationTurn
   turn_progress(input: number, length: number, out: number, outLength: number): number
   conversation_progress(input: number, length: number, out: number, outLength: number): number
   turn_attention(input: number, length: number, out: number, outLength: number): number
+  mcp_plan(input: number, length: number, out: number, outLength: number): number
   wait_can_return(input: number, length: number): number
   work_progress_labels(out: number, outLength: number): number
   admission_failure_guidances(out: number, outLength: number): number

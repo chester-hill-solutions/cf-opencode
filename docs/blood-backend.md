@@ -6978,3 +6978,23 @@ batches of 500 after three warmups, mocked timeouts and I/O): start
 15.67 → 10.72, cancel conflict 2.06 → 2.16, delete 2.05 → 1.96.
 Zero-import Wasm: 18,431,263 bytes, SHA-256
 `f9904b669883f53ac6315bc6492169e0018345be4de120fa2d8434d9ce164db2`.
+
+### MCP connector
+
+`src/blood/api-mcp.ts` calls the zero-import `mcp_plan` export for the
+opt-in gate, token source, authentication outcome, eight tool routes,
+ordered answer fields, polling and result projection. An empty dedicated
+token yields 503 even when the API token is usable. The host reads the
+authorization header only after configuration succeeds. Blood receives
+presence and equality flags; both secrets and the header stay in the host.
+
+Polling uses `wait_can_return_value` before asking for a clock reading.
+A ready turn wins at the deadline. Missing JSON stays raw during polling;
+other successful calls default to `{ ok: true }` only for undefined.
+The preview route reuses `AM_REVIEW_PREVIEW_PATH`. TypeScript retains
+the SDK schemas and lazy handler, URL and ID encoding, original payloads,
+JSON serialization, timers and Durable Object calls. Submission links
+use the existing Work URL helper after SDK envelope validation.
+
+`tests/mcp-policy.test.ts` compares synthetic gate outcomes and read order,
+route and field layouts, and polling against the existing turn predicate.
