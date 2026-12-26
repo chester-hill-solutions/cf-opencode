@@ -763,31 +763,28 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 ## Verification record
 
-Integrated commit `93ebed38` on macOS arm64. The individual measurements below
+Integrated commit `34c96784` on macOS arm64. The individual measurements below
 were taken on their respective branches and can differ from this build.
 
 | Check | Result |
 | --- | --- |
 | Blood build, check and lint | Passed, zero lint findings |
-| Blood tests | 1,652 passed |
-| Bun tests | 1,554 passed in 210 files |
-| Workers integration | 1,176 passed in 162 files |
+| Blood tests | 1,671 passed |
+| Bun tests | 1,576 passed in 213 files |
+| Workers integration | 1,184 passed in 163 files |
 | Typecheck, quality and configuration | Passed |
 | UI build and client bundle | Passed |
 
-Workers ran in 14 batches of up to 12 files with `--maxWorkers=2` and
-unchanged timeouts. This released Miniflare temporary files between
-batches after an earlier run exhausted local disk. The quality run
-excluded only the three unrelated untracked ESLint snapshots
-(`.eval.ASyE9X/`, `.eval.N2lYSI/`, `.eval.aUQRey/`) through temporary
-configuration. Seven lint allowances were removed since `9367e950`.
-Tenancy checks reported 14 legacy sites and zero violations.
+The first 144 Workers files passed in batches with two workers. The 3 MiB
+framed-source test timed out in the next batch. The last 19 files passed
+with one worker and the unchanged five-second timeout. The final batch
+logged a network disconnect without a failed assertion.
 
-The package has 505 Blood files, including 232 test suites, and
-181,873 lines. There are 2,375 `@export` declarations and 2,380
+The package has 517 Blood files, including 238 test suites, and
+182,725 lines. There are 2,419 `@export` declarations and 2,424
 Wasm exports, including memory and runtime symbols. The artifact has zero imports.
 
-The remaining inventory includes 38 TypeScript files (5,789 lines)
+The remaining inventory includes 27 TypeScript files (4,126 lines)
 under `src/` outside the Blood directory without a direct Blood import. This is
 a search aid: type declarations, runtime adapters and modules that delegate
 indirectly are included. Some files with an import still contain decisions.
@@ -3550,10 +3547,10 @@ exited 0; `bun run test:workers` was left to parent integration.
 
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 19,271,206 bytes raw, 5,140,258 bytes gzip (`gzip -n -c`).
-- SHA-256: `2348c86ed44a27b223e67bc331b7ae797f6c2ca70edec8c358c051190336ba33`.
+- `blood/backend/aboiteau_backend.wasm`: 19,368,776 bytes raw, 5,169,357 bytes gzip (`gzip -n -c`).
+- SHA-256: `6815f21836fe762bbd6230daf0297717971f244f0bc215b0d96c11306f79084f`.
 - Fresh Bun process import and instantiation of `src/blood/backend.ts`:
-  166.0 ms median over seven runs (162.0–187.1 ms).
+  166.1 ms median over seven runs (161.5–170.4 ms).
   This measures the module import inside Bun, excluding process launch.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
