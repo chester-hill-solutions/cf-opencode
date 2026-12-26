@@ -11,6 +11,7 @@ messages) live in `blood/backend/`.
 
 | Path | Contents |
 | --- | --- |
+| `blood/workspace.blood` | Links the backend to the pinned [CHS encoding subset](../blood/vendor/encoding/README.md) for offline builds |
 | `blood/backend/package.blood` | Blood package `aboiteau_backend`, entry `aboiteau.backend.main`, FFI symbol allowance for `@export` |
 | `blood/backend/abi.blood` | Shared ABI helpers: copy text to an output slice, decode UTF-8/JSON inputs, UTF-16 length |
 | `blood/backend/<domain>.blood` | Domain logic as plain Blood functions plus `@export("name")` ABI wrappers |
@@ -229,6 +230,58 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-automation-schedule.ts` | Calendar search, occurrence and catch-up decisions (Wasm signatures) |
 | `src/blood/api-agent-automations.ts` | Cursor, registry, summary and provisional cleanup gates (typed portal) |
 | `src/blood/wasm-agent-automations.ts` | Cursor, registry, summary and provisional cleanup gates (Wasm signatures) |
+| `src/blood/api-workspace-team-route.ts` | Team operations, discovery, selection and bootstrap gates (typed portal) |
+| `src/blood/wasm-workspace-team-route.ts` | Team operations, discovery, selection and bootstrap gates (Wasm signatures) |
+| `src/blood/api-workspace-project-setup-ingress.ts` | Collector route, authorization and approval decisions (typed portal) |
+| `src/blood/wasm-workspace-project-setup-ingress.ts` | Collector route, authorization and approval decisions (Wasm signatures) |
+| `src/blood/api-agent-preferences.ts` | Scope, snapshot, revision, patch, error and version plans (typed portal) |
+| `src/blood/api-agent-name-route.ts` | Session, ownership, operation and rename gates (typed portal) |
+| `src/blood/wasm-agent-name-route.ts` | Session, ownership, operation and rename gates (Wasm signatures) |
+| `src/blood/api-agent-internet-route.ts` | Operator method, tenant, revision and write plans (typed portal) |
+| `src/blood/api-agent-name-suggestion.ts` | Suggestion availability, quota, completion and payload decisions (typed portal) |
+| `src/blood/wasm-agent-name-suggestion.ts` | Suggestion availability, quota, completion and payload decisions (Wasm signatures) |
+| `src/blood/api-agent-provider-route.ts` | Provider command routing, submissions and live model approval (typed portal) |
+| `src/blood/wasm-agent-provider-route.ts` | Provider command routing, submissions and live model approval (Wasm signatures) |
+| `src/blood/api-agent-access-grant.ts` | Browser grant validation, revision, invalidation and receipt plans (typed portal) |
+| `src/blood/wasm-agent-access-grant.ts` | Browser grant validation, revision, invalidation and receipt plans (Wasm signatures) |
+| `src/blood/api-agent-access-store.ts` | Session choice validation, scope conflicts and binding checks (typed portal) |
+| `src/blood/wasm-agent-access-store.ts` | Session choice validation, scope conflicts and binding checks (Wasm signatures) |
+| `src/blood/api-agent-provider-store.ts` | Revision checks, tombstones, projection and reconciliation order (typed portal) |
+| `src/blood/wasm-agent-provider-store.ts` | Revision checks, tombstones, projection and reconciliation order (Wasm signatures) |
+| `src/blood/api-browser-agent-access.ts` | Session projection, tenant constraint and scope checks (typed portal) |
+| `src/blood/wasm-browser-agent-access.ts` | Session projection, tenant constraint and scope checks (Wasm signatures) |
+| `src/blood/api-agent-access.ts` | Home and delegated selection, discovery and switching (typed portal) |
+| `src/blood/wasm-agent-access.ts` | Home and delegated selection, discovery and switching (Wasm signatures) |
+| `src/blood/api-identity-health.ts` | Health configuration and ordered schema probes (typed portal) |
+| `src/blood/wasm-identity-health.ts` | Health configuration and ordered schema probes (Wasm signatures) |
+| `src/blood/api-browser-work-scope.ts` | Browser route authorization, registry filtering and response plans (typed portal) |
+| `src/blood/wasm-browser-work-scope.ts` | Browser route authorization, registry filtering and response plans (Wasm signatures) |
+| `src/blood/api-auth-config.ts` | Ordered public configuration checks and method responses (typed portal) |
+| `src/blood/api-conversation-registry.ts` | Registry actions, branch retention, order and public fields (typed portal) |
+| `src/blood/wasm-conversation-registry.ts` | Registry actions, branch retention, order and public fields (Wasm signatures) |
+| `src/blood/api-auth-email.ts` | Email signup, reset and verification plans (typed portal) |
+| `src/blood/wasm-auth-email.ts` | Email signup, reset and verification plans (Wasm signatures) |
+| `src/blood/api-tenant-provisioning.ts` | Default agent IDs, display names and tenant repair (typed portal) |
+| `src/blood/wasm-tenant-provisioning.ts` | Default agent IDs, display names and tenant repair (Wasm signatures) |
+| `src/blood/api-secret-fields.ts` | Vault key grammar, answer validation and write order (typed portal) |
+| `src/blood/api-auth-session.ts` | Session binding, lifetime, authorization and CSRF gates (typed portal) |
+| `src/blood/wasm-auth-session.ts` | Session binding, lifetime, authorization and CSRF gates (Wasm signatures) |
+| `src/blood/api-auth-slack.ts` | Slack sign-in, redirects and ordered callback decisions (typed portal) |
+| `src/blood/wasm-auth-slack.ts` | Slack sign-in, redirects and ordered callback decisions (Wasm signatures) |
+| `src/blood/api-auth-factory.ts` | Session and password policy, rate limits and auth construction (typed portal) |
+| `src/blood/wasm-auth-factory.ts` | Session and password policy, rate limits and auth construction (Wasm signatures) |
+| `src/blood/api-vault-access.ts` | Vault status, refusal and response fields (typed portal) |
+| `src/blood/wasm-vault-access.ts` | Vault status, refusal and response fields (Wasm signatures) |
+| `src/blood/api-vault-records.ts` | Legacy key conversion, migration ordering and read guards (typed portal) |
+| `src/blood/wasm-vault-records.ts` | Legacy key conversion, migration ordering and read guards (Wasm signatures) |
+| `src/blood/api-workspace-credential-vault.ts` | Workspace credential ownership, target resolution and verified writes (typed portal) |
+| `src/blood/wasm-workspace-credential-vault.ts` | Workspace credential ownership, target resolution and verified writes (Wasm signatures) |
+| `src/blood/api-worker-routes.ts` | Route parsing and cancellation classification (typed portal) |
+| `src/blood/wasm-worker-routes.ts` | Route parsing and cancellation classification (Wasm signatures) |
+| `src/blood/api-channel-model.ts` | Provider completion validation, accounting and outcome (typed portal) |
+| `src/blood/api-browser-attachment.ts` | Attachment configuration, discovery and retries (typed portal) |
+| `src/blood/api-provider-keys.ts` | Key eligibility, quota, admissions and operation order (typed portal) |
+| `src/blood/wasm-provider-keys.ts` | Key eligibility, quota, admissions and operation order (Wasm signatures) |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -504,6 +557,44 @@ listed decisions are resolved inside Blood.
 | `src/workspace-revision-snapshot.ts` | `workspace_revision_snapshot.blood` | Path validation, snapshot projection and Git tree order | Unicode normalization, byte arrays and WebCrypto |
 | `src/workspace-authority.ts` | `workspace_authority.blood` | Active tenant and agent match, manager role precedence | Session gate and live selection lookup |
 | `src/workspace-owner-identity.ts` | `workspace_authority.blood` | Authority availability, timestamp validation and identity field order | D1, JSON serialization and digest |
+| `src/workspace-team-route.ts` | `workspace_team_route.blood` | Team operations, discovery, selection and bootstrap gates | Bounded requests, Settings calls and D1 |
+| `src/workspace-project-setup-ingress.ts` | `workspace_project_setup_ingress.blood` | Collector route, authorization and approval decisions | Bearer verification, report parsing, digest and forwarding |
+| `src/workspace-setup-report-forward.ts` | `workspace_setup_report_forward.blood` | Upstream passthrough, request and digest acknowledgement, response policy | Binding calls, serialization, parsing and response construction |
+| `src/agent-name.ts` | `agent_name.blood` | Raw character rejection, whitespace normalization, scalar limit and content requirement | Unicode property checks and NFC |
+| `src/agent-preferences-route.ts` | `agent_preferences.blood` | Scope, snapshot, revision, patch, error and version plans | Public projection, headers, parsing, clock and serialized save |
+| `src/agent-name-route.ts` | `agent_name_route.blood` | Session, ownership, operation and rename gates | Binding reads, request parsing and atomic D1 update |
+| `src/agent-internet-route.ts` | `agent_internet_route.blood` | Operator method, tenant, revision and write plans | Binding calls, JSON comparison, clock and storage |
+| `src/agent-tool-route.ts` | `agent_tool_route.blood` | Route allowlist, conversation key, path rewrite and body selection | URL parsing, authorization header and conversation binding |
+| `src/agent-name-suggestion.ts` | `agent_name_suggestion.blood` | Suggestion availability, quota, completion and payload decisions | Provider credentials, requests, grants, quota storage and Unicode facts |
+| `src/agent-provider-route.ts` | `agent_provider_route.blood` | Provider command routing, submissions and live model approval | Session digest, credentials, headers and binding calls |
+| `src/agent-access-grant.ts` | `agent_access_grant.blood` | Browser grant validation, revision, invalidation and receipt plans | DB, mapping digest, UUID, clock, storage and telemetry |
+| `src/agent-access-store.ts` | `agent_access_store.blood` | Session choice validation, scope conflicts and binding checks | Settings storage, URL encoding and UUID generation |
+| `src/retry.ts` | `linear_retry.blood` | Callback budget, attempt gates and linear backoff | Callback invocation, timer scheduling and error identity |
+| `src/agent-provider-store.ts` | `agent_provider_store.blood` | Revision checks, tombstones, projection and reconciliation order | Vault operations, opaque credentials, comparisons, storage and client calls |
+| `src/browser-agent-access.ts` | `browser_agent_access.blood` | Session projection, tenant constraint and scope checks | HTTP, session identity, CSRF and agent selection reads |
+| `src/agent-access.ts` | `agent_access.blood` | Home and delegated selection, discovery and switching | D1, session facts, Settings and team lookups |
+| `src/identity-health.ts` | `identity_health.blood` | Health configuration and ordered schema probes | Binding facts and D1 queries |
+| `src/browser-work-scope.ts` | `browser_work_scope.blood` | Browser route authorization, registry filtering and response plans | HTTP, session checks, bindings and native errors |
+| `src/auth-config.ts` | `auth_config.blood` | Ordered public configuration checks and method responses | Private environment reads, CHS trusted origins and HTTP |
+| `src/conversation-registry.ts` | `conversation_registry.blood` | Registry actions, branch retention, order and public fields | Storage, stable sort, native conversions and clock |
+| `src/auth-email.ts` | `auth_email.blood` | Email signup, reset and verification plans | Auth, rate limits, CHS redirects and D1 |
+| `src/tenant-provisioning.ts` | `tenant_provisioning.blood` | Default agent IDs, display names and tenant repair | SQL, private names, clock and telemetry |
+| `src/secret-fields.ts` | `secret_fields.blood` | Vault key grammar, answer validation and write order | Private values, UTF-8 lengths and concurrent vault writes |
+| `src/auth-session.ts` | `auth_session.blood` | Session binding, lifetime, authorization and CSRF gates | Cookies, credentials, HMAC, comparisons, D1 and HTTP |
+| `src/auth-slack.ts` | `auth_slack.blood` | Slack sign-in, redirects and ordered callback decisions | OAuth, state, cookies, credentials, binding and audit |
+| `src/auth.ts` | `auth_factory.blood` | Session and password policy, rate limits and auth construction | CHS secure defaults, Better Auth, bindings and callbacks |
+| `src/auth-origins.ts` | `auth_config.blood` | HTTP loopback exception | URL normalization, environment and CHS strict resolver |
+| `src/vault-access.ts` | `vault_access.blood` | Vault status, refusal and response fields | Vault, private values, exceptions and HTTP |
+| `src/vault-records.ts` | `vault_records.blood` | Legacy key conversion, migration ordering and read guards | Storage, ciphertext, clock and telemetry |
+| `src/credential-read.ts` | `credential_read.blood` | Credential retrieval, refusals and failure logging | Settings requests, private values, exceptions and telemetry |
+| `src/workspace-credential-vault.ts` | `workspace_credential_vault.blood` | Workspace credential ownership, target resolution and verified writes | Private IDs, digests, transactions, vault and HTTP |
+| `src/vault.ts` | `vault.blood` | Namespace selection, default scope, agent routing and seed policy | CHS Vault, cryptography, Settings handles and storage |
+| `src/worker-routes.ts` | `worker_routes.blood` | Route parsing and cancellation classification | HTTP, URI decoding and native errors |
+| `src/provider-channel/model.ts` | `channel_model.blood` | Provider completion validation, accounting and outcome | Provider requests, secret material and typed content |
+| `src/browser-attachment.ts` | `browser_attachment.blood` | Attachment configuration, discovery and retries | Filesystem, process, clock and credential checks |
+| `src/provider-channel/keys.ts` | `provider_keys.blood` | Key eligibility, quota, admissions and operation order | Hashes, credentials, storage and clocks |
+| `stow-workspace.ts` | `stow_workspace.blood` | Workspace ID grammar and loopback endpoint validation | Ordered identity reads, paths, private credentials and frozen output |
+| `src/browser-mcp.ts` | `browser_attachment.blood` | Browser plugin visibility, scope and bridge fallback | Ordered environment bindings and secret values |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -620,23 +711,30 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 ## Verification record
 
-Integrated commit `9b681018` on macOS arm64. The individual measurements below
+Integrated commit `9367e950` on macOS arm64. The individual measurements below
 were taken on their respective branches and can differ from this build.
 
 | Check | Result |
 | --- | --- |
 | Blood build, check and lint | Passed, zero lint findings |
-| Blood tests | 1,492 passed |
-| Bun tests | 1,460 passed in 195 files |
-| Workers integration (four workers, default timeouts) | 1,173 passed in 161 files |
+| Blood tests | 1,603 passed |
+| Bun tests | 1,508 passed in 205 files |
+| Workers integration | 1,173 passed in 161 files |
 | Typecheck, quality and configuration | Passed |
 | UI build and client bundle | Passed |
 
-The package has 404 Blood files, including 181 test suites, and
-175,973 lines. There are 2,114 `@export` declarations and 2,119
+The Workers run used two workers with unchanged timeouts. A prior run
+at `f9768ce2` passed the assertions but failed teardown with three pending
+Vitest console callbacks from the Slack image suite. The 13 isolated tests
+and the complete run above exited cleanly. The local ESLint invocation
+excluded three unrelated untracked snapshots (`.eval.ASyE9X`, `.eval.N2lYSI`,
+`.eval.aUQRey`). Tracked configuration and quality thresholds were unchanged.
+
+The package has 476 Blood files, including 217 test suites, and
+179,951 lines. There are 2,315 `@export` declarations and 2,320
 Wasm exports, including memory and runtime symbols. The artifact has zero imports.
 
-The remaining inventory includes 99 TypeScript files (13,989 lines)
+The remaining inventory includes 61 TypeScript files (8,983 lines)
 under `src/` outside the Blood directory without a direct Blood import. This is
 a search aid: type declarations, runtime adapters and modules that delegate
 indirectly are included. Some files with an import still contain decisions.
@@ -3399,10 +3497,10 @@ exited 0; `bun run test:workers` was left to parent integration.
 
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 18,744,603 bytes raw, 4,981,936 bytes gzip (`gzip -n -c`).
-- SHA-256: `ec5fd819131f0e0bf56c5916734d89220366f3ebef0f3867878b1afb80ce5725`.
+- `blood/backend/aboiteau_backend.wasm`: 19,102,463 bytes raw, 5,091,023 bytes gzip (`gzip -n -c`).
+- SHA-256: `39ab965726eb0c02abaaf44aa6232ae5abed3cdf9c54b7fb538788ff11ccb608`.
 - Fresh Bun process import and instantiation of `src/blood/backend.ts`:
-  159.3 ms median over seven runs (158.0–160.7 ms).
+  170.9 ms median over seven runs (160.1–176.0 ms).
   This measures the module import inside Bun, excluding process launch.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
@@ -6558,6 +6656,8 @@ environment reads, returned origins and exceptions. Seven warmed rounds of
 10,000 localhost checks in isolation measured 0.11 → 0.30 µs per call.
 
 ### Shared CHS text routines
+
+[CHS PR #371](https://github.com/chester-hill-solutions/chester-hill-solutions/pull/371) contains the upstream implementation and tests at `35e7b00`.
 
 [CHS encoding](../blood/vendor/encoding/README.md) owns UTF-16 length,
 whole-scalar prefixes, ECMAScript whitespace, trimming and URI component
