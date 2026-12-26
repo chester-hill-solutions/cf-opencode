@@ -142,6 +142,9 @@ priv fn cv_effects(stage: str, doc: std.json.Value) -> Vec<str> {
 
 priv fn cv_reply(stage: str) -> str {
     match stage {
+        "identityMismatch" => r#"{"status":400,"body":{"error":"conversation identity mismatch"}}"#,
+        "noSession" => r#"{"status":404,"body":{"error":"no session"}}"#,
+        "contextFailed" => r#"{"status":502}"#,
         "upgradePending" => r#"{"status":409,"body":{"error":"runtime upgrade is pending"}}"#,
         "reviewPending" => r#"{"status":409,"body":{"error":"GitHub review accounting is unresolved","code":"GITHUB_REVIEW_ACCOUNTING_UNRESOLVED"}}"#,
         "drainFailed" => r#"{"status":503,"body":{"ok":false,"error":"runtime stream did not drain; state was kept"}}"#,
@@ -184,4 +187,35 @@ pub fn conversation_route_abi(input: [u8], mut out: [u8]) -> i32 {
 @export("conversation_route")
 pub fn wasm_conversation_route(input: [u8], mut out: [u8]) -> i32 {
     conversation_route_abi(input, mut out)
+}
+
+// RouteStep in api-conversation-route.ts mirrors these probe and effect IDs.
+// Only booleans cross the boundary. Zero ends the sequence without an effect.
+@export("conversation_boundary")
+pub fn conversation_boundary(step: i32, yes: bool) -> i32 {
+    match step {
+        // Canonical presence, forwarded presence, equality. Repeat against
+        // the current key, then re-read it before binding an unowned object.
+        10 | 11 => if yes { step + 1 } else { 13 },
+        12 => if yes { 13 } else { 1 },
+        13 | 14 => if yes { step + 1 } else { 16 },
+        15 => if yes { 16 } else { 1 },
+        16 => if yes { 0 } else { 17 },
+        17 => if yes { 2 } else { 0 },
+
+        // Container, transport, URL, onboarding. Adoption separately probes
+        // enabled, running, persisted intent and the renewal job.
+        20 => if yes { 21 } else { 0 },
+        21 | 22 => if yes { 0 } else { step + 1 },
+        23 => if yes { 0 } else { 3 },
+        24 | 25 => if yes { step + 1 } else { 0 },
+        26 => if yes { 0 } else { 27 },
+        27 => if yes { 0 } else { 4 },
+
+        30 => if yes { 5 } else { 6 }, // session: fetch context or refuse
+        40 => if yes { 7 } else { 41 }, // nullish turn: consult storage
+        41 => if yes { 8 } else { 0 }, // truthy turn: copy and stamp
+        42 => if yes { 0 } else { 9 }, // explicit Slack opt-out
+        _ => 0,
+    }
 }

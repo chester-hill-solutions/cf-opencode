@@ -82,7 +82,7 @@ import { slackChannelAllowlisted } from "./slack-auth"
 import { GitHubReviewAutomation } from "./conversation/github-review-automation"
 import type { MessageRequest } from "./conversation/requests"
 export type { MessageRequest, SlackEventRequest } from "./conversation/requests"
-import { effects, entryPlans } from "./blood/api-conversation-route"
+import { boundary, effects, entryPlans, identity, nativeLease, reply, RouteStep } from "./blood/api-conversation-route"
 import { applyPlan, cleanupRefusal, cleanupWork, dispatch, gate, operatorRequest, ordered, previewKind, reconcile, recover, respond, slackRequest } from "./conversation/request-boundary"
 
 const CONTROL_PORT = 4001
@@ -636,15 +636,17 @@ export class Conversation extends DurableObject<Env> {
   }
 
   private nativeLeaseEnabled(): boolean {
-    return Boolean(this.ctx.container && !this.transport && !this.env.CONTAINER_URL && (this.key ?? this.ctx.id.name) !== ONBOARDING_KEY)
+    return nativeLease(Boolean(this.ctx.container), () => Boolean(this.transport), () => Boolean(this.env.CONTAINER_URL),
+      () => (this.key ?? this.ctx.id.name) === ONBOARDING_KEY)
   }
 
   /** Old native containers may predate the durable lease intent and renewal job. */
   private async scheduleLeaseAdoptionIfNeeded(): Promise<void> {
-    if (!this.nativeLeaseEnabled() || !this.ctx.container?.running || await this.leases.status()) return
-    if (!this.scheduler.has("lease:renew")) {
-      await this.scheduler.schedule("lease:renew", Date.now(), { reason: "adopt-running-lease" })
-    }
+    let step = boundary(RouteStep.Native, this.nativeLeaseEnabled())
+    if (step === RouteStep.Running) step = boundary(step, Boolean(this.ctx.container?.running))
+    if (step === RouteStep.Intent) step = boundary(step, Boolean(await this.leases.status()))
+    if (step === RouteStep.Renewal) step = boundary(step, Boolean(this.scheduler.has("lease:renew")))
+    if (step === RouteStep.Schedule) await this.scheduler.schedule("lease:renew", Date.now(), { reason: "adopt-running-lease" })
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -783,12 +785,9 @@ export class Conversation extends DurableObject<Env> {
 
   private acceptForwardedIdentity(request: Request): Response | undefined {
     const forwardedKey = request.headers.get("x-conversation-key") ?? undefined
-    const canonicalKey = this.ctx.id.name
-    if ((canonicalKey && forwardedKey && forwardedKey !== canonicalKey) ||
-      (this.key && forwardedKey && forwardedKey !== this.key)) {
-      return Response.json({ error: "conversation identity mismatch" }, { status: 400 })
-    }
-    if (!this.key && forwardedKey) this.key = forwardedKey
+    const step = identity(forwardedKey, this.ctx.id.name, () => this.key)
+    if (step === RouteStep.Mismatch) return respond("identityMismatch")
+    if (step === RouteStep.Bind) this.key = forwardedKey
     return undefined
   }
 
@@ -1063,14 +1062,14 @@ export class Conversation extends DurableObject<Env> {
   /** Diagnostics: the raw OpenCode message context for this conversation. */
   private async onContext(): Promise<Response> {
     const state = await this.store.get()
-    if (!state.sessionID) return Response.json({ error: "no session" }, { status: 404 })
+    if (boundary(RouteStep.Session, Boolean(state.sessionID)) === RouteStep.NoSession) return respond("noSession")
     try {
       const messages = await this.host.use((client) =>
         client.session.context({ sessionID: state.sessionID as string }),
       )
       return Response.json({ sessionID: state.sessionID, messages })
     } catch (err) {
-      return Response.json({ error: errorMessage(err) }, { status: 502 })
+      return Response.json({ error: errorMessage(err) }, { status: reply("contextFailed").status })
     }
   }
 
@@ -1082,12 +1081,12 @@ export class Conversation extends DurableObject<Env> {
 
   /** Emit to SSE and, when the conversation has a Slack target, post there too. */
   private async deliver(event: ConversationEvent, options: { slack?: boolean } = {}): Promise<void> {
-    const turnID = event.turnID ?? (await this.store.get()).turnID
-    const stamped = turnID ? { ...event, turnID } : event
+    let turnID = event.turnID
+    if (boundary(RouteStep.MissingTurn, turnID === undefined || turnID === null) === RouteStep.ReadTurn) turnID = (await this.store.get()).turnID
+    const stamped = boundary(RouteStep.Turn, Boolean(turnID)) === RouteStep.Stamp ? { ...event, turnID } : event
     const seq = await this.store.appendEvent(stamped)
     await this.eventStream.publish(stamped, seq)
-    if (options.slack === false) return
-    await this.slackAdapter.deliverToSlack(stamped)
+    if (boundary(RouteStep.SlackDisabled, options.slack === false) === RouteStep.Slack) await this.slackAdapter.deliverToSlack(stamped)
   }
 
   // -------------------------------------------------------------- reply pump

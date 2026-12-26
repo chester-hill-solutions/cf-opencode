@@ -48,3 +48,32 @@ test "cleanup requires confirmed stop and release before archive removal" {
     assert cv_test(r#"{"stage":"cleanupCheck","yes":true}"#) == r#"["checkUnresolved"]"#
     assert cv_test(r#"{"stage":"workUnresolved"}"#).contains("409")
 }
+
+test "conversation boundary distinguishes absent, conflicting and bound keys" {
+    assert conversation_boundary(10, false) == 13
+    assert conversation_boundary(11, false) == 13
+    assert conversation_boundary(12, false) == 1
+    assert conversation_boundary(15, false) == 1
+    assert conversation_boundary(16, true) == 0
+    assert conversation_boundary(17, true) == 2
+    assert cv_test(r#"{"stage":"identityMismatch"}"#).contains("400")
+}
+
+test "conversation boundary stops at existing intent or renewal" {
+    assert conversation_boundary(23, true) == 0
+    assert conversation_boundary(25, false) == 0
+    assert conversation_boundary(26, true) == 0
+    assert conversation_boundary(27, true) == 0
+    assert conversation_boundary(27, false) == 4
+}
+
+test "conversation boundary separates context, turn fallback, copy and Slack" {
+    assert conversation_boundary(30, false) == 6
+    assert cv_test(r#"{"stage":"noSession"}"#).contains("404")
+    assert cv_test(r#"{"stage":"contextFailed"}"#).contains("502")
+    assert conversation_boundary(40, true) == 7
+    assert conversation_boundary(41, false) == 0
+    assert conversation_boundary(41, true) == 8
+    assert conversation_boundary(42, true) == 0
+    assert conversation_boundary(42, false) == 9
+}

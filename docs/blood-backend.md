@@ -8151,3 +8151,24 @@ A fixed-clock Bun benchmark with mocked I/O and equal shares of the four
 methods measured 1.91 µs before and 2.27 µs after per call, including fixture
 setup (median of nine alternating 8,000-call batches after two warmups).
 The zero-import Wasm grew by 1,178 bytes to 19,458,776 bytes.
+
+### Conversation identity, running lease adoption, context and delivery
+
+The Conversation route module exports `conversation_boundary` for ordered
+boolean probes. The host compares keys and sends only the result. A canonical
+mismatch stops before reading the bound key. Binding rechecks ownership.
+Native lease adoption checks container, transport, URL and onboarding before
+running state, stored intent and renewal job. Only scheduling reads the clock.
+
+The existing route replies supply identity mismatch (400), missing session
+(404) and context failure (502). Storage errors propagate. Context messages
+and error details stay in the host. Delivery reads storage only for a nullish
+turn and copies only for a truthy turn. Append, SSE and Slack share one event;
+the explicit Slack opt-out is read after publication.
+
+Against `c0ff6c65`, 1,476 mocked cases and 7,019 injected failures matched
+on getter and effect traces, response status and body, event references and
+propagated error identity. A fixed-clock Bun benchmark including fixture setup
+measured 0.68 µs before and 0.95 µs after per call (equal shares of the four
+paths, median of nine alternating 8,000-call batches after two warmups).
+The rebuilt Wasm is 19,454,336 bytes with zero imports.
