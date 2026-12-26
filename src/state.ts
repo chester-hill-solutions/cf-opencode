@@ -17,13 +17,14 @@ import {
 import { parseWorkspaceControlEvent, workspaceControlEventKey, type WorkspaceControlEvent } from "./workspace-profile"
 import { clearRequest, rememberBatch, reuseNotification, syncSnapshot, updateNotification } from "./blood/state-permissions.js"
 import { freshWorkspaceRepositoryState, repositoryAcknowledgement, repositorySelection } from "./blood/state-repository.js"
+import { cancellationTarget, claimedHead, eligibleTurn, failurePhase, idleAfterRemoval, ownsHead, recordFailure, settleCancellation, settlement } from "./blood/state-queue.js"
 import { holdDecision, reuseHold } from "./blood/state-holds.js"
 import { commandCode, eventPolicy, validEventID } from "./blood/state-events.js"
 import { benignTombstone, claimedHistory, hasBenignSlackControlHistory, purgeTombstones } from "./state-events.js"
 export { hasBenignSlackControlHistory, isBenignSlackControlTombstones } from "./state-events.js"
 import type { WorkOrder } from "./work-order"
 import type { WorkspaceRevisionBlock } from "./workspace-revision"
-import { abandonedTurn, admitTurn, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, hasInterruptionEvidence, isTerminalTurn, transitionedTurn, turnByID, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnRecord } from "./turns"
+import { abandonedTurn, admitTurn, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, transitionedTurn, turnByID, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnRecord } from "./turns"
 
 import {
   canTransition,
@@ -432,19 +433,16 @@ export class ConversationStore {
   /** Remove a waiting item and record cancellation in one serialized write. */
   async cancelQueuedTurn(id: string): Promise<"removed" | "removed_head" | "not_queued"> {
     return this.transact((state) => {
-      const turn = turnByID(state, id)
-      if (turn?.state !== "queued" || !turn.queueID) return { result: "not_queued" }
-      const index = (state.queue ?? []).findIndex((entry) => entry.id === turn.queueID && entry.turnID === id)
-      if (index < 0 || (index === 0 && state.phase === "admitting")) return { result: "not_queued" }
-      // The exact queue entry and its turn were just found in this snapshot.
-      const without = withoutQueueEntry(state, index)
+      const target = cancellationTarget(state, id)
+      if (!target) return { result: "not_queued" }
+      const without = withoutQueueEntry(state, target.index)
       const moved = transitionedTurn(without, id, {
         state: "cancelled",
         finishedAt: Date.now(),
         cancellation: { requested: true, observedStop: false, settled: true },
       })
       if (!moved) return { result: "not_queued" }
-      return { next: moved.next, result: index === 0 ? "removed_head" : "removed" }
+      return { next: moved.next, result: target.result }
     })
   }
 
@@ -459,8 +457,7 @@ export class ConversationStore {
   async markTurnStopRequested(id: string | undefined): Promise<boolean> {
     if (!id) return false
     return this.transact((state) => {
-      const turn = turnByID(state, id)
-      if (state.turnID !== id || !turn || isTerminalTurn(turn.state) || turn.cancellation?.requested) return { result: false }
+      if (!eligibleTurn("request", state, id)) return { result: false }
       const moved = transitionedTurn(state, id, { cancellation: { requested: true, observedStop: false, settled: false, requestedAt: Date.now() } })
       return moved ? { next: moved.next, result: true } : { result: false }
     })
@@ -468,11 +465,10 @@ export class ConversationStore {
 
   async observeTurnStop(id: string): Promise<void> {
     await this.transact((state) => {
-      const turn = turnByID(state, id)
-      if (state.turnID !== id || !turn?.cancellation?.requested || turn.cancellation.verified) return { result: undefined }
-      if (!hasInterruptionEvidence(state, turn)) return { result: undefined }
+      const cancellation = eligibleTurn("observe", state, id)?.cancellation
+      if (!cancellation) return { result: undefined }
       const moved = transitionedTurn(state, id, {
-        cancellation: { ...turn.cancellation, observedStop: true, verified: true, observedAt: Date.now() },
+        cancellation: { ...cancellation, observedStop: true, verified: true, observedAt: Date.now() },
       })
       return { next: moved?.next, result: undefined }
     })
@@ -480,14 +476,13 @@ export class ConversationStore {
 
   async settleTurnRecord(id: string, failed: boolean): Promise<void> {
     await this.transact((state) => {
-      const turn = turnByID(state, id)
-      if (state.turnID !== id || !turn) return { result: undefined }
+      const turn = eligibleTurn("settle", state, id)
+      if (!turn) return { result: undefined }
       const cancellation = turn.cancellation
-      const stopped = cancellation?.verified === true && cancellation.observedStop
       const moved = transitionedTurn(state, id, {
-        state: stopped ? "cancelled" : failed ? "failed" : "completed",
+        state: settlement(cancellation, failed),
         finishedAt: Date.now(),
-        ...(cancellation?.requested ? { cancellation: { ...cancellation, settled: true } } : {}),
+        ...settleCancellation(cancellation),
       })
       return { next: moved?.next, result: undefined }
     })
@@ -495,26 +490,26 @@ export class ConversationStore {
   async updateQueueHead(id: string, updates: Partial<QueuedMessage>): Promise<boolean> {
     return this.transact((state) => {
       const currentQueue = state.queue ?? []
-      if (currentQueue[0]?.id !== id) return { result: false }
+      if (!ownsHead(currentQueue, id)) return { result: false }
       const queue = [{ ...currentQueue[0], ...updates, id }, ...currentQueue.slice(1)]
       return { next: { ...state, queue }, result: true }
     })
   }
 
   async removeQueueHead(id: string): Promise<boolean> {
-    return this.transact((state) => (state.queue ?? [])[0]?.id !== id
+    return this.transact((state) => !ownsHead(state.queue ?? [], id)
       ? { result: false }
-      : { next: { ...state, queue: (state.queue ?? []).slice(1), ...((state.queue?.length ?? 0) === 1 && state.phase === "queued" ? { phase: "idle" as const } : {}) }, result: true })
+      : { next: { ...state, queue: (state.queue ?? []).slice(1), ...(idleAfterRemoval(state) ? { phase: "idle" as const } : {}) }, result: true })
   }
 
   /** Keep the idempotency receipt when a claimed head exhausts its startup retries. */
   async failQueueHead(id: string, error: string, reason: import("./turns").AdmissionFailure): Promise<boolean> {
     return this.transact((state) => {
       const head = state.queue?.[0]
-      if (head?.id !== id || state.phase !== "admitting") return { result: false }
+      if (!claimedHead(state, head, id)) return { result: false }
       const next: ConversationState = { ...withoutQueueEntry(state, 0),
-        phase: state.queue && state.queue.length > 1 ? "queued" : "idle", lastTurnError: error }
-      const moved = head.turnID ? transitionedTurn(next, head.turnID, {
+        phase: failurePhase(state), lastTurnError: error }
+      const moved = recordFailure(head) ? transitionedTurn(next, head.turnID, {
         state: "failed", finishedAt: Date.now(), admissionFailure: reason,
       }) : undefined
       return { next: moved?.next ?? next, result: true }

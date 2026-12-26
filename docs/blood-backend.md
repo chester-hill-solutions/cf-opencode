@@ -8014,3 +8014,25 @@ Against `6eed0c5e`, 4,104 mocked traces matched across six URLs, six methods,
 1.82 to 2.01 µs across thirteen alternating batches of 1,000. Seven native,
 eight Bun and nine Workers tests passed, along with typecheck, Blood check
 and lint, and quality (existing `.board/rb-diff.ts` excluded in scratch).
+
+### Conversation queue cancellation, stops and settlement
+
+`state_queue.blood` checks FIFO ownership, admission claims, active turn
+eligibility and stop evidence. A claimed head cannot be cancelled, but a
+later waiting entry can. Only a verified observation overrides a failed
+outcome. The host samples the clock before checking whether to mark a
+cancellation settled. It keeps the original serialized transaction, queue
+slices, spreads, and archive writes. The new exports accept only numeric
+stages and boolean observations. Existing `turns.blood` calls still handle
+record lookup, evidence, transitions, revision blocking and queue clearing
+through their existing JSON interface.
+
+Against the store at `c3a2268b`, 4,320 calls matched on results, exceptions,
+clock and storage order, serialized writes and retained references. Cases
+included missing IDs, malformed entries, throwing getters and storage faults.
+Both stores used the same turn helpers. A Bun benchmark with a fixed in-memory
+snapshot alternated nine measured batches of 1,100 calls per version after
+warmup. Median time was 29.99 µs before and 26.00 µs after, excluding real
+storage latency. Focused runs passed 25 native tests, 57 Bun tests and 46
+Workers tests with one worker. Blood build, check and lint, typecheck and
+quality passed. The rebuilt Wasm has zero imports.
