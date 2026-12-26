@@ -1,3 +1,4 @@
+import type { ConversationState } from "./state"
 import { backend } from "./blood/backend"
 
 export interface PersistedTurnTimeout {
@@ -23,7 +24,7 @@ export interface TurnObservation {
  * crossing the threshold never implies that provider execution was stopped.
  */
 export function projectTurnObservation(
-  state: unknown,
+  state: ConversationState,
   now: number,
   timeout?: PersistedTurnTimeout | null,
 ): TurnObservation {

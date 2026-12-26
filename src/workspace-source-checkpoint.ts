@@ -3,13 +3,13 @@ import type { WorkspacePatchRevision } from "./workspace-patch"
 
 const CONSTANTS = backend.workspaceSourceCheckpointConstants()
 
-export const WORKSPACE_SOURCE_CHECKPOINT = CONSTANTS.sourceCheckpointPath
+export const WORKSPACE_SOURCE_CHECKPOINT = CONSTANTS.sourceCheckpointPath as "/workspace/review/source-checkpoint"
 /** The same bounded patch is returned to the runtime to reconcile Git-owned entries. */
-export const WORKSPACE_SOURCE_RESTORE = CONSTANTS.sourceRestorePath
+export const WORKSPACE_SOURCE_RESTORE = CONSTANTS.sourceRestorePath as "/workspace/review/source-restore"
 export const SOURCE_PATCH_LIMIT = CONSTANTS.patchLimit
 
 /** Canonical operator-facing name for the Git source recovery condition. */
-export const SOURCE_RECOVERY_TERM = CONSTANTS.recoveryTerm
+export const SOURCE_RECOVERY_TERM = CONSTANTS.recoveryTerm as "Source recovery"
 
 /** Every persisted reason a source reconcile can block recovery. */
 export const SOURCE_RESTORE_FAILURES = ["unavailable", "conflict", "head_mismatch"] as const

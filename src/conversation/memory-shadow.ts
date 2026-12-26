@@ -14,8 +14,8 @@ import { memoryCandidateRequest, memoryVerdict, rulesDecision, systemOneDecision
  */
 
 const SHADOW = backend.memoryShadowConstants()
-export const MEMORY_SHADOW_KEY = SHADOW.key
-export const MEMORY_SHADOW_LIMIT = SHADOW.limit
+export const MEMORY_SHADOW_KEY = SHADOW.key as "memoryShadow"
+export const MEMORY_SHADOW_LIMIT = SHADOW.limit as 20
 
 /** One recorded shadow review; fields and order live in MemoryShadowRecordJson. */
 export interface MemoryShadowRecord extends MemoryShadowRecordJson {}

@@ -6,7 +6,7 @@ import { backend } from "./blood/backend"
 
 const WEBHOOK = backend.githubReviewWebhookConstants()
 
-export const GITHUB_REVIEW_DELIVERY_PATH = WEBHOOK.deliveryPath
+export const GITHUB_REVIEW_DELIVERY_PATH = WEBHOOK.deliveryPath as "/github/review-delivery"
 
 const { maxBodyBytes: MAX_BODY_BYTES, bodyReadTimeoutMs: BODY_READ_TIMEOUT_MS } = WEBHOOK
 const encoder = new TextEncoder()

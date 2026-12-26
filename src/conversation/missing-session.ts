@@ -10,8 +10,8 @@ import { jobFailureReason } from "./scheduler"
  * operator retires a retained reservation explicitly.
  */
 const MISSING_SESSION_MESSAGES = backend.recoveryMissingSessionConstants<{ failed: string; retained: string }>({})
-export const MISSING_SESSION_FAILED = MISSING_SESSION_MESSAGES.failed
-export const MISSING_SESSION_RETAINED = MISSING_SESSION_MESSAGES.retained
+export const MISSING_SESSION_FAILED = MISSING_SESSION_MESSAGES.failed as "the runtime no longer knows this session, so the turn cannot be observed"
+export const MISSING_SESSION_RETAINED = MISSING_SESSION_MESSAGES.retained as "runtime no longer knows this session; reservation retained for operator reconciliation"
 
 export interface MissingSessionPorts {
   conversationID: string

@@ -4,8 +4,8 @@
  */
 import { backend } from "./blood/backend"
 
-export const WORK_ORDER_DETAIL_LIMIT = backend.workOrderDetailLimit()
-export const WORK_ORDER_GOAL_LIMIT = backend.workOrderGoalLimit()
+export const WORK_ORDER_DETAIL_LIMIT = backend.workOrderDetailLimit() as 1200
+export const WORK_ORDER_GOAL_LIMIT = backend.workOrderGoalLimit() as 2000
 
 export type WorkOrderDetails = Partial<Record<"context" | "constraints" | "acceptanceCriteria", string>>
 /** Explicit opt-in for a transcript without extra prompt instructions. */

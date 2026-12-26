@@ -43,17 +43,25 @@ interface ConversationJobIntent {
   payload: unknown
 }
 
-export function conversationJobDescriptor<K extends ConversationJobKind>(
-  kind: K,
-): { id: K; fn: JobFunctionByKind[K] } {
-  const descriptor = backend.jobDescriptor(kind)
-  if (descriptor === undefined) throw new Error(`Unknown conversation job kind: ${kind}`)
-  return { id: kind, fn: descriptor.fn as JobFunctionByKind[K] }
+type JobDescriptor = {
+  [K in ConversationJobKind]: { readonly id: K; readonly fn: JobFunctionByKind[K] }
+}[ConversationJobKind]
+
+// Preserve the original shared descriptor identity and ordinary object lookup.
+const descriptors: Record<PropertyKey, JobDescriptor> = {}
+export function conversationJobDescriptor(kind: ConversationJobKind): JobDescriptor {
+  // A computed property performs ToPropertyKey once, including for untyped callers.
+  const key = typeof kind === "string" ? kind : Reflect.ownKeys({ [kind]: true })[0] as PropertyKey
+  const cached = descriptors[key]
+  if (cached !== undefined || typeof key !== "string") return cached as JobDescriptor
+  const descriptor = backend.jobDescriptor(key) as JobDescriptor
+  if (descriptor) descriptors[key] = descriptor
+  return descriptor
 }
 
 /** Unknown handlers stay unclaimed so adapters can safely ignore stale SDK jobs. */
 export function conversationJobKindForFunction(fn: string): ConversationJobKind | undefined {
-  return backend.jobKindForFunction(fn) as ConversationJobKind | undefined
+  return typeof fn === "string" ? backend.jobKindForFunction(fn) as ConversationJobKind | undefined : undefined
 }
 
 function assign<K extends keyof ConversationJobPayload>(

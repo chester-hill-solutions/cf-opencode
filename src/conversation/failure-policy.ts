@@ -14,7 +14,7 @@ import { backend } from "../blood/backend"
  */
 
 /** Same-turn attempts after the first failure. */
-export const TURN_RETRY_LIMIT = backend.turnRetryLimit()
+export const TURN_RETRY_LIMIT = backend.turnRetryLimit() as 3
 
 /** A reason safe to place in a continuation prompt or status line. */
 export function turnRetryReason(failure: Pick<TurnFailure, "message">): string {

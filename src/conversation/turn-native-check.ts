@@ -36,6 +36,7 @@ interface Options {
   grants: Pick<OperatorNativeCheckGrants, "command" | "assertPublication">
 }
 
+type NativeCheckStatus = { status: string; requestID: string; inputRevision: string }
 type NativeCheckObserved =
   | { requestID: string; inputRevision: string; status: "queued" | "claimed" | "completed" | "unknown" }
   | { requestID: string; inputRevision: string; status: "finished"; nativeOutcome: WorkspaceCheckLocalReceipt["outcome"] }
@@ -61,11 +62,11 @@ export class TurnNativeChecks {
     })
   }
 
-  async observe(requestID: string, sessionID: string): Promise<NativeCheckObserved> {
+  async observe(requestID: string, sessionID: string): Promise<NativeCheckStatus> {
     return this.options.admission(() => this.observeOwned(requestID, sessionID))
   }
 
-  async wait(requestID: string, sessionID: string): Promise<NativeCheckObserved> {
+  async wait(requestID: string, sessionID: string): Promise<NativeCheckStatus> {
     const first = await this.observe(requestID, sessionID)
     if (!backend.turnNativeCheckShouldWait({ result: first })) return first
     await this.options.dispatcher.waitForCompletion(requestID)

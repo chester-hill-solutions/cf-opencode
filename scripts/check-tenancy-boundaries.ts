@@ -118,7 +118,7 @@ const BOUNDARY_RULES: BoundaryRule[] = [
   {
     id: "account-state-literal",
     legacy: "legacyAccountSeed",
-    pattern: /account\/state\.tar\.gz/g,
+    pattern: /backend\.legacyAccountStateKey\(\) as "account\/state\.tar\.gz"|\.legacyAccountStateKey\b|account\/state\.tar\.gz/g,
     summary: "The legacy account seed path lives in tenancy.ts only.",
   },
 ]
@@ -269,6 +269,9 @@ function violation(match: LineMatch, file: string, detail: string): TenancyViola
 }
 
 function checkMatch(match: LineMatch, file: string, used: Set<LegacySite>): TenancyViolation | undefined {
+  // The literal is an erased public type. Only the Blood getter can supply the value.
+  if (match.rule.id === "account-state-literal" && file === "src/tenancy.ts" &&
+      match.line === 'export const LEGACY_ACCOUNT_STATE_KEY = backend.legacyAccountStateKey() as "account/state.tar.gz"') return
   // A shape rule proves the safe form itself: accountStateKey(seedAgent(...))
   // needs no line allowance, while a bare legacy call is always a violation.
   if (match.rule.requires) {

@@ -58,7 +58,7 @@ export const DEFAULT_ASK = backend.defaultAsk()
 
 export const DEFAULT_DENY = backend.defaultDeny()
 
-export const DEFAULT_POLL_SECONDS = backend.defaultPollSeconds()
+export const DEFAULT_POLL_SECONDS = backend.defaultPollSeconds() as 2
 
 export interface SettingsDefaults {
   WORKSPACE_REPO?: string
@@ -89,8 +89,8 @@ export function normalizeSettings(
   return backend.normalizeSettings(stored, fallback)
 }
 
-export const MAX_PERMISSION_PATTERNS = backend.maxPermissionPatterns()
-export const MAX_PATTERN_LENGTH = backend.maxPatternLength()
+export const MAX_PERMISSION_PATTERNS = backend.maxPermissionPatterns() as 200
+export const MAX_PATTERN_LENGTH = backend.maxPatternLength() as 200
 
 export function validateSettings(
   input: unknown,

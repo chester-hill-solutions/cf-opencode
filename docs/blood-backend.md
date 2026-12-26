@@ -781,28 +781,63 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 ## Verification record
 
-Integrated commit `c0fcdaf8` on macOS arm64. The individual measurements below
+Integrated commit `ca1717a5` on macOS arm64. The individual measurements below
 were taken on their respective branches and can differ from this build.
 
 | Check | Result |
 | --- | --- |
 | Blood build, check and lint | Passed, zero lint findings |
-| Blood tests | 1,700 passed |
-| Bun tests | 1,608 passed in 219 files |
-| Workers integration | 1,188 passed in 164 files |
+| Blood tests | 1,737 passed |
+| Bun tests | 1,658 passed in 225 files |
+| Workers integration | 1,198 passed in 166 files |
 | Typecheck, quality and configuration | Passed |
 | UI build and client bundle | Passed |
 
-The container-image and workspace-check suites ran separately with a single
-worker. The other 162 files ran in batches of up to twelve with two workers.
-All tests kept their original timeouts. The quality scan excluded the three
-unrelated `.eval.*` scratch snapshots.
+The workspace-access, turn-reply-delivery, workspace-checks and container-image
+files ran separately with one worker. The other 162 files ran in batches of
+up to twelve with two workers. Timeouts stayed unchanged. The lint run
+excluded the three unrelated `.eval.*` scratch snapshots. Two clean Blood
+0.0.22 workspace loads produced the same artifact. The incremental build
+was one byte larger with the same export names and kinds.
 
-The package has 533 Blood files, including 246 test suites, and
-183,908 lines. There are 2,465 `@export` declarations and 2,470
+### Public contract follow-up
+
+Against `167dc34f`, the compiler found all 1,904 exports across 331 original
+TypeScript files. Restored literal, tuple, predicate, parameter and method
+return types. Separate class declarations with private members cannot be
+compared directly: seven public member comparisons still failed assignability
+despite identical printed signatures. This check does not prove full equivalence.
+All 53 checked runtime constants and tables matched the original types.
+The descriptor adapter again shares objects and preserves ordinary property
+lookup, including undefined for unknown jobs. All 86 descriptor and reverse
+lookup comparisons matched. The tenancy guard now checks direct use of the
+Blood seed getter as well as literal paths. The follow-up tests are separate
+from the full suite above.
+
+### Stow RC5 qualification
+
+[RC5](https://github.com/chester-hill-solutions/stow-s3/releases/tag/0.5.0-rc.5)
+closed [#210](https://github.com/chester-hill-solutions/stow-s3/issues/210)
+with checkpoint compatibility and an offline conversion command. Keep
+0.4.4 pinned: existing stores require conversion on a separate working copy.
+No existing store was migrated. Both Linux archives matched the published
+checksums. Executable SHA-256:
+
+- ARM64: `72a21ec32c0ee99477b06787db4ef1622e0ed5a5cb9de5f73f791cdbcadc8a26`
+- AMD64: `23f5b97dca53918d9252d559234f0cca21dd667b6f3014c95dece4b771d16950`
+
+With ARM64 Bun 1.4.5, both executables passed fresh prepare, readiness,
+signed import, restart, secret rotation, retry, conflicting root refusal
+and shutdown on isolated tmpfs. The AMD64 executable ran under emulation.
+Emulated AMD64 Bun rejected both `ca1717a5` and `c0fcdaf8` at the same
+`v128` local in function 50. Native AMD64 controller verification and
+migration rehearsal remain outstanding.
+
+The package has 549 Blood files, including 254 test suites, and
+185,043 lines. There are 2,510 `@export` declarations and 2,515
 Wasm exports, including memory and runtime symbols. The artifact has zero imports.
 
-The remaining inventory includes 22 TypeScript files (812 lines)
+The remaining inventory includes 20 TypeScript files (495 lines)
 under `src/` outside the Blood directory without a direct Blood import. This is
 a search aid: type declarations, runtime adapters and modules that delegate
 indirectly are included. Some files with an import still contain decisions.
@@ -3565,10 +3600,10 @@ exited 0; `bun run test:workers` was left to parent integration.
 
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 19,439,112 bytes raw, 5,194,787 bytes gzip (`gzip -n -c`).
-- SHA-256: `b7061202f24fe839816f38af58e83d41882b8c0316a7e289c9f4fe4c60785695`.
+- `blood/backend/aboiteau_backend.wasm`: 19,467,581 bytes raw, 5,201,935 bytes gzip (`gzip -n -c`).
+- SHA-256: `d8aa88a6dfb2f083bb8aec9c7f809691d6ccdeac0dc396bc6c795f602ea03cd4`.
 - Fresh Bun process import and instantiation of `src/blood/backend.ts`:
-  207.4 ms median over seven runs (167.5–380.5 ms).
+  166.8 ms median over seven runs (163.6–193.9 ms).
   This measures the module import inside Bun, excluding process launch.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages

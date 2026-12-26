@@ -5,7 +5,7 @@ import type { SlackTarget, Transport } from "../state"
 const GRANT_CONSTANTS = backend.nativeCheckGrantConstants()
 
 export const NATIVE_CHECK_WRITE_SCOPE: "workspace-write-v1" = GRANT_CONSTANTS.writeScope
-export const NATIVE_CHECK_WRITE_PATH_LIMIT = GRANT_CONSTANTS.writePathLimit
+export const NATIVE_CHECK_WRITE_PATH_LIMIT = GRANT_CONSTANTS.writePathLimit as 64
 export type NativeCheckGrantRequest = "workspace-test-v1" | {
   scope: typeof NATIVE_CHECK_WRITE_SCOPE
   paths: readonly string[]

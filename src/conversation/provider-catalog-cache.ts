@@ -43,7 +43,7 @@ export class ProviderCatalogCache {
     })
     if (!result.hit) return
     this.entries.set(key, entry)
-    return result.payload as AttachedMetadata & { cache: { status: "cached"; asOf: number } }
+    return result.payload as AttachedMetadata & { cache: { status: string; asOf: number } }
   }
 
   async live(command: Browse, snapshot: ProviderSnapshot, metadata: Metadata) {

@@ -42,10 +42,10 @@ export interface MemoryInput {
 }
 
 export const MEMORY_KEY = "memory"
-export const MEMORY_TEAM_CHARS = backend.memoryTeamChars()
-export const MEMORY_USER_CHARS = backend.memoryUserChars()
-export const MEMORY_ENTRY_CHARS = backend.memoryEntryChars()
-export const MEMORY_ENTRY_LIMIT = backend.memoryEntryLimit()
+export const MEMORY_TEAM_CHARS = backend.memoryTeamChars() as 2000
+export const MEMORY_USER_CHARS = backend.memoryUserChars() as 1200
+export const MEMORY_ENTRY_CHARS = backend.memoryEntryChars() as 240
+export const MEMORY_ENTRY_LIMIT = backend.memoryEntryLimit() as 25
 
 /** The write was refused: duplicate, oversized, unsafe, or the cap is full. */
 export class MemoryRejected extends Error {}

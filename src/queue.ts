@@ -5,13 +5,13 @@
 import { backend } from "./blood/backend"
 
 /** Error raised when the container lease cap has no free slot. */
-export const CAPACITY_ERROR = backend.capacityError()
+export const CAPACITY_ERROR = backend.capacityError() as "container capacity reached"
 
 /** Retry cadence while the cap is full. Leases outlive a turn, so keep waiting. */
-export const CAPACITY_RETRY_MS = backend.capacityRetryMs()
+export const CAPACITY_RETRY_MS = backend.capacityRetryMs() as 30000
 
 /** Retry cadence while a dispatched turn still holds the conversation. */
-export const BLOCKED_QUEUE_RETRY_MS = backend.blockedQueueRetryMs()
+export const BLOCKED_QUEUE_RETRY_MS = backend.blockedQueueRetryMs() as 60000
 
 /**
  * A dispatched reservation blocks every drain until its own turn settles, and
@@ -26,8 +26,8 @@ export function queueRetryDelay(
 }
 
 /** Maximum configurable FIFO depth; invalid values fall back to the default. */
-export const DEFAULT_QUEUE_CAPACITY = backend.defaultQueueCapacity()
-export const MAX_QUEUE_CAPACITY = backend.maxQueueCapacity()
+export const DEFAULT_QUEUE_CAPACITY = backend.defaultQueueCapacity() as 10
+export const MAX_QUEUE_CAPACITY = backend.maxQueueCapacity() as 100
 
 export function queueCapacity(raw: unknown): number {
   if (raw === undefined || raw === null || raw === "") return DEFAULT_QUEUE_CAPACITY

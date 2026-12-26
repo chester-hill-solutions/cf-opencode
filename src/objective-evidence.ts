@@ -56,7 +56,7 @@ export const objectiveEvidenceLimits = Object.freeze({
   facts: backend.objectiveEvidenceLimitFacts(),
   history: backend.objectiveEvidenceLimitHistory(),
   inputs: backend.objectiveEvidenceLimitInputs(),
-})
+}) as Readonly<{ facts: 128; history: 256; inputs: 32 }>
 
 /** Current means evidence matches supplied revisions. Authenticity, scope and release checks remain separate.
  * Assessment runs in blood/backend/objective_evidence.blood. */

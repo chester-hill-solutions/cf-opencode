@@ -10,11 +10,11 @@ import type { WorkspaceCheckStreamLineResult } from "./blood/api-workspace-check
 
 const CONSTANTS = backend.workspaceCheckStreamConstants()
 
-export const WORKSPACE_CHECK_STREAM_FORMAT = CONSTANTS.format
-export const WORKSPACE_CHECK_FORMAT_HEADER = CONSTANTS.formatHeader
-export const WORKSPACE_CHECK_DIGEST_HEADER = CONSTANTS.digestHeader
-export const WORKSPACE_CHECK_BYTES_HEADER = CONSTANTS.bytesHeader
-export const WORKSPACE_CHECK_EXPORT_TIMEOUT_MS = CONSTANTS.exportTimeoutMs
+export const WORKSPACE_CHECK_STREAM_FORMAT = CONSTANTS.format as "json-lines-v1"
+export const WORKSPACE_CHECK_FORMAT_HEADER = CONSTANTS.formatHeader as "x-workspace-check-format"
+export const WORKSPACE_CHECK_DIGEST_HEADER = CONSTANTS.digestHeader as "x-workspace-check-sha256"
+export const WORKSPACE_CHECK_BYTES_HEADER = CONSTANTS.bytesHeader as "x-workspace-check-bytes"
+export const WORKSPACE_CHECK_EXPORT_TIMEOUT_MS = CONSTANTS.exportTimeoutMs as 90000
 const encoder = new TextEncoder()
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
 const invalid = () => new WorkspaceCheckSnapshotError()

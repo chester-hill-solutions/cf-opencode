@@ -45,7 +45,7 @@ export function changedRows(result: unknown): number {
   return backend.changedRows(result)
 }
 
-export const LEGACY_ACCOUNT_STATE_KEY = backend.legacyAccountStateKey()
+export const LEGACY_ACCOUNT_STATE_KEY = backend.legacyAccountStateKey() as "account/state.tar.gz"
 
 /** Tenant/agent ids are used in DO names and R2 keys; keep them boring. */
 export function validTenantID(value: string | undefined): value is string {

@@ -25,11 +25,11 @@ import type { WorkspaceRepositoryBinding } from "../workspace-repository"
 
 const constants = backend.agentToolsConstants()
 
-export const AGENT_TRIAGE_PATH = constants.triagePath
-export const AGENT_PUBLISH_PATH = constants.publishPath
-export const AGENT_CODE_CHAT_PATH = constants.codeChatPath
-export const AGENT_COMMIT_PATH = constants.commitPath
-export const AGENT_CREDENTIAL_USE_PATH = constants.credentialUsePath
+export const AGENT_TRIAGE_PATH = constants.triagePath as "/agent/triage"
+export const AGENT_PUBLISH_PATH = constants.publishPath as "/agent/publish"
+export const AGENT_CODE_CHAT_PATH = constants.codeChatPath as "/agent/code-chat"
+export const AGENT_COMMIT_PATH = constants.commitPath as "/agent/commit"
+export const AGENT_CREDENTIAL_USE_PATH = constants.credentialUsePath as "/agent/credential-use"
 
 const GITHUB_API = constants.githubApi
 

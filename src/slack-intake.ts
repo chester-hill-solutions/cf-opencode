@@ -17,7 +17,7 @@ import type {
 } from "./blood/api-slack-intake"
 
 const INTAKE = backend.slackIntakeConstants()
-export const SLACK_INTAKE_PATH = INTAKE.path
+export const SLACK_INTAKE_PATH = INTAKE.path as "/slack/intake"
 const PENDING = INTAKE.pendingPrefix
 const HISTORY = INTAKE.historyPrefix
 const SEQUENCE = INTAKE.sequenceKey

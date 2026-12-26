@@ -86,13 +86,13 @@ export type TurnBeginResult =
   | { kind: "expired" }
 
 /** Newest turns retained regardless of age. */
-export const TURN_RETENTION_COUNT = backend.turnRetentionCount()
+export const TURN_RETENTION_COUNT = backend.turnRetentionCount() as 50
 /** A turn younger than this is retained even when older than the count window. */
 export const TURN_RETENTION_MS = backend.turnRetentionMs()
 /** An idempotency key replays its turn for this long, then starts a new turn. */
 export const TURN_KEY_WINDOW_MS = backend.turnKeyWindowMs()
 /** Bounded key map so a burst of distinct keys cannot grow state forever. */
-export const TURN_KEY_LIMIT = backend.turnKeyLimit()
+export const TURN_KEY_LIMIT = backend.turnKeyLimit() as 200
 
 export const TERMINAL_TURN_STATES: readonly TurnState[] = backend.terminalTurnStates() as readonly TurnState[]
 

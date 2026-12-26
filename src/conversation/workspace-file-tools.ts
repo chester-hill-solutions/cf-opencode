@@ -11,7 +11,7 @@ export const workspaceToolNames = Object.freeze({
   read: toolNames.read,
   edit: toolNames.edit,
   editResult: toolNames.editResult,
-})
+}) as Readonly<{ head: "workspace_head"; read: "workspace_read_file"; edit: "workspace_edit_files"; editResult: "workspace_edit_result" }>
 
 export { WORKSPACE_TOOL_LIMITS } from "../workspace-file-limits"
 

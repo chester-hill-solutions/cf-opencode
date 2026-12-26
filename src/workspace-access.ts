@@ -4,11 +4,11 @@ import { backend } from "./blood/backend"
 
 const CONSTANTS = backend.workspaceAccessRootConstants()
 
-export const WORKSPACE_ACCESS_ACTION = CONSTANTS.action
-export const WORKSPACE_CONNECT_PATH = CONSTANTS.connectPath
-export const WORKSPACE_ACCESS_INTERNAL_PATH = CONSTANTS.accessInternalPath
-export const WORKSPACE_ACCESS_MIGRATE_PATH = CONSTANTS.migratePath
-export const WORKSPACE_STATUS_AGENT_PATH = CONSTANTS.statusAgentPath
+export const WORKSPACE_ACCESS_ACTION = CONSTANTS.action as "connect_workspace"
+export const WORKSPACE_CONNECT_PATH = CONSTANTS.connectPath as "/connect/workspace"
+export const WORKSPACE_ACCESS_INTERNAL_PATH = CONSTANTS.accessInternalPath as "/workspace-access"
+export const WORKSPACE_ACCESS_MIGRATE_PATH = CONSTANTS.migratePath as "/workspace-access/migrate"
+export const WORKSPACE_STATUS_AGENT_PATH = CONSTANTS.statusAgentPath as "/agent/workspace-status"
 export const WORKSPACE_ACCESS_TURN_ID = new RegExp(CONSTANTS.turnIdPattern)
 export const WORKSPACE_ACCESS_CAPABILITY = new RegExp(CONSTANTS.capabilityPattern)
 export const SLACK_ACTOR_ID = new RegExp(CONSTANTS.actorIdPattern)

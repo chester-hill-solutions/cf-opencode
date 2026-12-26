@@ -16,6 +16,7 @@ export type ObjectiveAuthorizer = (
   txn: Pick<DurableObjectTransaction, "get">,
 ) => Promise<{ decision: "allow" | "deny" | "require_approval"; fingerprint: string | null }>
 
+type RecoveredClaim = { status: "ready" } | ReturnType<typeof reviewObjectiveState>[ObjectiveSlot]
 const { key, slots } = control
 
 function original(task: Prepared["tasks"][ObjectiveSlot], state: ConversationState) {
@@ -88,7 +89,7 @@ export class ObjectiveControl {
       return objectiveStep(await txn.get(key), this.plan.fingerprint, { op: "recover", slot })
     })
     const before = prior.state[slot]
-    if (prior.action !== "lookup" || before.status === "ready") return before
+    if (prior.action !== "lookup" || before.status === "ready") return before as RecoveredClaim
     const task = this.plan.tasks[slot]
     const found = original(task, await lookup(task.target.key))
     return this.storage.transaction(async txn => {
@@ -96,7 +97,7 @@ export class ObjectiveControl {
       const { action, state } = objectiveStep(await txn.get(key), this.plan.fingerprint, {
         op: "settle", slot, decision: before.decision, ...found,
       })
-      if (action === "keep") return state[slot]
+      if (action === "keep") return state[slot] as RecoveredClaim
       if (action === "invalid_receipt") z.object({ [slot]: receiptFields }).parse({ [slot]: found })
       state[slot] = { status: control.settled, decision: before.decision, ...found }
       await txn.put(key, state)

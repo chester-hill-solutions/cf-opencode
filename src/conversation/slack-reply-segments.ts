@@ -8,10 +8,10 @@
 import { backend } from "../blood/backend"
 
 export const MAX_SLACK_REPLY_BYTES = backend.slackMaxReplyBytes()
-export const MAX_SLACK_REPLY_SEGMENT_CHARS = backend.slackMaxSegmentChars()
-export const MAX_SLACK_REPLY_SEGMENTS = backend.slackMaxSegments()
+export const MAX_SLACK_REPLY_SEGMENT_CHARS = backend.slackMaxSegmentChars() as 3900
+export const MAX_SLACK_REPLY_SEGMENTS = backend.slackMaxSegments() as 96
 export const MAX_SLACK_REPLY_SEGMENT_BYTES = backend.slackMaxSegmentBytes()
-export const SLACK_REPLY_TOO_LARGE_FALLBACK = backend.slackFallbackText()
+export const SLACK_REPLY_TOO_LARGE_FALLBACK = backend.slackFallbackText() as "The full reply is too large for Slack. Open this turn in Work to read the retained reply."
 
 export function prepareSlackReplySegments(text: string): { segments: string[]; text: string } {
   return backend.prepareSlackReplySegments(text)

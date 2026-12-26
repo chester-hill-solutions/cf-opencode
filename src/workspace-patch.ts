@@ -5,7 +5,7 @@
 import { backend } from "./blood/backend"
 
 export const WORKSPACE_PATCH_MAX_BYTES = backend.workspacePatchMaxBytes()
-export const WORKSPACE_PATCH_HEADER_MAX_BYTES = backend.workspacePatchHeaderMaxBytes()
+export const WORKSPACE_PATCH_HEADER_MAX_BYTES = backend.workspacePatchHeaderMaxBytes() as 1024
 
 export interface WorkspacePatchRevision {
   base: string

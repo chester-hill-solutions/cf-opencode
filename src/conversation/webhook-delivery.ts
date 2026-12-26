@@ -1,4 +1,4 @@
-import { webhookResponse } from "../automation-webhook-route"
+import { webhookResponse, type webhookIngest, type webhookSettings } from "../automation-webhook-route"
 import type { AutomationScope } from "../conversation-state"
 import { backend } from "../blood/backend"
 import type { WebhookResponsePlan } from "../blood/api-webhook-delivery"
@@ -104,7 +104,7 @@ async function receive(context: Context, txn: DurableObjectTransaction, stored: 
   return acknowledgement(receipt, false)
 }
 
-export function isWebhookRoute(path: string) {
+export function isWebhookRoute(path: string): path is typeof webhookIngest | typeof webhookSettings {
   return backend.webhookIsRoute(path)
 }
 

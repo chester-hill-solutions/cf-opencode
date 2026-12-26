@@ -14,6 +14,15 @@ describe("portable conversation job descriptors", () => {
     expect(conversationJobKindForFunction("removedLegacyHandler")).toBeUndefined()
   })
 
+  test("preserves shared descriptor identity and stale lookup behaviour", () => {
+    const first = conversationJobDescriptor("turn:observe")
+    expect(conversationJobDescriptor("turn:observe")).toBe(first)
+    expect(Reflect.apply(conversationJobDescriptor, undefined, ["retired:job"])).toBeUndefined()
+    expect(Reflect.apply(conversationJobDescriptor, undefined, [Symbol()])).toBeUndefined()
+    expect(Reflect.apply(conversationJobDescriptor, undefined, [["turn:observe"]])).toBe(first)
+    expect(Reflect.apply(conversationJobKindForFunction, undefined, [["turnObserve"]])).toBeUndefined()
+  })
+
   test("parse only supported payload fields and validate time fences", () => {
     expect(parseConversationJobPayload({ sessionID: "s-1", dueAt: 123, epoch: -1, prompt: "drop" })).toEqual({
       sessionID: "s-1", dueAt: 123,

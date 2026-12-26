@@ -32,7 +32,7 @@ export interface PermissionRequest {
 }
 
 /** Longest denial note carried into the runtime; the prompt is not a chat message. */
-export const PERMISSION_FEEDBACK_MAX = CONSTANTS.permissionFeedbackMax
+export const PERMISSION_FEEDBACK_MAX = CONSTANTS.permissionFeedbackMax as 500
 
 export interface SlackFormRequest {
   sessionID: string
