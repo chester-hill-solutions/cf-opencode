@@ -17,6 +17,7 @@
  */
 
 import { defaultAgentID } from "./auth-session"
+import { provisionLayout, provisioning, ProvisionStep, TenantName, AgentKey } from "./blood/api-tenant-provisioning"
 import { logEvent } from "./log"
 import { changedRows, validTenantID, type TenancyDatabase } from "./tenancy"
 
@@ -35,14 +36,24 @@ export interface ProvisionedTenant {
   createdAgent: boolean
 }
 
-const TENANT_NAME_MAX = 200
-
-/** Display name for a new tenant: the person's name, else the address local part. */
+/** Keep private strings and JS code-unit slicing on the host. */
 function tenantName(user: ProvisionableUser): string {
-  const name = user.name?.trim()
-  if (name) return name.slice(0, TENANT_NAME_MAX)
-  const local = user.email.split("@")[0]?.trim()
-  return (local || "Workspace").slice(0, TENANT_NAME_MAX)
+  const { limit, fallback } = provisionLayout()
+  const name = user.name?.trim() ?? ""
+  if (provisioning.name(!!name, false) === TenantName.Use) return name.slice(0, limit)
+  const local = user.email.split("@")[0]?.trim() ?? ""
+  return (provisioning.name(!!local, true) === TenantName.Use ? local : fallback).slice(0, limit)
+}
+
+function agentKey(tenantID: string, validateTenant: boolean): string | null {
+  const { legacy, suffix } = provisionLayout()
+  const valid = !validateTenant || validTenantID(tenantID)
+  const candidate = valid ? `${tenantID}${suffix}` : ""
+  switch (provisioning.id(valid, tenantID === legacy, valid && validTenantID(candidate))) {
+    case AgentKey.Invalid: return null
+    case AgentKey.Legacy: return legacy
+    case AgentKey.Suffixed: return candidate
+  }
 }
 
 /**
@@ -55,8 +66,8 @@ function tenantName(user: ProvisionableUser): string {
  * defaultAgentID() still resolves it as the tenant's only agent.
  */
 export function defaultAgentIDFor(tenantID: string): string {
-  const id = tenantID === "default" ? "default" : `${tenantID}-default`
-  if (!validTenantID(id)) throw new Error("tenant id is too long for a default agent id")
+  const id = agentKey(tenantID, false)
+  if (!id) throw new Error(provisionLayout().invalid)
   return id
 }
 
@@ -67,7 +78,7 @@ export function defaultAgentIDFor(tenantID: string): string {
  * later, after the tenant row exists.
  */
 export function validDefaultAgentTenantID(tenantID: string): boolean {
-  return validTenantID(tenantID) && (tenantID === "default" || validTenantID(`${tenantID}-default`))
+  return agentKey(tenantID, true) !== null
 }
 
 /**
@@ -93,19 +104,23 @@ export async function ensureTenantForUser(
 
   // The insert is the only writer of this owner's first tenant; when it was
   // skipped, an earlier (possibly partial) signup already created one.
-  const tenant = changedRows(inserted) > 0
+  const next = provisioning.next(ProvisionStep.InsertTenant, provisioning.created(changedRows(inserted)))
+  const tenant = next === ProvisionStep.LookupAgent
     ? { id: candidateTenantID }
     : await db
         .prepare("SELECT id FROM tenants WHERE owner_user_id = ?1 ORDER BY created_at, id LIMIT 1")
         .bind(user.id)
         .first<{ id: string }>()
-  if (!tenant) throw new Error("tenant provisioning did not produce a tenant")
+  if (!provisioning.hasTenant(tenant)) {
+    throw new Error(provisionLayout().missingTenant)
+  }
+  const tenantID = tenant.id
 
-  let agentID = await defaultAgentID(db, tenant.id)
+  let agentID = await defaultAgentID(db, tenantID)
   let createdAgent = false
-  if (!agentID) {
-    if (!validDefaultAgentTenantID(tenant.id)) {
-      throw new Error("tenant id is too long for a default agent id")
+  if (!provisioning.hasAgent(ProvisionStep.LookupAgent, agentID)) {
+    if (!validDefaultAgentTenantID(tenantID)) {
+      throw new Error(provisionLayout().invalid)
     }
     const agentInsert = await db
       .prepare(
@@ -113,14 +128,16 @@ export async function ensureTenantForUser(
          SELECT ?1, ?2, 'Default agent', ?3
           WHERE NOT EXISTS (SELECT 1 FROM agents WHERE tenant_id = ?2)`,
       )
-      .bind(defaultAgentIDFor(tenant.id), tenant.id, now)
+      .bind(defaultAgentIDFor(tenantID), tenantID, now)
       .run()
-    createdAgent = changedRows(agentInsert) > 0
-    agentID = await defaultAgentID(db, tenant.id)
+    createdAgent = provisioning.created(changedRows(agentInsert))
+    const step = provisioning.next(ProvisionStep.InsertAgent, createdAgent)
+    if (step !== ProvisionStep.ReadBack) throw new Error(provisionLayout().missingAgent)
+    agentID = await defaultAgentID(db, tenantID)
+    if (!provisioning.hasAgent(step, agentID)) throw new Error(provisionLayout().missingAgent)
   }
-  if (!agentID) throw new Error("tenant provisioning did not produce a default agent")
 
-  return { tenantID: tenant.id, agentID, createdTenant: changedRows(inserted) > 0, createdAgent }
+  return { tenantID, agentID, createdTenant: provisioning.created(changedRows(inserted)), createdAgent }
 }
 
 /**
@@ -133,12 +150,12 @@ export async function provisionSessionTenant(
   session: { userId: string },
 ): Promise<ProvisionedTenant | null> {
   const db = env.TENANCY
-  if (!db) return null
+  if (!provisioning.hasDatabase(db)) return null
   const user = await db
     .prepare('SELECT id, email, name FROM "user" WHERE id = ?1')
     .bind(session.userId)
     .first<{ id: string; email: string; name: string | null }>()
-  if (!user?.email) return null
+  if (!provisioning.hasUser(user)) return null
   return ensureTenantForUser(db, { id: user.id, email: user.email, name: user.name })
 }
 

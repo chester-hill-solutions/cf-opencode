@@ -1,0 +1,57 @@
+namespace aboiteau.backend
+
+// Public literals only. Names, owner keys and row contents stay in the host.
+@export("provision_layout")
+pub fn provision_layout(mut out: [u8]) -> i32 {
+    write_text(r#"{
+      "legacy":"default","suffix":"-default","fallback":"Workspace","limit":200,
+      "invalid":"tenant id is too long for a default agent id",
+      "missingTenant":"tenant provisioning did not produce a tenant",
+      "missingAgent":"tenant provisioning did not produce a default agent"
+    }"#, mut out)
+}
+
+// Resolve lazily: a usable name never requires reading the email.
+@export("provision_name")
+pub fn provision_name(present: i32, local_part: i32) -> i32 {
+    if present == 1 { return 1 }
+    if local_part == 0 { 2 } else { 3 }
+}
+
+// 0 invalid, 1 legacy, 2 append suffix. The host uses tenancy's validator
+// for the alphabet and passes the remaining UTF-16 capacity as a fact.
+@export("provision_id")
+pub fn provision_id(valid: i32, legacy: i32, fits: i32) -> i32 {
+    if valid == 0 { return 0 }
+    if legacy == 1 { return 1 }
+    if fits == 1 { 2 } else { 0 }
+}
+
+priv const PROVISION_DB: i32 = 1
+priv const PROVISION_USER: i32 = 2
+priv const PROVISION_INSERT_TENANT: i32 = 3
+priv const PROVISION_LOOKUP_OWNER: i32 = 4
+priv const PROVISION_LOOKUP_AGENT: i32 = 5
+priv const PROVISION_INSERT_AGENT: i32 = 6
+priv const PROVISION_READ_BACK: i32 = 7
+priv const PROVISION_DONE: i32 = 8
+priv const PROVISION_NO_TENANT: i32 = 9
+priv const PROVISION_NO_AGENT: i32 = 10
+
+// The agent insert winner and loser both need the authoritative read-back.
+// An existing agent bypasses derivation, even for a legacy oversized id.
+@export("provision_next")
+pub fn provision_next(step: i32, found: i32) -> i32 {
+    let yes = found == 1
+    if step == PROVISION_DB { return if yes { PROVISION_USER } else { 0 } }
+    if step == PROVISION_USER { return if yes { PROVISION_INSERT_TENANT } else { 0 } }
+    if step == PROVISION_INSERT_TENANT { return if yes { PROVISION_LOOKUP_AGENT } else { PROVISION_LOOKUP_OWNER } }
+    if step == PROVISION_LOOKUP_OWNER { return if yes { PROVISION_LOOKUP_AGENT } else { PROVISION_NO_TENANT } }
+    if step == PROVISION_LOOKUP_AGENT { return if yes { PROVISION_DONE } else { PROVISION_INSERT_AGENT } }
+    if step == PROVISION_INSERT_AGENT { return PROVISION_READ_BACK }
+    if step == PROVISION_READ_BACK { return if yes { PROVISION_DONE } else { PROVISION_NO_AGENT } }
+    0
+}
+
+@export("provision_created")
+pub fn provision_created(changes: f64) -> bool { changes > 0.0 }

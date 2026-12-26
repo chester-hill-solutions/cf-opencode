@@ -5626,3 +5626,24 @@ Bun 1.4.4 median µs/request before → after: sign-up 5.91 → 6.28, ordinary
 JSON POST 5.14 → 5.81, claimed verification 10.99 → 10.99 (three warmups,
 21 alternating batches of 150). Timings include mock recording and exclude
 network and database latency.
+
+### Tenant provisioning
+
+`tenant_provisioning.blood` selects the session, tenant and agent steps from
+presence and insert results. It supplies display-name precedence and limits,
+the legacy key and suffix, creation flags and exact error messages. The
+portal reuses tenancy validation and changed-row decoding. The provisioning
+ABI receives only scalar facts. TypeScript keeps names and email private,
+trims lazily, and slices at 200 UTF-16 units even across a surrogate pair.
+SQL, clock, UUIDs, exceptions and failure telemetry stay on the host.
+
+The conditional tenant insert precedes any owner lookup. An existing agent
+bypasses key derivation. After either outcome of the conditional agent insert,
+both callers use the ordered agent read-back. A missing winner fails once.
+
+A temporary differential against `21e9f224` matched 5,000 mocked traces
+(results, errors, clock, UUID, SQL and bindings) and 28 ID checks. Bun 1.4.4
+median µs/call before → after: create 6.58 → 7.02, existing 2.82 → 2.78,
+repair 5.32 → 6.37. These are medians of three runs with three warmups and
+21 alternating batches of 300 calls each. Mock timings varied with load and
+exclude D1 latency.
