@@ -2,10 +2,6 @@ import type { BranchTarget } from "../branch-grant"
 import type { ObjectivePlan } from "../objective-plan"
 import { callJson, scalarText, wasm } from "./runtime.js"
 
-export interface ObjectivePlanWasmExports {
-  objective_plan(input: number, length: number, out: number, outLength: number): number
-}
-
 type Projection = { input: ObjectivePlan; contract: BranchTarget; consumer: BranchTarget }
 type Shape = { [key: string]: Shape | null }
 const order = { goal: null, acceptanceCriteria: null, context: null, constraints: null }
