@@ -1,0 +1,131 @@
+namespace aboiteau.backend
+
+@export("browser_work_controls")
+pub fn wasm_browser_work_controls(mut out: [u8]) -> i32 {
+    write_text(r#"{"denied":{"status":403,"error":"workspace access denied"},"unavailable":{"status":503,"error":"workspace scope is unavailable"},"invalid":{"status":400,"error":"Send a JSON object up to 512 KiB."},"unconfirmed":{"status":503,"error":"Could not confirm this branch in Work. Check the saved branch."},"snapshot":204,"admin":{"canRename":false,"suggestionAvailable":false},"budgetUSD":0,"limit":524288,"timeout":5000}"#, mut out)
+}
+
+@derive(std.Json)
+pub struct BrowserWorkRequest {
+    method: str
+    path: str
+    role: str
+    agent: Option<AgentRef>
+    sameTenant: bool
+}
+
+priv fn browser_agent_key(key: str, agent: AgentRef) -> bool {
+    if !is_conversation_key(key) { return false }
+    let .Some(parsed) = parse_conversation_key_text(.Some(key.clone())) else { return false }
+    parsed == agent && key.len() > agent_key_prefix_text(agent).len()
+}
+
+// Return only a projection tag. Branch metadata stays with the host's
+// branchReference adapter; a present null still requires validation.
+@export("browser_registry_item")
+pub fn wasm_browser_registry_item(key: [u8], tenant: [u8], agent: [u8], finite: i32, branch: i32) -> i32 {
+    if finite != 1 { return 0 }
+    let .Some(text) = read_text(key) else { return 0 }
+    let .Some(tenantID) = read_text(tenant) else { return 0 }
+    let .Some(agentID) = read_text(agent) else { return 0 }
+    if !browser_agent_key(text, AgentRef { tenantID, agentID }) { return 0 }
+    if branch == 1 { 2 } else { 1 }
+}
+
+@export("browser_work_index")
+pub fn wasm_browser_work_index(browser: i32, saved: i32) -> bool {
+    browser == 1 && saved == 1
+}
+
+@export("browser_webhook_selection")
+pub fn wasm_browser_webhook_selection(session: i32, scope: i32) -> bool {
+    session == 1 && scope == 1
+}
+
+priv fn browser_workspace(method: str, tail: str) -> bool {
+    match method {
+        "GET" => match tail {
+            "profile" | "discard" | "repository" | "preflight" | "sync" | "publish" | "automation" |
+            "review" | "review/changes" | "review/patch" | "review/summary" | "review/source-checkpoint/patch" => true,
+            _ => false,
+        },
+        "POST" => match tail {
+            "discard" | "sync" | "publish" | "review/restore" | "review/github-ci" |
+            "automation/preview" | "automation/run" | "automation/github/preview" | "automation/slack-destination/verify" => true,
+            _ => false,
+        },
+        "DELETE" => tail == "automation",
+        "PUT" => tail == "automation" || tail == "profile" || tail == "repository" || tail == "sync",
+        _ => false,
+    }
+}
+
+priv fn browser_conversation(method: str, parts: Vec<str>) -> bool {
+    let n = parts.len()
+    if n == 3 { return method == "GET" }
+    let resource = parts[3]
+    if resource == "workspace" {
+        return browser_workspace(method, std.text.join(parts.slice(4, n), "/"))
+    }
+    if method == "GET" {
+        if resource == "turns" { return n <= 5 || (n == 6 && parts[5] == "reply") }
+        return n == 4 && (resource == "context" || resource == "events" || resource == "questions")
+    }
+    if method != "POST" { return false }
+    match resource {
+        "messages" => n == 4 || (n == 5 && parts[4] == "replay"),
+        "questions" => n == 5,
+        "turns" => n == 6 && parts[5] == "cancel",
+        _ => false,
+    }
+}
+
+priv fn browser_work_route(req: BrowserWorkRequest) -> str {
+    let path = req.path.clone()
+    let get = req.method == "GET"
+    if get && path == "/api/models" { return "pass" }
+    let .Some(agent) = req.agent else { return "deny" }
+    if path == "/api/agent/slack-access" { return "slack" }
+    if path.starts_with("/api/workspace/") { return "team" }
+
+    // Only member restrictions and the ordinary Work table fold empty segments.
+    let parts = path.split("/").filter { part => !part.is_empty() }
+    let conversation = parts.len() >= 3 && parts[0] == "api" && parts[1] == "conversations"
+    if req.role == "member" {
+        if parts.len() >= 3 && parts[0] == "api" && parts[1] == "agent" { return "deny" }
+        if conversation && parts.len() >= 5 && parts[3] == "workspace" && parts[4] == "automation" { return "deny" }
+    }
+    if req.role == "admin" && get && path == "/api/agent/name" { return "admin" }
+    if path == "/api/agent/provider-keys" { return "keys" }
+    if path == "/api/agent/name" || path == "/api/agent/name/suggest" { return "name" }
+    if conversation && parts.len() == 6 && path == "/api/conversations/${parts[2]}/workspace/automation/webhook" {
+        return "webhook"
+    }
+    if get && path == "/api/agent/automations" { return "automations" }
+    if path == "/api/agent/preferences" {
+        return match req.method { "GET" => "preferences", "PUT" => "save", _ => "deny" }
+    }
+    if path == "/api/agent/models" || path.starts_with("/api/agent/models/") ||
+        path == "/api/agent/integrations" || path.starts_with("/api/agent/integrations/") { return "provider" }
+    if get && path == "/api/conversations" { return "registry" }
+    if get && path == "/api/usage" { return "usage" }
+    if !conversation { return "deny" }
+    let .Some(decoded) = safe_decode_text(parts[2]) else { return "deny" }
+    // Match the host TextDecoder used by safeDecode: consume one initial BOM.
+    let key = if decoded.starts_with("\u{feff}") { decoded[3..decoded.len()].clone() } else { decoded.clone() }
+    if !browser_agent_key(key, agent) || !browser_conversation(req.method, parts) { return "deny" }
+    if parts.len() > 3 && parts[3] == "events" && !req.sameTenant { return "snapshot" }
+    "pass"
+}
+
+@export("browser_work_route")
+pub fn wasm_browser_work_route(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(text) = read_text(input) else { return -2 }
+    let request = std.json.decode<BrowserWorkRequest>(text) catch { std.json.Bad { .. } => { return -2 } }
+    write_text(browser_work_route(request), mut out)
+}
+
+@export("browser_work_preferences")
+pub fn wasm_browser_work_preferences(object: i32, array: i32) -> bool {
+    object == 1 && array == 0
+}

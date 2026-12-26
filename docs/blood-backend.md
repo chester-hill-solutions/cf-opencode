@@ -6201,3 +6201,34 @@ success positions matched on callback counts, timer values and return or
 throw identity. Cases included fractions, infinities, NaN and nullish
 options. With an isolated Wasm build, seven warmed rounds of 10,000 first
 successes measured 0.45 → 0.54 µs median per call.
+
+### Browser Work scope
+
+`browser_work_scope.blood` plans browser dispatch after `activeBrowserAgent`.
+Bearer requests bypass selection. Only GET `/api/models` can pass without
+an active agent after selection. Slack and team routes precede member
+restrictions. Member checks and ordinary Work routes ignore empty segments;
+management routes retain their exact path and prefix rules. The webhook
+handler still owns key validation and requires both header comparisons
+before dispatch. Unknown route tags deny access.
+
+Ordinary conversation paths decode the key once, matching `safeDecode`'s
+single leading BOM removal. Registry keys are already decoded. Both reuse
+`is_conversation_key`, the tenancy parser and agent prefix to require an
+exact agent and nonempty suffix. Shared-tenant event requests without a
+matching home tenant receive 204 to avoid a stream outliving its grant.
+
+The typed portal sends method, pathname, role, active IDs and a tenant
+match flag. Registry rows use projection tags (skip, basic, with branch).
+Blood supplies admin flags, budget default, preference limits, index
+eligibility and error plans. The host keeps credentials, session and scope
+values, headers, request bodies, Settings and D1 effects, native errors and
+HTTP responses. Branch validation uses the existing repository adapter.
+
+Against `e8ff616c`, 7,075 mocked Bun comparisons matched across both exports,
+including recorded effects, header reads, statuses, response bytes and
+exceptions. Median µs/call (11 alternating warm batches of 3,000, original
+→ port): events 2.57 → 1.16, review patch 2.95 → 1.36, provider models
+0.78 → 1.21, unknown route 0.88 → 1.26, ten-row registry 19.71 → 8.54.
+These timings exclude real I/O. Zero-import Wasm: 18,281,420 bytes, SHA-256
+`f0cd78ff58899bc56b7c6fd8bc705c100f05f054e5b89739e945a1456b4d63f1`.
