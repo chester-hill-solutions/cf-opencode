@@ -5517,3 +5517,23 @@ including SQL, bindings, storage, logs and Settings calls. Bun 1.4.4 median
 µs/request before → after, three warmups then eleven alternating batches of
 1,500 with mocked storage and D1: empty GET 3.99 → 4.27, successful PUT
 31.28 → 32.49, authorized POST 22.83 → 24.01.
+
+### Agent access selection store
+
+`agent_access_store.blood` selects team, shared grant or scoped session routes,
+checks stored choices before method dispatch, and gates the binding read on a
+valid POST with a matching scope. Only a live binding matching the session,
+user and Settings owner permits a write. `choice_failure` preserves the empty
+403/405 responses and the ordered `code`, `error` conflict body.
+
+`api-agent-access-store.ts` passes the route head, suffix length and alphabet
+check, tenancy facts, string lengths (-2 null, -1 other non-string), presence,
+truthiness and strict equality flags. The host retains session IDs, native URL
+handling, binding parsing, request JSON, opaque extra fields, UUID generation,
+storage, database and HTTP. The Settings queue still serializes compare-and-set.
+
+A temporary differential against `036f20bd` matched 883 cases on status,
+headers, response bytes, body consumption, exceptions and ordered mock
+storage, UUID and SQL calls. Bun 1.4.4 median µs/request before → after
+(three warmups, 51 alternating batches of 400, mocked storage): initial GET
+2.43 → 2.56, successful POST 5.08 → 5.93. These local timings exclude real I/O.
