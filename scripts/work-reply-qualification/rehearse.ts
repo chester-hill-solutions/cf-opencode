@@ -99,7 +99,7 @@ async function openReply(page: Page, apiToken: string, turnID: string) {
   await page.getByRole("button", { name: `Open conversation ${WORK_REPLY_QUALIFICATION_KEY}`, exact: true }).click()
   const row = page.locator("li.work-turn").filter({ hasText: turnID })
   await row.getByText("Read reply", { exact: true }).click()
-  return row.locator(".work-reply pre")
+  return row.locator(".work-reply .chat-message > p")
 }
 
 async function runtimeGeneration(client: Client) {
@@ -281,9 +281,9 @@ async function run(apiToken: string, fixtureToken: string) {
 }
 
 if (import.meta.main) {
-  const help = "Usage: WORK_REPLY_API_TOKEN=<staging API token> WORK_REPLY_FIXTURE_TOKEN=<separate fixture key> bun scripts/work-reply-qualification/rehearse.ts"
+  const help = "Usage: WORK_REPLY_API_KEY=<staging API token> WORK_REPLY_FIXTURE_TOKEN=<separate fixture key> bun scripts/work-reply-qualification/rehearse.ts"
   const [arg] = process.argv.slice(2)
-  const apiToken = process.env.WORK_REPLY_API_TOKEN
+  const apiToken = process.env.WORK_REPLY_API_KEY
   const fixtureToken = process.env.WORK_REPLY_FIXTURE_TOKEN
   if (arg === "--help") console.log(help)
   else if (arg || !apiToken || !fixtureToken || fixtureToken.length < 32 || fixtureToken === apiToken) {

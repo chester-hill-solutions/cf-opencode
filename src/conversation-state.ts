@@ -11,6 +11,7 @@ import { backend } from "./blood/backend"
 import type { WorkspaceRepositoryBinding, WorkspaceRepositoryImportIdentity } from "./workspace-repository"
 import type { TurnKey, TurnRecord } from "./turns"
 import type { CheckpointFailure, SourceRestoreFailureValue, StoredSourceCheckpoint } from "./workspace-source-checkpoint"
+import type { QuotaBlock } from "./tenancy-quota-contract"
 
 export type Transport = "slack" | "http"
 
@@ -56,6 +57,8 @@ export interface AutomationScope {
   bindingID: string | null
 }
 
+export type AutomationBlock = "budget_denied" | "scope_changed" | "repository_unavailable" | "session_unavailable"
+
 export interface AutomationQueueOwner {
   webhookOwner?: string
   runID: string
@@ -82,9 +85,11 @@ export interface QueuedMessage {
   nextAttemptAt?: number
   /** Why the last attempt failed, for operators. */
   lastError?: string
+  /** Named quota/capacity blocker holding this entry at the head of the queue. */
+  blocked?: QuotaBlock
 }
 
-/** Legacy singleton queue shape accepted only while normalizing stored records. */
+/** Historical wire type only. A singleton is never re-enqueued. */
 export interface LegacyQueuedMessage extends Partial<Pick<QueuedMessage, "id" | "enqueuedAt" | "source">> {
   text: string
   idempotencyKey?: string
@@ -103,6 +108,9 @@ export interface BudgetReservation {
   reservationID: string
   /** UTC day assigned by Settings when the hold was first granted. */
   date?: string
+  /** Queue identity from proposal through grant. A cancelled hold is release-only, even after eviction. */
+  queueID?: string
+  cancelled?: true
   /** True once the provider request may have been sent. */
   dispatched: boolean
 }
@@ -188,14 +196,14 @@ export interface ConversationState {
   settingsVersion?: number
   /** Authoritative FIFO of pending admissions. */
   queue?: QueuedMessage[]
-  /** @deprecated Legacy persisted singleton; normalized away on read. */
-  queued?: LegacyQueuedMessage
   /** Stable fence for a pre-dispatch admission recovery wake. */
   admissionID?: string
   /** When the current admission claimed the phase, for stale recovery. */
   admissionStartedAt?: number
   /** Owned Settings hold for the current turn, if one has been acquired. */
   budgetReservation?: BudgetReservation
+  /** Latest named quota blocker for status; cleared when new work is admitted. */
+  blocked?: QuotaBlock
   /** Durable local pointer to the last acknowledged operator reconciliation receipt. */
   operatorReconciliation?: OperatorReconciliationMarker
   /** Fingerprint of the workspace at the last successful checkpoint. */
@@ -277,9 +285,37 @@ export interface ConversationState {
     nextAttemptAt: number
     promptedAt?: number
     promptFailures?: number
+    /** Durable fence written before the resume prompt is sent. */
+    delivery?: {
+      token: string
+      at: number
+      state: "dispatching" | "unknown"
+      unknownAt?: number
+    }
+    /** Accepted steering superseded this automatic continuation. */
+    supersededAt?: number
     reason: string
   }
-  closedTurn?: { at: number; reason: "session_missing" | "settlement_expired"; sessionID?: string }
+  /**
+   * One caller-requested continuation for this turn. It records the idempotency
+   * key and receipt; the retry fence carries the actual delivery.
+   */
+  turnContinuation?: {
+    turnID: string
+    key: string
+    attempt: number
+    at: number
+    nextAttemptAt: number
+  }
+  /** Most recent accepted steering action, fencing pre-steer failures. */
+  turnSteering?: {
+    turnID: string
+    sessionID: string
+    acceptedAt: number
+    /** Runtime prompt message id, used to order failures by observed messages. */
+    messageID?: string
+  }
+  closedTurn?: { at: number; reason: "session_missing" | "settlement_expired" | "quota_stopped"; sessionID?: string }
   /** Slack event ids already handled (dedupe). */
   seen: string[]
   /** Pending permission requests: requestID -> sessionID. */

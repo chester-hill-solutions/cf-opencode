@@ -1,10 +1,11 @@
+import { DurableLogValidator } from "../durable-event-contract"
 import type { makeClient, ContainerPort } from "../opencode"
 import { ConversationStore } from "../state"
 import type { ConversationUsage, UsageCutoverLedger } from "./usage"
 import type { ConversationRuntime } from "./runtime"
 import { verifyAccountingPolicy } from "../accounting-policy"
 import { backend } from "../blood/backend"
-import { errorMessage } from "./mutation"
+import { errorMessage } from "./error-message"
 import type {
   AccountingCutoverInspectJson,
   AccountingCutoverLogStateJson,
@@ -71,15 +72,19 @@ export class ConversationAccountingCutover {
           this.options.runtime.recordProof(checked.generation, checked.recordPersistence)
 
           await verifyAccountingPolicy(client)
-          const session = await client.session.get({ sessionID })
-          let logState: AccountingCutoverLogStateJson | null
-          logState = null
-          const log = await client.experimental.session.log({ sessionID, after: 0, follow: false })
+          const [session, log] = await Promise.all([
+            client.session.get({ sessionID }),
+            client.experimental.session.log({ sessionID, after: 0, follow: false }),
+          ])
+          const validator = new DurableLogValidator(sessionID, { afterSeq: 0 })
+          let logState: AccountingCutoverLogStateJson | null = null
           for await (const item of log) {
+            validator.push(item)
             const row = backend.accountingCutoverLogRow({ sessionID, state: logState, row: item })
             if (!row.ok) throw new Error(row.error)
             logState = row.state
           }
+          validator.finish()
           const finished = backend.accountingCutoverLogFinish({ state: logState })
           if (!finished.ok) throw new Error(finished.error)
           const decided = backend.accountingCutoverInspectDecide({

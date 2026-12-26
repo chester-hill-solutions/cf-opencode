@@ -43,6 +43,16 @@ pub fn request_body_limit(path: str) -> f64 {
     // 1. /^\/v1(?:\/|$)/
     if segments[0] == "v1" { return 65_536.0 }
 
+    if n >= 3 && segments[0] == "api" {
+        if segments[1] == "objectives" { return 32_768.0 }
+        if segments[1] == "agent" {
+            if n == 3 && segments[2] == "credential-consent" { return 8192.0 }
+            if n == 4 && segments[2] == "credential-consents" && segments[3] == "decision" { return 2048.0 }
+            if (n == 4 || (n == 5 && segments[4] == "start")) &&
+                segments[2] == "connections" && segments[3] == "github" { return 2048.0 }
+        }
+    }
+
     // 2. /^\/api\/agent\/provider-keys$/
     if n == 3 && segments[0] == "api" && segments[1] == "agent" &&
         segments[2] == "provider-keys" { return 4096.0 }

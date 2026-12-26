@@ -21,8 +21,6 @@
     "EVENTED_CANARY_KEY": "event-retention-canary-20261111-02",
     "EVENTED_FRESH_CONVERSATIONS": "true",
     "IDLE_CLOSE_SECONDS": "300",
-    // Strict once TENANCY is bound; the switch documents the cutover state.
-    "TENANCY_MODE": "strict",
     // #code-chat in teamnatelib; automation comments and sweep reports land here.
     "CODE_CHAT_CHANNEL": "C0CFT4X2NQG",
     // Auth origin and email identity. BETTER_AUTH_SECRET is a secret, not a var.
@@ -46,10 +44,10 @@
       "scheduling_policy": "durable_object",
       "images": {
         "base": {
-          "image": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-base@sha256:86d9b9d79f00fcd5537900ddf6af86020681e9b01f080662a8afe240c027cfd9"
+          "image": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-base@sha256:cd896d8c7fe09ebc1e518b96961dad834d61024e0571689b3a0a094e0b7dbedd"
         },
         "evented": {
-          "image": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-evented@sha256:86d9b9d79f00fcd5537900ddf6af86020681e9b01f080662a8afe240c027cfd9"
+          "image": "registry.cloudflare.com/ad5ec479b9a421faa2ed06c3d1c2b23a/cf-opencode-conversation-evented@sha256:cd896d8c7fe09ebc1e518b96961dad834d61024e0571689b3a0a094e0b7dbedd"
         }
       }
     }

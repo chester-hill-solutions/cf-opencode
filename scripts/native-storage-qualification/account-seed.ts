@@ -5,13 +5,13 @@ import { bearerAuthorized } from "../../src/control-auth"
 import { decryptBytes, encryptBytes } from "../../src/archive-crypto"
 import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
 import { workspaceID } from "../../src/vault"
-import { LEGACY_ACCOUNT_STATE_KEY } from "../../src/tenancy"
 import { QUALIFICATION_ARTIFACT } from "./artifact"
 import { ACCOUNT_SEED_PROBE } from "../../.wrangler/native-storage-preflight/account-seed-probe-source"
 import { accountArchiveBoundary, isFreshStoppedRuntime } from "./account-seed-contract"
 
 export { Settings }
 
+const LEGACY_ACCOUNT_STATE_KEY = "account/state.tar.gz"
 const SOURCE = "r0-15a-account-seed-source"
 const RECIPIENT = "r0-15a-account-seed-recipient"
 const MARKER = "synthetic-account-seed-marker-v1\n"
@@ -177,7 +177,7 @@ const safeActions = ["prepare", "capture", "verify", "cleanup"] as const
 
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
-    if (!env.API_TOKEN || !bearerAuthorized(request.headers.get("authorization"), env.API_TOKEN)) return error(401, "unauthorized")
+    if (!env.OPERATOR_TOKEN || !bearerAuthorized(request.headers.get("authorization"), env.OPERATOR_TOKEN)) return error(401, "unauthorized")
     const url = new URL(request.url)
     if (request.method !== "POST" || url.search || await request.text() !== "") return error(404, "not found")
     const action = safeActions.find((value) => url.pathname === `/${value}`)

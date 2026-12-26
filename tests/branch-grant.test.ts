@@ -85,7 +85,7 @@ test("branch authorization short-circuits environment reads and keeps refusals e
       },
       get TENANCY_MODE() { seen.push("mode"); return mode },
     })
-    expect(seen).toEqual(mode === "legacy" ? ["db", "db", "mode"] : ["db", "db", "mode", "db", "query"])
+    expect(seen).toEqual(["db", "db", "query"])
     if (!(response instanceof Response)) throw new Error("Expected refusal")
     expect(response.status).toBe(503)
     expect(await response.text()).toBe("")

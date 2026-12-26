@@ -14,7 +14,35 @@ set -euo pipefail
 #   SMOKE_PLATFORM=linux/arm64 bash scripts/smoke-container.sh  # native ARM Docker
 #
 # A real provider turn is measured separately by bench/measure.ts against a
-# deployed harness (HARNESS_URL + API_TOKEN).
+# deployed harness (HARNESS_URL + OPERATOR_TOKEN).
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+# Finish tar before checking markers. An early grep match on a pipe can
+# otherwise close tar's stdout and turn a valid large checkpoint into a failure.
+check_archive() {
+  local kind="$1" archive="$2" members="$3"
+  tar tzf "$archive" >"$members" || fail "cannot list $kind archive"
+  case "$kind" in
+    workspace)
+      grep -Eq '^(\./)?smoke\.txt$' "$members" || fail "workspace archive does not contain smoke.txt"
+      grep -Eq '^(\./)?\.stow/index\.json$' "$members" || fail "workspace archive omitted native Stow index"
+      grep -Eq '^(\./)?\.stow/manifest\.json$' "$members" || fail "workspace archive omitted native Stow manifest"
+      ;;
+    state)
+      grep -Eq '^(\./)?smoke-state\.txt$' "$members" || fail "state archive does not contain the marker"
+      grep -Eq '^(\./)?stow/identity\.json$' "$members" || fail "conversation state archive omitted Stow identity"
+      grep -Eq '^(\./)?stow/registry/' "$members" || fail "conversation state archive omitted Stow registry"
+      ;;
+    *) fail "unknown checkpoint kind" ;;
+  esac
+}
+
+# Allow the archive checks to run independently of the container runtime.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUNTIME="${RUNTIME:-docker}"
@@ -41,11 +69,6 @@ CREATED_MAIN=0
 CREATED_SECOND=0
 umask 077
 chmod 700 "$WORK"
-
-fail() {
-  echo "FAIL: $*" >&2
-  exit 1
-}
 
 ok() {
   echo "ok - $*"
@@ -144,6 +167,25 @@ capture_readiness() {
   READINESS_FILES+=("$path")
 }
 
+# Check the running process, including the Bun and setpriv launch path. Never
+# emit a command line, a link target or anything read from the child streams.
+check_opencode_stdio() {
+  exec_agent env -u CONTROL_TOKEN python3 -B -c '
+import os
+from pathlib import Path
+found = []
+for path in Path("/proc").glob("[0-9]*/cmdline"):
+    try:
+        if b"/app/runtime/opencode/server.ts" in path.read_bytes().split(b"\0"):
+            found.append(path.parent)
+    except OSError:
+        continue
+if len(found) != 1 or not all(os.path.samefile(found[0] / "fd" / fd, "/dev/null") for fd in ("1", "2")):
+    raise SystemExit(1)
+' || fail "OpenCode output isolation could not be verified"
+  ok "OpenCode stdout and stderr discarded"
+}
+
 run_agent_probe() {
   local mode="$1"
   local output="${WORK}/probe-main-${mode}.json"
@@ -225,13 +267,17 @@ verify_pinned_native() {
   [[ "$digest" == "$EXPECTED_STOW_SHA256" ]] || fail "unexpected native Stow binary digest: ${digest}"
 }
 
-verify_cold_restore() {
-  copy_to_main "$ROOT/scripts/stow-s3-probe.ts" /tmp/stow-s3-probe.ts
+restore_cold_workspace() {
   wait_for_control
   curl -fsS "${AUTH[@]}" "${BASE}/status" | jq -e '.initialized == false' >/dev/null \
     || fail "fresh local cold-restore container was unexpectedly initialized"
   curl -fsS "${AUTH[@]}" -X POST --data-binary "@${WS_ARCHIVE}" \
     "${BASE}/restore?part=workspace" >/dev/null || fail "cold workspace archive restore failed"
+}
+
+verify_cold_restore() {
+  copy_to_main "$ROOT/scripts/stow-s3-probe.ts" /tmp/stow-s3-probe.ts
+  restore_cold_workspace
   curl -fsS "${AUTH[@]}" -X POST --data-binary "@${STATE_ARCHIVE}" \
     "${BASE}/restore?part=state" >/dev/null || fail "cold state archive restore failed"
   curl -fsS "${AUTH[@]}" -X POST "${BASE}/start" -o "$WORK/cold-start.json" \
@@ -266,7 +312,17 @@ receive_handoff() {
   STATE_ARCHIVE="$bundle/state.tar.gz"
   source_workspace_id="$(cat "$bundle/workspace-id.txt")"
   [[ -n "$source_workspace_id" ]] || fail "handoff has no workspace identity"
+  # Interrupt between parts, before the state marker or runtime may exist.
+  restore_cold_workspace
+  restart_control
+  curl -fsS "${AUTH[@]}" "${BASE}/status" | jq -e '.initialized == false and .running == false' >/dev/null \
+    || fail "interrupted workspace-only restore was marked ready"
+  exec_in test -f /workspace/smoke.txt || fail "interruption did not retain the partial workspace"
+  exec_in touch /workspace/partial-only
   verify_cold_restore
+  exec_in sh -c 'test ! -e /workspace/partial-only' || fail "retry retained stale workspace data"
+  [[ "$(exec_in stat -c '%u:%g' /workspace/smoke.txt)" == 1001:1001 ]] || fail "restored file owner mismatch"
+  ok "recipient retried both parts after workspace-only SIGKILL and restored file ownership"
   restart_native_fixture recipient
   [[ "$(exec_in jq -er .workspace_id /var/lib/aboiteau/state/stow/identity.json)" == "$source_workspace_id" ]] \
     || fail "recipient restart replaced the workspace identity"
@@ -276,6 +332,7 @@ receive_handoff() {
       --arg stow "$EXPECTED_STOW_SHA256" \
       '{schemaVersion:1, fixture:"synthetic-stow", sourceRevision:$revision, manifestSHA256:$manifest,
         stowSHA256:$stow, distinctBoots:true, senderRestart:true, recipientRestart:true,
+        workspaceOnlyKillRetry:true, smokeFileOwner:"1001:1001",
         workspaceIdentity:true, fileAndObjectContent:true, metadata:true}' >"$STOW_HANDOFF_EVIDENCE"
   fi
   ok "separate native runner restored the synthetic checkpoint"
@@ -290,10 +347,14 @@ export_handoff() {
   (cd "$bundle" && sha256sum workspace.tar.gz state.tar.gz workspace-id.txt source-host.txt source-revision.txt > SHA256SUMS)
 }
 
-restart_native_fixture() {
+restart_control() {
   docker kill --signal KILL "$NAME" >/dev/null
   docker start "$NAME" >/dev/null
   wait_for_control
+}
+
+restart_native_fixture() {
+  restart_control
   curl -fsS "${AUTH[@]}" -X POST "${BASE}/start" | jq -e '.ok' >/dev/null
   [[ "$(exec_in cat /workspace/smoke.txt)" == smoke ]] || fail "saved file was lost on interruption"
   run_agent_probe workspace-root-native-restarted | jq -e \
@@ -418,6 +479,7 @@ echo "completed runtime start"
 status="$(curl -fsS "${AUTH[@]}" "${BASE}/status")"
 echo "$status" | jq -e '.initialized and .running and .s3' >/dev/null || fail "status not ready: ${status}"
 ok "OpenCode and native Stow running"
+check_opencode_stdio
 
 verify_pinned_native
 ok "pinned native Stow binary verified"
@@ -446,9 +508,7 @@ exec_in sh -c 'printf "smoke\n" > /workspace/smoke.txt && chmod 0644 /workspace/
 if [[ -n "${STOW_HANDOFF_EXPORT:-}" ]]; then restart_native_fixture sender; fi
 curl -fsS "${AUTH[@]}" -D "$HEADERS" "${BASE}/checkpoint?part=workspace" -o "$WS_ARCHIVE"
 [[ -s "$WS_ARCHIVE" ]] || fail "workspace checkpoint empty"
-tar tzf "$WS_ARCHIVE" | grep -q 'smoke.txt' || fail "workspace archive does not contain smoke.txt"
-tar tzf "$WS_ARCHIVE" | grep -q '\.stow/index.json' || fail "workspace archive omitted native Stow index"
-tar tzf "$WS_ARCHIVE" | grep -q '\.stow/manifest.json' || fail "workspace archive omitted native Stow manifest"
+check_archive workspace "$WS_ARCHIVE" "$WORK/workspace.members"
 ok "workspace checkpoint contains the marker"
 
 fingerprint="$(awk 'tolower($1)=="x-workspace-fingerprint:"{print $2}' "$HEADERS" | tr -d '\r')"
@@ -461,9 +521,7 @@ ok "unchanged workspace checkpoint is skipped"
 exec_in sh -c 'printf "state\n" > /var/lib/aboiteau/state/smoke-state.txt && chown 1001:1001 /var/lib/aboiteau/state/smoke-state.txt && chmod 0660 /var/lib/aboiteau/state/smoke-state.txt'
 curl -fsS "${AUTH[@]}" "${BASE}/checkpoint?part=state" -o "$STATE_ARCHIVE"
 [[ -s "$STATE_ARCHIVE" ]] || fail "state checkpoint empty"
-tar tzf "$STATE_ARCHIVE" | grep -q 'smoke-state.txt' || fail "state archive does not contain the marker"
-tar tzf "$STATE_ARCHIVE" | grep -q 'stow/identity.json' || fail "conversation state archive omitted Stow identity"
-tar tzf "$STATE_ARCHIVE" | grep -q 'stow/registry/' || fail "conversation state archive omitted Stow registry"
+check_archive state "$STATE_ARCHIVE" "$WORK/state.members"
 copy_to_main "$STATE_ARCHIVE" /tmp/conversation-state.tar.gz
 ok "state checkpoint contains the marker"
 
@@ -525,6 +583,7 @@ run_agent_probe native-process-check | jq -e '.ok' >/dev/null \
 run_agent_probe workspace-root-native-restarted | jq -e \
   '.ok and .directFileToS3GetMatches and .s3PutToWorkspaceFileMatches and .metadataTypeMatches' \
   >/dev/null || fail "state restore lost native files or object metadata"
+check_opencode_stdio
 ok "state restore round-trip"
 
 # A same-conversation restore with its registry removed must fail closed and

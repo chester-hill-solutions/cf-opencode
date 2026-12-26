@@ -12,11 +12,22 @@ import { withRetries } from "../retry"
 import { traceId, withSpan } from "../telemetry"
 import { emitConversationTelemetry, type ConversationTelemetryInput } from "./telemetry"
 import { ConversationStore, type CheckpointManifest, type ConversationState } from "../state"
-import { checkpointFailure, ConversationSourceCheckpoint } from "./source-checkpoint"
+import { checkpointFailure, ConversationSourceCheckpoint, type SourceCaptureResult } from "./source-checkpoint"
 import type { CheckpointFailure } from "../workspace-source-checkpoint"
 import { backend } from "../blood/backend"
 import type { CheckpointsEffectJson } from "../blood/api-checkpoints"
+import type { QuotaRefusal } from "../tenancy-quota-contract"
+import type { QuotaStorageHandle, QuotaStoragePort } from "./quota-types"
+import { nextArchiveCursor, type ArchiveObject, type ArchiveObjectInfo, type ArchiveRepository } from "./archive-repository"
 export { isSourceCheckpointPath } from "./source-checkpoint"
+
+/** Named storage-quota refusal; thrown before any R2 put commits. */
+export class StorageQuotaRefusedError extends Error {
+  constructor(readonly refusal: QuotaRefusal) {
+    super(refusal.error)
+    this.name = "StorageQuotaRefusedError"
+  }
+}
 
 export interface CheckpointRetryPort {
   schedule(at: number, reason: string): Promise<void>
@@ -28,8 +39,9 @@ export interface ConversationCheckpointsOptions {
   workspaceID: string
   store: ConversationStore
   storage: DurableObjectStorage
-  bucket: R2Bucket
+  bucket: ArchiveRepository
   archiveEnv: ArchivePolicyEnv
+  quota?: QuotaStoragePort
   getControl(): Promise<ContainerPort>
   withRuntimeUse?<T>(task: () => Promise<T>): Promise<T>
   retry: CheckpointRetryPort
@@ -38,8 +50,8 @@ export interface ConversationCheckpointsOptions {
 }
 
 export interface RestorableCheckpoint {
-  workspace: R2ObjectBody
-  state: R2ObjectBody | null
+  workspace: ArchiveObject
+  state: ArchiveObject | null
   split: boolean
 }
 
@@ -54,16 +66,17 @@ export class ConversationCheckpoints {
   constructor(private readonly options: ConversationCheckpointsOptions) {
     this.source = new ConversationSourceCheckpoint({
       store: options.store, bucket: options.bucket, prefix: () => this.prefix(), control: () => options.getControl(),
+      quota: options.quota,
       archiveKey: () => this.cryptoKey(), keyId: () => this.keyId(),
       decrypt: (body, encrypted, metadata) => this.decryptBody(body, encrypted, metadata),
       allowsPlaintext: () => plaintextArchivesAllowed(options.archiveEnv),
     })
   }
 
-  async captureSourceWhenQuiescent(control: () => Promise<ContainerPort>): Promise<boolean> {
+  async captureSourceWhenQuiescent(control: () => Promise<ContainerPort>): Promise<SourceCaptureResult> {
     const state = await this.options.store.get()
-    if (!backend.checkpointsSourceQuiescent({ state })) return false
-    return this.source.capture(control)
+    if (!backend.checkpointsSourceQuiescent({ state })) return { saved: false }
+    return this.source.captureResult(control)
   }
 
   private emitTelemetry(input: Omit<ConversationTelemetryInput, "conversationID">): void {
@@ -94,27 +107,18 @@ export class ConversationCheckpoints {
     await this.applyEffects(effects.slice(1))
   }
 
+  private assertOwnedKey(key: string): void {
+    if (!key.startsWith(this.prefix())) {
+      throw new Error("checkpoint object does not belong to this conversation")
+    }
+  }
+
   async latest(): Promise<RestorableCheckpoint | null> {
     const state = await this.options.store.get()
     const mode = backend.checkpointsLatestMode({ state })
-    if (mode.kind === "manifest") {
-      const workspaceKey = mode.workspaceKey ?? ""
-      const workspace = await this.options.bucket.get(workspaceKey)
-      if (!workspace) {
-        const failure = backend.checkpointsLatestMissing({ kind: "workspace", key: workspaceKey, present: false })
-        this.emitTelemetry({ event: "checkpoint.manifest.missing", reasonCode: failure.reasonCode })
-        throw new Error(failure.error)
-      }
-      const stateObject = mode.stateKey !== null ? await this.options.bucket.get(mode.stateKey) : null
-      if (mode.stateKey !== null && !stateObject) {
-        const failure = backend.checkpointsLatestMissing({ kind: "state", key: mode.stateKey, present: false })
-        this.emitTelemetry({ event: "checkpoint.manifest.missing", reasonCode: failure.reasonCode })
-        throw new Error(failure.error)
-      }
-      return { workspace, state: stateObject, split: true }
-    }
-    const objects = await this.objects()
+    if (mode.kind === "manifest" && state.checkpointManifest) return this.readManifest(state.checkpointManifest)
     if (mode.kind === "recorded") {
+      this.assertOwnedKey(mode.recordedKey)
       const recorded = await this.options.bucket.get(mode.recordedKey)
       if (!recorded) {
         const failure = backend.checkpointsLatestRecorded({ key: mode.recordedKey, present: false })
@@ -122,13 +126,31 @@ export class ConversationCheckpoints {
       }
       return { workspace: recorded, state: null, split: false }
     }
-    const selection = backend.checkpointsLegacySelection({
-      conversationID: this.options.conversationID,
-      prefix: this.prefix(),
-      keys: objects.map((object) => object.key),
-    })
-    const legacy = await this.options.bucket.get(selection.key)
-    return legacy ? { workspace: legacy, state: null, split: false } : null
+    return null
+  }
+
+  private async readManifest(manifest: CheckpointManifest): Promise<RestorableCheckpoint> {
+    this.assertOwnedKey(manifest.workspace.key)
+    if (manifest.state) this.assertOwnedKey(manifest.state.key)
+    const workspace = await this.options.bucket.get(manifest.workspace.key)
+    if (!workspace) {
+      const failure = backend.checkpointsLatestMissing({ kind: "workspace", key: manifest.workspace.key, present: false })
+      this.emitTelemetry({ event: "checkpoint.manifest.missing", reasonCode: failure.reasonCode })
+      throw new Error(failure.error)
+    }
+    const stateObject = manifest.state ? await this.options.bucket.get(manifest.state.key) : null
+    if (manifest.state && !stateObject) {
+      const failure = backend.checkpointsLatestMissing({ kind: "state", key: manifest.state.key, present: false })
+      this.emitTelemetry({ event: "checkpoint.manifest.missing", reasonCode: failure.reasonCode })
+      throw new Error(failure.error)
+    }
+    if (!manifest.state || !stateObject) return { workspace, state: null, split: true }
+    if (manifest.workspace.key === manifest.state.key) throw new Error("split checkpoint is incomplete")
+    const [verifiedWorkspace, verifiedState] = await Promise.all([
+      this.reopenVerified(manifest.workspace, workspace),
+      this.reopenVerified(manifest.state, stateObject),
+    ])
+    return { workspace: verifiedWorkspace, state: verifiedState, split: true }
   }
 
   /** Validate both portable archives without buffering their plaintext in memory. */
@@ -143,59 +165,33 @@ export class ConversationCheckpoints {
     if (!start.ok) throw new Error(start.error)
     for (const part of start.parts) {
       const object = await this.options.bucket.get(part.key)
-      if (!object) {
-        const mismatch = backend.checkpointsSplitObject({
-          present: false, size: 0, metadataEncrypted: null, expectedSize: part.size, encrypted: part.encrypted,
-        })
-        throw new Error(mismatch.error)
-      }
-      const mismatch = backend.checkpointsSplitObject({
-        present: true,
-        size: object.size,
-        metadataEncrypted: object.customMetadata?.encrypted ?? null,
-        expectedSize: part.size,
-        encrypted: part.encrypted,
-      })
-      if (!mismatch.ok) throw new Error(mismatch.error)
-      const clear = await this.decryptBody(object.body, part.encrypted, object.customMetadata)
-      const reader = clear.getReader()
-      let bytes = 0
-      try {
-        for (;;) {
-          const chunk = await reader.read()
-          if (chunk.done) break
-          const step = backend.checkpointsSplitChunk({ bytes, chunkBytes: chunk.value.byteLength })
-          if (step.tooLarge) throw new Error(step.error)
-          bytes = step.bytes
-        }
-      } finally {
-        reader.releaseLock()
-      }
-      const end = backend.checkpointsSplitEnd({ bytes })
-      if (!end.ok) throw new Error(end.error)
+      if (!object) throw new Error("split checkpoint object does not match its manifest")
+      await this.verifyPart(part, object)
     }
   }
 
-  async objects(): Promise<R2Object[]> {
-    const objects: R2Object[] = []
+  async objects(): Promise<ArchiveObjectInfo[]> {
+    const objects: ArchiveObjectInfo[] = []
     let cursor: string | undefined
+    const seenCursors = new Set<string>()
     do {
       const page = await this.options.bucket.list({ prefix: this.prefix(), cursor })
       objects.push(...page.objects)
-      cursor = page.truncated ? page.cursor : undefined
+      cursor = nextArchiveCursor(page, seenCursors)
     } while (cursor)
     return objects
   }
-
   async deleteAll(): Promise<void> {
-    const { prefix, legacyKey } = backend.checkpointsPrefix({ conversationID: this.options.conversationID })
-    let cursor: string | undefined
-    do {
-      const page = await this.options.bucket.list({ prefix, cursor })
-      for (const object of page.objects) await this.options.bucket.delete(object.key)
-      cursor = page.truncated ? page.cursor : undefined
-    } while (cursor)
+    // Validate the complete inventory before deleting objects or releasing quota.
+    for (const object of await this.objects()) {
+      await Promise.all([
+        this.options.bucket.delete(object.key),
+        this.options.quota?.release(object.key),
+      ])
+    }
+    const { legacyKey } = backend.checkpointsPrefix({ conversationID: this.options.conversationID })
     await this.options.bucket.delete(legacyKey)
+    await this.options.quota?.release(legacyKey)
   }
 
   async cryptoKey(): Promise<CryptoKey | undefined> {
@@ -221,6 +217,46 @@ export class ConversationCheckpoints {
     if (!backend.checkpointsDecryptGate({ encrypted })) return body
     const ring = await archiveKeyRing(this.options.archiveEnv, this.options.workspaceID)
     return body.pipeThrough(decryptTransform(selectArchiveKey(ring, metadata?.keyId).key))
+  }
+
+  // Drain and authenticate before replacing either part. Reopen the same
+  // immutable version instead of teeing an unbounded archive in memory.
+  private async reopenVerified(part: CheckpointManifest["workspace"], object: ArchiveObject) {
+    this.validatePart(part)
+    if (!part.encrypted && !plaintextArchivesAllowed(this.options.archiveEnv)) {
+      throw new Error("plaintext checkpoint archives are disabled")
+    }
+    await this.verifyPart(part, object)
+    const reopened = await this.options.bucket.get(part.key)
+    if (!object.version || reopened?.version !== object.version || reopened.key !== part.key) {
+      throw new Error("checkpoint archive changed after verification")
+    }
+    return reopened
+  }
+
+  private async verifyPart(part: CheckpointManifest["workspace"], object: ArchiveObject): Promise<void> {
+    const mismatch = backend.checkpointsSplitObject({
+      present: true, size: object.size, metadataEncrypted: object.customMetadata?.encrypted ?? null,
+      expectedSize: part.size, encrypted: part.encrypted,
+    })
+    if (object.key !== part.key || !mismatch.ok) throw new Error("split checkpoint object does not match its manifest")
+    const clear = await this.decryptBody(object.body, part.encrypted, object.customMetadata)
+    let bytes = 0
+    await clear.pipeTo(new WritableStream<Uint8Array>({
+      write(chunk) {
+        const step = backend.checkpointsSplitChunk({ bytes, chunkBytes: chunk.byteLength })
+        if (step.tooLarge) throw new Error(step.error)
+        bytes = step.bytes
+      },
+    }))
+    const end = backend.checkpointsSplitEnd({ bytes })
+    if (!end.ok) throw new Error(end.error)
+    if (!part.encrypted && bytes !== part.size) throw new Error("split checkpoint archive is truncated")
+  }
+
+  private validatePart(part: CheckpointManifest["workspace"]): void {
+    if (!part.key.startsWith(this.prefix()) || !Number.isSafeInteger(part.size) || part.size <= 0 ||
+      typeof part.encrypted !== "boolean") throw new Error("split checkpoint metadata is invalid")
   }
 
   async retry(): Promise<boolean> {
@@ -258,15 +294,75 @@ export class ConversationCheckpoints {
   }
 
   private async prune(): Promise<void> {
-    const objects = await this.objects()
-    const state = await this.options.store.get()
+    const [objects, state] = await Promise.all([this.objects(), this.options.store.get()])
     const plan = backend.checkpointsPrunePlan({
       prefix: this.prefix(),
       keys: objects.map((object) => object.key),
       state,
     })
-    for (const key of plan.deleteKeys) await this.options.bucket.delete(key)
+    for (const key of plan.deleteKeys) {
+      await Promise.all([this.options.bucket.delete(key), this.options.quota?.release(key)])
+    }
     if (plan.count) this.emitTelemetry({ event: "checkpoint.pruned", count: plan.count })
+  }
+
+  private async reserveUpload(key: string, bytes: number): Promise<QuotaStorageHandle | undefined> {
+    const quota = this.options.quota
+    if (!quota) return undefined
+    const result = await quota.reserve(key, bytes)
+    if (result.kind === "skipped") return undefined
+    if (result.kind === "refused") throw new StorageQuotaRefusedError(result.refusal)
+    if (result.kind === "unavailable") throw new Error(`storage quota authority unavailable: ${result.reason}`)
+    return result.handle
+  }
+
+  private async revertUpload(key: string, handle: QuotaStorageHandle | undefined): Promise<void> {
+    await this.options.quota?.revert(key, handle).catch(() => undefined)
+  }
+  private async putEncryptedPart(input: {
+    key: string; response: Response; body: ReadableStream; cryptoKey: CryptoKey; length: number; metadata: R2PutOptions
+  }): Promise<{ bytes: number; handle: QuotaStorageHandle | undefined }> {
+    const { key, response, body, cryptoKey, length, metadata } = input
+    if (Number.isFinite(length) && length > 0) {
+      const bytes = encryptedLength(length)
+      const handle = await this.reserveUpload(key, bytes)
+      try {
+        const sealed = body.pipeThrough(encryptTransform(cryptoKey))
+        const fixed = new FixedLengthStream(bytes)
+        const piping = sealed.pipeTo(fixed.writable)
+        await Promise.all([this.options.bucket.put(key, fixed.readable, metadata), piping])
+      } catch (error) { await this.revertUpload(key, handle); throw error }
+      return { bytes, handle }
+    }
+    const plain = new Uint8Array(await response.arrayBuffer())
+    const sealed = await encryptBytes(plain, cryptoKey)
+    const handle = await this.reserveUpload(key, sealed.byteLength)
+    try { await this.options.bucket.put(key, sealed, metadata) } catch (error) {
+      await this.revertUpload(key, handle); throw error
+    }
+    return { bytes: sealed.byteLength, handle }
+  }
+
+  private async putPlainPart(input: {
+    key: string; response: Response; body: ReadableStream; length: number; metadata: R2PutOptions
+  }): Promise<{ bytes: number; handle: QuotaStorageHandle | undefined }> {
+    const { key, response, body, length, metadata } = input
+    if (Number.isFinite(length) && length > 0) {
+      const handle = await this.reserveUpload(key, length)
+      try {
+        const counted = countedStream(body)
+        const fixed = new FixedLengthStream(length)
+        const piping = counted.stream.pipeTo(fixed.writable)
+        await Promise.all([this.options.bucket.put(key, fixed.readable, metadata), piping])
+        return { bytes: counted.bytes(), handle }
+      } catch (error) { await this.revertUpload(key, handle); throw error }
+    }
+    const buffer = await response.arrayBuffer()
+    const handle = await this.reserveUpload(key, buffer.byteLength)
+    try { await this.options.bucket.put(key, buffer, metadata) } catch (error) {
+      await this.revertUpload(key, handle); throw error
+    }
+    return { bytes: buffer.byteLength, handle }
   }
 
   private async uploadPart(
@@ -289,34 +385,14 @@ export class ConversationCheckpoints {
     const encrypted = Boolean(cryptoKey)
     const metadata = { customMetadata: backend.checkpointsArchiveMetadata({ encrypted, keyId }).customMetadata }
     const length = gate.fixedLength
-    let bytes: number
-    if (cryptoKey) {
-      if (gate.mode === "encrypted-stream") {
-        const sealed = body.pipeThrough(encryptTransform(cryptoKey))
-        const cipherLength = encryptedLength(length)
-        const fixed = new FixedLengthStream(cipherLength)
-        const piping = sealed.pipeTo(fixed.writable)
-        await Promise.all([this.options.bucket.put(key, fixed.readable, metadata), piping])
-        bytes = cipherLength
-      } else {
-        const plain = new Uint8Array(await response.arrayBuffer())
-        const sealed = await encryptBytes(plain, cryptoKey)
-        await this.options.bucket.put(key, sealed, metadata)
-        bytes = sealed.byteLength
-      }
-    } else if (gate.mode === "plain-stream") {
-      const counted = countedStream(body)
-      const fixed = new FixedLengthStream(length)
-      const piping = counted.stream.pipeTo(fixed.writable)
-      await Promise.all([this.options.bucket.put(key, fixed.readable, metadata), piping])
-      bytes = counted.bytes()
-    } else {
-      const buffer = await response.arrayBuffer()
-      await this.options.bucket.put(key, buffer, metadata)
-      bytes = buffer.byteLength
-    }
+    const { bytes, handle } = cryptoKey
+      ? await this.putEncryptedPart({ key, response, body, cryptoKey, length, metadata })
+      : await this.putPlainPart({ key, response, body, length, metadata })
     const stored = await this.options.bucket.head(key)
-    await this.verifyUpload(key, stored, bytes)
+    try { await this.verifyUpload(key, stored, bytes) } catch (error) {
+      await this.revertUpload(key, handle)
+      throw error
+    }
     return bytes
   }
 
@@ -485,7 +561,9 @@ export class ConversationCheckpoints {
       this.emitTelemetry({ event: "checkpoint.started" })
       try {
         const cryptoKey = await this.cryptoKey()
-        const bytes = await withRetries(() => this.captureArchive(keys, markPhase, cryptoKey), { attempts: 3, delayMs: 1000 })
+        const bytes = await withRetries(() => this.captureArchive(keys, markPhase, cryptoKey), {
+          attempts: 3, delayMs: 1000, shouldRetry: error => !(error instanceof StorageQuotaRefusedError),
+        })
         const plan = backend.checkpointsCaptureSuccessPlan({ bytes: bytes ?? null })
         if (plan.spanBytes !== null) span.setAttribute("checkpoint.bytes", plan.spanBytes)
         await this.applyEffects(plan.effects)
@@ -496,16 +574,17 @@ export class ConversationCheckpoints {
         }))
         return plan.result
       } catch (err) {
-        span.recordException(err as Error)
+        span.setAttribute("checkpoint.failed", true)
         const intro = backend.checkpointsCaptureFailureIntro()
         void this.options.count(intro.count)
         this.emitCheckpointTelemetry(backend.checkpointsCaptureFailureTelemetry({ startedAt, now: Date.now() }))
         const timing = backend.checkpointsRetryTiming({ now: Date.now() })
         await this.options.storage.transaction(async () => {
-          await this.options.store.patch(backend.checkpointsCaptureFailurePatch({
-            retryAt: timing.at,
-            failure: checkpointFailure(phase, err),
-          }))
+          const failure = checkpointFailure(phase, err)
+          const patch = failure.reason === "quota"
+            ? { checkpointPending: true, checkpointRetryAt: timing.at, workspaceCheckpointFailure: failure }
+            : backend.checkpointsCaptureFailurePatch({ retryAt: timing.at, failure: { ...failure, reason: failure.reason } })
+          await this.options.store.patch(patch)
           await this.options.retry.schedule(timing.at, timing.reason)
         })
         return false

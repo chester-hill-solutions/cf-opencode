@@ -6,6 +6,8 @@ import { grantStoreRoute, readSlackMappings } from "../src/agent-access-grant"
 import { getActiveAccess, getAgentAccess, switchAgent } from "../src/agent-access"
 import { ensureSessionBinding, readAuthBinding, revokeAuthBinding, type AuthActor } from "../src/auth-session"
 import { agentSettingsName, DEFAULT_AGENT } from "../src/vault"
+import { authorizeWorkspace, can } from "../src/workspace-authorization"
+import type { Env } from "../src/env"
 import { applyMigration } from "./helpers/tenancy-schema"
 
 const db = env.TENANCY as D1Database
@@ -123,6 +125,30 @@ describe("operator grant", () => {
 })
 
 describe("session-private agent choice", () => {
+  it("binds CHS capabilities to the current workspace and denies stale or revoked selections", async () => {
+    const { revision } = await grant()
+    const actor = await login()
+    const resolve = (scope: string) => authorizeWorkspace(new Request(path, {
+      headers: { "x-aboiteau-agent-scope": scope, "x-aboiteau-session-id": actor.sessionID },
+    }), env as unknown as Env, actor)
+    const personal = await resolve("initial")
+    if (personal instanceof Response) throw new Error("missing owner")
+    expect(personal.actor).toMatchObject({ type: "session", userId: actor.userID, workspaceId: home.tenantID })
+    expect(can(personal, "agent.rename")).toBe(true)
+    expect(can({ ...personal, agent: DEFAULT_AGENT }, "agent.rename")).toBe(false)
+    expect(can({ ...personal, actor: { ...personal.actor, capabilities: new Set() } }, "work.use")).toBe(false)
+    expect((await select(actor, DEFAULT_AGENT)).ok).toBe(true)
+    expect(await resolve("initial")).toMatchObject({ status: 409 })
+    const { agentScope } = await getActiveAccess(env, actor)
+    const shared = await resolve(agentScope)
+    if (shared instanceof Response) throw new Error("missing grant")
+    expect(can(shared, "agent.configure")).toBe(true)
+    expect(can(shared, "approvals.persist")).toBe(false)
+    expect(can(shared, "members.manage")).toBe(false)
+    expect((await admin("DELETE", { expectedRevision: revision })).ok).toBe(true)
+    expect(await resolve(agentScope)).toMatchObject({ status: 403 })
+  })
+
   it("starts personal, switches by exact revision, and isolates users and new logins", async () => {
     await grant()
     const actor = await login()
@@ -139,7 +165,7 @@ describe("session-private agent choice", () => {
     expect(switched.active).toEqual(DEFAULT_AGENT)
     expect(switched.agentScope).not.toBe("initial")
     expect((await select(actor, home)).status).toBe(409)
-    expect(await getActiveAccess(env, actor)).toEqual({ active: DEFAULT_AGENT, agentScope: switched.agentScope })
+    expect(await getActiveAccess(env, actor)).toEqual({ active: DEFAULT_AGENT, agentScope: switched.agentScope, role: "legacy" })
     expect(await getAgentAccess(env, await login())).toEqual(initial)
     const other = await login("owner-b")
     expect((await getAgentAccess(env, other)).agents).toHaveLength(1)

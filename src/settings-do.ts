@@ -1,3 +1,9 @@
+import { resultLedgerPath, resultLedgerRoute } from "./provider-channel/repository-result-ledger"
+import { objectiveStore } from "./objective-store"
+import { recentIndexPrefix, recentIndexRoute, updateCandidates } from "./recent-request-index"
+import { githubBrokerPrefix } from "./agent-github"
+import { githubBroker } from "./agent-github-broker"
+import { agentGithubCodeRoute } from "./agent-github-code"
 import {
   cancelInput, conversationPage, conversationResult, cutoverInput, invalid, needsProof, oauthEffect, onboardingWrite, ownerEffect,
   settingsWrite, snapshotScope, validation, validSecret, verifiedProof,
@@ -12,7 +18,7 @@ import {
   type Cancellation, type Cutover,
 } from "./blood/api-settings-cutover.js"
 import { dayScans, oauthDeadline, retention, validOAuthExpiry } from "./blood/api-settings-retention.js"
-import { activeLease, counterDelta, currentBudget, daily, dailyUsage, leaseLimits, missingField } from "./blood/api-settings-budget.js"
+import { counterDelta, currentBudget, daily, dailyUsage, missingField } from "./blood/api-settings-budget.js"
 import { operatorInventory } from "./blood/api-settings-sources.js"
 import { providerAlarm, providerSettingsRoute } from "./provider-channel/jobs"
 import { DurableObject } from "cloudflare:workers"
@@ -28,7 +34,7 @@ import { agentAccessStore } from "./agent-access-store"
 import { agentPreferencesRoute } from "./agent-preferences-route"
 import { vaultKeysResponse, vaultOrErrorResponse } from "./vault-access"
 import { prepareVaultRecords } from "./vault-records"
-import { credentialUse, readNamedSecret } from "./settings-credentials"
+import { credentialUseForSettings, readNamedSecret } from "./settings-credentials"
 import {
   isStoredUsageDate as validStoredDate,
   reservationRetirementKey as retiredReservationKey,
@@ -40,7 +46,7 @@ import {
   sha256Hex as sha256,
   usageCutoverReceiptKey as usageCutoverKey,
   handleSettingsAccountingRequest,
-  readUsageCutoverSnapshot,
+  readUsageCutoverSnapshot, usageLedgerInventoryError,
   type OperatorCoverage,
   type UsageAmounts,
   type UsageCutoverReceipt,
@@ -55,7 +61,8 @@ import { canaryThreadRoute } from "./slack-thread-ownership"
 import { drainSlackIntake, handleSlackIntake } from "./slack-intake"
 import { evaluateAlerts } from "./alerts"
 import { WorkspaceCredentialVault, type WorkspaceCredentialOwner } from "./workspace-credential-vault"
-import { decideContainerLease } from "./leases"
+import { readAlertCheckBody } from "./alert-check-body"
+import { mirrorSettingsQuotaUsage, settingsMutatesUsage, settingsQuotaLeaseRoute } from "./settings-quota-routes"
 import type { Env } from "./env"
 import { parseCheckCollectorOwner, sameCheckCollectorOwner, type CheckCollectorOwner } from "./workspace-check-collector"
 import type { VaultKeyValueStorage } from "@chester-hill-solutions/vault/core"
@@ -71,7 +78,6 @@ import {
 } from "./operator-reconciliation"
 
 const agentRoutes = { internet: updateInternetBounds, providers: providerStoreRoute, quota: agentNameQuota }
-const LEASE_PREFIX = daily.lease
 
 /** Singleton Durable Object holding the harness-wide settings and secrets. */
 export class Settings extends DurableObject<Env> {
@@ -93,25 +99,36 @@ export class Settings extends DurableObject<Env> {
   }
 
   override async fetch(request: Request): Promise<Response> {
+    if (this.ctx.id.name?.startsWith(recentIndexPrefix)) return recentIndexRoute(request, this.ctx)
+    if (this.ctx.id.name?.startsWith(githubBrokerPrefix)) return githubBroker(request, this.ctx, this.env)
     const url = new URL(request.url)
     const steps = settingsSteps(url.pathname, request)
     const first = steps.next().value
     if (first === "intake") return handleSlackIntake(request, this.ctx.storage)
-    const run = this.tail.then(() => dispatchSettings(steps, first, {
-      provider: () => providerSettingsRoute(request, this.ctx, this.env),
-      accounting: () => handleSettingsAccountingRequest(request, settingsReservationStorage(this.ctx.storage), this.env),
-      handle: action => this.handle(request, url, action),
-    }))
+    const run = this.tail.then(async () => {
+      const { pathname } = url
+      if (pathname === "/github/code" || pathname === "/github/code/credential") return agentGithubCodeRoute(request, this.ctx, this.env)
+      const response = await dispatchSettings(steps, first, {
+        provider: () => providerSettingsRoute(request, this.ctx, this.env),
+        accounting: () => handleSettingsAccountingRequest(request, settingsReservationStorage(this.ctx.storage, "startAfter"), this.env),
+        handle: action => this.handle(request, url, action),
+      })
+      if (settingsMutatesUsage(pathname, request.method)) await this.syncQuotaUsage().catch(() => undefined)
+      return response
+    })
     this.tail = run.then(() => undefined, () => undefined)
-    return run
+    return run.catch(usageLedgerInventoryError)
   }
 
   override async alarm(): Promise<void> {
+    if (this.ctx.id.name?.startsWith(recentIndexPrefix)) return updateCandidates(this.ctx.storage)
     if (!await providerAlarm(this.ctx.storage, this.env)) await drainSlackIntake(this.ctx.storage, this.env)
   }
 
   private async handle(request: Request, url: URL, action: SettingsAction): Promise<Response> {
-    if (action === "credential") return credentialUse(request, this.vaultOrError(), settingsVaultWorkspace(this.ctx.id.name), this.ctx)
+    if (action === "credential") return credentialUseForSettings({
+      request, vault: () => this.vaultOrError(), workspaceId: settingsVaultWorkspace(this.ctx.id.name), state: this.ctx, env: this.env,
+    })
     if (action === "canary") return canaryThreadRoute(this.ctx.storage, request)
     if (action === "checkConversations") {
       const page = conversationPage(url.searchParams.get("cursor") ?? "")
@@ -131,6 +148,8 @@ export class Settings extends DurableObject<Env> {
       return Response.json({ ok: validation.ok })
     }
     if (action === "access") return agentAccessStore(request, this.ctx, this.env)
+    if (url.pathname === "/agent-objectives") return objectiveStore(request, this.ctx, await this.current())
+    if (url.pathname === resultLedgerPath) return resultLedgerRoute(request, this.ctx)
     if (action === "internet" || action === "providers" || action === "quota") return agentRoutes[action](request, this.ctx, await this.current())
     if (action === "get") return Response.json(await this.current())
     if (action === "preferences") return agentPreferencesRoute(request, this.ctx.id.name, await this.current(), next => this.ctx.storage.put("settings", next))
@@ -206,36 +225,18 @@ export class Settings extends DurableObject<Env> {
       return Response.json({ date, metrics })
     }
 
-    // Container leases: a small, TTL-based cap on concurrent conversation
-    // containers, replacing the per-application max_instances the
-    // durable_object scheduling policy does not support.
-    if (action === "acquireLease") {
-      const body = (await request.json()) as { id?: string; ttlMs?: number }
-      if (!body.id) return missingField("id")
-      return this.acquireLease(body.id, body.ttlMs)
-    }
-
-    if (action === "releaseLease") {
-      const body = (await request.json()) as { id?: string }
-      if (!body.id) return missingField("id")
-      await this.ctx.storage.delete(`${LEASE_PREFIX}${body.id}`)
-      return Response.json({ ok: true })
-    }
-
-    if (action === "leases") {
-      const [cap, active] = await Promise.all([this.current(), this.activeLeases()])
-      return Response.json({ cap: cap.maxContainers, active })
+    // Container leases are owned by the tenant/account quota authority (D1).
+    // This Settings DO is only an agent-scoped adapter; it never stores leases.
+    if (url.pathname.startsWith("/leases/") || url.pathname === "/leases") {
+      return settingsQuotaLeaseRoute({
+        request, url, env: this.env, settingsName: this.ctx.id.name, storage: this.ctx.storage,
+      })
     }
 
     // Alert evaluation: the cron passes today's counters and spend; the DO
     // remembers the high-water mark so each new value is reported once.
     if (action === "checkAlerts") {
-      const body = (await request.json()) as {
-        metrics?: Record<string, number>
-        spendUSD?: number
-        budgetUSD?: number
-        leases?: { cap: number; active: number }
-      }
+      const body = await readAlertCheckBody(request)
       const date = new Date().toISOString().slice(0, 10)
       const prefix = `alertMark:${date}:`
       const marks: Record<string, number> = {}
@@ -342,16 +343,17 @@ export class Settings extends DurableObject<Env> {
     return Response.json(next)
   }
 
-  /** Active, unexpired leases; expired entries are removed as they are seen. */
-  private async activeLeases(): Promise<Array<{ id: string; expiresAt: number }>> {
-    const now = Date.now()
-    const entries = await this.ctx.storage.list<number>({ prefix: LEASE_PREFIX })
-    const active: Array<{ id: string; expiresAt: number }> = []
-    for (const [key, expiresAt] of entries) {
-      if (activeLease(expiresAt, now)) active.push({ id: key.slice(LEASE_PREFIX.length), expiresAt })
-      else await this.ctx.storage.delete(key)
-    }
-    return active
+  /** Mirror settled spend into D1 without making accounting depend on the quota store. */
+  private async syncQuotaUsage(): Promise<void> {
+    const [basis, receipts, overlaps] = await Promise.all([
+      this.currentBudgetBasis(),
+      this.ctx.storage.list<{ kind?: string }>({ prefix: "operator-reconciliation:receipt:" }),
+      this.ctx.storage.list<boolean>({ prefix: "operator-reconciliation:overlap:" }),
+    ])
+    await mirrorSettingsQuotaUsage({
+      env: this.env, settingsName: this.ctx.id.name, basis,
+      receipts: [...receipts.values()], overlapCount: overlaps.size,
+    })
   }
 
   /** Shared, read-only current UTC-day budget basis used by usage and review views. */
@@ -366,32 +368,13 @@ export class Settings extends DurableObject<Env> {
     return currentBudget(date, { dayEntries, allUsage, reservations }, settings)
   }
 
-  /**
-   * Grant or refresh a container lease. Returns 429 with the earliest expiry
-   * when the cap is full, so the caller can queue and retry.
-   */
-  private async acquireLease(id: string, ttlMs?: number): Promise<Response> {
-    const settings = await this.current()
-    const { cap, ttl } = leaseLimits(settings.maxContainers, ttlMs)
-    const active = await this.activeLeases()
-    const decision = decideContainerLease({ leases: active, id, now: Date.now(), ttlMs: ttl, cap })
-    if (!decision.grant) {
-      return Response.json(
-        { ok: false, cap, active: decision.active, retryAt: decision.retryAt },
-        { status: 429 },
-      )
-    }
-    await this.ctx.storage.put(`${LEASE_PREFIX}${id}`, decision.expiresAt)
-    return Response.json({ ok: true, cap, active: decision.active })
-  }
-
   /** Read-only central authority snapshot for one held reservation and session. */
   private async operatorReconciliationSnapshot(
     conversationID: string,
     sessionID: string,
     reservationID: string,
   ): Promise<OperatorReconciliationSnapshot> {
-    const ledger = await settingsReservationStorage(this.ctx.storage).transaction(transaction =>
+    const ledger = await settingsReservationStorage(this.ctx.storage, "startAfter").transaction(transaction =>
       readUsageCutoverSnapshot(transaction, conversationID, reservationID))
     const hold = await this.ctx.storage.get<ReservationHold>(`reservation:${conversationID}`)
     const ownerReceiptID = await this.ctx.storage.get<string>(operatorOwnerKey(conversationID, reservationID))
@@ -577,8 +560,8 @@ export class Settings extends DurableObject<Env> {
 
   /** Retire an undispatched ID using the exact hold state captured by preview. */
   private async cancelUsageReservation(input: Cancellation): Promise<Response> {
-    const result = await this.ctx.storage.transaction(async () => {
-      const transaction = settingsReservationTransaction(this.ctx.storage)
+    const result = await this.ctx.storage.transaction(async txn => {
+      const transaction = settingsReservationTransaction(txn, "startAfter")
       const retiredKey = retiredReservationKey(input.conversationID, input.reservationID)
       const replay = replayCancellation(await transaction.get<ReservationRetirement>(retiredKey))
       if (replay) return replay
@@ -600,8 +583,8 @@ export class Settings extends DurableObject<Env> {
 
   /** Apply one reviewed opening-balance cutover without releasing holds. */
   private async applyUsageCutover(input: Cutover): Promise<Response> {
-    const result = await this.ctx.storage.transaction(async () => {
-      const transaction = settingsReservationTransaction(this.ctx.storage)
+    const result = await this.ctx.storage.transaction(async txn => {
+      const transaction = settingsReservationTransaction(txn, "startAfter")
       const key = usageCutoverKey(input.conversationID)
       const existing = await transaction.get<UsageCutoverReceipt>(key)
       if (existing) return replayCutover(existing, input)

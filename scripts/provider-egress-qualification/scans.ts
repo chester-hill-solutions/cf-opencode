@@ -1,5 +1,28 @@
 const MARKER = "R1_7A_UPSTREAM_"
 const MAX_FILE_BYTES = 8 * 1024 * 1024
+const MAX_SCAN_BYTES = 64 * 1024 * 1024
+
+/** Some Bun cache files exceed the one-read bound. Keep enough overlap to
+ * detect a marker split across chunks, and fail closed on a short read. */
+export function largeFileExposure(size: number, read: (chunk: Buffer) => number) {
+  if (size > MAX_SCAN_BYTES) throw new Error("Scan limit exceeded")
+  const buffer = Buffer.alloc(MAX_FILE_BYTES)
+  const overlap = MARKER.length - 1
+  let offset = 0
+  let tail = 0
+  let exposed = false
+  while (offset < size) {
+    const count = read(buffer.subarray(tail, tail + size - offset))
+    if (count <= 0 || count > size - offset) throw new Error("Incomplete scan")
+    const data = buffer.subarray(0, tail + count)
+    exposed ||= data.includes(MARKER)
+    tail = Math.min(overlap, data.length)
+    data.copy(buffer, 0, data.length - tail)
+    offset += count
+  }
+  if (read(buffer.subarray(0, 1)) !== 0) throw new Error("Changed during scan")
+  return exposed
+}
 
 function errno(error: unknown): string | undefined {
   return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
@@ -11,6 +34,7 @@ export interface StateScanIO {
   entries(path: string): string[]
   inspect(path: string): { kind: "directory" | "file" | "other"; size: number }
   read(path: string): Uint8Array
+  largeFileExposure?(path: string, size: number): boolean
 }
 
 export interface StateScanResult {
@@ -20,9 +44,16 @@ export interface StateScanResult {
   files: string[]
 }
 
+function scanContent(io: StateScanIO, path: string, size: number) {
+  if (size <= MAX_FILE_BYTES) return Buffer.from(io.read(path)).includes(MARKER)
+  if (!io.largeFileExposure) throw new Error("Bounded scanner unavailable")
+  return io.largeFileExposure(path, size)
+}
+
 /** Walk every readable state entry; any unresolved failure makes the scan incomplete. */
 export function scanStateFiles(root: string, io: StateScanIO): StateScanResult {
   const result: StateScanResult = { exposed: false, complete: true, filesRead: 0, files: [] }
+  let scanned = 0
   const visit = (path: string, isRoot = false): void => {
     let entries: string[]
     try {
@@ -48,15 +79,16 @@ export function scanStateFiles(root: string, io: StateScanIO): StateScanResult {
         result.complete = false
         continue
       }
-      if (inspected.size > MAX_FILE_BYTES) {
+      scanned += inspected.size
+      if (scanned > MAX_SCAN_BYTES) {
         result.complete = false
         continue
       }
       try {
-        const content = io.read(child)
+        const exposed = scanContent(io, child, inspected.size)
         result.filesRead++
         result.files.push(child)
-        if (Buffer.from(content).includes(MARKER)) result.exposed = true
+        if (exposed) result.exposed = true
       } catch (error) {
         if (errno(error) !== "ENOENT") result.complete = false
       }
@@ -71,22 +103,69 @@ export interface ProcessScanIO {
   processIDs(): string[]
   processUID(pid: string): number
   environment(pid: string): Uint8Array
+  commandLine(pid: string): Uint8Array
 }
 
 export interface ProcessScanResult {
   exposed: boolean
   complete: boolean
   environmentsRead: number
+  commandLinesRead: number
   ownEnvironmentRead: boolean
+  ownCommandLineExcluded: boolean
 }
 
-/** Scan every visible same-UID environ; tolerate ENOENT only after confirming the PID vanished. */
+function confirmedGone(io: ProcessScanIO, pid: string): boolean {
+  try {
+    io.processUID(pid)
+    return false
+  } catch (error) {
+    return errno(error) === "ENOENT"
+  }
+}
+
+function hasTargetUID(io: ProcessScanIO, pid: string, uid: number, result: ProcessScanResult): boolean {
+  try {
+    return io.processUID(pid) === uid
+  } catch (error) {
+    if (errno(error) !== "ENOENT" || !confirmedGone(io, pid)) result.complete = false
+    return false
+  }
+}
+
+function scanProcess(io: ProcessScanIO, pid: string, ownPID: string, result: ProcessScanResult): void {
+  try {
+    const env = io.environment(pid)
+    result.environmentsRead++
+    if (Buffer.from(env).includes(MARKER)) result.exposed = true
+    if (pid === ownPID) {
+      result.ownEnvironmentRead = true
+      result.ownCommandLineExcluded = true
+      return
+    }
+    const cmdline = io.commandLine(pid)
+    result.commandLinesRead++
+    if (Buffer.from(cmdline).includes(MARKER)) result.exposed = true
+  } catch (error) {
+    // ENOENT is a benign race only if the PID has actually disappeared.
+    if (errno(error) !== "ENOENT" || !confirmedGone(io, pid)) result.complete = false
+  }
+}
+
+/**
+ * Scan every visible same-UID environment plus peer process command lines.
+ * The probe's own command line is excluded: it runs as `bun -e <source>` and
+ * therefore contains the probe's marker-prefix constant by construction.
+ * Tolerate ENOENT only after confirming the PID vanished.
+ */
 export function scanSameUIDEnvironments(ownPID: string, uid: number, io: ProcessScanIO): ProcessScanResult {
   const result: ProcessScanResult = {
     exposed: false,
     complete: true,
     environmentsRead: 0,
+    commandLinesRead: 0,
     ownEnvironmentRead: false,
+    ownCommandLineExcluded: false,
   }
   let pids: string[]
   try {
@@ -97,42 +176,9 @@ export function scanSameUIDEnvironments(ownPID: string, uid: number, io: Process
   }
   for (const pid of pids) {
     if (!/^\d+$/.test(pid)) continue
-    let processUID: number
-    try {
-      processUID = io.processUID(pid)
-    } catch (error) {
-      if (errno(error) === "ENOENT") {
-        try {
-          io.processUID(pid)
-          result.complete = false
-        } catch (confirmError) {
-          if (errno(confirmError) !== "ENOENT") result.complete = false
-        }
-      } else {
-        result.complete = false
-      }
-      continue
-    }
-    if (processUID !== uid) continue
-    try {
-      const env = io.environment(pid)
-      result.environmentsRead++
-      if (pid === ownPID) result.ownEnvironmentRead = true
-      if (Buffer.from(env).includes(MARKER)) result.exposed = true
-    } catch (error) {
-      if (errno(error) !== "ENOENT") {
-        result.complete = false
-        continue
-      }
-      // ENOENT is a benign race only if the PID has actually disappeared.
-      try {
-        io.processUID(pid)
-        result.complete = false
-      } catch (confirmError) {
-        if (errno(confirmError) !== "ENOENT") result.complete = false
-      }
-    }
+    if (!hasTargetUID(io, pid, uid, result)) continue
+    scanProcess(io, pid, ownPID, result)
   }
-  if (!result.ownEnvironmentRead || result.environmentsRead === 0) result.complete = false
+  if (!result.ownEnvironmentRead || !result.ownCommandLineExcluded || result.environmentsRead === 0) result.complete = false
   return result
 }

@@ -1779,4 +1779,3 @@ pub fn slack_adapter_control_event_id_abi(input: [u8], mut out: [u8]) -> i32 {
 pub fn wasm_slack_adapter_control_event_id(input: [u8], mut out: [u8]) -> i32 {
     slack_adapter_control_event_id_abi(input, mut out)
 }
-

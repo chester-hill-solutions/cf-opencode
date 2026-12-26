@@ -1,6 +1,10 @@
 import { backend } from "../blood/backend"
 import type { AutomationsReplyPlan, AutomationsRoute } from "../blood/api-automations"
-import { processWebhook } from "./webhook-delivery"
+import {
+  archiveManual, automationResponse as response, bounded, clearManualHistory, lookupManualRun,
+  manualReceipt, ManualHistoryUnavailable, rememberManualScope, replayManualRun, staleRule, type RuleFence,
+} from "./automation-receipts"
+import { clearWebhookHistory, processWebhook } from "./webhook-delivery"
 export { verifiedAutomationScope } from "./webhook-delivery"
 import type { SavedHook } from "./webhook-settings"
 import { saveSchema, savedRule, previewRuns, previewSchema } from "../automation-timing"
@@ -9,9 +13,9 @@ import type { Env } from "../env"
 import { isTerminalTurn, newTurn, publicTurn, reconcileLostQueueTurn, turnDigest,
   type TurnRecord, type TurnState } from "../turns"
 import { occurrenceCursor, parseDailyScheduleRule, planDailySchedule, type DailyScheduleRule } from "../automation-schedule"
-import type { AutomationQueueOwner, AutomationScope, ConversationState } from "../conversation-state"
+import type { AutomationBlock, AutomationQueueOwner, AutomationScope, ConversationState } from "../conversation-state"
 import type { QueueAdmissionOutcome } from "./admissions"
-import type { AutomationRun, AutomationStatus } from "../workspace-automation"
+import { AUTOMATION_RUN_LOOKUP_PATH, type AutomationRun, type AutomationStatus } from "../workspace-automation"
 import { githubReviewPreview } from "../github-review-preview"
 import type { WorkspaceRepositoryBinding } from "../workspace-repository"
 import { readWorkspaceRemoteHead } from "../workspace-publication"
@@ -33,10 +37,11 @@ export interface AutomationWakeFence {
   automationRevision: number
 }
 
-export type AutomationBlock = "budget_denied" | "scope_changed" | "repository_unavailable" | "session_unavailable"
+export type { AutomationBlock } from "../conversation-state"
 
 export interface RunReceipt extends AutomationRun {
   requestID?: string
+  scopeDigest?: string
   deliveryText?: string
   deliveryAttempts?: number
 }
@@ -50,14 +55,14 @@ export interface StoredAutomation {
   runs: RunReceipt[]
 }
 
-interface AutomationOptions {
+export interface AutomationOptions {
   env?: Pick<Env, "TENANCY" | "VAULT_MASTER_KEY">
   storage: DurableObjectStorage
   withLock: <T>(task: () => Promise<T>) => Promise<T>
   scope: () => Promise<AutomationScope | null>
   review: {
     binding: () => Promise<WorkspaceRepositoryBinding | undefined>
-    token: () => Promise<string | undefined>
+    token: (repository: string) => Promise<string | undefined>
   }
   slackDestination?: () => SlackDestinationBindings
   postSlack?: (channelID: string, rootTs: string, text: string) => Promise<void>
@@ -73,15 +78,6 @@ interface AutomationOptions {
   now?: () => number
 }
 
-interface RuleFence {
-  expectedRuleID: string
-  expectedRevision: number
-}
-
-function response(value: unknown, status = 200): Response {
-  return Response.json(value, { status, headers: { "cache-control": "no-store" } })
-}
-
 function replyPlan(plan: AutomationsReplyPlan): Response {
   return Response.json(JSON.parse(plan.body), { status: plan.status, headers: { "cache-control": plan.cacheControl } })
 }
@@ -90,10 +86,8 @@ function replyKind(kind: string): Response {
   return replyPlan(backend.automationsReplyPlan(kind))
 }
 
-function staleRule() { return replyKind("stale_rule") }
-
 export function isAutomationControl(method: string, path: string): boolean {
-  return backend.automationsIsControl(method, path)
+  return path === AUTOMATION_RUN_LOOKUP_PATH || backend.automationsIsControl(method, path)
 }
 
 export function sameAutomationScope(left: AutomationScope | null | undefined, right: AutomationScope | null | undefined): boolean {
@@ -108,7 +102,7 @@ export function workAutomationScope(profile: WorkspaceProfile, state: Conversati
 export async function verifyDailyAutomation(owner: AutomationQueueOwner, options: {
   scope(): Promise<AutomationScope | null>
   binding(): Promise<WorkspaceRepositoryBinding | undefined>
-  token(): Promise<string | undefined>
+  token(repository: string): Promise<string | undefined>
 }): Promise<"scope_changed" | "repository_unavailable" | null> {
   const gate = backend.automationsVerifyScopeGate(await options.scope(), owner.scope)
   if (gate === "scope_changed") return "scope_changed"
@@ -116,7 +110,7 @@ export async function verifyDailyAutomation(owner: AutomationQueueOwner, options
   const binding = await options.binding()
   if (!binding || !backend.automationsVerifyBinding(binding, owner.scope.bindingID)) return "scope_changed"
   try {
-    const head = await readWorkspaceRemoteHead({ repository: binding.repository, branch: binding.baseBranch, token: await options.token() })
+    const head = await readWorkspaceRemoteHead({ repository: binding.repository, branch: binding.baseBranch, token: await options.token(binding.repository) })
     return backend.automationsVerifyHead(head, false) as "repository_unavailable" | null
   } catch {
     return backend.automationsVerifyHead(null, true) as "repository_unavailable" | null
@@ -127,11 +121,6 @@ async function liveReceipts(runs: RunReceipt[], options: AutomationOptions) {
   const [queued, states] = await Promise.all([options.queuedRunIDs?.(), options.turnStates?.()])
   const entries = states ? [...states].map(([id, state]) => [id, state] as const) : []
   return backend.automationsLiveReceipts<RunReceipt>(runs, queued ?? [], entries)
-}
-
-async function bounded(runs: RunReceipt[], options: AutomationOptions): Promise<RunReceipt[]> {
-  if (!backend.automationsBoundedNeedsLive(runs)) return runs
-  return backend.automationsBoundedRuns<RunReceipt>(runs, await liveReceipts(runs, options))
 }
 
 function projectedTurnStates(state: ConversationState): ReadonlyMap<string, TurnState> {
@@ -152,7 +141,7 @@ export class ConversationAutomations {
       storage: this.options.storage, storageKey: STORAGE_KEY, env: this.options.env, key: this.options.conversationKey,
       scope: this.options.scope, matches: sameAutomationScope, withLock: this.options.withLock,
       accept: (stored, task, id) => this.explicitReceipt(stored, id, "webhook", task),
-      bounded: runs => bounded(runs, this.options),
+      bounded: (txn, runs, scope) => bounded(txn, runs, scope, this.options),
     }, request),
     index: () => this.indexSummary(),
     index_method: (_request, route) => new Response(null, { status: route.status }),
@@ -170,7 +159,16 @@ export class ConversationAutomations {
   }
 
   async fetch(request: Request): Promise<Response> {
+    try { return await this.route(request) }
+    catch (error) {
+      if (!(error instanceof ManualHistoryUnavailable)) throw error
+      return response({ error: "Could not verify manual run history. Retry the same request.", code: "AUTOMATION_HISTORY_UNAVAILABLE" }, 503)
+    }
+  }
+
+  private async route(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname
+    if (path === AUTOMATION_RUN_LOOKUP_PATH) return lookupManualRun(request, this.options, STORAGE_KEY)
     const route = backend.automationsRoute(request.method, path)
     const handler = this.routeHandlers[route.kind]
     if (!handler) return new Response(route.message, { status: route.status })
@@ -249,10 +247,17 @@ export class ConversationAutomations {
 
   async clear(removed = false): Promise<void> {
     await this.options.storage.transaction(async (txn) => {
+      if (removed) {
+        const previous = await txn.get<StoredAutomation>(STORAGE_KEY)
+        if (previous) await archiveManual(txn, previous.runs)
+        // A replacement starts at revision 1. Require its exact rule identity.
+        await txn.put(REMOVED_RULE, true)
+      } else {
+        await clearManualHistory(txn)
+        await clearWebhookHistory(txn)
+        await txn.delete(REMOVED_RULE)
+      }
       await txn.delete(STORAGE_KEY)
-      // Older clients supplied only a revision. A replacement starts at 1
-      // again, so require rule identity after the first explicit removal.
-      if (removed) await txn.put(REMOVED_RULE, true)
       await this.options.cancel()
     })
   }
@@ -496,7 +501,9 @@ export class ConversationAutomations {
       // Re-read after indexing so a racing delivery acknowledgement cannot be lost.
       const previous = await txn.get<StoredAutomation>(STORAGE_KEY)
       if (previous) {
-        stored.runs = await bounded(backend.automationsPriorRuns<RunReceipt>(previous, stored), this.options)
+        if (!sameAutomationScope(previous.scope, stored.scope)) await rememberManualScope(previous)
+        const runs = backend.automationsPriorRuns<RunReceipt>(previous, stored)
+        stored.runs = await bounded(txn, runs, previous.scope, this.options)
       }
       await txn.put(STORAGE_KEY, stored)
       const effects = backend.automationsSaveEffects(rule)
@@ -518,7 +525,8 @@ export class ConversationAutomations {
     input: ReturnType<typeof saveSchema.parse>, currentScope: AutomationScope, prior: StoredAutomation | undefined,
   ): Response | undefined {
     const plan = backend.automationsSaveFence(input, currentScope, prior)
-    return plan ? replyPlan(plan) : undefined
+    if (!plan) return undefined
+    return plan.body === backend.automationsReplyPlan("stale_rule").body ? staleRule() : replyPlan(plan)
   }
 
   private savedSlackDestination(
@@ -557,16 +565,16 @@ export class ConversationAutomations {
   private async runNow(requestID: string, expected?: RuleFence): Promise<Response> {
     return this.options.storage.transaction(async (txn) => {
       const stored = await txn.get<StoredAutomation>(STORAGE_KEY)
-      if (!stored) return replyKind("run_before_save")
-      const replay = backend.automationsManualReplay<AutomationRun>(stored, requestID)
-      if (replay) return response({ run: replay })
+      if (!stored) return staleRule("Save an automation before running it.")
+      const prior = await manualReceipt(txn, stored, requestID)
+      if (prior) return replayManualRun(stored, prior, expected, this.options)
       let allowed = true
       if (expected) allowed = backend.automationsMatchesRule(stored.rule, expected)
       else allowed = !backend.automationsSaveRemovedGate(await txn.get(REMOVED_RULE))
       if (!allowed) return staleRule()
       if (backend.automationsDeliveryFull(stored)) return replyKind("run_slack_busy")
       const run = await this.explicitReceipt(stored, requestID, "manual", stored.rule.task)
-      stored.runs = await bounded([...stored.runs, run], this.options)
+      stored.runs = await bounded(txn, [...stored.runs, run], stored.scope, this.options)
       await txn.put(STORAGE_KEY, stored)
       return response({ run: backend.automationsPublicRun<AutomationRun>(run) })
     })
@@ -620,7 +628,7 @@ export class ConversationAutomations {
     const occurrence = plan.due
     const receipt = await this.occurrenceReceipt(stored, occurrence, now)
     stored.processedThrough = occurrenceCursor(stored.rule, occurrence)
-    stored.runs = await bounded([...stored.runs, receipt], this.options)
+    stored.runs = await bounded(txn, [...stored.runs, receipt], stored.scope, this.options)
     await txn.put(STORAGE_KEY, stored)
     await this.scheduleReceiptDelivery(receipt, now)
     // A short cron can cross its next minute while admission is in progress.

@@ -630,7 +630,7 @@ pub fn parse_slack_repo_command_value(raw_args: str) -> SlackRepoParseOut {
     let repository_source: str = ""
     if args.byte(0) == '<' {
         // <https://url|label>
-        if args.len() < 9 || args[0..9].clone() != "<https://" { 
+        if args.len() < 9 || args[0..9].clone() != "<https://" {
             return SlackRepoParseOut {
                 kind: "usage", repository: "", baseBranch: "", workingBranch: "",
                 message: SLACK_REPO_USAGE.clone(),

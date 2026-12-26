@@ -124,14 +124,14 @@ describe("ConversationStore", () => {
     expect(canTransition("settling", "admitting")).toBe(false)
   })
 
-  test("permission snapshots preserve native holes, duplicates and saved row identity", async () => {
+  test("permission snapshots reject holes before publication and preserve duplicate row identity", async () => {
     const storage = fakeStorage()
     const store = new ConversationStore(storage)
     const saved = { sessionID: "s", attempts: 3, delivered: true, nextAttemptAt: 8 }
     const original = { sessionID: "s", pending: { a: "s", b: "s" }, permissionNotifications: { a: saved, b: saved } }
     storage.map.set("state", original)
     await store.syncPermissions("s", ["a", "a"])
-    await store.syncPermissions("s", new Array<string>(2))
+    await expect(store.syncPermissions("s", new Array<string>(2))).rejects.toThrow(TypeError)
     expect(storage.map.get("state")).toBe(original)
     await expect(store.syncPermissions("s", new Array<string>(1))).rejects.toThrow(TypeError)
     expect(storage.map.get("state")).toBe(original)
@@ -140,8 +140,8 @@ describe("ConversationStore", () => {
     expect(state.permissionNotifications?.a).toBe(saved)
     expect(Object.keys(state.pending)).toEqual(["a", "__proto__"])
     expect(state.permissionNotifications?.["__proto__"]).toEqual({ sessionID: "s", attempts: 0, delivered: false, nextAttemptAt: 0 })
-    await store.rememberPermissions(new Array<string>(1), "s")
-    expect(await store.peekPermission("undefined")).toBe("s")
+    await expect(store.rememberPermissions(new Array<string>(1), "s")).rejects.toThrow(TypeError)
+    expect(await store.peekPermission("undefined")).toBeUndefined()
   })
 
   test("permission completion captures the notice before owner checks and skips stale patches", async () => {
@@ -351,15 +351,13 @@ describe("ConversationStore", () => {
     expect((await store.get()).queue?.map(({ id }) => id)).toEqual(["q3"])
   })
 
-  test("normalizes legacy singleton deterministically and persists it on mutation", async () => {
+  test("ignores a pre-queue legacy singleton record", async () => {
     const storage = fakeStorage()
     storage.map.set("state", { queued: { text: "old", attempts: 2, slack: { channel: "C1" } }, seen: [], pending: {} })
     const store = new ConversationStore(storage)
-    expect((await store.get()).queue).toEqual([{ id: "legacy-queued", enqueuedAt: 0, source: "slack", text: "old", attempts: 2, slack: { channel: "C1" } }])
-    expect((await store.get()).queued).toBeUndefined()
+    expect((await store.get()).queue).toEqual([])
     await store.patch({ lastReply: "mutation" })
-    expect(storage.map.get("state")).toMatchObject({ queue: [{ id: "legacy-queued", enqueuedAt: 0, source: "slack" }], lastReply: "mutation" })
-    expect(storage.map.get("state")).not.toHaveProperty("queued")
+    expect(storage.map.get("state")).toMatchObject({ queue: [], lastReply: "mutation" })
   })
 
   test("dispatch marker consumes only a matching queue head and preserves the tail", async () => {
@@ -515,7 +513,7 @@ test("legacy state normalization keeps native identities and patch refusal order
   expect(result.seen).toBe(seen)
   expect(Object.is(result.pending, pending)).toBe(true)
   expect(result.permissionNotifications).toEqual({})
-  expect(Object.hasOwn(result, "queued")).toBe(false)
+  expect(result).toHaveProperty("queued", { text: "old", attempts: 0 })
   await expect(store.patch({ workspaceRepository: undefined, slackControlHistory: undefined }))
     .rejects.toThrow("Slack control provenance requires a claimed control event")
   await expect(store.patch({ workspaceRepositoryImport: undefined }))
@@ -540,10 +538,10 @@ describe("state history decisions", () => {
     storage.map.set("seq", 199)
     await store.appendEvent({ type: "settled" })
     expect(storage.map.has("turnReply:gone")).toBe(false)
-    expect(await store.readTurnOutput(id)).toMatchObject({ cursor: 200, reply: text, hasOutput: true })
+    expect(await store.readTurnOutput(id)).toMatchObject({ cursor: 200, reply: text, output: { available: true, replay: "retained" } })
     await store.appendEvent({ type: "assistant", turnID: id, text: "" })
     await store.appendEvent({ type: "settled", turnID: id })
-    expect(await store.readTurnOutput(id)).toMatchObject({ cursor: 202, reply: "", hasOutput: true })
+    expect(await store.readTurnOutput(id)).toMatchObject({ cursor: 202, reply: "", output: { available: false, replay: "none" } })
   })
 
   test("reads live identity before kind and rechecks kind before touching text", async () => {
@@ -556,9 +554,9 @@ describe("state history decisions", () => {
         get text() { throw new Error("changed kind") } } },
       { seq: 2, event: { turnID: "other", get type() { throw new Error("wrong turn") } } },
     ])
-    expect(await store.readTurnOutput("a")).toMatchObject({ hasOutput: true, reply: undefined })
+    expect(await store.readTurnOutput("a")).toMatchObject({ output: { available: false, replay: "none" }, reply: undefined })
     expect(kinds).toBe(2)
-    expect(await store.readTurnOutput("b")).toMatchObject({ hasOutput: false })
+    expect(await store.readTurnOutput("b")).toMatchObject({ output: { available: false, replay: "none" } })
   })
 
   test("equal phases and workspace retries leave storage intact; mismatches fail closed", async () => {

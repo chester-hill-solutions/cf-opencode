@@ -54,7 +54,7 @@ async function sourceManifest() {
     "src/conversation/native-writer-settlement.ts", "src/conversation/native-execution-usage.ts",
     "src/conversation/turn-replies.ts", "src/conversation/message-pipeline.ts", "src/workspace-check.ts",
     "src/native-execution.ts",
-    "src/native-writer-intent.ts",
+    "src/native-writer-intent.ts", "src/native-writer-edits.ts",
     "scripts/native-workspace-writer.ts", "scripts/native-writer-collection.ts",
     "bench/hybrid/storage/workspace-api.mjs", "bench/hybrid/storage/worker.js",
     "runtime/stow/workspace.mjs", "runtime/stow/workspace-core.mjs", "runtime/stow/workspace-format.mjs",

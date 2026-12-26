@@ -140,3 +140,14 @@ export function emitConversationTelemetry(
     // Telemetry must never change the result of the transition being observed.
   }
 }
+
+/** Validate offline traces against the live telemetry vocabulary. */
+export function isConversationEventName(value: unknown): value is ConversationTelemetryEventName {
+  return typeof value === "string" && backend.conversationTelemetryPlan({ event: value }).emit
+}
+
+export function isConversationResult(value: unknown): value is ConversationTelemetryResult {
+  if (typeof value !== "string") return false
+  const plan = backend.conversationTelemetryPlan({ event: "turn.started", result: value })
+  return plan.emit && plan.fields.some(([key]) => key === "result")
+}

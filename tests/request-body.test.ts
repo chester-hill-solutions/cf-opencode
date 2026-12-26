@@ -35,6 +35,7 @@ describe("ordinary request limits", () => {
   })
 
   test.each([
+    ["agent/credential-consent", 8192], ["agent/credential-consents/decision", 2048],
     ["workspace/invitations/preview", 4096], ["workspace/accept", 4096],
     ["tenants/team/workspace/invitations", 4096], ["agent/slack-access", 16_384],
   ] as const)("enforces the tighter %s limit before routing", async (path, limit) => {

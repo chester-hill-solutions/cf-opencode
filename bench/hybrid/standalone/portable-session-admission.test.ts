@@ -32,6 +32,14 @@ function settingsStorage(handle: Awaited<ReturnType<typeof openStandaloneConvers
   }
 }
 
+async function expectQueueOnly(host: StandaloneSessionAdmission) {
+  for (const delivery of ["steer", "interrupt"] as const) {
+    const refused = await host.message({ text: "Please review the current workspace", idempotencyKey: "fixture-key", delivery })
+    expect(refused.status).toBe(400)
+    expect(await refused.json()).toMatchObject({ error: "only queued HTTP messages are supported" })
+  }
+}
+
 test("ordinary HTTP admission uses SQLite state, portable Settings accounting and stable OpenCode prompt ID (mocked OpenCode port)", async () => {
   const conversationDirectory = await privateDirectory()
   const settingsDirectory = await privateDirectory()
@@ -156,6 +164,11 @@ test("ordinary HTTP admission uses SQLite state, portable Settings accounting an
     expect((await replay.json() as { replayed?: boolean }).replayed).toBe(true)
     expect(promptCalls).toHaveLength(1)
 
+    const changedReplay = await host.message({ text: "Please delete the current workspace", idempotencyKey: "fixture-key" })
+    expect(changedReplay.status).toBe(409)
+    await expectQueueOnly(host)
+    expect(promptCalls).toHaveLength(1)
+    expect(await settingsHandle.storage.get(`reservation:${conversationID}`)).toEqual(hold)
   } finally {
     await inspector?.close()
     await host?.close()

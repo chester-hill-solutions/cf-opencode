@@ -9,7 +9,8 @@ const digest = /^sha256:[0-9a-f]{64}$/
 const config = "wrangler.jsonc"
 const imageInputs = [
   ".github/workflows/image.yml", ".dockerignore", "Dockerfile", "entrypoint.sh", "control-*.ts", "workspace-*.ts",
-  "stow-workspace.ts", "blood/backend/aboiteau_backend.wasm", "src", "runtime/opencode", "vendor/crab-mcp", "scripts/build-crab-mcp.sh", "package.json", "bun.lock",
+  "stow-workspace.ts", "blood/backend/aboiteau_backend.wasm", "src", "runtime/opencode", "vendor/crab-mcp", "scripts/build-crab-mcp.sh", "scripts/portability",
+  "package.json", "bun.lock",
 ]
 
 const image = z.object({ image: z.string() })
@@ -84,12 +85,13 @@ export function qualifyImages(commit: string, run: Run) {
   run(["bash", "scripts/smoke-container.sh", "--existing-image", candidate.id], {
     CONTROL_TOKEN: randomBytes(32).toString("hex"),
   })
+  run(["bash", "scripts/smoke-turn-loss.sh", candidate.id])
   const transition = (from: string, to: string) => run(["bash", "scripts/smoke-evented-runtime.sh"], {
     SOURCE_EVENTED: "1", LEGACY_IMAGE: from, EVENTED_IMAGE: to,
   })
   transition(current.id, candidate.id)
   transition(candidate.id, current.id)
-  return { ...proposal, revision, current, candidate, platform: "linux/amd64", coldRestore: true, upgrade: true, rollback: true }
+  return { ...proposal, revision, current, candidate, platform: "linux/amd64", coldRestore: true, midTurnRestore: true, upgrade: true, rollback: true }
 }
 
 function execute(command: string[], env: Record<string, string> = {}) {

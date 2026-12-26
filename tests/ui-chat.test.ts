@@ -64,3 +64,24 @@ test("assistant patch fences use the kit diff view without conferring review evi
     expect(html).not.toContain("<img")
   }
 })
+
+const { questionTurn } = await import("../web/workspace/work-questions" as string) as {
+  questionTurn(work: unknown): { id: string; key: string } | undefined
+}
+
+test("Chat only requests questions for the selected active browser turn, even without an approval count", () => {
+  const active = { id: "active", sessionID: "session", state: "running", cancellation: { requested: false } }
+  const work = {
+    phase: "running", sessionID: "session", activeTurnID: active.id,
+    turns: [{ ...active, id: "queued", state: "queued" }, active], pendingApprovals: 0, slackConnected: false,
+  }
+  expect(questionTurn(work)?.id).toBe(active.id)
+  expect(questionTurn({ ...work, sessionID: "other", turns: [{ ...active, sessionID: "other" }] })?.key).not.toBe(questionTurn(work)?.key)
+  const blocked = [
+    { sessionID: null }, { activeTurnID: null }, { activeTurnID: "queued" }, { activeTurnID: "unknown" },
+    { slackConnected: true }, { slackConnected: undefined }, { phase: "idle" }, { turns: [] },
+    { turns: [{ ...active, sessionID: "different" }] }, { turns: [{ ...active, sessionID: undefined }] },
+    { turns: [{ ...active, state: "completed" }] }, { turns: [{ ...active, cancellation: { requested: true } }] },
+  ]
+  for (const patch of blocked) expect(questionTurn({ ...work, pendingApprovals: 1, ...patch })).toBeUndefined()
+})

@@ -64,12 +64,12 @@ describe("memory port services", () => {
     })
 
     const forget = stubFor(jsonResponse({ entry: { id: "1", text: "hi", at: 7 } }))
-    await memoryServices(forget.settings).forget("team", 2)
-    expect(forget.calls[0]?.init?.body).toBe('{"action":"forget","scope":"team","index":2}')
+    await memoryServices(forget.settings).forget({ scope: "team", index: 2, expectedId: "1" })
+    expect(forget.calls[0]?.init?.body).toBe('{"action":"forget","scope":"team","index":2,"expectedId":"1"}')
 
     const withUser = stubFor(jsonResponse({ entry: { id: "1", text: "hi", at: 7 } }))
-    await memoryServices(withUser.settings).forget("user", 1, "U1")
-    expect(withUser.calls[0]?.init?.body).toBe('{"action":"forget","scope":"user","index":1,"user":"U1"}')
+    await memoryServices(withUser.settings).forget({ scope: "user", index: 1, expectedId: "1" }, "U1")
+    expect(withUser.calls[0]?.init?.body).toBe('{"action":"forget","scope":"user","index":1,"expectedId":"1","user":"U1"}')
   })
 
   test("maps failed or entry-less writes to the payload error or fallback", async () => {
@@ -79,7 +79,7 @@ describe("memory port services", () => {
     })
 
     const missing = memoryServices(stubFor(jsonResponse({ entry: null })).settings)
-    expect(await missing.forget("team", 1)).toEqual({
+    expect(await missing.forget({ scope: "team", index: 1, expectedId: "1" })).toEqual({
       ok: false, error: "memory write failed",
     })
 

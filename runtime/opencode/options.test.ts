@@ -41,6 +41,16 @@ describe("secret request plugin", () => {
   })
 })
 
+describe("G1-C synthetic fixture plugin", () => {
+  test("loads only for the exact staging mode value", () => {
+    const enabled: RuntimeEnvironment = { ...base, G1_SYNTHETIC_PROVIDER: "g1c-v1", OPENCODE_CONFIG_CONTENT: '{"model":"g1c-fixture/fixture"}' }
+    const content = JSON.parse(serverOptions(enabled, runtimePaths(enabled), "2.6.4").config?.content ?? "{}") as { plugins?: string[] }
+    expect(content.plugins?.some(plugin => basename(plugin) === "g1c-fixture")).toBe(true)
+    const off: RuntimeEnvironment = { ...base, G1_SYNTHETIC_PROVIDER: "off", OPENCODE_CONFIG_CONTENT: '{"model":"example/model"}' }
+    expect(serverOptions(off, runtimePaths(off), "2.6.4").config?.content).toBe(off.OPENCODE_CONFIG_CONTENT)
+  })
+})
+
 describe("project config merge", () => {
   test("keeps the model and permissions while adding the bundled plugins", () => {
     const configHome = mkdtempSync(join(tmpdir(), "opencode-config-"))
@@ -112,6 +122,15 @@ describe("evented runtime options", () => {
     expect(() => serverOptions({ ...base, OPENCODE_PASSWORD: undefined }, runtimePaths(base), "2.2.5")).toThrow()
     expect(() => serverOptions({ ...base, OPENCODE_SERVER_PASSWORD: "different" }, runtimePaths(base), "2.2.5")).toThrow()
     expect(() => serverOptions({ ...base, OPENCODE_PORT: "0" }, runtimePaths(base), "2.2.5")).toThrow()
+  })
+
+  test("workspace startup pins child depth while preserving scheduler and unrelated settings", () => {
+    const env = { ...base, WORKSPACE: "/workspace", OPENCODE_CONFIG_CONTENT: JSON.stringify({
+      automations: true, experimental: { subagent_depth: 3, other: true },
+    }) }
+    const content = serverOptions(env, runtimePaths(env), "2.6.4").config?.content
+    expect(content).toEqual(env.OPENCODE_CONFIG_CONTENT)
+    expect(JSON.parse(content ?? "{}")).toMatchObject({ automations: true, experimental: { subagent_depth: 0, other: true } })
   })
 
   test("resolves configured plugin directories through the pinned plugin host", () => {

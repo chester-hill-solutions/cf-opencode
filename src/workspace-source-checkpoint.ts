@@ -166,7 +166,7 @@ export interface StoredSourceCheckpoint extends SourceCheckpointReceipt {
 
 export const CHECKPOINT_FAILURE_PHASES = ["source", "prepare", "workspace", "state", "publish"] as const
 export type CheckpointFailurePhase = (typeof CHECKPOINT_FAILURE_PHASES)[number]
-export const CHECKPOINT_FAILURE_REASONS = ["timeout", "unavailable", "size_limit"] as const
+export const CHECKPOINT_FAILURE_REASONS = ["timeout", "unavailable", "size_limit", "quota"] as const
 export type CheckpointFailureReason = (typeof CHECKPOINT_FAILURE_REASONS)[number]
 
 export type CheckpointFailure = { at: number; phase: CheckpointFailurePhase; reason: CheckpointFailureReason }
@@ -189,7 +189,7 @@ export const CHECKPOINT_PHASE_LABEL: Record<CheckpointFailurePhase, string> =
   CONSTANTS.checkpointPhaseLabels as Record<CheckpointFailurePhase, string>
 
 export const CHECKPOINT_REASON_LABEL: Record<CheckpointFailureReason, string> =
-  CONSTANTS.checkpointReasonLabels as Record<CheckpointFailureReason, string>
+  { ...CONSTANTS.checkpointReasonLabels, quota: "refused by the tenant storage quota" } as Record<CheckpointFailureReason, string>
 
 export interface CheckpointFailureDisplay {
   phase: string
@@ -198,6 +198,9 @@ export interface CheckpointFailureDisplay {
 }
 
 export function checkpointFailureDisplay(failure: CheckpointFailure | null | undefined): CheckpointFailureDisplay | null {
+  if (failure?.reason === "quota") {
+    return { phase: CHECKPOINT_PHASE_LABEL[failure.phase], reason: CHECKPOINT_REASON_LABEL.quota, at: failure.at }
+  }
   const display = backend.checkpointFailureDisplay<CheckpointFailureDisplay>(failure)
   // A truthy string/array passed outside the type contract reads String/Array.prototype.at.
   const raw: unknown = failure

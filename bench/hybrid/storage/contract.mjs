@@ -157,3 +157,19 @@ export async function phase(api, name) {
     default: throw new Error("unknown fixture phase")
   }
 }
+
+export function embeddedAPI(runtime) {
+  let writes = 0
+  return {
+    create: () => runtime.createBucket("repo"),
+    get: key => runtime.getObject("repo", key),
+    put: (key, data, options) => { writes++; return runtime.putObject("repo", key, data, { contentType: "application/octet-stream", ...options }) },
+    list: async cursor => {
+      const page = await runtime.listObjects("repo", { limit: 3, cursor })
+      if (page.truncated && !page.nextCursor) throw new Error("incomplete embedded listing")
+      return { keys: page.objects.map(item => item.key), next: page.nextCursor }
+    },
+    writeCount: () => writes,
+    precondition: error => error?.code === "precondition_failed",
+  }
+}

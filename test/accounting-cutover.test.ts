@@ -3,7 +3,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import type { Conversation } from "../src/conversation"
 import { ACCOUNTING_POLICY_CONFIG, ACCOUNTING_POLICY_ID } from "../src/accounting-policy"
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 const API = { authorization: "Bearer test-token" }
 
 async function clearSettings(): Promise<void> {
@@ -288,6 +288,23 @@ describe("accounting cutover", () => {
     })
     expect(plan.canApply).toBe(false)
     expect(plan.blockers).toContain("foreground_runtime_or_log_unavailable")
+  })
+
+  it("uses the shared durable contract to block unsupported versions and orphan terminals", async () => {
+    for (const [name, rows] of [
+      ["contract-version", [
+        durableRow("ses_cutover", 1, "session.execution.started"),
+        { ...durableRow("ses_cutover", 2, "session.execution.succeeded"), durable: { aggregateID: "ses_cutover", seq: 2, version: 3 } },
+      ]],
+      ["contract-terminal", [durableRow("ses_cutover", 2, "session.execution.succeeded")]],
+    ] as const) {
+      const plan = await runInDurableObject(env.CONVERSATION.getByName("C1:cutover-" + name), async (instance, state) => {
+        await seedState(instance, state.storage, { rows: rows as unknown as ReturnType<typeof durableRow>[] })
+        return await (await preview(instance)).json() as { canApply: boolean; blockers: string[] }
+      })
+      expect(plan.canApply).toBe(false)
+      expect(plan.blockers).toContain("foreground_runtime_or_log_unavailable")
+    }
   })
 
   it("rejects a changed preview plan without applying a receipt", async () => {

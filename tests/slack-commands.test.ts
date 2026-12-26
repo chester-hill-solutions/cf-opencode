@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { handleSlackCommand, type SlackCommandServices } from "../src/slack-commands"
 import type { Form } from "../src/slack-forms"
-import type { MemoryEntry, MemoryScope } from "../src/memory"
+import type { MemoryEntry, MemoryScope, MemorySelection } from "../src/memory"
 import type { ModelSummary, SessionSummary } from "../src/slack-command-format"
 
 const model: ModelSummary = { providerID: "opencode", id: "deepseek-v4.1-flash", type: "chat", enabled: true }
@@ -224,6 +224,7 @@ describe("handleSlackCommand", () => {
     const general = fake({ getState: async () => ({ phase: "idle" }) })
     await handleSlackCommand("!status", general.service)
     expect(general.replies[0]).toContain("Workspace: general; a repository is optional")
+    expect(general.replies[0]).not.toContain("Full workspace checkpoint pending.")
     expect(general.calls).toEqual([])
     const registered = fake({ getState: async () => ({ phase: "idle", workspaceRepository: {
       schemaVersion: 1, bindingID: "11111111-1111-4111-8111-111111111111", status: "pending", baseCommit: null,
@@ -248,9 +249,9 @@ describe("handleSlackCommand", () => {
     expect(replies[0]).toContain("Settlement error")
   })
 
-  test("status summarizes source recovery state for the thread", async () => {
+  test.each([true, false])("status reports source recovery independently of checkpointPending=%s", async checkpointPending => {
     const blocked = fake({ getState: async () => ({
-      phase: "idle",
+      phase: "idle", checkpointPending,
       sourceRestoreFailure: { schemaVersion: 1, reason: "head_mismatch", at: 1_700_000_000_000, base: "a".repeat(40), head: "b".repeat(40) },
     }) })
     await handleSlackCommand("!status", blocked.service)
@@ -260,19 +261,28 @@ describe("handleSlackCommand", () => {
     expect(blocked.replies[0]).toContain("Expected commit aaaaaaa; the checkout is at bbbbbbb")
 
     const verified = fake({ getState: async () => ({
-      phase: "idle",
+      phase: "idle", checkpointPending,
       sourceCheckpoint: { capturedAt: 1_700_000_000_000, base: "a".repeat(40), bytes: 123 },
-      sourceCheckpointFailure: { phase: "source", reason: "timeout", at: 1_700_000_000_000 },
+      lastProgress: { turnID: "turn_later", kind: "completed", observedAt: 1_700_000_010_000 },
+      sourceCheckpointFailure: { phase: "source", reason: "timeout", at: 1_700_000_020_000 },
+      workspaceCheckpointFailure: { phase: "workspace", reason: "unavailable", at: 1_700_000_030_000 },
     }) })
     await handleSlackCommand("!status", verified.service)
     expect(verified.replies[0]).toContain("Verified source checkpoint:")
     expect(verified.replies[0]).toContain("base aaaaaaa")
+    expect(verified.replies[0]).toContain("Last progress: Turn completed")
     expect(verified.replies[0]).toContain("Latest source capture: Source capture timed out")
+    expect(verified.replies[0]).toContain("Full checkpoint failure: Workspace capture unavailable")
 
-    const clean = fake({ getState: async () => ({ phase: "idle" }) })
+    const clean = fake({ getState: async () => ({ phase: "idle", checkpointPending }) })
     await handleSlackCommand("!status", clean.service)
     expect(clean.replies[0]).not.toContain("Source recovery")
     expect(clean.replies[0]).not.toContain("Verified source checkpoint")
+
+    for (const { replies } of [blocked, verified, clean]) {
+      expect(replies[0]?.split("\n").includes("Full workspace checkpoint pending.")).toBe(checkpointPending)
+      expect(replies[0]).not.toMatch(/capturing|retry/i)
+    }
   })
 
   test("steer requires text and delegates the trimmed guidance", async () => {
@@ -307,6 +317,69 @@ describe("handleSlackCommand", () => {
     expect(replies[0]).toContain("15-minute observation threshold")
     expect(replies[0]).toContain("not automatically stopped")
     expect(replies[0]).not.toContain("runtime stopped")
+  })
+
+  test("status shows a read-only deadline preview with effective limits, pauses and stop reason", async () => {
+    const observation = {
+      policy: "observe_and_alert" as const, thresholdMs: 30 * 60_000, executionDeadlineEnforced: false as const,
+      runStartedAt: 100, elapsedMs: 50 * 60_000, overdue: true,
+      timeoutObserved: false, timeoutObservedAt: null, settlement: "active" as const,
+    }
+    const stop = fake({ getState: async () => ({
+      sessionID: "ses_current", phase: "running",
+      turnObservation: {
+        ...observation,
+        deadlinePreview: {
+          enforced: false, asOfMs: 100, activeElapsedMs: 41 * 60_000, wallElapsedMs: 50 * 60_000,
+          remainingActiveMs: 0, remainingWallMs: 40 * 60_000, remainingMs: 0, due: "stop", stopReason: "active",
+        },
+      },
+    }) })
+    await handleSlackCommand("!status", stop.service)
+    const reply = stop.replies[0] ?? ""
+    expect(reply).toContain("Deadline preview (read-only; execution is not automatically stopped)")
+    expect(reply).toContain("stop deadline due (active time limit)")
+    expect(reply).toContain("active deadline reached (41m elapsed, 0s remaining)")
+    expect(reply).not.toContain("effective active 41m")
+    expect(reply).toContain("effective wall 1h 30m")
+    expect(reply).not.toContain("paused")
+    for (const hidden of [
+      "turnDeadlineClock", "warnAfterMs", "steerAfterMs", "stopAfterMs", "wallAfterMs",
+      "completedWaitMs", "previousNowMs", "openQuestions", "openApprovals", "reservationID",
+    ]) {
+      expect(reply).not.toContain(hidden)
+    }
+    const paused = fake({ getState: async () => ({
+      sessionID: "ses_current", phase: "running",
+      turnObservation: {
+        ...observation,
+        deadlinePreview: {
+          enforced: false, asOfMs: 100, activeElapsedMs: 25 * 60_000, wallElapsedMs: 50 * 60_000,
+          remainingActiveMs: 15 * 60_000, remainingWallMs: 40 * 60_000, remainingMs: 15 * 60_000,
+          due: null, stopReason: null,
+        },
+      },
+    }) })
+    await handleSlackCommand("!status", paused.service)
+    expect(paused.replies[0]).toContain("within configured deadlines")
+    expect(paused.replies[0]).toContain("effective active 40m")
+    expect(paused.replies[0]).toContain("15m remaining")
+    expect(paused.replies[0]).toContain("25m paused")
+    const wall = fake({ getState: async () => ({
+      sessionID: "ses_current", phase: "running",
+      turnObservation: {
+        ...observation,
+        deadlinePreview: {
+          enforced: false, asOfMs: 100, activeElapsedMs: 20 * 60_000, wallElapsedMs: 90 * 60_000,
+          remainingActiveMs: 20 * 60_000, remainingWallMs: 0, remainingMs: 0, due: "stop", stopReason: "wall",
+        },
+      },
+    }) })
+    await handleSlackCommand("!status", wall.service)
+    expect(wall.replies[0]).toContain("stop deadline due (wall clock limit)")
+    expect(wall.replies[0]).toContain("effective active 40m")
+    expect(wall.replies[0]).toContain("wall deadline reached (1h 30m elapsed, 0s remaining)")
+    expect(wall.replies[0]).not.toContain("paused")
   })
 
   test("new, stop, leave, usage, and callback errors are consumed", async () => {
@@ -449,6 +522,24 @@ describe("harness-first commands with no execution", () => {
     expect(text).toContain("Service unavailable")
   })
 
+  test("!status reports an ambiguous continuation without implying a resend", async () => {
+    const f = cold({
+      getState: async () => ({
+        sessionID: "ses_current",
+        phase: "running",
+        lastProgress: { turnID: "turn_active", kind: "running", observedAt: 1_760_000_060_000 },
+        retry: {
+          attempts: 1, limit: 3, nextAttemptAt: 1_760_000_060_000,
+          reason: "Service unavailable", prompted: false, delivery: "unknown",
+        },
+      }),
+    })
+    expect(await handleSlackCommand("!status", f.service)).toBe(true)
+    const text = f.replies[0] ?? ""
+    expect(text).toContain("Automatic retry 1/3 (continuation outcome unknown; not resending)")
+    expect(text).not.toContain("next attempt")
+  })
+
   test("harness-only commands answer in one reply each", async () => {
     const f = cold({
       usageText: async () => "Usage information",
@@ -492,10 +583,11 @@ describe("harness-first commands with no execution", () => {
 })
 
 describe("memory commands", () => {
-  const memoryFake = () => {
+  const memoryFake = (personal = true) => {
     const team: MemoryEntry[] = []
     const user: MemoryEntry[] = []
     return {
+      personal,
       context: async () => ({ team, user }),
       remember: async (scope: MemoryScope, text: string) => {
         const entry: MemoryEntry = { id: String(team.length + user.length + 1), text, at: 1 }
@@ -503,15 +595,34 @@ describe("memory commands", () => {
         else user.push(entry)
         return { ok: true as const, entry }
       },
-      forget: async (scope: MemoryScope, index: number) => {
+      forget: async ({ scope, index, expectedId }: MemorySelection) => {
         const list = scope === "team" ? team : user
         const entry = list[index - 1]
-        if (!entry) return { ok: false as const, error: "no entry at that position" }
+        if (entry?.id !== expectedId) return { ok: false as const, error: "Run !memory again" }
         list.splice(index - 1, 1)
         return { ok: true as const, entry }
       },
     }
   }
+
+  test("shared commands work cold for team notes and leave personal notes untouched", async () => {
+    const memory = memoryFake(false)
+    await memory.remember("user", "private-marker")
+    const f = fake({ memory, runtime: () => ({ warm: false }) })
+    for (const text of ["!remember team shared", "!memory", "!remember private-new", "!forget 1", "!forget team 1"]) {
+      await handleSlackCommand(text, f.service)
+    }
+    expect(f.replies[1]).toContain("1. shared")
+    expect(f.replies[2]).toContain("DM")
+    expect(f.replies[3]).toContain("DM")
+    expect(f.replies[4]).toContain("!forget team 1 confirm 2")
+    expect((await memory.context()).team).toHaveLength(1)
+    await handleSlackCommand("!forget team 1 confirm 2", f.service)
+    expect(f.replies[5]).toContain("Forgot: shared")
+    expect(f.replies.join(" ")).not.toContain("private-")
+    expect(await memory.context()).toMatchObject({ team: [], user: [{ text: "private-marker" }] })
+    expect(f.calls).toEqual([])
+  })
 
   test("stores a personal note by default and a shared one on request", async () => {
     const memory = memoryFake()
@@ -537,8 +648,14 @@ describe("memory commands", () => {
     expect(listing).toContain("*You*")
     expect(listing).toContain("1. I like short answers")
     await handleSlackCommand("!forget team 1", f.service)
+    expect(f.replies.at(-1)).toContain("we use bun")
+    expect(f.replies.at(-1)).toContain("!forget team 1 confirm 1")
+    await handleSlackCommand("!forget team 1 confirm 1", f.service)
     expect(f.replies.at(-1)).toContain("Forgot: we use bun")
     await handleSlackCommand("!forget 1", f.service)
+    expect(f.replies.at(-1)).toContain("I like short answers")
+    expect(f.replies.at(-1)).toContain("!forget 1 confirm 2")
+    await handleSlackCommand("!forget 1 confirm 2", f.service)
     expect(f.replies.at(-1)).toContain("Forgot: I like short answers")
   })
 

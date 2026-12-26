@@ -25,7 +25,15 @@ export function turnRetryDelay(attempt: number): number {
   return backend.turnRetryDelay(attempt)
 }
 
-export function isRetryableTurnFailure(failure: Pick<TurnFailure, "message">): boolean {
+export function isRetryableTurnFailure(
+  failure: Pick<TurnFailure, "message"> & Partial<Pick<TurnFailure, "kind">>,
+): boolean {
+  // Recognised structured kinds take precedence over display text. Payloads
+  // without a kind (legacy message-only or unrecognised structured tags) retain
+  // the bounded message-pattern fallback; an explicit generic failure stays
+  // terminal.
+  if (failure.kind === "denied_tool" || failure.kind === "intentional_end" || failure.kind === "failure") return false
+  if (failure.kind === "transient_interruption") return true
   return backend.isRetryableTurnFailure(failure.message)
 }
 
@@ -36,12 +44,15 @@ export interface TurnRetryStatus {
   reason: string
   /** The resume prompt was delivered; the turn is observing the new step. */
   prompted: boolean
+  /** Present when a dispatched resume prompt outcome is unknown (including a crash-left dispatching fence); it is not resent. */
+  delivery?: "unknown"
 }
 
 /** Bounded caller-facing view of the same-turn retry, or null. */
 export function turnRetryStatus(
   state: Pick<ConversationState, "turnRetry" | "turnID">,
 ): TurnRetryStatus | null {
+  if (state.turnRetry?.supersededAt !== undefined) return null
   const result = backend.turnRetryStatus({
     turnID: state.turnID,
     turnRetry: state.turnRetry,
@@ -53,5 +64,6 @@ export function turnRetryStatus(
     nextAttemptAt: result.nextAttemptAt,
     reason: result.reason,
     prompted: result.prompted,
+    ...(state.turnRetry?.delivery ? { delivery: "unknown" as const } : {}),
   }
 }

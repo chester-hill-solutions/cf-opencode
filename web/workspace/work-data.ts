@@ -1,5 +1,5 @@
 import type { ConversationTurnList } from "../../src/conversation/turn-list"
-import type { PendingQuestion } from "../../src/questions"
+import type { PendingQuestion, WorkExtension } from "../../src/questions"
 import type { FormAnswer } from "../../src/slack-forms"
 import { WORKSPACE_REVIEW_SUMMARY_PATH, type WorkspaceReview } from "../../src/workspace-review"
 import type { WorkOrder, WorkOrderInput } from "../../src/work-order"
@@ -16,6 +16,7 @@ import { SLACK_DESTINATION_VERIFY_PATH, type SlackAutomationDestination, type Sl
 import type { GitHubReviewPreviewInput, GitHubReviewPreviewResult } from "../../src/github-review-preview-contract"
 import { parseWorkspacePreflight, type WorkspacePreflight } from "../../src/workspace-preflight"
 import { api, apiAck, apiBlob, apiResponse, ApiError } from "../shared/api"
+import type { TurnDeadlinePreview } from "../../src/turn-deadline"
 
 const QUESTION_RETRY_DELAYS_MS = [1500, 3000, 5000] as const
 
@@ -49,7 +50,7 @@ export function readWork(token: string, key: string, signal: AbortSignal) {
 }
 
 export function readTurn(token: string, key: string, turnID: string, signal: AbortSignal) {
-  return read<{ turn: Omit<ListedTurn, "queuePosition"> & { workOrder?: WorkOrder } }>(token, `${conversationPath(key)}/turns/${encodeURIComponent(turnID)}`, signal)
+  return read<{ turn: Omit<ListedTurn, "queuePosition"> & { workOrder?: WorkOrder }; deadline?: TurnDeadlinePreview }>(token, `${conversationPath(key)}/turns/${encodeURIComponent(turnID)}`, signal)
 }
 
 export function automationPath(key: string) {
@@ -72,8 +73,52 @@ export function verifySlackDestination(token: string, key: string, body: SlackDe
   return api<{ destination: SlackAutomationDestination }>(token, `${conversationPath(key)}${SLACK_DESTINATION_VERIFY_PATH}`, { body, signal })
 }
 
-export function runAutomation(token: string, key: string, requestID: string, rule: NonNullable<AutomationStatus["rule"]>) {
+type RuleIdentity = Pick<NonNullable<AutomationStatus["rule"]>, "ruleID" | "revision">
+export type AutomationAttempt = Readonly<RuleIdentity & { conversation: string; requestID: string }>
+
+export function newAutomationAttempt(conversation: string, { ruleID, revision }: RuleIdentity): AutomationAttempt {
+  return { conversation, requestID: crypto.randomUUID(), ruleID, revision }
+}
+
+export function runAutomation(token: string, key: string, requestID: string, rule: RuleIdentity) {
   return api<{ run: AutomationRun }>(token, `${automationPath(key)}/run`, { body: { requestID, expectedRuleID: rule.ruleID, expectedRevision: rule.revision } })
+}
+
+function matchingManualRun(run: AutomationRun, attempt: AutomationAttempt): AutomationRun {
+  if (!run?.runID || run.trigger !== "manual" || !["queued", "blocked"].includes(run.status) ||
+    run.ruleID !== attempt.ruleID || run.ruleRevision !== attempt.revision) {
+    throw new Error("The server returned no matching run receipt.")
+  }
+  return run
+}
+
+export async function lookupAutomationAttempt(token: string, key: string, attempt: AutomationAttempt): Promise<AutomationRun | null> {
+  if (attempt.conversation !== key) throw new Error("Switch back to the original conversation to check this run.")
+  try {
+    const { run } = await api<{ run: AutomationRun }>(token, automationPath(key) + "/run?lookup=1", {
+      body: { lookupRequestID: attempt.requestID, expectedRuleID: attempt.ruleID, expectedRevision: attempt.revision },
+    })
+    return matchingManualRun(run, attempt)
+  } catch (cause) {
+    if (automationError(cause, 404, "AUTOMATION_RUN_UNCONFIRMED")) return null
+    throw cause
+  }
+}
+
+function automationError(cause: unknown, status: number, code: string): boolean {
+  if (!(cause instanceof ApiError) || cause.status !== status) return false
+  const details = cause.details
+  return !!details && typeof details === "object" && "code" in details && details.code === code
+}
+
+export async function submitAutomationAttempt(token: string, key: string, attempt: AutomationAttempt) {
+  if (attempt.conversation !== key) throw new Error("Switch back to the original conversation to retry this run.")
+  try {
+    const { run } = await runAutomation(token, key, attempt.requestID, attempt)
+    return { run: matchingManualRun(run, attempt), unresolved: null }
+  } catch (cause) {
+    return { run: null, unresolved: automationError(cause, 409, "AUTOMATION_RULE_STALE") ? null : attempt, cause }
+  }
 }
 
 export function previewGitHubReview(token: string, key: string, body: GitHubReviewPreviewInput, signal: AbortSignal) {
@@ -198,10 +243,13 @@ export function cancelWork(token: string, key: string, turnID: string) {
 }
 
 export type PermissionDecision = "once" | "always" | "reject" | "allow_repository_inspection" | "use_repository_tools"
-export type QuestionAnswer = { decision: PermissionDecision } | { answer: FormAnswer }
+export type QuestionAnswer =
+  | { decision: Exclude<PermissionDecision, "reject"> }
+  | { decision: "reject"; message?: string }
+  | { answer: FormAnswer }
 
 export function readQuestions(token: string, key: string, signal: AbortSignal) {
-  return read<{ questions: PendingQuestion[] }>(token, `${conversationPath(key)}/questions`, signal)
+  return read<{ questions: PendingQuestion[]; extension?: WorkExtension }>(token, `${conversationPath(key)}/questions`, signal)
 }
 
 export function sendAnswer(token: string, key: string, question: PendingQuestion, answer: QuestionAnswer) {

@@ -48,6 +48,8 @@ function fixture() {
     },
     "/api/agent/models": { models: [] },
     "/api/agent/integrations": { data: [] },
+    "/api/agent/connections/github": { revision: "fixture", connection: null },
+    "/api/agent/connections/github/code": { revision: "fixture", connection: null },
   }
   function handle(route: Route) {
     const req = route.request()

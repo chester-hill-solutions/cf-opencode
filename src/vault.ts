@@ -13,7 +13,7 @@ import {
   createKeyValueVaultStore,
   type VaultKeyValueStorage,
 } from "@chester-hill-solutions/vault/core"
-import { parseConversationKey, tenancyMode, validAgentRef, type AgentRef, type TenancyEnv } from "./tenancy"
+import { parseConversationKey, validAgentRef, type AgentRef, type TenancyEnv } from "./tenancy"
 import { vaultConfigured, vaultNamespace, vaultRoute } from "./blood/api-vault-access"
 
 /** Only the environment fields credentials storage needs. */
@@ -95,44 +95,33 @@ export function settingsAgent(name: string | undefined): AgentRef | undefined {
 }
 
 /**
- * Settings DO name owning one conversation's configuration. A namespaced
- * conversation is always agent-scoped. An un-namespaced one is the pre-tenant
- * onboarding conversation, or any conversation in the explicit legacy mode;
- * strict tenancy refuses everything else instead of reading the global DO.
+ * Settings DO name owning one conversation's configuration. Only the explicit
+ * pre-tenant onboarding conversation addresses the global DO; every other
+ * conversation is agent-scoped, with the default agent as the pre-tenant target.
  */
 export function settingsNameForConversation(
-  env: Pick<TenancyEnv, "TENANCY" | "TENANCY_MODE">,
+  _env: Pick<TenancyEnv, "TENANCY">,
   key: string | undefined,
 ): string {
   const agent = parseConversationKey(key)
-  const route = vaultRoute("settings", Boolean(agent), key, () => tenancyMode(env) === "strict")
+  const route = vaultRoute("settings", Boolean(agent), key, () => true)
   if (route === "agent" && agent) return agentSettingsName(agent)
   if (route === "legacy") return LEGACY_SETTINGS_NAME
-  throw new Error(vaultNamespace.unbound)
+  return agentSettingsName(DEFAULT_AGENT)
 }
 
 /** Settings DO handle for one conversation. */
 export function conversationSettings(
-  env: SettingsEnv & Pick<TenancyEnv, "TENANCY" | "TENANCY_MODE">,
+  env: SettingsEnv & Pick<TenancyEnv, "TENANCY">,
   key: string | undefined,
 ): SettingsHandle {
   const name = settingsNameForConversation(env, key)
   return name === LEGACY_SETTINGS_NAME ? legacySettings(env) : env.SETTINGS.getByName(name)
 }
 
-/**
- * Agent that owns a conversation's account seed: the conversation's own agent;
- * for an un-namespaced conversation in strict mode the default agent (the
- * migration target of the legacy global scope); or undefined - the legacy
- * single-tenant seed - while tenancy is off.
- */
-export function seedAgent(
-  env: Pick<TenancyEnv, "TENANCY" | "TENANCY_MODE">,
-  key: string | undefined,
-): AgentRef | undefined {
-  const agent = parseConversationKey(key)
-  const route = vaultRoute("seed", Boolean(agent), key, () => tenancyMode(env) === "strict")
-  return route === "default" ? DEFAULT_AGENT : agent
+/** Agent that owns a conversation's account seed; un-namespaced means the default agent. */
+export function seedAgent(_env: Pick<TenancyEnv, "TENANCY">, key: string | undefined): AgentRef {
+  return parseConversationKey(key) ?? DEFAULT_AGENT
 }
 
 /**
@@ -145,10 +134,13 @@ export function settingsVaultWorkspace(name: string | undefined): string {
   return agent ? agentVaultWorkspace(agent) : vaultNamespace.fallback
 }
 
+// Reader-first release: keep legacy rows readable until a separate rollout.
+export const vaultWriteMode = "reader-first"
+
 export function accountVault(env: VaultEnv, storage: VaultKeyValueStorage): Vault | undefined {
   const key = env.VAULT_MASTER_KEY
   if (!vaultConfigured("master", key)) return undefined
-  // The 0.2.0 vault validates the master key in its constructor and derives
-  // the workspace key from it (HKDF input keying material).
-  return new Vault(createKeyValueVaultStore(storage), key)
+  // Settings serializes requests. Other writers pass an active DO transaction.
+  const store = createKeyValueVaultStore(storage, undefined, "serialized")
+  return new Vault(store, key, vaultWriteMode)
 }

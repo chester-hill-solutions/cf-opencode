@@ -5,8 +5,8 @@ import { ConversationStore, TURN_REPLY_PREFIX } from "../src/state"
 import { ConversationWorkspaceLifecycle, WorkspaceMaintenanceError } from "../src/conversation/workspace-lifecycle"
 import type { ConversationRuntimeAccess } from "../src/conversation/runtime-access"
 import type { WorkspaceProfile } from "../src/workspace-profile"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
-const API = { authorization: "Bearer test-token", "content-type": "application/json" }
 function call(instance: Conversation, path: string, method = "GET", value?: unknown) {
   return instance.fetch(new Request("https://conversation/workspace/" + path, { method, ...(value === undefined ? {} : { body: JSON.stringify(value) }) }))
 }
@@ -23,7 +23,8 @@ function deferred() { let resolve!: () => void; const promise = new Promise<void
 
 describe("workspace retention and explicit discard", () => {
   it("authenticates public routes, reads default passively and changes metadata without runtime preparation", async () => {
-    const key = "workspace-public-" + crypto.randomUUID(), base = "https://worker/api/conversations/" + key + "/workspace/"
+    const key = defaultConversationKey("workspace-public-" + crypto.randomUUID()), base = "https://worker/api/conversations/" + encodeURIComponent(key) + "/workspace/"
+    const API = { ...await defaultTenantAuth(env), "content-type": "application/json" }
     expect((await SELF.fetch(base + "profile")).status).toBe(401)
     const get = await SELF.fetch(base + "profile", { headers: API })
     expect(get.status).toBe(200); expect(get.headers.get("cache-control")).toBe("no-store")
@@ -96,6 +97,44 @@ describe("workspace retention and explicit discard", () => {
       expect(await (await call(instance, "discard?requestID=" + body.requestID)).json()).toMatchObject({ discard: { status: "prepared", expectedRevision: 1 } })
       await mode(instance, "disposable")
       expect((await call(instance, "discard", "POST", body)).status).toBe(409)
+    })
+  })
+
+  it("guides repository selection back to the original discard while the container is still running after a failed stop", async () => {
+    await runInDurableObject(env.CONVERSATION.getByName("workspace-stop-" + crypto.randomUUID()), async instance => {
+      const body = request(await mode(instance, "disposable"))
+      let stops = 0
+      const container = {
+        running: true,
+        async destroy() {
+          if (++stops === 1) throw new Error("Synthetic container stop failure")
+          this.running = false
+        },
+      }
+      Object.defineProperty(Reflect.get(instance, "ctx"), "container", { configurable: true, value: container })
+      const select = () => call(instance, "repository", "PUT", {
+        repository: "https://github.com/example/selected", baseBranch: "main", workingBranch: "task/draft",
+      })
+      const busy = await select()
+      expect(busy.status).toBe(409)
+      expect(await busy.json()).toMatchObject({ code: "WORKSPACE_REPOSITORY_CONFLICT" })
+      expect((await call(instance, "discard", "POST", body)).status).toBe(503)
+      expect(container.running).toBe(true)
+      expect(await core(instance).hasPending()).toBe(true)
+      const refused = await select()
+      expect(refused.status).toBe(409)
+      expect(refused.headers.get("cache-control")).toBe("no-store")
+      expect(await refused.json()).toEqual({
+        code: "WORKSPACE_DISCARD_PENDING",
+        error: "Workspace discard is pending. Check its status and resume the original discard request before retrying repository selection in this conversation.",
+      })
+      const unbound = await call(instance, "repository")
+      expect(unbound.status).toBe(200)
+      expect(await unbound.json()).toEqual({ workspaceRepository: null })
+      expect(stops).toBe(1)
+      expect((await call(instance, "discard", "POST", body)).status).toBe(200)
+      expect(container.running).toBe(false)
+      expect((await select()).status).toBe(201)
     })
   })
 

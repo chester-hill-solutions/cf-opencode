@@ -32,19 +32,20 @@ type Page = {
   marketing?: boolean
 }
 
+const homeTitle = "Aboiteau · Accountable delegation for coding work"
+const homeDescription = "Run a coding agent in your Cloudflare account. Set limits, return to the same work and review the exact change before you decide what to keep."
+
 const pages: Page[] = [
   {
     source: "web/home.html",
     output: "index.html",
-    title: "Aboiteau · Cloud workspaces for coding agents",
-    description:
-      "Run OpenCode in your Cloudflare account. Delegate branch work from a browser or MCP client, resume saved workspaces and review commits before publishing.",
+    title: homeTitle,
+    description: homeDescription,
     entry: "home-auth",
     canonical: origin + "/",
     social: {
-      title: "Aboiteau · Cloud workspaces for coding agents",
-      description:
-        "Give parallel coding tasks separate branches. Bring your own model, resume from saved checkpoints and review each change.",
+      title: homeTitle,
+      description: homeDescription,
       url: origin + "/",
       image: origin + "/brand/ink-field.png",
       imageAlt: "Aboiteau ink field brand artwork",
@@ -78,6 +79,9 @@ function pageHead(page: Page): string {
     `    <title>${page.title}</title>`,
   ]
   if (page.description) lines.push(`    <meta name="description" content="${page.description}" />`)
+  if (page.entry === "verify-email" || page.entry === "reset-password") {
+    lines.push('    <meta name="referrer" content="no-referrer" />')
+  }
   if (page.robots) lines.push('    <meta name="robots" content="noindex" />')
   if (page.social) {
     const { title, description, url, image, imageAlt } = page.social
@@ -89,7 +93,11 @@ function pageHead(page: Page): string {
     )
     if (image) lines.push(`    <meta property="og:image" content="${image}" />`)
     if (imageAlt) lines.push(`    <meta property="og:image:alt" content="${imageAlt}" />`)
-    lines.push('    <meta name="twitter:card" content="summary_large_image" />')
+    lines.push(
+      '    <meta name="twitter:card" content="summary_large_image" />',
+      `    <meta name="twitter:title" content="${title}" />`,
+      `    <meta name="twitter:description" content="${description}" />`,
+    )
   }
   if (page.canonical) lines.push(`    <link rel="canonical" href="${page.canonical}" />`)
   lines.push('    <link rel="icon" href="/brand/logo.svg" type="image/svg+xml" />')

@@ -12,6 +12,7 @@ import { AgentSwitcher } from "../shared/agent-switcher"
 import { usePendingWorkRequests, useSession } from "../shared/session"
 import { conversationLink } from "../shared/work-link"
 import type { Conversation, Overview } from "../workspace/data"
+import { RecentRequestsButton } from "../workspace/recent-requests"
 import type { WorkSubmission } from "../workspace/work-submissions"
 import { ChatThread } from "./thread"
 
@@ -100,9 +101,15 @@ function setAddress(key: string) {
   window.history.replaceState(window.history.state, "", locationFor(key))
 }
 
+function OpenInWork({ conversation, submission }: { conversation: string; submission?: WorkSubmission }) {
+  if (submission && submission.kind !== "receipt") return null
+  return <LinkButton variant="link" href={conversationLink(conversation)} target="_blank" rel="noopener noreferrer">Open in Work ↗</LinkButton>
+}
+
 function ChatContent({ props, name, rows }: { props: Props; name: string; rows: Conversation[] }) {
   const [initial] = useState(() => freshChat(props.agent))
   const choice = props.selection ?? initial
+  const submission = props.recovery.entries.find(entry => entry.conversation === choice.key)
   const [titles, setTitles] = useState<Record<string, string>>({})
   const { isMobile, open, setOpenMobile } = useSidebar()
   const [switching, setSwitching] = useState(false)
@@ -140,6 +147,7 @@ function ChatContent({ props, name, rows }: { props: Props; name: string; rows: 
                 <RefreshCw size={16} aria-hidden="true" />
               </Button>
             </div>
+            <RecentRequestsButton recovery={props.recovery} conversation={choice.key} />
             <Typography as="h2" variant="caption" className="mt-4 font-semibold">Recent conversations</Typography>
           </SidebarHeader>
           <SidebarContent>
@@ -154,7 +162,7 @@ function ChatContent({ props, name, rows }: { props: Props; name: string; rows: 
       </Sidebar>
       <section className="chat-room" aria-label="Chat">
         <Toolbar className="chat-toolbar" aria-label="Conversation" actions={<>
-          <LinkButton variant="link" href={conversationLink(choice.key)} target="_blank" rel="noopener noreferrer">Open in Work ↗</LinkButton>
+          <OpenInWork conversation={choice.key} submission={submission} />
           {isMobile && <Button variant="outline" aria-label="New chat" isDisabled={disabled} onPress={create}>
             <Plus size={18} aria-hidden="true" />
           </Button>}
@@ -164,7 +172,7 @@ function ChatContent({ props, name, rows }: { props: Props; name: string; rows: 
         </Toolbar>
         {eligible ? <ChatThread key={choice.key} conversation={choice.key} fresh={choice.fresh} name={name}
           locked={switching} scope={props.recovery.scope} remember={remember} onDirty={setUnsent}
-          submission={props.recovery.entries.find(entry => entry.conversation === choice.key)}
+          submission={submission}
           onAccepted={accepted} onSubmissions={props.onSubmissions} /> : (
           <p className="chat-muted">This conversation uses another channel. Open it in Work to continue.</p>
         )}

@@ -50,14 +50,25 @@ async function deliver(env: Env, grant: ProviderGrant, record: ProviderRecord, s
   return serializeProviderReply(record, stream)
 }
 
+type PollWait = { signal: AbortSignal; deadline: number; polled?: boolean }
+
+export async function waitForProviderPoll(wait: PollWait) {
+  const remaining = wait.deadline - Date.now()
+  if (wait.signal.aborted || remaining <= 0) return false
+  // Check once early for a fast completion, then keep the one-second cadence.
+  const delay = Math.min(remaining, wait.polled ? pollMs : 100)
+  await new Promise(resolve => setTimeout(resolve, delay))
+  return !wait.signal.aborted && Date.now() < wait.deadline
+}
+
 async function waitForResult(env: Env, grant: ProviderGrant, value: ProviderRecord,
-  wait: { input: ProviderInput; signal: AbortSignal; deadline: number; keyed: boolean }): Promise<Response> {
+  wait: PollWait & { input: ProviderInput; keyed: boolean }): Promise<Response> {
   const action = policy.waitAction(value, wait)
   if (action === "deliver") return deliver(env, grant, value, wait.input.stream)
   if (action !== "poll") return refusal(action)
-  await new Promise(resolve => setTimeout(resolve, pollMs))
+  if (!await waitForProviderPoll(wait)) return refusal(wait.keyed ? "retry" : "duplicate")
   const updated = await command(env, value.id, { grant, action: "poll" })
-  return updated instanceof Response ? updated : waitForResult(env, grant, updated, wait)
+  return updated instanceof Response ? updated : waitForResult(env, grant, updated, { ...wait, polled: true })
 }
 
 async function parse(request: Request, kind: ProviderKind, grant: ProviderGrant) {

@@ -1,4 +1,3 @@
-import { dispatchedWorkspaceOperation } from "../../../src/conversation/workspace-file-tools"
 import { DurableObject } from "cloudflare:workers"
 import { OpenCodeHarness } from "agents/harness/opencode"
 import { Lifecycle } from "agents/lifecycle"
@@ -16,7 +15,7 @@ import { ConversationStore, type ConversationState } from "../../../src/state"
 import type { HarnessSettings } from "../../../src/settings"
 import type { Settings } from "../../../src/settings-do"
 import { fixturePlugin, modelID, providerID } from "./provider"
-import { createWorkspaceToolsPlugin } from "./workspace-tools"
+import { dispatchedWorkspaceTools } from "./workspace-tools"
 import { ledgerWorkspaceFiles, workspaceFixturePlugin } from "./workspace-program"
 
 type Bindings = { PRODUCT: DurableObjectNamespace<Product>; SETTINGS: DurableObjectNamespace<Settings>; WORKSPACE: DurableObjectNamespace }
@@ -185,10 +184,10 @@ export class Product extends DurableObject<Bindings> {
     if (this.workspaceMode) {
       return [
         workspaceFixturePlugin(countCall),
-        createWorkspaceToolsPlugin({
+        dispatchedWorkspaceTools({
           workspace: this.workspace,
           ledger: this.ctx.storage,
-          operationID: async call => dispatchedWorkspaceOperation(await this.store.get(), call),
+          store: this.store,
         }),
       ]
     }

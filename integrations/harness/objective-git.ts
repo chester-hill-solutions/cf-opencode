@@ -42,6 +42,7 @@ export async function seed(root: string) {
 /** Isolated repositories. Fetch committed bytes over the file protocol only, without copying remotes. */
 export async function checkout(root: string, source: string, branch: string) {
   await init(root)
+  await git(root, "remote", "add", "origin", pilot.repository)
   await patchGit(root, ["fetch", "--no-tags", "--no-recurse-submodules", "--", source, pilot.expectedBaseCommit],
     { env: { GIT_ALLOW_PROTOCOL: "file" } })
   await git(root, "checkout", "-b", branch, pilot.expectedBaseCommit)

@@ -1,159 +1,16 @@
 import { backend } from "../src/blood/backend"
 import { wasm } from "../src/blood/runtime"
 import { afterEach, describe, expect, test } from "bun:test"
-import { PUBLICATION_KEY, readPublication, workspacePublishRoute, workspacePublishReviewedSelection, type WorkspacePublishDeps } from "../src/conversation/workspace-publish"
+import { isRetainedPublicationMetadata, PUBLICATION_KEY, readPublication } from "../src/conversation/workspace-publish"
 import type { ConversationState } from "../src/state"
+import {
+  baseCommit, binding, expectCode, fixture, headCommit, input, legacy, missingDraftGuidance, moved, otherID, publish, pull,
+  reboundDeps, repository, requestID, resetPublicationFetch, revision, rollJournal, status, token, tree,
+} from "./workspace-publication-fixture"
 
-const owner = "chester-hill-solutions"
-const repository = `https://github.com/${owner}/callcaster`
-const baseCommit = "a".repeat(40)
-const headCommit = "b".repeat(40)
-const tree = "c".repeat(40)
-const moved = "d".repeat(40)
-const requestID = "11111111-1111-4111-8111-111111111111"
-const otherID = "33333333-3333-4333-8333-333333333333"
-const token = `gho_${"a".repeat(36)}`
-const binding = {
-  schemaVersion: 1 as const,
-  bindingID: "22222222-2222-4222-8222-222222222222",
-  repository,
-  baseBranch: "master",
-  workingBranch: "aboiteau/task",
-  status: "bound" as const,
-  baseCommit,
-}
-const revision = { bindingID: binding.bindingID, base: baseCommit, commit: headCommit, tree, remoteHead: null }
-const input = { requestID, revision, title: "Reviewed draft" }
-const legacy = {
-  schemaVersion: 1, requestID, repository, branch: binding.workingBranch, baseBranch: binding.baseBranch,
-  commit: headCommit, pullRequest: { number: 5, url: `${repository}/pull/5`, draft: true }, publishedAt: 1,
-}
+afterEach(resetPublicationFetch)
 
-const originalFetch = globalThis.fetch
-afterEach(() => { globalThis.fetch = originalFetch })
-
-function fixture() {
-  const store = new Map<string, unknown>()
-  const actions: string[] = []
-  const remote: { head: string | null; pull?: Record<string, unknown>; offline: boolean; comments: { id: number; body: string }[]; nextCommentID: number } =
-    { head: null, offline: false, comments: [], nextCommentID: 40 }
-  function renderComment(comment: { id: number; body: string }) {
-    return { id: comment.id, html_url: `${repository}/issues/5#issuecomment-${comment.id}`, body: comment.body }
-  }
-  const controlBodies: unknown[] = []
-  const push = async (init: RequestInit) => {
-    actions.push("push")
-    expect(init.method).toBe("POST")
-    controlBodies.push(JSON.parse(String(init.body)))
-    remote.head = headCommit
-    return Response.json({ commit: headCommit, pushed: true })
-  }
-  const deps = (overrides: Partial<WorkspacePublishDeps> = {}): WorkspacePublishDeps => ({
-    state: async () => ({ phase: "idle", workspaceRepository: binding }) as unknown as ConversationState,
-    storage: {
-      get: async <T>(key: string) => store.get(key) as T | undefined,
-      put: async (key: string, entry: unknown) => { store.set(key, entry) },
-    },
-    withLock: (task) => task(),
-    idle: async () => true,
-    useReadyControl: push,
-    token: async () => token,
-    now: () => 1_700_000_000_000,
-    ...overrides,
-  })
-
-  function remoteHeadResponse(url: URL): Response | undefined {
-    if (!url.pathname.includes("/git/matching-refs/heads/")) return undefined
-    expect(url.pathname).toEndWith(encodeURIComponent(binding.workingBranch))
-    actions.push("read remote")
-    return Response.json(remote.head ? [{ ref: `refs/heads/${binding.workingBranch}`, object: { type: "commit", sha: remote.head } }] : [])
-  }
-
-  type EvidenceOptions = { failEvidenceWrite?: boolean; loseEvidenceResponse?: boolean }
-
-  async function evidenceWrite(request: Request, options: EvidenceOptions): Promise<Response> {
-    if (request.method === "GET") {
-      actions.push("list evidence")
-      return Response.json(remote.comments.map(renderComment))
-    }
-    actions.push("write evidence")
-    if (options.failEvidenceWrite) return Response.json({ message: "no" }, { status: 422 })
-    const created = { id: ++remote.nextCommentID, body: String((await request.json() as { body: string }).body) }
-    remote.comments.push(created)
-    if (options.loseEvidenceResponse) throw new Error("evidence reply lost")
-    return Response.json(renderComment(created), { status: 201 })
-  }
-
-  async function patchEvidence(request: Request, id: string, options: EvidenceOptions): Promise<Response> {
-    actions.push("write evidence")
-    if (options.failEvidenceWrite) return Response.json({ message: "no" }, { status: 422 })
-    const found = remote.comments.find((comment) => comment.id === Number(id))
-    if (!found) return Response.json({ message: "missing" }, { status: 404 })
-    found.body = String((await request.json() as { body: string }).body)
-    if (options.loseEvidenceResponse) throw new Error("evidence reply lost")
-    return Response.json(renderComment(found))
-  }
-
-  async function evidenceResponse(request: Request, url: URL, options: EvidenceOptions): Promise<Response | undefined> {
-    if (url.pathname === `/repos/${owner}/callcaster/issues/5/comments`) return evidenceWrite(request, options)
-    const patch = /\/issues\/comments\/(\d+)$/.exec(url.pathname)
-    return patch?.[1] && request.method === "PATCH" ? patchEvidence(request, patch[1], options) : undefined
-  }
-
-  function github(options: { loseDraftResponse?: boolean; moveAfterDraft?: boolean; loseEvidenceResponse?: boolean; failEvidenceWrite?: boolean } = {}) {
-    globalThis.fetch = Object.assign(async (target: Request | string | URL, init?: RequestInit) => {
-      const request = target instanceof Request ? target : new Request(String(target), init)
-      const url = new URL(request.url)
-      expect(url.origin).toBe("https://api.github.com")
-      expect(request.headers.get("authorization")).toBe(`Bearer ${token}`)
-      if (remote.offline) throw new Error("GitHub reply lost")
-      const remoteResponse = remoteHeadResponse(url)
-      if (remoteResponse) return remoteResponse
-      const evidence = await evidenceResponse(request, url, options)
-      if (evidence) return evidence
-      expect(url.pathname).toBe(`/repos/${owner}/callcaster/pulls`)
-      if (request.method === "GET") {
-        actions.push("find draft")
-        expect(url.searchParams.get("head")).toBe(`${owner}:${binding.workingBranch}`)
-        return Response.json(remote.pull ? [remote.pull] : [])
-      }
-      actions.push("create draft")
-      expect(await request.json()).toMatchObject({ title: input.title, head: binding.workingBranch, base: binding.baseBranch, draft: true })
-      if (!remote.head) throw new Error("Draft creation requires a pushed branch")
-      remote.pull = pull(remote.head)
-      if (options.loseDraftResponse) {
-        remote.offline = true
-        throw new Error("lost draft creation response")
-      }
-      if (options.moveAfterDraft) remote.head = moved
-      return Response.json(remote.pull, { status: 201 })
-    }, { preconnect: originalFetch.preconnect })
-  }
-  return { actions, controlBodies, deps, github, push, remote, store, comments: remote.comments }
-}
-
-function pull(commit: string, base = binding.baseBranch) {
-  const repo = { full_name: `${owner}/callcaster` }
-  return {
-    number: 5, html_url: `${repository}/pull/5`, draft: true,
-    head: { sha: commit, ref: binding.workingBranch, repo }, base: { ref: base, repo },
-  }
-}
-
-function publish(deps: WorkspacePublishDeps, body: unknown = input) {
-  return workspacePublishRoute(new Request("https://conversation/workspace/publish", {
-    method: "POST", body: JSON.stringify(body),
-  }), deps)
-}
-
-function status(deps: WorkspacePublishDeps) {
-  return workspacePublishRoute(new Request("https://conversation/workspace/publish"), deps)
-}
-
-async function expectCode(response: Response, status: number, code: string) {
-  expect(response.status).toBe(status)
-  expect(await response.json()).toMatchObject({ code })
-}
+const evidenceCapability = async () => ({ enabled: true, login: "fixture" })
 
 describe("reviewed workspace publish route", () => {
   test("reads publication status without preparing a cold checkout or accepting work", async () => {
@@ -203,28 +60,6 @@ describe("reviewed workspace publish route", () => {
     expect(await readPublication(f.deps().storage)).toMatchObject({ requestID, commit: headCommit })
   })
 
-  test("publishes the server-resolved reviewed selection without copied revision arguments", async () => {
-    const f = fixture()
-    f.github()
-    // Reviewed publish uses the default draft title; pre-seed the fake draft so
-    // ensureDraftPullRequest finds it instead of asserting the explicit title.
-    f.remote.pull = pull(headCommit)
-    const response = await workspacePublishReviewedSelection(f.deps({ reviewHead: async () => ({ commit: headCommit, tree, observedAt: 1 }) }), otherID)
-    expect(response.status).toBe(200)
-    expect(await response.json()).toMatchObject({ publication: { requestID: otherID, commit: headCommit, pullRequest: legacy.pullRequest } })
-    expect(f.controlBodies).toEqual([{ revision, token }])
-  })
-
-  test("refuses reviewed publish when no head is verified or GitHub is unreachable, without pushing", async () => {
-    const f = fixture()
-    f.github()
-    await expectCode(await workspacePublishReviewedSelection(f.deps({ reviewHead: async () => null }), otherID), 409, "WORKSPACE_PUBLICATION_REVIEW_REQUIRED")
-    const warm = f.deps({ reviewHead: async () => ({ commit: headCommit, tree, observedAt: 1 }) })
-    f.remote.offline = true
-    await expectCode(await workspacePublishReviewedSelection(warm, otherID), 409, "WORKSPACE_PUBLICATION_REVIEW_REQUIRED")
-    expect(f.actions).not.toContain("push")
-  })
-
   test("replays a completed request without touching GitHub or the runtime and rejects altered input", async () => {
     const f = fixture()
     f.github()
@@ -241,6 +76,128 @@ describe("reviewed workspace publish route", () => {
       await expectCode(await publish(f.deps(), altered), 409, "WORKSPACE_PUBLICATION_CONFLICT")
     }
     expect(f.actions).toEqual(actions)
+  })
+
+  test("replays a completed publication after journal rollover without repeating any effect", async () => {
+    const f = fixture()
+    f.github()
+    f.remote.head = headCommit
+    const reviewed = { ...input, revision: { ...revision, remoteHead: headCommit }, body: "Original private body" }
+    const deps = () => f.deps({ reviewChecks: async () => [], evidenceCapability })
+    const first = await publish(deps(), reviewed)
+    expect(first.status).toBe(200)
+    const original = await first.json()
+    expect(original).toMatchObject({ publication: { requestID }, evidence: { state: "delivered" } })
+    const journal = await rollJournal(deps())
+    expect(JSON.stringify(journal)).not.toContain(requestID)
+    const outcomeKey = `workspacePublicationOutcome:${requestID}`
+    expect(isRetainedPublicationMetadata(outcomeKey, f.store.get(outcomeKey))).toBe(true)
+    const latest = await readPublication(deps().storage)
+    expect(latest?.requestID).not.toBe(requestID)
+    expect(f.comments).toHaveLength(1)
+    // The previous draft is no longer open. A retry cannot create a replacement.
+    delete f.remote.pull
+    const actions = [...f.actions]
+    for (const body of [reviewed, { requestID }]) {
+      const replay = await publish(deps(), body)
+      expect(replay.status).toBe(200)
+      expect(await replay.json()).toEqual(original)
+      expect(f.actions).toEqual(actions)
+    }
+    for (const altered of [
+      { ...reviewed, title: "Changed title" },
+      { ...reviewed, body: "Changed body" },
+      { ...reviewed, revision: { ...reviewed.revision, tree: moved } },
+    ]) {
+      await expectCode(await publish(deps(), altered), 409, "WORKSPACE_PUBLICATION_CONFLICT")
+    }
+    await expectCode(await publish(reboundDeps(f, otherID), { requestID }), 409, "WORKSPACE_PUBLICATION_CONFLICT")
+    expect(f.actions).toEqual(actions)
+    expect(f.store.get("workspacePublicationJournal")).toEqual(journal)
+    expect(await readPublication(deps().storage)).toEqual(latest)
+    expect(JSON.stringify([...f.store])).not.toContain(reviewed.body)
+  })
+
+  test("preserves the verified stale outcome after journal rollover", async () => {
+    const f = fixture()
+    f.github({ moveAfterDraft: true })
+    const first = await publish(f.deps())
+    expect(first.status).toBe(409)
+    const stale = await first.json()
+    expect(stale).toMatchObject({ code: "WORKSPACE_PUBLICATION_STALE", effect: "pull_request_verified" })
+    f.github()
+    f.remote.head = headCommit
+    const journal = await rollJournal(f.deps())
+    expect(JSON.stringify(journal)).not.toContain(requestID)
+    const actions = [...f.actions]
+    for (const body of [input, { requestID }]) {
+      const replay = await publish(f.deps(), body)
+      expect(replay.status).toBe(409)
+      expect(await replay.json()).toEqual(stale)
+    }
+    expect(f.actions).toEqual(actions)
+    expect(f.store.get("workspacePublicationJournal")).toEqual(journal)
+  })
+
+  test("refuses a ninth publication if the displaced outcome cannot be persisted", async () => {
+    const f = fixture()
+    f.github()
+    f.remote.head = headCommit
+    const journal = await rollJournal(f.deps())
+    const storage = f.deps().storage
+    const deps = f.deps({ storage: { ...storage, put: async (key, value) => {
+      if (key.startsWith("workspacePublicationOutcome:")) throw new Error("archive unavailable")
+      await storage.put(key, value)
+    } } })
+    const response = await publish(deps, { ...input, revision: { ...revision, remoteHead: headCommit } })
+    await expectCode(response, 503, "WORKSPACE_PUBLICATION_HISTORY_UNAVAILABLE")
+    expect(f.controlBodies).toHaveLength(8)
+    expect(f.store.get("workspacePublicationJournal")).toEqual(journal)
+  })
+
+  test("refuses a malformed outcome instead of treating the ID as new", async () => {
+    const f = fixture()
+    f.github()
+    const outcomeKey = `workspacePublicationOutcome:${requestID}`
+    f.store.set(outcomeKey, { stage: "completed" })
+    expect(isRetainedPublicationMetadata(outcomeKey, f.store.get(outcomeKey))).toBe(false)
+    await expectCode(await publish(f.deps()), 503, "WORKSPACE_PUBLICATION_HISTORY_UNAVAILABLE")
+    expect(f.actions).toEqual([])
+  })
+
+  test("keeps a lost acknowledgement pending across journal rollover on another binding", async () => {
+    const f = fixture()
+    f.github()
+    const original = f.deps({ useReadyControl: async init => {
+      await f.push(init)
+      throw new Error("lost acknowledgement")
+    } })
+    await expectCode(await publish(original), 503, "WORKSPACE_PUBLICATION_PENDING")
+    const journal = await rollJournal(reboundDeps(f, otherID), otherID)
+    expect(journal).toContainEqual(expect.objectContaining({ stage: "attempting", input: expect.objectContaining({ requestID }) }))
+    await expectCode(await publish(reboundDeps(f, otherID), { requestID }), 409, "WORKSPACE_PUBLICATION_CONFLICT")
+    const replay = await publish(f.deps(), { requestID })
+    expect(replay.status).toBe(200)
+    expect(await replay.json()).toMatchObject({ publication: { requestID } })
+    expect(f.controlBodies).toHaveLength(9)
+  })
+
+  test("never displaces unresolved publications when every journal slot is pending", async () => {
+    const f = fixture()
+    f.github()
+    for (let index = 0; index < 8; index++) {
+      const bindingID = crypto.randomUUID()
+      const deps = { ...reboundDeps(f, bindingID), useReadyControl: async () => new Response(null, { status: 503 }) }
+      const next = { ...input, requestID: crypto.randomUUID(), revision: { ...revision, bindingID } }
+      await expectCode(await publish(deps, next), 503, "WORKSPACE_PUBLICATION_PENDING")
+    }
+    const journal = structuredClone(f.store.get("workspacePublicationJournal"))
+    expect(journal).toHaveLength(8)
+    await expectCode(await publish(f.deps()), 503, "WORKSPACE_PUBLICATION_HISTORY_UNAVAILABLE", {
+      error: expect.stringMatching(/all eight.*pending.*resolve.*original request ID/i),
+    })
+    expect(f.controlBodies).toHaveLength(0)
+    expect(f.store.get("workspacePublicationJournal")).toEqual(journal)
   })
 
   test("allows authorized legacy receipt replay and requires reviewed identity for any new request", async () => {
@@ -275,7 +232,7 @@ describe("reviewed workspace publish route", () => {
       return new Response("001e# service=git-upload-pack\n00000000", {
         headers: { "content-type": "application/x-git-upload-pack-advertisement" },
       })
-    }, { preconnect: originalFetch.preconnect })
+    }, { preconnect: globalThis.fetch.preconnect })
     const deps = f.deps({ token: async () => undefined, reviewHead: async () => ({ commit: headCommit, tree }) })
     const observed = await status(deps)
     expect(await observed.json()).toEqual({ selection: revision, pending: null, publication: legacy, blocked: "GITHUB_CREDENTIAL_UNAVAILABLE" })
@@ -303,7 +260,8 @@ describe("reviewed workspace publish route", () => {
     await expectCode(await publish(deps), 409, "GITHUB_CREDENTIAL_UNAVAILABLE")
     expect(f.store.size).toBe(0)
     connected = true
-    await expectCode(await publish({ ...deps, useReadyControl: async () => new Response(null, { status: 503 }) }), 503, "WORKSPACE_PUBLICATION_PENDING")
+    const unavailable = () => Promise.resolve(Response.json({ code: "WORKSPACE_PUBLICATION_RESTORE_UNAVAILABLE" }, { status: 503 }))
+    await expectCode(await publish({ ...deps, useReadyControl: unavailable }), 503, "WORKSPACE_PUBLICATION_PENDING")
     connected = false
     expect(await (await status(deps)).json()).toMatchObject({ blocked: "GITHUB_CREDENTIAL_UNAVAILABLE", pending: { requestID, revision } })
     await expectCode(await publish(deps, { requestID }), 409, "GITHUB_CREDENTIAL_UNAVAILABLE")
@@ -348,6 +306,27 @@ describe("reviewed workspace publish route", () => {
     expect(await readPublication(f.deps().storage)).toBeNull()
   })
 
+  test("a stale remote read cannot authorize another push after a lost acknowledgement", async () => {
+    const f = fixture()
+    f.github()
+    const first = await publish(f.deps({ useReadyControl: async init => {
+      await f.push(init)
+      f.remote.head = revision.remoteHead
+      throw new Error("lost acknowledgement before ref visibility")
+    } }))
+    await expectCode(first, 503, "WORKSPACE_PUBLICATION_PENDING")
+    const before = structuredClone(f.store)
+    await expectCode(await publish(f.deps(), { requestID }), 503, "WORKSPACE_PUBLICATION_PENDING")
+    expect(f.controlBodies).toHaveLength(1)
+    expect(f.store).toEqual(before)
+    expect(await (await status(f.deps())).json()).toMatchObject({
+      pending: { requestID, pushStatus: "unknown", draftStatus: "not_attempted" }, publication: null,
+    })
+    f.remote.head = revision.commit
+    expect((await publish(f.deps(), { requestID })).status).toBe(200)
+    expect(f.controlBodies).toHaveLength(1)
+  })
+
   test("recovers a lost push acknowledgement across route restart without another push", async () => {
     const f = fixture()
     f.github()
@@ -377,12 +356,82 @@ describe("reviewed workspace publish route", () => {
     const first = await publish(f.deps())
     expect(first.status).toBe(503)
     expect(await first.json()).toMatchObject({ code: "WORKSPACE_PUBLICATION_PENDING", requestID })
+    const actions = [...f.actions]
+    const journal = structuredClone(f.store.get("workspacePublicationJournal"))
+    expect(await (await status(f.deps())).json()).toMatchObject({
+      pending: { requestID, draftStatus: "unknown" }, publication: null,
+    })
+    expect(f.actions).toEqual(actions)
+    expect(f.store.get("workspacePublicationJournal")).toEqual(journal)
+    expect(f.controlBodies).toHaveLength(1)
     f.remote.offline = false
     const recovered = await publish(f.deps())
     expect(recovered.status).toBe(200)
     expect(await recovered.json()).toMatchObject({ publication: { requestID, commit: headCommit } })
     expect(f.actions.filter(action => action === "push")).toHaveLength(1)
     expect(f.actions.filter(action => action === "create draft")).toHaveLength(1)
+  })
+
+  test("requires a durable draft attempt before creation and recovers a failed journal write", async () => {
+    const f = fixture()
+    f.github()
+    const storage = f.deps().storage
+    const broken = f.deps({ storage: { ...storage, put: async (key, value) => {
+      if (key === "workspacePublicationJournal" && Array.isArray(value) && value[0]?.draft === "attempted") {
+        throw new Error("write failed before draft creation")
+      }
+      await storage.put(key, value)
+    } } })
+    await expectCode(await publish(broken), 503, "WORKSPACE_PUBLICATION_PENDING")
+    expect(f.actions).toContain("find draft")
+    expect(f.actions).not.toContain("create draft")
+    expect((await publish(f.deps(), { requestID })).status).toBe(200)
+    expect(f.actions.filter(action => action === "create draft")).toHaveLength(1)
+    expect(f.controlBodies).toHaveLength(1)
+  })
+
+  test("a transient lookup failure leaves the first draft creation available on retry", async () => {
+    const f = fixture()
+    f.github({ failDraftLookup: true })
+    await expectCode(await publish(f.deps()), 503, "WORKSPACE_PUBLICATION_PENDING", {
+      requestID, error: expect.stringContaining("Retry this request"),
+    })
+    expect(f.actions).toContain("find draft")
+    expect(f.actions).not.toContain("create draft")
+    f.github()
+    expect((await publish(f.deps(), { requestID })).status).toBe(200)
+    expect(f.actions.filter(action => action === "create draft")).toHaveLength(1)
+    expect(f.controlBodies).toHaveLength(1)
+  })
+
+  test("keeps a matched draft pending when final verification fails and the draft closes", async () => {
+    const f = fixture()
+    f.remote.pull = pull(headCommit)
+    f.github({ disconnectAfterMatch: true })
+    await expectCode(await publish(f.deps()), 503, "WORKSPACE_PUBLICATION_PENDING")
+    expect(f.remote.offline).toBe(true)
+    delete f.remote.pull
+    f.remote.offline = false
+    await expectCode(await publish(f.deps(), { requestID }), 503, "WORKSPACE_PUBLICATION_PENDING", missingDraftGuidance)
+    expect(f.actions.filter(action => action === "find draft")).toHaveLength(2)
+    expect(f.actions).not.toContain("create draft")
+    expect(f.controlBodies).toHaveLength(1)
+    expect(await readPublication(f.deps().storage)).toBeNull()
+  })
+
+  test("does not replace a closed draft after losing the draft creation response", async () => {
+    const f = fixture()
+    f.github({ loseDraftResponse: true })
+    await expectCode(await publish(f.deps()), 503, "WORKSPACE_PUBLICATION_PENDING")
+    expect(f.actions.filter(action => action === "create draft")).toHaveLength(1)
+    delete f.remote.pull
+    f.remote.offline = false
+    f.github()
+    const replay = await publish(f.deps(), { requestID })
+    expect(f.actions.filter(action => action === "create draft")).toHaveLength(1)
+    await expectCode(replay, 503, "WORKSPACE_PUBLICATION_PENDING", missingDraftGuidance)
+    expect(f.controlBodies).toHaveLength(1)
+    expect(await readPublication(f.deps().storage)).toBeNull()
   })
 
   test("never reports a receipt after draft creation if the working branch moved independently", async () => {
@@ -411,6 +460,23 @@ describe("reviewed workspace publish route", () => {
     expect(await readPublication(f.deps().storage)).toBeNull()
   })
 
+  test("returns draft field limits without effects and preserves valid draft text", async () => {
+    const f = fixture()
+    const title = "t".repeat(200)
+    const body = " " + "b".repeat(3998) + " "
+    f.github({ expectedTitle: title, expectedBody: body })
+    const tooLong = await publish(f.deps(), { ...input, title, body: body + "b" })
+    expect(tooLong.status).toBe(400)
+    expect(await tooLong.json()).toEqual({ code: "INVALID_PUBLICATION", error: "body must be 1–4000 characters." })
+    const longTitle = await publish(f.deps(), { ...input, title: title + "t", body })
+    expect(longTitle.status).toBe(400)
+    expect(await longTitle.json()).toEqual({ code: "INVALID_PUBLICATION", error: "title must be 1–200 characters." })
+    expect(f.actions).toEqual([])
+    expect(f.store.size).toBe(0)
+    expect((await publish(f.deps(), { ...input, title, body })).status).toBe(200)
+    expect(f.actions.filter(action => action === "create draft")).toHaveLength(1)
+  })
+
   test("rejects malformed input without touching the workspace", async () => {
     const f = fixture()
     f.github()
@@ -421,7 +487,7 @@ describe("reviewed workspace publish route", () => {
 describe("reviewed publication evidence (R2-9.8b)", () => {
   type PublishBody = {
     publication: { requestID: string; commit: string }
-    evidence?: { state: string; commit: string; tree: string; commentURL: string | null }
+    evidence?: { state: string; commit: string; tree: string; commentURL: string | null; reason?: string }
   }
 
   async function bodyOf(response: Response): Promise<PublishBody> {
@@ -446,6 +512,7 @@ describe("reviewed publication evidence (R2-9.8b)", () => {
     const f = fixture()
     f.github()
     const deps = f.deps({
+      evidenceCapability,
       reviewChecks: async () => [
         retainedCheck({ argv: ["bun", "test", "matched"] }),
         retainedCheck({ argv: ["bun", "test", "other-tree"], tree: moved }),
@@ -473,7 +540,7 @@ describe("reviewed publication evidence (R2-9.8b)", () => {
   test("delivers an explicit unverified record when no retained check matches", async () => {
     const f = fixture()
     f.github()
-    const response = await publish(f.deps({ reviewChecks: async () => [] }))
+    const response = await publish(f.deps({ evidenceCapability, reviewChecks: async () => [] }))
     expect((await bodyOf(response)).evidence?.state).toBe("delivered")
     expect(f.comments[0]?.body).toContain("No retained check matches this commit and tree.")
   })
@@ -481,12 +548,13 @@ describe("reviewed publication evidence (R2-9.8b)", () => {
   test("keeps the draft receipt when delivery fails and retries the same record", async () => {
     const f = fixture()
     f.github({ loseEvidenceResponse: true })
-    const deps = f.deps({ reviewChecks: async () => [retainedCheck({ argv: ["bun", "test"] })] })
+    const deps = f.deps({ evidenceCapability, reviewChecks: async () => [retainedCheck({ argv: ["bun", "test"] })] })
     const first = await publish(deps)
     expect(first.status).toBe(200)
     const firstBody = await bodyOf(first)
     expect(firstBody.publication).toMatchObject({ requestID, commit: headCommit })
     expect(firstBody.evidence?.state).toBe("failed")
+    expect(firstBody.evidence?.reason).toBe("unavailable")
     expect(f.comments).toHaveLength(1)
     f.github()
     const retry = await publish(deps, { requestID })
@@ -502,7 +570,7 @@ describe("reviewed publication evidence (R2-9.8b)", () => {
   test("replays a delivered publication without new push, draft, or evidence calls", async () => {
     const f = fixture()
     f.github()
-    const deps = f.deps({ reviewChecks: async () => [retainedCheck({ argv: ["bun", "test"] })] })
+    const deps = f.deps({ evidenceCapability, reviewChecks: async () => [retainedCheck({ argv: ["bun", "test"] })] })
     expect((await bodyOf(await publish(deps))).evidence?.state).toBe("delivered")
     const calls = [...f.actions]
     const replay = await publish(deps, { requestID })
@@ -515,7 +583,7 @@ describe("reviewed publication evidence (R2-9.8b)", () => {
   test("preserves historical evidence across a revised-head publication", async () => {
     const f = fixture()
     f.github()
-    const deps = f.deps({ reviewChecks: async () => [retainedCheck({ argv: ["bun", "test", "first"] })] })
+    const deps = f.deps({ evidenceCapability, reviewChecks: async () => [retainedCheck({ argv: ["bun", "test", "first"] })] })
     expect((await bodyOf(await publish(deps))).evidence?.state).toBe("delivered")
     const historicalBody = f.comments[0]?.body ?? ""
     const revisedTree = "e".repeat(40)
@@ -525,7 +593,11 @@ describe("reviewed publication evidence (R2-9.8b)", () => {
     }
     delete f.remote.pull
     const revisedDeps = f.deps({
-      reviewChecks: async () => [retainedCheck({ argv: ["bun", "test", "revised"], commit: moved, tree: revisedTree })],
+      evidenceCapability,
+      reviewChecks: async () => [
+        retainedCheck({ argv: ["bun", "test", "first"] }),
+        retainedCheck({ argv: ["bun", "test", "revised"], commit: moved, tree: revisedTree }),
+      ],
       useReadyControl: async () => { f.remote.head = moved; return Response.json({ commit: moved, pushed: true }) },
     })
     const second = await publish(revisedDeps, revised)
@@ -536,6 +608,8 @@ describe("reviewed publication evidence (R2-9.8b)", () => {
     expect(f.comments[0]?.body).toBe(historicalBody)
     expect(f.comments[0]?.body).toContain(`aboiteau-review-evidence:${requestID}:${headCommit}`)
     expect(f.comments[1]?.body).toContain(`aboiteau-review-evidence:${otherID}:${moved}`)
+    expect(f.comments[1]?.body).toContain("revised")
+    expect(f.comments[1]?.body).not.toContain("first")
     const statusBody = await bodyOf(await status(revisedDeps))
     expect(statusBody.evidence).toMatchObject({ state: "delivered", commit: moved, tree: revisedTree })
   })
@@ -544,10 +618,10 @@ describe("reviewed publication evidence (R2-9.8b)", () => {
     const f = fixture()
     f.github({ failEvidenceWrite: true })
     const checks = async () => [retainedCheck({ argv: ["bun", "test"] })]
-    expect((await bodyOf(await publish(f.deps({ reviewChecks: checks })))).evidence?.state).toBe("failed")
+    expect((await bodyOf(await publish(f.deps({ evidenceCapability, reviewChecks: checks })))).evidence?.state).toBe("failed")
     f.github()
     const calls = [...f.actions]
-    const resume = await publish(f.deps({ token: async () => undefined, reviewChecks: checks }), { requestID })
+    const resume = await publish(f.deps({ evidenceCapability, token: async () => undefined, reviewChecks: checks }), { requestID })
     expect(resume.status).toBe(200)
     const body = await bodyOf(resume)
     expect(body.publication).toMatchObject({ requestID })
@@ -565,6 +639,141 @@ describe("reviewed publication evidence (R2-9.8b)", () => {
     expect(f.comments).toHaveLength(0)
     expect(f.actions).not.toContain("list evidence")
   })
+
+  test("defaults review evidence off without GitHub calls and reports disabled status", async () => {
+    const absent = fixture()
+    absent.github()
+    const absentBody = await bodyOf(await publish(absent.deps({
+      reviewChecks: async () => [retainedCheck({ argv: ["bun", "test"] })],
+    })))
+    expect(absentBody.publication).toMatchObject({ requestID, commit: headCommit })
+    expect(absentBody.evidence).toEqual({ state: "disabled", commit: headCommit, tree, commentURL: null })
+    expect(absent.comments).toHaveLength(0)
+    expect(absent.store.has("workspaceReviewEvidence")).toBe(false)
+    expect(absent.actions).not.toContain("list evidence")
+    expect(absent.actions).not.toContain("write evidence")
+    expect(absent.actions.filter((action) => action === "push")).toHaveLength(1)
+    expect(absent.actions.filter((action) => action === "create draft")).toHaveLength(1)
+
+    const optedOut = fixture()
+    optedOut.github()
+    const optedOutDeps = optedOut.deps({
+      evidenceCapability: async () => ({ enabled: false, login: "fixture" }),
+      reviewChecks: async () => [retainedCheck({ argv: ["bun", "test"] })],
+    })
+    expect((await bodyOf(await publish(optedOutDeps))).evidence?.state).toBe("disabled")
+    const statusBody = await bodyOf(await status(optedOutDeps))
+    expect(statusBody.evidence).toEqual({ state: "disabled", commit: headCommit, tree, commentURL: null })
+    expect(optedOut.comments).toHaveLength(0)
+    expect(optedOut.actions).not.toContain("list evidence")
+  })
+
+  test("isolates evidence permission failures and retries one comment after access is fixed", async () => {
+    for (const failure of [{ evidenceListStatus: 403 }, { evidenceWriteStatus: 403 }]) {
+      const f = fixture()
+      f.github(failure)
+      const deps = f.deps({
+        evidenceCapability,
+        reviewChecks: async () => [retainedCheck({ argv: ["bun", "test"] })],
+      })
+      const first = await publish(deps)
+      expect(first.status).toBe(200)
+      const body = await bodyOf(first)
+      expect(body.publication).toMatchObject({ requestID, commit: headCommit })
+      expect(body.evidence).toEqual({
+        state: "failed", commit: headCommit, tree, commentURL: null, reason: "permission_denied",
+      })
+      expect(f.comments).toHaveLength(0)
+      expect(f.actions.filter((action) => action === "push")).toHaveLength(1)
+      expect(f.actions.filter((action) => action === "create draft")).toHaveLength(1)
+      f.github()
+      const retry = await publish(deps, { requestID })
+      expect(retry.status).toBe(200)
+      expect((await bodyOf(retry)).evidence).toEqual({
+        state: "delivered", commit: headCommit, tree,
+        commentURL: `${repository}/issues/5#issuecomment-41`,
+      })
+      expect(f.comments).toHaveLength(1)
+      expect(f.actions.filter((action) => action === "push")).toHaveLength(1)
+      expect(f.actions.filter((action) => action === "create draft")).toHaveLength(1)
+    }
+  })
+
+  test("classifies rate limits and outages as retryable without rolling back the draft", async () => {
+    for (const failure of [
+      { status: 429, rateLimited: true, reason: "rate_limited" },
+      { status: 502, rateLimited: false, reason: "unavailable" },
+    ]) {
+      const f = fixture()
+      f.github({ evidenceListStatus: failure.status, evidenceRateLimited: failure.rateLimited })
+      const deps = f.deps({
+        evidenceCapability,
+        reviewChecks: async () => [retainedCheck({ argv: ["bun", "test"] })],
+      })
+      const first = await publish(deps)
+      expect(first.status).toBe(200)
+      const body = await bodyOf(first)
+      expect(body.publication).toMatchObject({ requestID, commit: headCommit })
+      expect(body.evidence).toEqual({
+        state: "failed", commit: headCommit, tree, commentURL: null, reason: failure.reason,
+      })
+      f.github()
+      const retry = await publish(deps, { requestID })
+      expect((await bodyOf(retry)).evidence?.state).toBe("delivered")
+      expect(f.comments).toHaveLength(1)
+      expect(f.actions.filter((action) => action === "push")).toHaveLength(1)
+      expect(f.actions.filter((action) => action === "create draft")).toHaveLength(1)
+      expect(await readPublication(deps.storage)).toMatchObject({ requestID, commit: headCommit })
+    }
+  })
+
+  test("updates one comment when the same revision is published under another request ID", async () => {
+    const f = fixture()
+    f.github()
+    const deps = f.deps({
+      evidenceCapability,
+      reviewChecks: async () => [retainedCheck({ argv: ["bun", "test"] })],
+    })
+    expect((await bodyOf(await publish(deps))).evidence?.state).toBe("delivered")
+    const firstCommentID = f.comments[0]?.id
+    const second = await publish(deps, {
+      ...input, requestID: otherID, revision: { ...revision, remoteHead: headCommit },
+    })
+    expect(second.status).toBe(200)
+    expect((await bodyOf(second)).evidence).toMatchObject({ state: "delivered", commit: headCommit, tree })
+    expect(f.comments).toHaveLength(1)
+    expect(f.comments[0]?.id).toBe(firstCommentID)
+    expect(f.comments[0]?.body).toContain(`aboiteau-review-evidence:${otherID}:${headCommit}`)
+    expect(f.comments[0]?.body).toContain(`aboiteau-review-evidence-revision:${baseCommit}:${headCommit}:${tree}`)
+    expect(f.actions.filter((action) => action === "create draft")).toHaveLength(1)
+  })
+
+  test("delivers retained evidence only after the owner opts in and retries the same publication", async () => {
+    const f = fixture()
+    f.github()
+    let enabled = false
+    const deps = f.deps({
+      evidenceCapability: async () => ({ enabled, login: "fixture" }),
+      reviewChecks: async () => [retainedCheck({ argv: ["bun", "test"] })],
+    })
+    const first = await publish(deps)
+    expect((await bodyOf(first)).evidence?.state).toBe("disabled")
+    expect(f.comments).toHaveLength(0)
+    expect((await bodyOf(await status(deps))).evidence).toEqual({
+      state: "disabled", commit: headCommit, tree, commentURL: null,
+    })
+    enabled = true
+    expect((await bodyOf(await status(deps))).evidence).toEqual({
+      state: "pending", commit: headCommit, tree, commentURL: null,
+    })
+    const retry = await publish(deps, { requestID })
+    expect(retry.status).toBe(200)
+    expect((await bodyOf(retry)).evidence?.state).toBe("delivered")
+    expect(f.comments).toHaveLength(1)
+    expect(f.actions.filter((action) => action === "push")).toHaveLength(1)
+    expect(f.actions.filter((action) => action === "create draft")).toHaveLength(1)
+  })
+
 })
 
 test("publication access returns the original credential without retaining it in reusable memory", () => {

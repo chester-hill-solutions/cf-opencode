@@ -1,11 +1,12 @@
-import { afterEach, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createExecutionContext, env, evictDurableObject, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test"
 import { Conversation } from "../src/conversation"
 import { ConversationSlackAdapter, type SlackEventRequest } from "../src/conversation/slack-adapter"
 import worker from "../src/index"
 import { readPublication } from "../src/conversation/workspace-publish"
 import { ConversationStore } from "../src/state"
-import { GITHUB_TOKEN_KEY } from "../src/vault"
+import { DEFAULT_AGENT } from "../src/vault"
+import { conversationKey } from "../src/tenancy"
 import { buildWorkspaceRevisionSnapshot } from "../src/workspace-revision-snapshot"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import type { WorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
@@ -15,8 +16,11 @@ import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/account
 import { runAlarmToRest } from "./helpers/alarms"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { signedSlackEvent } from "./helpers/slack-events"
+import { seedTenantBinding } from "./helpers/tenancy-fixtures"
+import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 import { completeReviewedCheck, reviewedCheckConfiguration } from "./helpers/slack-reviewed-checks"
 import { mockWorkspacePublication } from "./helpers/workspace-publication"
+import { enableGithubReviewEvidence, putGithubCodeCredential } from "./helpers/github-code-credential"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { usageLogResponse } from "./helpers/usage-log"
 
@@ -24,6 +28,12 @@ const runID = crypto.randomUUID()
 const channel = `C${runID.replaceAll("-", "").slice(0, 12).toUpperCase()}`
 let thread: string
 let key: string
+
+let apiToken = ""
+beforeEach(async () => {
+  await seedTenantBinding(env, { teamID: "TREVIEWED", channelID: channel, agent: DEFAULT_AGENT })
+  apiToken = await issueTestTenantKey(env, tenantKeyScope(DEFAULT_AGENT.tenantID, DEFAULT_AGENT.agentID), undefined, "reviewed draft fixture")
+})
 const user = "UOPERATOR"
 const token = `gho_${"a".repeat(36)}`
 const slackToken = `xoxb-${"1".repeat(40)}`
@@ -80,7 +90,7 @@ async function sendPublish(eventID: string, snapshot: WorkspaceCheckSnapshot, re
 async function setup(timestamp: string) {
   // Each scenario owns a separate mailbox and conversation, including alarm claims.
   thread = timestamp
-  key = `${channel}:${thread}`
+  key = conversationKey(DEFAULT_AGENT, `${channel}:${thread}`)
   const github = mockWorkspacePublication({ ...selection, token, retainDraft: true, slack: { channel, threadTs: thread, botToken: slackToken } })
   const conversation = env.CONVERSATION.getByName(key)
   const calls: string[] = [], replies: string[] = [], dispatchReceipts: string[] = [], pushedCommits: string[] = []
@@ -105,15 +115,18 @@ async function setup(timestamp: string) {
   async function appendUsageTurn(message: Record<string, unknown>) {
     const response = usageLogResponse("https://container/api/experimental/session/ses_existing/log?after=0", "ses_existing", [message])
     const lines = (await response.text()).split("\n")
+    const offset = usageSequence
+    let next = usageSequence
     for (const line of lines) {
       if (!line.startsWith("data: ")) continue
       const entry = JSON.parse(line.slice(6)) as Record<string, unknown>
       if (entry.type === "log.synced") continue
       const durable = entry.durable as { seq: number }
-      durable.seq += usageSequence
-      usageSequence = durable.seq
+      durable.seq += offset
+      next = Math.max(next, durable.seq)
       usageEvents.push(entry)
     }
+    usageSequence = next
   }
   async function publishReviewed(request: Request) {
     const input = await request.json<{ revision: { commit: string; tree: string; base: string; bindingID: string } }>()
@@ -231,10 +244,8 @@ async function setup(timestamp: string) {
 
     await attach(instance)
   })
-  const saved = await env.SETTINGS.getByName("global").fetch("https://settings/secrets/put", {
-    method: "POST", body: JSON.stringify({ key: GITHUB_TOKEN_KEY, value: token }),
-  })
-  expect(saved.status).toBe(200)
+  await putGithubCodeCredential(env, DEFAULT_AGENT, selection.repository, token)
+  await enableGithubReviewEvidence(env, DEFAULT_AGENT)
   async function snapshot(parentCommit: string): Promise<WorkspaceCheckSnapshot> {
     if (!workspaceBinding) throw new Error("Synthetic workspace repository is not bound")
     currentSnapshot = await buildWorkspaceRevisionSnapshot(workspaceBinding, parentCommit, crypto.randomUUID(), [...workingFiles.values()])
@@ -246,7 +257,7 @@ async function setup(timestamp: string) {
 }
 
 async function loseAcknowledgement(eventID: string, attach: (instance: Conversation) => Promise<void>, diagnostics: () => unknown) {
-  const mailbox = env.SETTINGS.getByName(`slack-intake:${key}`)
+  const mailbox = env.SETTINGS.getByName(`slack-intake:${channel}:${thread}`)
   expect(await sendOrdinary(eventID)).toBe(200)
   const received = await mailbox.fetch(`https://settings/slack/intake?key=${encodeURIComponent(key)}`)
   const initial = await received.json<{ deliveries: IntakeDelivery[] }>()
@@ -330,7 +341,7 @@ async function settleActiveTurn(conversation: ReturnType<typeof env.CONVERSATION
 }
 
 async function completeSlackCheck(eventID: string, snapshot: WorkspaceCheckSnapshot, expectedContent: string, replies: string[]) {
-  const mailbox = env.SETTINGS.getByName(`slack-intake:${key}`)
+  const mailbox = env.SETTINGS.getByName(`slack-intake:${channel}:${thread}`)
   expect(await sendWorkspaceEvent(eventID, `<@UBOT> !check ["bun","--no-env-file","--no-install","test"]`)).toBe(200)
   await deliverMailbox(mailbox, eventID)
   const requestID = await workspaceCheckRequestID(key, eventID)
@@ -355,7 +366,7 @@ it("carries one signed Slack conversation through exact checks and a revised dra
   const { turnID } = await loseAcknowledgement(intakeEventID, attach, () => ({ calls, replies, prompts: promptCount(), dispatchReceipts }))
   expect(promptCount()).toBe(1)
   const conversation = env.CONVERSATION.getByName(key)
-  const mailbox = env.SETTINGS.getByName(`slack-intake:${key}`)
+  const mailbox = env.SETTINGS.getByName(`slack-intake:${channel}:${thread}`)
   const refusedPublishEventID = `Ev-reviewed-publish-busy-${runID}`
   expect(await sendPublish(refusedPublishEventID, { commit: "b".repeat(40), tree: "c".repeat(40) } as WorkspaceCheckSnapshot, null)).toBe(200)
   await deliverMailbox(mailbox, refusedPublishEventID)
@@ -386,7 +397,7 @@ it("carries one signed Slack conversation through exact checks and a revised dra
 
   setStagedContent(secondContent, "Revise the README with the approved follow-up.")
   const revisionResponse = await SELF.fetch(`https://harness.test/api/conversations/${key}/messages`, {
-    method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+    method: "POST", headers: { authorization: `Bearer ${apiToken}`, "content-type": "application/json" },
     body: JSON.stringify({ text: "Revise the README with the approved follow-up.", idempotencyKey: `reviewed-revision-${runID}`,
       revision: { bindingID: revision.bindingID, base: revision.base, commit: firstSnapshot.commit, tree: firstSnapshot.tree, remoteHead: firstSnapshot.commit } }),
   })
@@ -412,7 +423,7 @@ it("carries one signed Slack conversation through exact checks and a revised dra
 
   const secondCheckID = await completeSlackCheck(`Ev-reviewed-check-revised-${runID}`, secondSnapshot, secondContent, replies)
   expect(secondCheckID).not.toBe(firstCheckID)
-  const reviewed = await SELF.fetch(`https://harness.test/api/conversations/${key}/workspace/review`, { headers: { authorization: "Bearer test-token" } })
+  const reviewed = await SELF.fetch(`https://harness.test/api/conversations/${key}/workspace/review`, { headers: { authorization: `Bearer ${apiToken}` } })
   expect(reviewed.status).toBe(200)
   expect(await reviewed.json()).toMatchObject({
     head: { commit: secondSnapshot.commit, tree: secondSnapshot.tree },
@@ -483,7 +494,7 @@ it("composes intake, preview, server-resolved publish and client recovery (PE-3)
   const content = "# Reviewed workspace\n\nPE-3 composed episode content.\n"
   setStagedContent(content, event.text)
   const conversation = env.CONVERSATION.getByName(key)
-  const mailbox = env.SETTINGS.getByName(`slack-intake:${key}`)
+  const mailbox = env.SETTINGS.getByName(`slack-intake:${channel}:${thread}`)
   const intakeID = `Ev-pe3-intake-${runID}`
   const { turnID } = await loseAcknowledgement(intakeID, attach, () => ({ calls, replies, prompts: promptCount(), dispatchReceipts }))
   await complete()
@@ -497,15 +508,18 @@ it("composes intake, preview, server-resolved publish and client recovery (PE-3)
   await deliverMailbox(mailbox, previewID)
   const threadText = () => replies.join("\n")
   expect(promptCount()).toBe(promptsBefore)
-  expect(threadText()).toContain(`candidate \`${snap.commit.slice(0, 7)}\``)
+  await vi.waitFor(() => expect(threadText()).toContain("Candidate commit " + "`" + snap.commit + "`"), { timeout: 2_000 })
+  expect(threadText()).toContain("tree " + "`" + snap.tree + "`")
   expect(threadText()).toContain(checkID.slice(0, 8))
   expect(threadText()).toContain("passed")
   expect(threadText()).toContain("Verification gaps:")
-  expect(threadText()).toContain("!publish now")
+  expect(threadText()).toContain("!publish confirm")
   expect(threadText()).toContain("exact reviewed revision")
   expect(pushedCommits).toEqual([])
+  const confirmationID = /!publish confirm ([0-9a-f-]{36})/.exec(threadText())?.[1]
+  expect(confirmationID).toBeTruthy()
   const nowID = `Ev-pe3-now-${runID}`
-  expect(await sendWorkspaceEvent(nowID, "<@UBOT> !publish now")).toBe(200)
+  expect(await sendWorkspaceEvent(nowID, `<@UBOT> !publish confirm ${confirmationID}`)).toBe(200)
   await deliverMailbox(mailbox, nowID)
   await vi.waitFor(async () => {
     const publication = await runInDurableObject(conversation, (_instance, state) => readPublication(state.storage))
@@ -514,9 +528,9 @@ it("composes intake, preview, server-resolved publish and client recovery (PE-3)
   expect(pushedCommits).toEqual([snap.commit])
   expect(github.draft()).toMatchObject({ number: 12, draft: true, head: { sha: snap.commit } })
   expect(promptCount()).toBe(promptsBefore)
-  expect(threadText()).toContain(`${selection.repository}/pull/12`)
+  await vi.waitFor(() => expect(threadText()).toContain(`${selection.repository}/pull/12`), { timeout: 5_000 })
   const read = await SELF.fetch(`https://harness.test/api/conversations/${key}/turns/${turnID}`, {
-    headers: { authorization: "Bearer test-token" },
+    headers: { authorization: `Bearer ${apiToken}` },
   })
   expect(read.status).toBe(200)
   const body = await read.json() as { turn: { id: string; state: string; accounting: { state: string }; cancellation: { requested: boolean; observedStop: boolean; settled: boolean }; recovery: { available: boolean } } }

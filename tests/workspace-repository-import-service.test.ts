@@ -59,7 +59,6 @@ describe("private repository import service boundary", () => {
         access_key_id: "fixture-access", secret_access_key: "fixture-secret",
       },
       binding,
-      githubToken: () => { tokenReads++; return "server-side-github-token" },
     }
     let resolutions = 0
     const handler = createWorkspaceRepositoryImportHandler({
@@ -86,7 +85,6 @@ describe("private repository import service boundary", () => {
         access_key_id: "fixture-access", secret_access_key: "fixture-secret",
       },
       binding,
-      githubToken: () => { tokenReads++; return "server-side-github-token" },
     }
     const handler = createWorkspaceRepositoryImportHandler({
       peerToken: token,

@@ -1,17 +1,19 @@
 import { backend } from "./blood/backend"
+import type { GithubAppEnv } from "./github-app"
 import type { BrowserContainerSource } from "./browser-mcp"
+import type { WorkspaceFeatureEnv } from "./workspace-features"
 
-export interface Env extends BrowserContainerSource {
+export interface Env extends BrowserContainerSource, WorkspaceFeatureEnv, GithubAppEnv {
   /** Scoped inbound API. Off unless enabled for trusted or brokered agents, model or both. */
   PROVIDER_CHANNEL_MODES?: string
-  /** First provider-proxy credential; read by the Worker entrypoint only. */
-  PROVIDER_PROXY_API_KEY?: string
   /** Durable pending-message capacity, integer 1..100; default 10. */
   QUEUE_LIMIT?: string
   /** Decision model for the post-turn memory filter. All three or none; no host in code. */
   DECISION_URL?: string
   DECISION_API_KEY?: string
   DECISION_MODEL?: string
+  /** Operator price card and token caps for the optional memory decision filter; absent disables model calls. */
+  DECISION_PROVIDER_PRICE?: string
   /** Slack adapter is optional; without these the Slack routes return 503. */
   SLACK_SIGNING_SECRET?: string
   SLACK_BOT_TOKEN?: string
@@ -42,13 +44,13 @@ export interface Env extends BrowserContainerSource {
   SETTINGS: DurableObjectNamespace<import("./settings-do").Settings>
   WORKSPACE_REPO?: string
   WORKSPACE_BRANCH?: string
-  /** Enable only after both deployed conversation images support exact starting commits. */
-  WORKSPACE_PINNED_STARTS?: string
   /** Optional trusted host that imports selected repositories into durable Stow. */
   WORKSPACE_IMPORTER?: Fetcher
   /** Dedicated private peer credential for WORKSPACE_IMPORTER; never a public API token. */
   WORKSPACE_IMPORTER_PEER_TOKEN?: string
   OPENCODE_MODEL: string
+  /** Disposable staging only: exact "g1c-v1" loads the zero-inference G1-C model fixture. */
+  G1_SYNTHETIC_PROVIDER?: string
   POLL_SECONDS: string
   /** Exact DO key allowed to select the isolated event-retention canary image. */
   EVENTED_CANARY_KEY?: string
@@ -61,16 +63,12 @@ export interface Env extends BrowserContainerSource {
   CHECKPOINTS: R2Bucket
   /** Optional D1 database holding tenants, agents and channel bindings. Bound means strict. */
   TENANCY?: import("./tenancy").TenancyDatabase
-  /** Explicit migration switch: "legacy" keeps unbound Slack channels on legacy keys. */
-  TENANCY_MODE?: string
   /** Test seam: route container calls to an HTTP origin instead of ctx.container. */
   CONTAINER_URL?: string
-  /** Bearer token for the HTTP/SSE adapter. */
-  API_TOKEN?: string
+  /** Operator-only bearer token for provisioning, health and global routes. Tenant routes use hashed API keys. */
+  OPERATOR_TOKEN?: string
   /** Opt in to the MCP connector; absent means the route does not exist. */
   MCP_ENABLED?: string
-  /** MCP bearer token; falls back to API_TOKEN so it can be revoked alone. */
-  MCP_TOKEN?: string
   /** Optional JSON secret containing expiring, scoped branch delegations. */
   BRANCH_MCP_GRANTS?: string
   /** Better Auth signing secret, at least 32 characters. Never commit a value. */
@@ -150,6 +148,8 @@ export interface Env extends BrowserContainerSource {
   ALERT_CHANNEL?: string
   /** Human-needed alerts go here only; the routine channel is ALERT_CHANNEL. */
   ESCALATION_CHANNEL?: string
+  /** Pilot mode: "1" active, "paused" explicit operator containment, absent/other default off. */
+  VAULT_GITHUB_CONSENT?: string
   /** 64 hex characters; encrypts provider and GitHub credentials at rest. */
   VAULT_MASTER_KEY?: string
   /** Comma separated retained secrets; read-only, used to decrypt older archives. */

@@ -16,7 +16,7 @@ const env = {
 test("feedback getters short-circuit before branch, collision, public read and reporter access", () => {
   function unexpected(): never { throw new Error("unexpected getter") }
   expect(feedbackRepository({ HARNESS_FEEDBACK_REPOSITORY: "a/b.GIT", get HARNESS_FEEDBACK_BASE_BRANCH() { return unexpected() } })).toBeUndefined()
-  expect(feedbackReportToken({ HARNESS_FEEDBACK_REPORT_TOKEN: "short", get API_TOKEN() { return unexpected() } })).toBeUndefined()
+  expect(feedbackReportToken({ HARNESS_FEEDBACK_REPORT_TOKEN: "short", get OPERATOR_TOKEN() { return unexpected() } })).toBeUndefined()
   expect(feedbackVerificationConfig({ ...env, get HARNESS_FEEDBACK_PUBLIC_ISSUE_READ() { return unexpected() } })?.token).toBe("synthetic")
   const work = { ...env, get HARNESS_FEEDBACK_REPORTERS() { return unexpected() } }
   expect(feedbackRuntimeEnvironment(work, "harness-feedback:123:4")).toEqual({ HARNESS_FEEDBACK_AGENT: "1" })
@@ -25,11 +25,11 @@ test("feedback getters short-circuit before branch, collision, public read and r
 
 test("report token collisions read every peer in order and preserve own undefined verification token", () => {
   const reads: string[] = []
-  const observed = new Proxy({ ...env, API_TOKEN: token }, {
+  const observed = new Proxy({ ...env, OPERATOR_TOKEN: token }, {
     get(target, key) { reads.push(String(key)); return Reflect.get(target, key) },
   })
   expect(feedbackReportToken(observed)).toBeUndefined()
-  expect(reads).toEqual(["HARNESS_FEEDBACK_REPORT_TOKEN", "API_TOKEN", "MCP_TOKEN", "CHECK_COLLECTOR_TOKEN",
+  expect(reads).toEqual(["HARNESS_FEEDBACK_REPORT_TOKEN", "OPERATOR_TOKEN", "CHECK_COLLECTOR_TOKEN",
     "HARNESS_FEEDBACK_GITHUB_TOKEN", "HARNESS_FEEDBACK_WEBHOOK_SECRET"])
   const publicRead = { ...env, HARNESS_FEEDBACK_GITHUB_TOKEN: undefined, HARNESS_FEEDBACK_PUBLIC_ISSUE_READ: "1" }
   expect(feedbackVerificationConfig(publicRead)).toStrictEqual({ repository: "https://github.com/owner/repo", baseBranch: "main", token: undefined })

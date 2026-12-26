@@ -46,7 +46,7 @@ function fixture(fault = "") {
       count = value
     },
   } }
-  return { trace, admit: (consume: boolean) => broker.brokerAdmission({ json: async () => ({ key, consume }) }, ctx, env) }
+  return { trace, admit: (consume: boolean, admission?: string) => broker.brokerAdmission({ json: async () => ({ key, consume, admission }) }, ctx, env) }
 }
 
 test("broker probes share the cap; only consumption writes the independent counter", async () => {
@@ -58,6 +58,15 @@ test("broker probes share the cap; only consumption writes the independent count
   expect((await admit(true)).status).toBe(200)
   expect((await admit(false)).status).toBe(403)
   expect(trace).toEqual([...reads, ...reads, "broker-calls:8", ...reads])
+})
+
+test("an explicit recheck confirms the last slot without charging twice", async () => {
+  const { trace, admit } = fixture()
+  expect((await admit(false, "consume")).status).toBe(200)
+  expect((await admit(true, "recheck")).status).toBe(200)
+  expect((await admit(false, "check")).status).toBe(403)
+  expect((await admit(true, "unknown")).status).toBe(403)
+  expect(trace.filter(step => step.startsWith("broker-calls:"))).toEqual(["broker-calls:8"])
 })
 
 test("authorization precedes fresh reads and a failed write never returns proof", async () => {

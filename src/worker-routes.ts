@@ -1,6 +1,8 @@
 /** Host effects for the shared Worker route decisions in worker_routes.blood. */
 import { backend } from "./blood/backend"
 import { conversationPath, interactionPlan } from "./blood/api-worker-routes"
+import { extensionOwnerHeader, extensionPrefix } from "./conversation/work-extension"
+import { BROWSER_QUESTIONS_HEADER, type BrowserQuestionAccess } from "./questions"
 import { bearerAuthorized } from "./control-auth"
 import type { Env } from "./env"
 import { safeDecode } from "./conversation-key"
@@ -12,7 +14,7 @@ export { KEY_PATTERN, safeDecode } from "./conversation-key"
 export type SettingsFetch = (path: string, body?: unknown, method?: string) => Promise<Response>
 
 /** Settings DO is global and owns the conversation registry. */
-export async function settingsDo(env: Pick<Env, "SETTINGS">, path: string, body?: unknown, method?: string): Promise<Response> {
+export async function settingsDo(env: { SETTINGS: { getByName(name: string): { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> } } }, path: string, body?: unknown, method?: string): Promise<Response> {
   const plan = step("settings", "", Number(body !== undefined) + 2 * Number(method !== undefined && method !== null))
   return env.SETTINGS.getByName("global").fetch(`https://settings${path}`, {
     method: plan.method === "explicit" ? method : plan.method,
@@ -53,19 +55,18 @@ export function alertsRoute(
 ): Promise<Response> | undefined {
   if (!step("alerts", parts[1])) return undefined
   const read = step("alertRead", request.method)
-  if (read !== "method") return settings(read.path)
+  if (read !== "method") return settings(read.path + url.search)
   const clear = step("alertClear", request.method)
   if (clear) return settings(clear.path + url.search, undefined, clear.method)
   return undefined
 }
 
-/** Shared bearer policy for the API routes served before the main table. */
-export function authorizeApiToken(request: Request, env: Pick<Env, "API_TOKEN">): Response | undefined {
-  const gate = step("token", "", Number(Boolean(env.API_TOKEN)))
-  const failure = gate === "verify"
-    ? step("verified", "", Number(bearerAuthorized(request.headers.get("authorization") ?? "", env.API_TOKEN ?? "")))
-    : gate
-  if (failure) return Response.json({ error: failure.error }, { status: failure.status })
+/** Shared operator bearer policy for operator-admin routes served before the main table. */
+export function authorizeApiToken(request: Request, env: Pick<Env, "OPERATOR_TOKEN">): Response | undefined {
+  if (!env.OPERATOR_TOKEN) return Response.json({ error: "OPERATOR_TOKEN is not configured", code: "operator_token_not_configured" }, { status: 503 })
+  if (!bearerAuthorized(request.headers.get("authorization") ?? "", env.OPERATOR_TOKEN)) {
+    return Response.json({ error: "unauthorized" }, { status: 401 })
+  }
   return undefined
 }
 
@@ -86,22 +87,35 @@ export function isConversationInteractionRequest(request: Request, url: URL): bo
   return scoped && interactionPlan(request.method, suffix) !== null
 }
 
+const questionsPath = "/questions"
+
+async function stampExtension(headers: Record<string, string>, path: string, load?: () => Promise<string | undefined>) {
+  if (headers[BROWSER_QUESTIONS_HEADER] !== "manager" || !load) return
+  if (path !== questionsPath && !path.startsWith("/questions/" + extensionPrefix)) return
+  const owner = await load()
+  if (owner) headers[extensionOwnerHeader] = owner
+}
+
 /** The shared API gate authorizes the tenant and checks CSRF before this handler runs. */
 export async function conversationInteractionsRoute(
   request: Request,
   suffix: string[],
   conversation: ConversationHandle,
-  record: () => void,
+  { record, questions, callerHeaders, extensionOwner }: { record(): void; extensionOwner?(): Promise<string | undefined>; questions?: BrowserQuestionAccess; callerHeaders?: Record<string, string> },
 ): Promise<Response | undefined> {
   const plan = interactionPlan(request.method, suffix)
   if (!plan) return undefined
   record()
+  const headers: Record<string, string> = { ...(request.method === "POST" ? callerHeaders ?? {} : {}) }
+  if (questions && suffix[0] === "questions") headers[BROWSER_QUESTIONS_HEADER] = questions
+  const body = request.method === "POST" ? await request.text() : undefined
+  await stampExtension(headers, plan.url.slice("https://conversation".length), extensionOwner)
   const forward = step("forward", request.method)
-  if (forward === "fetch") return conversation.fetch(plan.url)
+  if (forward === "fetch") return conversation.fetch(plan.url, { headers })
   return conversation.fetch(plan.url, {
     method: forward.method,
-    headers: forward.headers,
-    body: await request.text(),
+    headers: { ...headers, ...forward.headers },
+    body,
   })
 }
 

@@ -4,6 +4,359 @@
 
 Operational notes for the Cloudflare deployment with strict tenant routing.
 
+## Private offline installation rehearsal (#475)
+
+For a designated fresh non-Cloudflare Linux host, use the separate
+[clean-host provisioning and qualification acceptance](clean-host-acceptance.md)
+procedure. It defines persistent `aboiteau:aboiteau` account/state
+provisioning, bundle verification/install, rendered versus staged unit
+layouts, Caddy/offline certificate trust, start/enable/check, TLS
+trust/refusal/rate-limit/SSE-heartbeat/disconnect/retention checks,
+restart/SIGKILL/graceful stop, upgrade/rollback state and inode preservation,
+backup/restore with unresolved-hold handling, deletion/teardown, evidence
+collection and the pass/fail/not-run acceptance checklist. The 2026-12-19 designated Ubuntu 24.04 systemd host rerun
+[host evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md) records **25
+Pass including CH-01 Pass under operator-authorized scope variance dated
+2026-12-19** (standard fresh, dedicated, internet-isolated host prerequisites
+are not claimed: reused non-air-gapped workstation, reversible quarantine of
+Cloudflare artifacts, observed unit-level systemd BPF isolation), **CH-05/CH-25
+Not run** (not chosen), and **CH-24 Not run (blocked until a hold-bearing
+standalone release exists)**, after reversible quarantine of the host's
+Cloudflare artifacts into
+`/var/tmp/aboiteau-cloudflare-quarantine-2026-12-19/` and owner-authorized
+unit-level BPF isolation attestation (no host-level air-gap/firewall claimed);
+CH-23 restored-inode evidence now recorded; measured clean teardown. Earlier
+first run failed CH-01/CH-23 before those fixes and quarantine. No roadmap gate
+change; #475 gate is not moved and owning-team review remains separate. The
+distinct container/PaaS (Railway) profile for the synthetic fixture is described in
+[container-profile-acceptance.md](container-profile-acceptance.md); it does
+not qualify the systemd host checklist or claim #456 durability / #455
+custody.
+
+Use a disposable, unprivileged Linux x64 or arm64 glibc host with egress
+blocked. This fixture serves loopback health and exercises private SQLite
+state. It has **no tenants or accounts**. Stop the foreground process before
+installing, checking, switching or rolling back. Keep an approved copy of
+each release outside the install root. Never reuse production state.
+
+### Build and verify
+
+On a matching isolated builder use trusted Bun 1.4.5, `readelf`, `cc`, the
+reviewed source revision and its frozen dependency cache. Start with empty
+output paths under a private directory. No network fetch is required.
+
+```sh
+umask 077
+work=$(mktemp -d)
+first=$work/first
+next=$work/next
+bun install --offline --frozen-lockfile --ignore-scripts
+bun --no-env-file --no-install scripts/standalone-install/build.ts "$first" 0.1.0
+bun --no-env-file --no-install scripts/standalone-install/build.ts "$next" 0.1.1
+bun --no-env-file --no-install scripts/standalone-install/rehearse.ts "$first" "$next" offline
+bun --no-env-file --no-install scripts/standalone-install/rehearse.ts "$first" "$next" loopback
+# On an isolated Ubuntu systemd host with passwordless sudo:
+bun --no-env-file --no-install scripts/standalone-install/activate.ts "$first"
+```
+
+The two fixture versions use the same source and state format. The first
+rehearsal uses the [socket-denial guard](../scripts/portability/offline-network.c)
+for each install, check and switch, with fresh working, home and cache
+directories. The second keeps that guard for install, check, switch and
+rollback, and starts the executable on 127.0.0.1:8787 under the
+[loopback guard](../scripts/portability/loopback-network.c), which allows
+inbound loopback sockets and response writes but denies `connect`, `sendmmsg`,
+`io_uring_setup` and datagram sockets. Reserve port 8787 in an isolated
+loopback-only environment. Both run sequentially against two empty roots,
+verify executable digests and check the SQLite inode and maintenance cursor
+after each change.
+
+`manifest.json` covers every payload file, including strict
+`provenance.json` (source revision and clean-tree assertion, builder Bun/
+SQLite/glibc details, lockfile digests, payload digest and build commands;
+reproducibility remains `not_run` for a single build), CycloneDX 1.5
+`sbom.cdx.json` (generator/scope/limits, executable, Bun, SQLite and pinned
+package inventory; package hashes cover `package.json` metadata and SQLite has
+no recorded hash) and human `RELEASE-NOTES.md` (data compatibility, enabled/
+disabled capabilities, security fixes). `components.json` records the builder
+Bun digest, SQLite version and bundled package versions/licenses and hashes.
+Verify the release source, manifest digest **and payload** against an
+independently authenticated build receipt before running even the installer.
+Self-verification detects corruption, not a substituted publisher.
+
+The detached `manifest.sig.json` sidecar lives outside the measured bundle and
+is ES256 over the exact raw manifest bytes, with `keyId` as SHA-256 of the DER
+SPKI public key, `issuedAt`, `subjectDigest` and a base64url signature. Sign a
+prebuilt bundle offline with a protected 0600 PKCS#8 key file (or pipe the key
+on stdin); never pass private key material in argv, environment, logs or
+evidence:
+
+```sh
+# Offline signing on the trusted builder, sidecar outside the bundle:
+bun --no-env-file --no-install scripts/standalone-install/attest.ts sign \
+  "$first" "$work/first.sig.json" --key-file "$OFFLINE_SIGNING_KEY_0600"
+# Or pipe the key on stdin:
+# bun --no-env-file --no-install scripts/standalone-install/attest.ts sign \
+#   "$first" "$work/first.sig.json" < "$OFFLINE_SIGNING_KEY_STDIN"
+# Independent verification against an out-of-band trust anchor:
+bun --no-env-file --no-install scripts/standalone-install/attest.ts verify \
+  "$first" "$work/first.sig.json" "$work/release-trust.json"
+```
+
+The trust file is strict `schemaVersion: 1` with active/revoked ES256 keys and
+validity windows, delivered over a channel independent of the bundle; never
+embed it in the bundle or trust a key on first use. The standalone installer
+also accepts attested commands (`verify BUNDLE SIGNATURE TRUST` and
+`install ROOT BUNDLE SIGNATURE TRUST`) and refuses tampered documents,
+unsigned or mismatched signatures, wrong keys, unknown fields and revoked,
+expired or not-yet-valid trust before activation. The legacy two-argument
+`install ROOT BUNDLE` remains an integrity-only fixture path for the existing
+loopback rehearsal, not a production qualification path.
+
+**Limits:** local tests use an ephemeral test/rehearsal key only. No production
+signing key, key-custody ceremony, published trust anchor, Linux build run,
+hosted CI run or real signed production release exists yet; real signed
+production release and key custody remain **Not run**. Keep this fixture
+private pending third-party notice review and Linux qualification.
+
+### Operate without a checkout
+
+Transfer both verified trees intact (including executable modes). Set
+`first`, `next` and `root` to absolute paths under a trusted private parent.
+Use a new empty 0700 root. The executable embeds Bun and the package matrix.
+
+```sh
+"$first/bin/aboiteau" install "$root" "$first"
+"$first/bin/aboiteau" install "$root" "$first"   # changed: false
+app=$root/current/bin/aboiteau
+"$app" inspect "$root"
+"$app" check "$root"
+"$app" service "$root"                           # rendered systemd unit (JSON)
+STATE_DIRECTORY="$root/state" "$app"             # foreground; stop with Ctrl-C
+"$next/bin/aboiteau" install "$root" "$next"
+"$app" check "$root"                            # recovered: true
+"$app" rollback "$root"
+"$app" check "$root"                            # previous executable, same state
+```
+
+`inspect` is read-only. On failure check the reported layout, ownership,
+manifest and state version before retrying. Never delete an interrupted
+`.release-lock` automatically. Preserve it and the installation for operator
+review. Keep directories and executables 0700, state files 0600. There are
+no service credentials. A missing database must be investigated, not reset.
+`check` performs in-process health, a local synthetic signup limit (429
+before sending to the discard-only EmailSender), and a maintenance transaction.
+It does not exercise Better Auth. UTC midnight maintenance expires one health
+sample; the persisted cursor coalesces downtime into one catch-up at startup.
+The foreground service rechecks every minute. No jobs or turns are dispatched.
+
+While running, `curl --noproxy '*' http://127.0.0.1:8787/health` returns `ok`.
+Only the exact authority is accepted; no client address claims are trusted.
+Inspect local stdout for generated request IDs and HTTP status only. See the
+[staged systemd and TLS policy](../deploy/standalone/README.md) for the
+separate service layout. Do not install those templates during rehearsal.
+
+### Loopback listener and service lifecycle
+
+The loopback rehearsal writes an owner-only `fixture-binding.json` inside the
+temporary state root and opts in with `ABOITEAU_FIXTURE_BINDING=1`. That profile
+is rehearsal-only: it binds one synthetic `rehearsal` tenant, never a
+production identity, and is refused unless the state root is a real owner-only
+0700 directory and the file is a regular single-link file owned by the current
+user with mode 0600, opened without following symlinks and rechecked on the
+opened descriptor. The packaged
+binary must serve `GET /health` as 200 `ok`; reject a foreign Host, foreign
+Origin and address-claim headers with 403; return 401 without opening an event
+stream for a missing or wrong bearer token; refuse the reader token on
+`POST /messages` with 403; return 404 for an unknown conversation; stream
+the `: connected` frame to an authorized reader (this loopback probe closes
+after `: connected`; the TLS rehearsal below waits for `: heartbeat`); and
+retain an accepted turn across SSE disconnect, SIGTERM (exit 0) and restart,
+with the SQLite inode unchanged and no listener left behind.
+
+`aboiteau service <root>` renders the installed systemd unit from the same
+template as `deploy/standalone/aboiteau.service`: non-root `aboiteau:aboiteau`,
+`ExecStart=<root>/current/bin/aboiteau` (no arguments), `Restart=on-failure`,
+`TimeoutStopSec=30s`, and systemd address/socket limits for loopback
+`127.0.0.1:8787` only. For an installer root, the unit renders
+`WorkingDirectory=<root>/state`, `Environment=STATE_DIRECTORY=<root>/state`
+and `ReadWritePaths=<root>/state`, matching the state directory the installer
+initializes and opening only that path for writing under `ProtectSystem=strict`.
+`StateDirectory=` stays a relative systemd name: the staged `/opt/aboiteau`
+template keeps `StateDirectory=aboiteau` (`/var/lib/aboiteau`). On a host,
+provision the non-login `aboiteau:aboiteau` account first, make
+`<root>/state` an owner-only directory owned by that account (a state path
+passed through `Environment` is not created by systemd), and give the account
+read/execute access to `<root>/current`; then install the rendered unit as
+`/etc/systemd/system/aboiteau.service`, run `systemctl daemon-reload` and
+`systemctl enable --now aboiteau.service`; check with
+`systemctl status aboiteau.service` (or `is-active`) and
+`journalctl -u aboiteau.service`; stop or restart with `systemctl stop` or
+`systemctl restart`. The activation rehearsal provisions a temporary non-login
+system account and primary group named `aboiteau` when neither exists, installs
+the verified bundle and state as that account through a sudo drop with the
+offline guard, renders the unit for `aboiteau:aboiteau`, and removes the unit,
+root, work tree, user and group on teardown. It fails closed if a
+`passwd`/`group` entry named `aboiteau` or any PID-derived artifact already
+exists, and verifies the user, group and work path are absent after cleanup.
+`serve` holds an owner-only `serve.lock` in the
+state directory; a dead-holder lock is reclaimed automatically, but if the old
+PID was reused by an unrelated process, remove `serve.lock` only after
+confirming no Aboiteau service is running. A malformed or unreadable
+`serve.lock` is refused without deletion; crash leftovers named
+`serve.lock.tmp-*` or `serve.lock.stale-*` may be removed once the service is
+stopped. The process reads `STATE_DIRECTORY` from
+the unit and never puts credentials in argv, unit text or logs. Keep the
+listener on 127.0.0.1 only; direct local callers can bypass TLS, so do not
+expose it.
+
+The Linux rehearsal statically validates the rendered unit (field checks plus
+`systemd-analyze verify` when present), probes `systemctl`/systemd availability
+and records the result truthfully in its JSON receipt, and qualifies the
+equivalent supervised foreground lifecycle from the unit's
+`ExecStart`/`WorkingDirectory`/`UMask`/`STATE_DIRECTORY`: start, health and SSE,
+a second concurrent instance exiting on the state-directory PID lock before
+listening or any maintenance write while the running instance stays healthy
+and retains its turn, SIGTERM exit 0, restart
+preserving state and inode, and teardown leaving no listener or child.
+
+The [systemd activation rehearsal](../scripts/standalone-install/activate.ts)
+runs after the loopback step in the same isolated Ubuntu CI step. It requires
+systemd PID 1 and passwordless sudo and fails closed if any PID-derived
+`/etc/systemd/system` unit, drop-in, enable-link or `/opt` root path already
+exists. It creates a temporary non-login `aboiteau` system user and group if neither
+exists, copies the verified bundle into a root-owned readable staging work
+tree, and runs the install through the offline guard as that account after a
+sudo drop, producing an `aboiteau:aboiteau`-owned owner-only temporary root
+and state under `/opt` (outside `ProtectHome` and `PrivateTmp`). It checks the
+CLI install receipt shape and version, renders the product unit with
+`aboiteau:aboiteau` and `statePath`, and installs it as a temporary system
+unit with a temporary drop-in that only adds
+`Environment=ABOITEAU_FIXTURE_BINDING=1` for the synthetic fixture. After setup
+and again after the lifecycle it re-reads the on-disk unit and drop-in, checks
+their content and SHA-256 digests against the rendered unit and fixture drop-in,
+and verifies the unit and drop-in are root:root 0644 with a root:root 0755
+drop-in directory. Before `systemctl enable --now` it checks that
+127.0.0.1:8787 is closed so a bind conflict fails clearly. It then checks health,
+authority and credential refusals, SSE and an accepted retained turn;
+`/proc` uid, gid and umask 0077; root, state and file uid/gid ownership and
+modes; and the `serve.lock` PID. It runs `systemctl restart` and verifies the
+turn and SQLite inode survive; sends SIGKILL to the main PID and verifies
+`Restart=on-failure` starts a new PID after `RestartSec=5s`, reclaims the stale
+lock and retains the turn; then runs `systemctl stop` and verifies exit 0 with
+no listener or lock. Teardown stops and disables the unit only after a privileged `systemctl show`
+confirms `ActiveState=inactive` and `MainPID=0`; if the unit cannot be confirmed
+inactive, destructive removal of the root, work tree and account is refused and
+reported. It removes only artifacts it actually created, treats
+not-loaded/not-found unit responses as benign during cleanup, explicitly removes
+any enable symlink and staging work tree, reconciles partially created account
+entries against the provisioned identity before removing the temporary
+`aboiteau` user and group without deleting pre-existing entries, reloads
+systemd and measures that the unit is not-found, no enable symlink, root, work
+tree, user or group remains, no process carries the ExecStart path and the
+listener is closed. Root, state-tree, lock and database checks run through
+privileged `sudo -n stat/find/cat` commands and refuse missing-or-permission
+ambiguity. The receipt records the account, unit and drop-in SHA-256 digests,
+lifecycle results and measured teardown results. The activation receipt itself
+does not qualify TLS/Caddy, proxy-scoped rate limits, SSE heartbeat keepalives
+or upgrades; the separate Caddy TLS rehearsal covers TLS termination and SSE
+keepalives in CI.
+
+### Caddy TLS termination rehearsal
+
+The [Caddy TLS rehearsal](../scripts/standalone-install/tls-rehearse.ts) runs
+as a separate Ubuntu CI step after the installer and activation step. It
+requires Linux, passwordless sudo and `openssl`; it fails closed if
+`/etc/aboiteau`, its temporary `/opt/aboiteau-tls-<pid>` work tree or its
+PID-derived temporary `aboiteau-tls-<pid>` user or group already exists.
+[`caddy-release.ts`](../scripts/standalone-install/caddy-release.ts) downloads
+the official Caddy 2.8.4 Linux tarball for amd64 or arm64 from GitHub Releases,
+verifies the pinned SHA-256 and the official SHA-512 checksum before
+extracting, requires the extracted `caddy` entry to be a regular, single-link,
+non-empty file rather than a symlink or directory, and accepts only the exact
+first-token version `v2.8.4`. The CI step also runs
+`tests/standalone-services.test.ts` with that binary on `PATH` so Caddy
+adaptation is checked instead of skipped.
+
+The rehearsal generates an offline RSA CA and leaf certificate with only DNS
+SAN `localhost` and serverAuth EKU, installs the exact staged `Caddyfile`
+(HTTP/1.1 and HTTP/2 only; HTTP/3 is disabled so Caddy opens no UDP/QUIC
+listener) and
+root-owned files at `/etc/aboiteau/tls/localhost.crt` (0644 root:root) and
+`/etc/aboiteau/tls/localhost.key` (0640 root:<temporary Caddy group>), and
+runs the pinned Caddy binary as the separate unprivileged temporary account
+with a private home. It fronts the packaged foreground controller installed
+from the freshly built bundle with the synthetic fixture binding on
+`127.0.0.1:8787`. It checks that a client without the offline CA is rejected
+and a trusted client reaches `https://localhost:8443/health`; health succeeds
+with absent or exact Origin; foreign Origins and `Forwarded`,
+`X-Forwarded-For`, `X-Real-IP` and `CF-Connecting-IP` claims get an empty
+403 from Caddy before the adapter; plain HTTP on 8443 returns 400 without a
+redirect; unauthenticated SSE is 401 JSON rather than an event stream; a
+developer submit through TLS is accepted and retained; the 61st request for one
+bearer credential returns 429 `RATE_LIMITED` while another credential still
+succeeds (credential scope, not client address); an authorized SSE stream
+receives `: connected` and `: heartbeat` through Caddy, with the heartbeat
+arrival timestamp measured from stream open and required to fall between 10
+and 20 seconds (the expected 15-second cadence, proof the stream survived
+Bun's default 10-second cutoff window); disconnecting leaves the accepted turn
+running; the Caddy admin port 2019 is closed; and captured Caddy output must
+begin with the exact pinned 3-line startup sequence ending in `redirected
+default logger` with `from: stderr` and `to: discard`, followed only by
+allowlisted `info`-level Caddy shutdown lines if any (any other line fails
+closed),
+while Caddy output and its private home contain no request paths, queries,
+bearer tokens, access log or persisted autosave config. The listener sets
+`idleTimeout` to 60 seconds (four 15-second heartbeat intervals) so the
+`: heartbeat` is not cut off by Bun's default 10-second idle timeout. Teardown
+deletes and verifies exact `getent` entries through the temporary account's
+attempted-provisioning flags and names even when provisioning failed partway
+(so a created group cannot leak or be reported clean), refuses destructive
+removal while an identified process remains, measures that both processes are
+gone and ports 8443, 8787 and 2019 are closed, and checks that the certificate
+files, `/etc/aboiteau`, work tree, and temporary account and group entries are
+gone. The receipt records these checks. No Caddy client-IP rate limiter is
+part of the contract; the adapter's per-credential limit is exercised through
+Caddy and spoofed client-address headers are refused.
+
+Qualified so far: macOS unit tests cover the fixture profile validation,
+loopback listener contract, unit rendering, dedicated account plan/validation,
+guarded sudo invocation shape and activation parser/name helpers, plus Caddy
+2.8.4 release pins/digest checks, strict first-token version matching,
+extraction symlink/regular-file guards, temporary TLS names, offline
+certificate configuration, installed certificate/key ownership modes, partial
+account provisioning cleanup and leftover reporting, heartbeat timing bounds,
+startup-only log classification and the listener idle timeout exceeding the
+SSE heartbeat interval. Caddy 2.8.4 adaptation was
+checked locally when Caddy is on `PATH`, and a local source-fixture probe
+against Caddy 2.8.4 reproduced the idle-stream cutoff and then received a
+`: heartbeat` at 15 seconds after the listener `idleTimeout` fix. The
+packaged-Linux loopback, supervised lifecycle, systemd activation, dedicated
+`aboiteau:aboiteau` account and Caddy TLS rehearsals are wired into Ubuntu CI;
+a hosted CI run of those rehearsal scripts remains pending. The
+[real-host clean-host acceptance](clean-host-acceptance.md) procedure is
+recorded separately in the 2026-12-19 Ubuntu systemd host rerun
+[evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md): **25 Pass including
+CH-01 Pass under operator-authorized scope variance dated 2026-12-19**
+(standard fresh, dedicated, internet-isolated host prerequisites not claimed);
+**CH-05/CH-25 Not run**; **CH-24 Not run (blocked until a hold-bearing
+standalone release exists)**. The ordinary test pass still lacks Caddy on
+`PATH`, so its adapter test skips unless the pinned TLS step supplies it. Still
+open: a hosted-Linux run of the activation and Caddy TLS rehearsals, plus #452
+restart/charge, #462, #465, #467, #456 authority and #194 handover. Host-level
+clean-host evidence does not move the #475 gate; owning-team review remains
+separate.
+
+Outbound services: none during service rehearsal. The bounded CI setup step
+downloads only the pinned Caddy 2.8.4 release tarball from GitHub Releases and
+verifies both digests before use. No external or cloud account creation (the
+Linux rehearsals create and remove temporary local system accounts and groups
+only when absent), real email, provider calls, telemetry export, executor,
+OpenCode, native images, Stow, PGlite, pgvector, cloudflared or browser
+handover. The [pin inventory](../scripts/portability/matrix.json) records
+separate probe assets, not installed services. This does not qualify #452
+restart/charge, #462, #465, #467, #456 authority or #194 handover.
+
 ## Deploy
 
 Before release, record the serving Worker version, paired image digests and
@@ -13,8 +366,8 @@ After an image change, recycle idle conversations that still run the old
 container before using new container routes.
 
 ```sh
-curl -X POST https://<worker>/api/conversations/<key>/recycle \
-  -H "authorization: Bearer $TOKEN"
+curl -X POST https://<worker>/api/conversations/<tenant-namespaced-key>/recycle \
+  -H "authorization: Bearer $ABOITEAU_API_KEY"
 ```
 
 `wrangler.jsonc` sets `durable_objects.code_update_strategy` to `immediate`, so a
@@ -37,7 +390,7 @@ Everything deploys through Cloudflare, driven by `cf`. There is no laptop deploy
 
 | Change | Path | Notes |
 |---|---|---|
-| Worker code | push to `main` | Workers Builds clones, runs `bun install --frozen-lockfile`, deploys |
+| Worker code | push to `main` | Workers Builds clones, runs `bun install --frozen-lockfile`, deploys with `bunx --no-install wrangler deploy` |
 | Container image | Image workflow ([`.github/workflows/image.yml`](../.github/workflows/image.yml)) | Builds, pushes both registry paths, opens a digest-bump PR |
 | Manual Worker build | `cf builds deploy-hooks trigger <hook-uuid>` | Same trigger, no commit needed |
 
@@ -93,14 +446,12 @@ and `!check` remain limited to the configured check channel. [Slack installation
 review and were not migrated` (and the same for both Durable Object exports), so the generated
 `cloudflare.config.ts` would drop the Conversation class's image list and `cf deploy` would ship a
 Worker without containers. Until `cf` can migrate containers, the Workers Builds deploy command
-stays Cloudflare's default, `npx wrangler deploy` — the builder's own command, not a laptop habit,
-and the only wrangler call left in this repo's pipeline. When it can, run `cf migrate` and switch
-the command to `npx cf deploy`; `parliament-facts` already deploys that way.
+stays `bunx --no-install wrangler deploy` — the builder's own Bun command, using the pinned
+dependency installed by `bun install --frozen-lockfile`, not a laptop habit, and the only wrangler
+call left in this repo's pipeline. When it can, run `cf migrate` and switch the command to
+`bunx cf@1.1.0 deploy`; `parliament-facts` already deploys that way.
 
-The build configuration carries one environment variable that is not in the repository:
-`NODE_AUTH_TOKEN`, a classic GitHub token with `read:packages`, because
-`@chester-hill-solutions/*` comes from GitHub Packages. Without it the install step fails
-`401 Unauthorized` and the build stops before the deploy.
+Dependency installation uses public npm and the [vendored CHS archives](../tools/vendor/PROVENANCE.md). No GitHub Packages token is required.
 
 The Conversation class declares **two** image references, `base` and `evented`, in different
 repositories of the managed registry. Both need the same digest; building one and repinning both
@@ -122,7 +473,7 @@ The binding is approximate per Cloudflare location; treat it as burst protection
 Secrets:
 
 ```sh
-cf workers secrets update cf-opencode --name API_TOKEN --text "$VALUE" --type secret_text
+cf workers secrets update cf-opencode --name OPERATOR_TOKEN --text "$VALUE" --type secret_text  # operator-only; never give to tenant callers
 cf workers secrets update cf-opencode --name VAULT_MASTER_KEY --text "$VALUE" --type secret_text  # 64 hex
 cf workers secrets update cf-opencode --name BETTER_AUTH_SECRET --text "$VALUE" --type secret_text  # independent, at least 32 characters
 cf workers secrets update cf-opencode --name GITHUB_CLIENT_ID --text "$VALUE" --type secret_text
@@ -132,9 +483,14 @@ cf workers secrets update cf-opencode --name GITHUB_CLIENT_SECRET --text "$VALUE
 
 Secrets survive a Workers Builds deploy, so setting them once is enough.
 
-Keep the local API token in the gitignored `.dev.vars` at the repo root (0600).
-The deployment bearer is an operator credential. Browser sessions only
-authorize the [allowed Work operations](../src/browser-work-scope.ts).
+Keep the operator token in the gitignored `.dev.vars` at the repo root (0600).
+`OPERATOR_TOKEN` is only for operator-admin, health, global and explicit
+operator conversation routes (`/recovery`, `/accounting/*`, `/runtime/upgrade`,
+`/debug/*`). It is refused on every tenant conversation route, including
+unprefixed legacy keys. Tenant API/CLI/MCP callers use hashed per-tenant keys
+minted under `/api/tenants/:tenantID/keys` ([issuance and migration](runbooks/api-keys.md))
+with tenant-namespaced conversation keys.
+Browser sessions only authorize the [allowed Work operations](../src/browser-work-scope.ts).
 
 `VAULT_MASTER_KEY` is required for persistence: without it, workspace checkpoints and account seeds are
 refused rather than written to R2 in plaintext, and `/api/health` returns 503. Set
@@ -162,7 +518,7 @@ result explicitly so an older Worker cannot pass this check by omitting it.
 ```sh
 curl -fsS "$DEPLOYMENT_URL/health"
 curl -fsS "$DEPLOYMENT_URL/api/auth/config" | jq .
-curl -fsS -H "authorization: Bearer $API_TOKEN" "$DEPLOYMENT_URL/api/health" |
+curl -fsS -H "authorization: Bearer $OPERATOR_TOKEN" "$DEPLOYMENT_URL/api/health" |
   jq -e '.ok == true and .checks.identity.ok == true'
 ```
 
@@ -393,17 +749,30 @@ AGENT_IMAGE=cf-opencode:local-recovery CHECK_IMAGE=cf-opencode:local-checker \
 The script reports the evidence directory. Confirm the restored commit,
 recorded base and offline setup receipts in `summary.json`. The separate
 `bun --no-env-file scripts/smoke-work-cli-recovery.ts` checks a synthetic
-approval and usage settlement across a local Worker restart.
+CLI issue submission, MCP approval and usage settlement across a local Worker
+restart. It verifies one prompt after replay.
+
+For a [saved Objective](objectives.md), run `bun run build:ui` and
+`bun --no-env-file scripts/smoke-objective-contract.ts` with Playwright Chromium
+installed. The loopback fixture signs in synthetic users and captures email
+locally. It verifies Work after a Worker restart, access denial for another
+account, recovery of a lost save response and exactly two intentional writes.
+The CLI prints a link. The new browser session authorizes the read. These
+separate checks leave direct external Objective access, original turn linkage
+and independent acceptance open under G1-C.
 
 ## First turn (once the image exists)
 
+Use a tenant API key (`ABOITEAU_API_KEY`) and a tenant-namespaced
+conversation key; the operator token is refused on these routes.
+
 ```sh
-curl -s -X POST https://<worker>/api/conversations/demo/messages \
-  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+curl -s -X POST https://<worker>/api/conversations/tenant%3Adefault%3Aagent%3Adefault%3Ademo/messages \
+  -H "authorization: Bearer $ABOITEAU_API_KEY" -H 'content-type: application/json' \
   -d '{"text":"what does this repo do?"}'
 
-curl -N https://<worker>/api/conversations/demo/events \
-  -H "authorization: Bearer $TOKEN"
+curl -N https://<worker>/api/conversations/tenant%3Adefault%3Aagent%3Adefault%3Ademo/events \
+  -H "authorization: Bearer $ABOITEAU_API_KEY"
 ```
 
 Expected: `{"ok":true,"sessionID":"ses_..."}`, then `assistant` and `settled` frames. The conversation
@@ -444,7 +813,7 @@ defaults. Use `/settings/#permissions` to change admission limits and shell rule
 The [browser boundary](../src/browser-work-scope.ts) rechecks the verified
 owner and agent in D1. `GET /api/agent/preferences` returns the editable
 defaults, effective policy, immutable operator bounds and a version. Send a same-origin, CSRF-protected
-`PUT` to the same route with exactly these fields.
+`PUT` to the same route with these fields plus the optional `policy` and `turnDeadlineAgent` fields.
 
 | Field | Value |
 |---|---|
@@ -455,12 +824,26 @@ defaults, effective policy, immutable operator bounds and a version. Send a same
 | `pollSeconds` | Whole number from 2 through 60 |
 | `streaming` | Boolean |
 | `policy` | Optional complete object with `dailyBudgetUSD`, `maxContainers` and `permissions` |
+| `turnDeadlineAgent` | Optional bounded override with `warnAfterMs`, `steerAfterMs`, `stopAfterMs` and `wallAfterMs`; `null` clears it and `null` thresholds disable warn or steer |
 
-Omitting `policy` preserves the current limits and rules. Daily admission
+Omitting `policy` preserves the current limits and rules. Omitting
+`turnDeadlineAgent` preserves the current deadline override; setting it to
+`null` clears the override. An override is accepted only while the operator's
+`turnDeadline` policy is enabled and within its caps and ordering; invalid,
+unknown, spending, extension or control fields return `400` with `field:
+"turnDeadlineAgent"`. The operator-only `turnDeadline` setting on the agent's
+Settings record accepts `enabled`, `maxActiveMs`, `maxWallMs` and optional
+`warnAfterMs`, `steerAfterMs`, `stopAfterMs` and `wallAfterMs` values.
+Defaults are 20, 30 and 40 minutes with the wall limit matching `maxWallMs`.
+Absent or `enabled: false` is observation-only; caps or resolved deadlines
+beyond the usable clock range and unknown/spending/control fields are rejected.
+Daily admission
 checks UTC spend plus outstanding holds and the next estimate. Zero disables
 the owner limit only when there is no operator budget. A lower limit leaves
-accepted work intact. A lower concurrency limit allows existing leases to
-renew and waits for capacity before admitting new containers. Changes to
+accepted work intact. Concurrency ceilings are enforced by the tenant/account
+quota authority (see [tenant quotas](runbooks/tenancy-quota.md)); a lowered cap
+is re-checked on renewal and existing leases may be stopped through the
+confirmed-stop path rather than renewed above it. Changes to
 shell rules take effect between runs, after a successful checkpoint. Keep
 each of `allow`, `ask` and `deny` within 200 single-line patterns of up to
 200 characters each, including any operator rules. Deny takes precedence
@@ -485,6 +868,39 @@ verified owner binding. A 409 preserves the local draft. Copy any edits before
 For 503, check D1, the agent's Settings object and any legacy repository,
 branch or model defaults. Invalid legacy URLs stay out of browser responses.
 Correct them in the affected agent's scope.
+
+### Check a GitHub repository for one agent
+
+A workspace owner can open **Settings → GitHub connection** for the selected
+agent. Choose **View GitHub connection**, then **Connect GitHub**. Paste a
+credential-free repository URL and a short-lived
+[fine-grained GitHub token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
+limited to that repository. Keep only
+[Metadata read](https://docs.github.com/en/rest/repos/repos#get-a-repository).
+Never send the token in a prompt.
+
+**Verify and connect** checks the GitHub login and exact repository before
+saving. **Check repository access** repeats just the metadata check.
+A public repository may be readable without private repository privileges.
+This check cannot establish access to source code, branch protection,
+Git pushes or pull requests. A blocked publication in Work still needs
+operator support. Download the patch to keep working.
+
+**Replace connection** verifies the new token before replacing the saved
+one. **Disconnect GitHub** removes the local copy and invalidates its
+revision. Already-sent requests can finish. To invalidate the token at
+its source, [revoke it on GitHub](https://github.com/settings/personal-access-tokens).
+
+The session-only endpoint `/api/agent/connections/github` requires the
+current session ID and agent scope. GET reads the saved login, repository
+and revision without making a provider request. PUT, POST and DELETE
+respectively connect or replace, check and disconnect. Each requires a
+matching revision and CSRF token. Refresh after a conflict. A dedicated
+agent-scoped Settings object holds the encrypted token. The CHS Vault
+operation binds the owner, workspace, agent, revision, repository and
+30-second expiry. The connector only calls GitHub’s authenticated user and
+repository metadata endpoints. This credential stays separate from
+Aboiteau sign-in, operator onboarding and the runtime used by repository code.
 
 ### Agent provider connections
 
@@ -564,7 +980,7 @@ deployment that token instead:
 
 ```sh
 curl -s -X POST https://<worker>/api/onboarding/github/token \
-  -H "authorization: Bearer $API_TOKEN" -H "content-type: application/json" \
+  -H "authorization: Bearer $OPERATOR_TOKEN" -H "content-type: application/json" \
   --data "$(jq -n --arg token "$(gh auth token)" '{token:$token}')"
 ```
 
@@ -635,11 +1051,11 @@ Namespaced agents have separate Settings objects.
 
 ```sh
 # repo-free default (the usual choice for a team-wide agent)
-curl -X PUT https://<worker>/api/settings -H "authorization: Bearer $API_TOKEN" \
+curl -X PUT https://<worker>/api/settings -H "authorization: Bearer $OPERATOR_TOKEN" \
   -H "content-type: application/json" -d '{"workspaceRepo":""}'
 
 # or set the global default for new conversations
-curl -X PUT https://<worker>/api/settings -H "authorization: Bearer $API_TOKEN" \
+curl -X PUT https://<worker>/api/settings -H "authorization: Bearer $OPERATOR_TOKEN" \
   -H "content-type: application/json" \
   -d '{"workspaceRepo":"https://github.com/OWNER/REPO","workspaceBranch":"main"}'
 ```
@@ -708,20 +1124,29 @@ record. If storage cannot accept another attempt, the form stops before PUT.
 
 ### Publishing a bound branch
 
-`GET /api/conversations/:key/workspace/publish` returns the observable revision,
+`GET /api/conversations/:tenant-namespaced-key/workspace/publish` returns the observable revision,
 any pending request and the latest publication receipt. Work displays the exact
 commit, tree and expected remote head in Review. Approve that selection before
 sending it to `POST /api/conversations/:key/workspace/publish` with a new UUID.
 Use JSON `null` for a verified absent remote branch.
 
 ```sh
-curl -X POST https://<worker>/api/conversations/<key>/workspace/publish \
-  -H "authorization: Bearer $API_TOKEN" -H "content-type: application/json" \
+curl -X POST https://<worker>/api/conversations/<tenant-namespaced-key>/workspace/publish \
+  -H "authorization: Bearer $ABOITEAU_API_KEY" -H "content-type: application/json" \
   -d '{"requestID":"<uuid>","revision":{"bindingID":"<binding-uuid>","base":"<base-sha>","commit":"<reviewed-commit>","tree":"<reviewed-tree>","remoteHead":null},"title":"Optional title"}'
 ```
 
 In an authorized Slack channel, copy the command from Review or use
 `!publish <bindingID> <base> <commit> <tree> <remote-head|none> [title]`.
+In a configured workspace thread, `!publish` displays the reviewed binding,
+base, candidate commit/tree, checks and verification gaps, then freezes that
+exact selection. Reply `!publish confirm <id>` in the same thread within ten
+minutes to publish it as a draft pull request. A moved checkout or remote makes
+the confirmation stale; refresh Review and preview again. Bare `!publish now`
+does not publish. Confirmation is limited to the signed actor and Slack scope
+that requested the preview. Up to eight previews can be active in a
+conversation at once. A later preview preserves each earlier confirmation
+until it expires.
 The publication operation requires an idle, bound workspace and restores a
 cold checkout when needed. It verifies the selected commit and tree and allows
 only creation of the expected absent branch or a fast-forward from the expected
@@ -732,6 +1157,71 @@ remote branch and pull request. Work offers an explicit retry. In Slack, use
 `!publish status` and then `!publish retry <requestID>`. When the branch has
 changed, refresh Review and inspect any reported partial effects before starting
 a new publication.
+
+Review evidence comments on the pull request are opt-in and off by default. A
+workspace owner enables them in Settings → GitHub → Code and publish after
+granting the fine-grained token `Issues: Read and write` or `Pull requests:
+Read and write` in addition to `Contents: Read and write`. When disabled or
+opted out, publication makes no evidence comment calls and reports
+`evidence.state = "disabled"`. When enabled, a completed draft receives one
+marked comment bound to the exact base, commit and tree with retained checks,
+provenance, cleanup and explicit unverified gaps; a later head gets its own
+comment and never inherits earlier results. Command arguments are redacted
+(tokens, long opaque values, URL credentials/query/fragment, `KEY=value`
+assignments, auth headers/schemes, and home, general POSIX, Windows or UNC
+paths including spaced, quoted and flag/scheme/host-adjacent paths), mentions
+are neutralised, and retained v1 records (including delivered records) are
+redacted, bounded and migrated when loaded or resumed without extra GitHub
+calls. Validated base/commit/tree, repository and refs render exact in the
+comment header. The body
+is bounded within 12,000 characters by dropping whole rows with an increased
+omitted count while keeping markers, header and footer; oversized metadata
+falls back to a minimal bounded summary. Re-publishing the same exact revision
+under another request ID updates the same revision-bound comment, and retries
+use the stored comment ID first (404/410 falls back) or a bounded exact-marker,
+author-checked lookup so lost replies converge to one comment.
+
+Evidence delivery is independent of the draft receipt: a missing comment
+permission, GitHub rate limit, outage or timeout never rolls back, re-pushes or
+re-opens the draft. Work, GET status and Slack report `disabled`, `pending`,
+`delivered` or `failed` with a failure reason. 401/403/404 are
+`permission_denied`; only 429 or 403 with rate-limit headers are
+`rate_limited`; 5xx (including 503 with `Retry-After`) and timeouts are
+`unavailable`. Retry explicitly with Work **Retry evidence**, the same
+`POST .../workspace/publish` body `{"requestID":"<uuid>"}`, or Slack
+`!publish retry <requestID>` while the publication and its evidence record
+are retained; there is no automatic retry loop or backfill. After an owner
+enables comments for a previously disabled publication, status reports pending
+and Work offers **Retry evidence**. Opting out or replacing/disconnecting the
+connection refuses pending/failed retries as disabled, while a historical
+delivered comment summary remains visible without a GitHub call. Local
+evidence keeps the newest eight records; GitHub comments remain until
+repository owners edit or delete them.
+
+The journal holds eight recent requests. Before replacing a completed or
+stale entry, the controller saves its outcome and hashes of the request and
+repository binding. Retrying the same ID alone or with the same reviewed
+input returns that outcome. An archived retry does not push, create a draft,
+or resend evidence. Changed input or a different binding returns a conflict.
+This cannot recover outcomes discarded before the archive existed.
+
+Pending requests keep their slots. If all eight are pending, or an outcome
+cannot be saved, the controller refuses to start another publication.
+After an uncertain draft creation, retries look for an open pull request
+matching the original repository, branches and commit. If none is found,
+the operation stays pending. This includes older requests without a verified
+GitHub refusal. Check for a closed or merged pull request and reconcile any
+partial effects. Once the matching pull request is open, retry the original ID.
+
+If GitHub definitively refused the draft after the branch push was verified,
+Work Review offers **End failed publication attempt**. An authorized API
+caller can POST `{"requestID":"<original UUID>","resolveDraftRejection":true}`
+to the same publication endpoint. The action verifies the original branch
+head and checks for matching or competing pull requests. It recovers an exact
+matching open draft when present. Otherwise, when the history is clear, it
+ends the failed attempt and leaves the pushed branch in place. Refresh Review
+and approve the exact revision before starting another publication. If the
+branch or pull request history is unclear, the original attempt stays pending.
 
 ## Ticket intake (new GitHub issues)
 
@@ -749,7 +1239,7 @@ cf workers secrets update cf-opencode --name TICKET_INTAKE_WEBHOOK_KEY --text "$
 | `TICKET_INTAKE_REPOSITORY` | var | `https://github.com/owner/name`; the only repository accepted |
 | `TICKET_INTAKE_CONVERSATION` | var | conversation key that owns the triage workspace (default `ticket-intake`) |
 | `AGENT_TOOLS_ORIGIN` | var | public Worker origin, e.g. `https://<worker>` |
-| `AGENT_TOOLS_CONVERSATIONS` | var | comma-separated keys that get `publish_issue_triage`, `publish_workspace`, and `post_code_chat` |
+| `AGENT_TOOLS_CONVERSATIONS` | var | comma-separated keys that get `publish_issue_triage`, `commit_workspace`, and `post_code_chat` |
 | `CODE_CHAT_CHANNEL` | var | Slack channel id (`C…`/`G…`) or name (`code-chat`) that receives every automation comment. Set to `C0CFT4X2NQG` for #code-chat in `teamnatelib` |
 
 1. Create or reuse the conversation named by `TICKET_INTAKE_CONVERSATION` and bind
@@ -769,24 +1259,29 @@ cf workers secrets update cf-opencode --name TICKET_INTAKE_WEBHOOK_KEY --text "$
 
 The turn follows the repository's own triage instructions
 (`.opencode/agents/issue-triage.md`) and writes `.issue-triage/triage.json`.
-When `AGENT_TOOLS_CONVERSATIONS` names the conversation, the runtime adds two
-tools:
+When `AGENT_TOOLS_CONVERSATIONS` names the conversation, the runtime adds
+scoped tools:
 
 - `publish_issue_triage` reads `.issue-triage/triage.json` and `.issue-triage/issue.json`,
   verifies every cited path against the workspace's base commit, writes the org
   `Priority` field, and posts or edits one marker comment.
 - `commit_workspace` stages and commits **only the paths the agent lists**, with
   a message it supplies, on the conversation's branch. No amend, no `--all`, no
-  pathspec expansion, and `.git`/`.env` are refused. It runs as the agent user.
-- `publish_workspace` pushes the working branch and opens a draft pull request.
-  The agent's own publish skips the operator idle guard (it is the last act of
-  the turn); the branch, bound checkout and receipt checks still apply.
+  pathspec expansion, and `.git`/`.env` are refused. It runs as the agent user
+  and returns the exact local commit and tree for review.
+- After the turn ends, open **Review** in Work and verify that the displayed
+  commit and tree match the agent's handoff. An authorized reviewer can approve
+  the exact reviewed revision and publish the draft there. The optional draft
+  title and body in the authenticated publication API are limited to 200 and
+  4,000 characters respectively.
+- Older agent clients calling `/api/agent/publish` receive a review-required
+  response before any external write.
 
 All tool routes authenticate with a **scoped token derived from the container's
 control token** (`ABOITEAU_TOOL_TOKEN`), forwarded only to the OpenCode process
 when the conversation is listed in `AGENT_TOOLS_CONVERSATIONS`. It grants
-`/api/agent/*` and nothing else; the control token and the master `API_TOKEN`
-never reach the agent's shell. Every published
+`/api/agent/*` and nothing else; the control token, `OPERATOR_TOKEN`, and
+tenant API keys never reach the agent's shell. Every published
 triage comment is also posted to `CODE_CHAT_CHANNEL` (the marker is stripped and
 Markdown becomes Slack mrkdwn); `post_code_chat` lets a sweep report there
 directly. Invite the bot to `#code-chat` (`C0CFT4X2NQG`) first; without
@@ -813,6 +1308,44 @@ exceed the admitted amount. See [branch setup](../integrations/harness/README.md
 {"date":"2026-11-06","costUSD":0.42,"reservedUSD":0.10,"admittedUSD":0.52,"input":120000,"output":8000,"conversations":2,"budgetUSD":5}
 ```
 
+`GET /api/usage` also includes an `exposure` block with `actualUSD`, `reservedUSD`,
+`worstCaseReservedUSD`, `admittedUSD`, `overshootUSD` (0 when settled sources recorded hold
+evidence without overshoot; null when no settled source recorded a hold or the exposure view is
+unavailable), `overshootCount`, active hold counts (`holds.priced`/`holds.legacy`, including legacy
+`usage:<date>:reserve:*` rows), pinned `priceVersions`, `unknown.acknowledgedCount`,
+`guarantee` (`level: "admission-gate"` for the agent daily budget, `providerSideCap: "not-attested"`),
+and the `catalogVersion`. It never turns `dailyBudgetUSD=0` into a limit. The generic daily budget
+is an admission gate for trusted OpenCode turns, not a whole-turn or provider spending cap.
+Broker-controlled fixed-model paths (provider channel, repository broker, objective response and
+GitHub review) reserve a versioned catalog worst-case bound before dispatch; the memory shadow
+filter takes a bounded auxiliary admission hold only when `DECISION_PROVIDER_PRICE` is configured,
+otherwise model calls are disabled. An actual may exceed its hold: the full actual is recorded,
+overshoot is shown where reservation evidence exists, and the next hold is refused if headroom is
+insufficient. Unknown usage retains its hold; it is not zero or released by day rollover.
+The tenant D1 USD ceiling remains a separate authority and is not changed by this view.
+
+Add `?include=pricing` to get the provider channel's USD rates per million tokens alongside usage
+and the read-only `pricing.priceCatalog` (`version` and entries with rates, token limits and
+`priceVersion`). The optional `pricing.providerChannelPerMillionTokens` uses the same rate card as
+settlement for the fixed model and brokered channels. It is null when those channels are disabled.
+Other agent models use actual OpenCode usage reports. `pricing.plan` is null because there is no
+subscription source. Reading prices grants no access and creates no reservation. Catalog refresh
+and operator override storage are not yet exposed; built-in channel pricing is pinned in code and
+GitHub review/decision pricing comes from their operator JSON configuration.
+
+The Worker authenticates a browser session and resolves the selected workspace, agent and role
+on each request before reading scoped usage or evaluating features. Signed webhooks, branch
+grants, provider keys and operator requests keep their separate authentication.
+An optional `WORKSPACE_FEATURE_FLAGS` JSON binding narrows the existing rollout. Omit the binding
+to keep existing defaults. Once configured, the object maps exact tenant IDs to allowed features,
+for example `{"tenant-a":{"pinnedStarts":true,"nameSuggestions":true}}`. Missing tenants,
+missing keys and malformed values disable those optional operations. Only boolean `true` opts in.
+
+- `pinnedStarts` also requires `WORKSPACE_PINNED_STARTS=true`. Disabling it prevents new exact
+  commit selections. Authorized users can still inspect existing branches and cancel runs.
+- `nameSuggestions` still requires an authorized owner, a supported model, a connected provider
+  and available suggestion quota. Manual names remain available when suggestions are disabled.
+
 At settlement, each conversation replays OpenCode's finite durable session
 log. Individual step and auxiliary usage events supply the amount and original UTC
 event date. Settings records each conversation/session/event identity once and
@@ -834,17 +1367,35 @@ billing reconciliation or a hard spend cap. The debug endpoint shows stream stat
 and event counts:
 
 ```sh
-curl -s -H "authorization: Bearer $TOKEN" \
+curl -s -H "authorization: Bearer $OPERATOR_TOKEN" \
   https://<worker>/api/conversations/<key>/debug
 ```
 
 Set `dailyBudgetUSD` in settings (0 means unlimited: no daily admission cap —
 active-turn holds still bound concurrent exposure). Admission atomically considers actual
-spend and active holds; a budget denial returns `429` with spent/reserved/budget
-figures. Capacity-queued work owns no budget hold until readiness and admission.
+spend and active holds; a budget denial returns `429` with code `budget_exceeded` and
+spent/reserved/budget figures. Ledger is not a provider-side hard cap; configure any
+provider account cap separately (not verified by Aboiteau). GitHub review reserves the
+catalog-derived bound for at most 140,000 input tokens and 4,096 output tokens, checks the
+request byte bound before dispatch, and treats usage above those caps as unknown while
+retaining the hold. Capacity-queued work owns no budget hold until readiness and admission.
 Reset or delete returns `409` while dispatched work or its usage remains unresolved;
 reconcile the turn before retrying the destructive action. A timeout alone does not
 prove that model work stopped.
+
+**Reservation and reconciliation limits.** For new reservations, Settings pages
+through usage and outstanding holds in one transaction. More than 1,000 rows
+can contribute to admission. An incomplete scan refuses the reservation with
+HTTP `503` and `reservation_unavailable`. A budget denial still returns `429`.
+
+The Settings snapshot for cutover, cancellation and operator reconciliation
+allows up to 999 matching `usage:` entries per conversation. These include
+retained daily amounts and legacy holds of any age. Other conversations and
+the separately read `reservation:` hold consume no slots. On the 1,000th
+matching entry or an incomplete read, Settings returns HTTP `503` with
+`USAGE_LEDGER_UNAVAILABLE`. Preserve holds, receipts and balances. Investigate
+the read failure or escalate the capacity limit before requesting a fresh
+preview. Never delete evidence to make the snapshot fit.
 
 **Foreground accounting policy.** OpenCode starts with fixed runtime config
 `compaction.background: false` and `agents.title.disabled: true`.
@@ -864,7 +1415,7 @@ The authenticated preview endpoint reads balances, holds, local lifecycle, effec
 runtime policy and the provider log boundary:
 
 ```sh
-curl -s -H "authorization: Bearer $TOKEN" \
+curl -s -H "authorization: Bearer $OPERATOR_TOKEN" \
   https://<worker>/api/conversations/<key>/accounting/cutover
 ```
 
@@ -877,7 +1428,7 @@ behind the recorded cursor blocks apply.
 After reviewing an applicable preview, submit its exact `planID`:
 
 ```sh
-curl -s -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
+curl -s -H "authorization: Bearer $OPERATOR_TOKEN" -H "content-type: application/json" \
   -X POST https://<worker>/api/conversations/<key>/accounting/cutover \
   -d '{"expectedPlanID":"<64-character planID from preview>"}'
 ```
@@ -919,7 +1470,7 @@ The recovery API is for the existing trusted operator. Inspect a conversation be
 requesting an action:
 
 ```sh
-curl -s -H "authorization: Bearer $TOKEN" \
+curl -s -H "authorization: Bearer $OPERATOR_TOKEN" \
   https://<worker>/api/conversations/<key>/recovery
 ```
 
@@ -933,7 +1484,7 @@ proof that no hold or charge exists.
 Use only an action listed in `actions`, with the exact snapshot just inspected:
 
 ```sh
-curl -s -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
+curl -s -H "authorization: Bearer $OPERATOR_TOKEN" -H "content-type: application/json" \
   -X POST https://<worker>/api/conversations/<key>/recovery \
   -d '{"action":"cancel_before_dispatch","expectedSnapshotID":"<snapshotID>"}'
 ```
@@ -948,7 +1499,7 @@ acknowledgement or crash before local clearing can be retried after inspecting a
 For a dispatched turn, the permitted action is `retry`:
 
 ```sh
-curl -s -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
+curl -s -H "authorization: Bearer $OPERATOR_TOKEN" -H "content-type: application/json" \
   -X POST https://<worker>/api/conversations/<key>/recovery \
   -d '{"action":"retry","expectedSnapshotID":"<snapshotID>"}'
 ```
@@ -1089,8 +1640,8 @@ for another UTC day.
 ## Deleting a conversation
 
 ```sh
-curl -X DELETE https://<worker>/api/conversations/<key> \
-  -H "authorization: Bearer $TOKEN"
+curl -X DELETE https://<worker>/api/conversations/<tenant-namespaced-key> \
+  -H "authorization: Bearer $ABOITEAU_API_KEY"
 ```
 
 Removes every checkpoint version, the legacy archive and the DO state, and stops
@@ -1100,17 +1651,28 @@ from scratch (seeded from the account state).
 
 ## Concurrency and warmth
 
-`maxContainers` (default 2, 1–10) caps how many conversation containers run at
-once; the `durable_object` policy has no `max_instances`. The Settings Durable
-Object issues a 10-minute lease per conversation container; a conversation that
-cannot get one returns `202 queued` with `container capacity reached` and the
-queue retries with backoff. `GET /api/leases` shows the cap and active leases,
-and `capacity.rejected` counts refusals.
+Container concurrency is governed by the tenant/account quota authority in
+D1 (`migrations/0005_tenancy_quota.sql` and `0006_quota_integration.sql`),
+not by a Settings object-local lease map: agent ceiling, tenant total, and the
+account safety cap are enforced atomically in one conditional statement. The
+agent `maxContainers` preference remains a Settings value, but the authoritative
+ceilings are the `tenant_quota_policies` and optional `agent_quota_policies`
+rows; missing policy rows fail closed with `503 quota_unavailable`. A
+conversation that cannot get a 10-minute lease receives a typed `429`
+(`code: "quota_exceeded"`, named `quota.limit`/`quota.scope` and
+`Retry-After`) or queues and re-evaluates at dequeue with visible blocked state.
+`GET /api/leases` shows the account cap and active leases across tenants;
+`GET /api/limits` and `GET /api/usage` expose named limits. See
+[tenant quotas runbook](runbooks/tenancy-quota.md) for the cutover, policy rows,
+refusal contract, storage accounting, and note that the USD ceiling is an
+admission gate rather than a hard provider spend cap.
 
 Leases are refreshed on every request and on every turn poll, released on
 recycle/reset/delete and when a container fails to start, or they expire after
-10 minutes. The operator onboarding container is exempt from the lease cap.
-Browser setup uses the agent’s Settings object and needs no container.
+10 minutes; renewal re-checks live caps and stops through the confirmed-stop
+path when headroom is lost. The operator onboarding container is exempt from
+the lease cap. Browser setup uses the agent’s Settings object and needs no
+container.
 
 Containers stay warm for `IDLE_CLOSE_SECONDS` after a conversation goes quiet
 (production: 300 s; code default: 30 s), so quick follow-up turns skip the cold
@@ -1141,8 +1703,8 @@ Each new value is reported once per UTC day (high-water marks in the Settings
 DO). Alerts are stored and exposed:
 
 ```sh
-curl -H "authorization: Bearer $TOKEN" https://<worker>/api/alerts
-curl -X POST -H "authorization: Bearer $TOKEN" https://<worker>/api/alerts/check
+curl -H "authorization: Bearer $OPERATOR_TOKEN" https://<worker>/api/alerts
+curl -X POST -H "authorization: Bearer $OPERATOR_TOKEN" https://<worker>/api/alerts/check
 ```
 
 When `SLACK_BOT_TOKEN` and `ALERT_CHANNEL` are set, new alerts are also posted
@@ -1165,9 +1727,11 @@ Durable Objects cannot be listed, so the Worker records every key it touches in
 the Settings DO:
 
 ```sh
-curl -H "authorization: Bearer $TOKEN" https://<worker>/api/conversations
-# {"conversations":[{"key":"snap-recycle","lastSeenAt":1794020851333}]}
+curl -H "authorization: Bearer $ABOITEAU_API_KEY" https://<worker>/api/conversations
+# {"conversations":[{"key":"tenant:default:agent:default:snap-recycle","lastSeenAt":1794020851333}]}
 ```
+
+Requests are limited to the tenant-namespaced keys inside the API key's scope.
 
 Keys are ordered by last activity. Deleting a conversation also removes its
 registry entry.
@@ -1216,8 +1780,10 @@ cannot be exported over OTLP.
 | Symptom | Cause | Action |
 |---|---|---|
 | `{"ok":true,"queued":true,"error":"container port 4001 did not become ready"}` | No image has been built/rolled out | Connect Workers Builds, push to `main` |
-| `503 {"error":"API_TOKEN is not configured"}` | Secret missing | `wrangler secret put API_TOKEN` |
-| `401 unauthorized` | Wrong bearer token | Re-read `~/.config/cf-opencode/api-token` |
+| `503 {"error":"OPERATOR_TOKEN is not configured","code":"operator_token_not_configured"}` | Operator secret missing | `cf workers secrets update cf-opencode --name OPERATOR_TOKEN --text "$VALUE" --type secret_text` |
+| `503 {"error":"tenant API keys are unavailable","code":"api_keys_unavailable"}` | `TENANCY` D1 binding missing/unavailable or 0004 migration absent | Repair D1 binding/migration; fail-closed by design |
+| `403 {"code":"operator_token_not_allowed"}` | Operator token used on a tenant Work/conversation route (including unprefixed legacy keys) or `/mcp` | Use a tenant API key (`ABOITEAU_API_KEY`) with a tenant-namespaced conversation key for tenant routes |
+| `401 unauthorized` / `invalid_api_key` | Wrong, revoked, expired or malformed bearer | Operator routes: `OPERATOR_TOKEN`; tenant routes: mint/rotate a tenant key |
 | Slack `401 invalid signature` | Wrong signing secret, or a proxy rewriting the body | Re-check the secret and request URL |
 | `202 queued` repeatedly, then an SSE `error` | Container capacity or a broken image | Check `queue.failed`, container logs |
 | `error: workspace checkpoint failed` | R2/tar failure | Check R2 binding and disk; the turn is not durable |
@@ -1309,7 +1875,8 @@ so rotate only after the conversations have checkpointed once under this build.
 Start path: try the stored snapshot, and on any failure log `snapshot.stale`, delete the handle, start from the image, then restore the newest R2 archive. Counters: `snapshot.restored`, `snapshot.stale`, `snapshot.failed`. To exercise the fallback without an image change, poison the handle and take a turn:
 
 ```sh
-curl -X POST -H "authorization: Bearer $TOKEN" https://<worker>/api/conversations/<key>/debug/snapshot/invalidate
+curl -X POST -H "authorization: Bearer $OPERATOR_TOKEN" https://<worker>/api/conversations/<key>/debug/snapshot/invalidate
+# Requires ABOITEAU_API_KEY (tenant key) for the tenant-namespaced KEY and OPERATOR_TOKEN for debug/metrics.
 ./scripts/check-snapshot-fallback.sh    # turn -> recycle -> poison -> turn
 ```
 
@@ -1320,7 +1887,7 @@ is cleared, and `startMode` is `image`.
 For a turn that failed without an obvious cause, read the raw session context:
 
 ```sh
-curl -H "authorization: Bearer $TOKEN" https://<worker>/api/conversations/<key>/debug/messages
+curl -H "authorization: Bearer $OPERATOR_TOKEN" https://<worker>/api/conversations/<key>/debug/messages
 ```
 - DO SQLite — conversation state, event log (last 200), pending permissions, checkpoint size and retry state.
 - Settings DO — per-day metrics, alert high-water marks and history, usage ledger entries, leases and the conversation registry. Per-day keys and registry entries older than 30 days are pruned by the alert check.
@@ -1431,6 +1998,8 @@ can keep its previous access until a successful checkpoint and restart. A
 more restrictive Filtered policy can also stop requests sooner because the
 interceptor rechecks the current policy. Save and reload to confirm the
 requested mode. A failed safety check prevents the next workload.
+The [December 12 hosted test](evidence/workspace-internet-2026-12-12.md)
+records the exact image and clients checked across policy changes and restarts.
 
 | Mode | Effect inside a workspace |
 |---|---|

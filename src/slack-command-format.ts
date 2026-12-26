@@ -63,16 +63,7 @@ export function formatModelList(
   return backend.slackFormatModelList(models, options)
 }
 
-export interface SlackCommand {
-  name: string
-  args: string
-}
-
-/** Parse a leading bang command; unknown names are retained for safe rejection. */
-export function parseSlackCommand(text: string): SlackCommand | undefined {
-  const command = backend.slackParseCommand(text)
-  return command.valid ? { name: command.name, args: command.args } : undefined
-}
+export { parseSlackCommand, type SlackCommand } from "./adapters/slack"
 
 /** Render the session switcher. Numbering matches what {@link resolveSessionChoice} accepts. */
 export function formatSessionList(

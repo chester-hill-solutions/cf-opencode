@@ -20,7 +20,7 @@ interface SyncOptions {
   warm: () => boolean
   head: (binding: WorkspaceRepositoryReceipt) => Promise<WorkspaceReviewHead | null>
   control: (init: RequestInit) => Promise<Response>
-  token: () => Promise<string | undefined>
+  token: (repository: string) => Promise<string | undefined>
   schedule: (at: number) => Promise<void>
   cancel: () => Promise<void>
 }
@@ -50,18 +50,18 @@ export class ConversationWorkspaceSync {
   }
 
   async fetch(request: Request): Promise<Response> {
-    const route = backend.workspaceSyncRoute({ method: request.method })
-    if (route.kind === "get") {
+    if (request.method === "GET") {
       const binding = await this.binding()
       const plan = backend.workspaceSyncGetPlan<WorkspaceSyncStatus>({ bindingPresent: binding !== null })
       if (!plan.read || binding === null) return reply(plan.status)
       return reply(await this.status(binding.bindingID))
     }
-    if (route.kind === "post") return this.options.withLock(() => this.manual())
-    if (route.kind === "put") {
+    if (request.method === "POST") return this.options.withLock(() => this.manual())
+    if (request.method === "PUT") {
       const input: unknown = await request.json().catch(() => null)
       return this.options.withLock(() => this.setMode(input))
     }
+    const route = backend.workspaceSyncRoute({ method: request.method })
     return new Response(route.message, { status: route.status, headers: { allow: route.allow } })
   }
 
@@ -144,7 +144,7 @@ export class ConversationWorkspaceSync {
     const head = await this.options.head(binding)
     const headDecision = backend.workspaceSyncAfterHead({ bindingPresent: Boolean(head) })
     if (headDecision.done) return headDecision.outcome as WorkspaceSyncOutcome
-    const token = await this.options.token()
+    const token = await this.options.token(binding.repository)
     const target = await readWorkspaceRemoteHead({ repository: binding.repository, branch: binding.workingBranch, token })
     const targetDecision = backend.workspaceSyncAfterTarget({
       target: target ?? null,

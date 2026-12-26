@@ -9,10 +9,6 @@ import { workspaceProjectSetupConfig } from "../workspace-project-setup-policy"
 import { backend } from "../blood/backend"
 
 export function workspaceGitHubCISettings(env: Env, key: string | undefined) {
-  const decision = backend.workspaceCheckRegistrationSettingsGate({
-    tenancyPresent: Boolean(env.TENANCY), tenancyMode: env.TENANCY_MODE, key,
-  })
-  if (!decision.allow) return undefined
   return conversationSettings(env, key)
 }
 

@@ -17,8 +17,8 @@ function json(value: unknown, status = 200): Response {
 }
 
 async function clearSettings(): Promise<void> {
-  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll())
-  await env.SETTINGS.getByName("global").fetch("https://settings/put", {
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll())
+  await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }),
@@ -34,7 +34,7 @@ describe("native idle close Worker integration", () => {
     const events: string[] = []
     const id = await runInDurableObject(stub, async (instance, runtime) => {
       await runtime.storage.deleteAll()
-      const settings = await env.SETTINGS.getByName("global").fetch("https://settings/get").then((response) => response.json()) as { version: number }
+      const settings = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/get").then((response) => response.json()) as { version: number }
       await runtime.storage.put("state", {
         sessionID: SESSION,
         phase: "idle",
@@ -196,7 +196,7 @@ describe("native idle close Worker integration", () => {
     const stub = env.CONVERSATION.getByName(key)
     await runInDurableObject(stub, async (instance, runtime) => {
       await runtime.storage.deleteAll()
-      const settings = await env.SETTINGS.getByName("global").fetch("https://settings/get")
+      const settings = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/get")
         .then((response) => response.json()) as { version: number }
       await runtime.storage.put("state", {
         sessionID: SESSION,
@@ -257,7 +257,7 @@ describe("native idle close Worker integration", () => {
     const stub = env.CONVERSATION.getByName(key)
     const restored = await runInDurableObject(stub, async (instance, runtime) => {
       await runtime.storage.deleteAll()
-      const settings = await env.SETTINGS.getByName("global").fetch("https://settings/get")
+      const settings = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/get")
         .then((response) => response.json()) as { version: number }
       // A turn is running, but the wake row that would observe it is gone: a
       // restart lost it, so nothing can settle the turn or close the container.
@@ -323,7 +323,7 @@ describe("native idle close Worker integration", () => {
     const stub = env.CONVERSATION.getByName(key)
     const phase = await runInDurableObject(stub, async (instance, runtime) => {
       await runtime.storage.deleteAll()
-      const settings = await env.SETTINGS.getByName("global").fetch("https://settings/get")
+      const settings = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/get")
         .then((response) => response.json()) as { version: number }
       // Whatever drained the queue also failed to leave the phase: no admission
       // retry exists, so nothing would ever return this conversation to idle.

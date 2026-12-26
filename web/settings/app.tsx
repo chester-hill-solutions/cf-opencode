@@ -1,7 +1,10 @@
 import type { ReactNode } from "react"
 import { Button, Checkbox, Field, FieldDescription, FieldLabel, Input, Status } from "@aboiteau/ui"
 import { activeAgent } from "../shared/agent-scope"
+import { hasWorkspacePermission } from "../../src/workspace-permissions"
+import { YourAccess } from "./team-access"
 import { WorkspaceTeamPanel } from "./workspace-team"
+import { GithubPanel, type GithubEdit } from "./github-panel"
 import { OpenAIChannel } from "./openai-channel"
 import { SlackAccess } from "./slack-access"
 import { AgentName } from "./agent-name"
@@ -23,13 +26,14 @@ import { useSettings, type SettingsState } from "./use-settings"
 
 const sections = [
   { id: "connection", number: "01", accent: "ultramarine", title: "Aboiteau account" },
-  { id: "people", number: "02", accent: "yellow", title: "Workspace people" },
-  { id: "agent", number: "03", accent: "pink", title: "Name & automations" },
-  { id: "providers", number: "04", accent: "vermilion", title: "Providers & API keys" },
-  { id: "model-runtime", number: "05", accent: "yellow", title: "Model & progress" },
-  { id: "repository", number: "06", accent: "pink", title: "Repository defaults" },
-  { id: "permissions", number: "07", accent: "ultramarine", title: "Limits & rules" },
+  { id: "providers", number: "02", accent: "vermilion", title: "Providers & API keys" },
+  { id: "model-runtime", number: "03", accent: "yellow", title: "Model & progress" },
+  { id: "repository", number: "04", accent: "pink", title: "Repository defaults" },
+  { id: "permissions", number: "05", accent: "ultramarine", title: "Limits & rules" },
+  { id: "agent", number: "06", accent: "pink", title: "Name & automations" },
+  { id: "people", number: "07", accent: "yellow", title: "Workspace people" },
   { id: "channels", number: "08", accent: "vermilion", title: "Channels" },
+  { id: "github", number: "09", accent: "ultramarine", title: "GitHub connection" },
 ] as const
 
 function SectionLinks() {
@@ -148,14 +152,17 @@ function Preferences({ email }: { email: string }) {
         <Account email={email} />
         <AgentSwitcher />
       </Section>
-      <Section section={sections[1]}>
-        <p>You’re a member of {current.workspaceName || current.tenantID}. You can use Work and see usage.
-          Ask a workspace owner or administrator about invitations or agent settings.</p>
+      <Section section={sections[6]}>
+        <YourAccess agent={current} />
         <a href="/workspace/">Open Work</a>
       </Section>
     </main>
   )
   return <ManagedPreferences email={email} />
+}
+
+function isGithubDirty(edit?: GithubEdit) {
+  return edit === "token" || edit === "disconnect" || edit === "code" || edit === "code-disconnect"
 }
 
 function ManagedPreferences({ email }: { email: string }) {
@@ -164,7 +171,9 @@ function ManagedPreferences({ email }: { email: string }) {
   const [teamDirty, setTeamDirty] = useState(false)
   const [slackDirty, setSlackDirty] = useState(false)
   const [keyDirty, setKeyDirty] = useState(false)
-  const state = useSettings(nameDirty || scheduleDirty || teamDirty || slackDirty || keyDirty)
+  const [githubEdit, setGithubEdit] = useState<GithubEdit>()
+  const githubDirty = isGithubDirty(githubEdit)
+  const state = useSettings(nameDirty || scheduleDirty || teamDirty || slackDirty || keyDirty || githubDirty)
   if (!state.loaded || !state.saved) return (
     <main id="main" className="content-layout">
       <div className="page-heading"><h1>Settings</h1></div>
@@ -173,31 +182,41 @@ function ManagedPreferences({ email }: { email: string }) {
     </main>
   )
   return <Editor state={state} email={email} setNameDirty={setNameDirty} setScheduleDirty={setScheduleDirty}
-    setTeamDirty={setTeamDirty} setSlackDirty={setSlackDirty} setKeyDirty={setKeyDirty} />
+    setTeamDirty={setTeamDirty} setSlackDirty={setSlackDirty} setKeyDirty={setKeyDirty} githubEdit={githubEdit} setGithubEdit={setGithubEdit} />
 }
 
 function editFlags(state: SettingsState, switching: boolean, provider: boolean) {
   return { inactive: state.pending || switching, editing: provider || switching || state.managing, dirty: state.dirty || state.managing }
 }
 
-function useWorkspaceOwner() {
+function useChannelKeyAccess() {
   const state = useSession()
-  return state.status === "signed-in" && activeAgent(state.session)?.role === "owner"
+  return state.status === "signed-in" && hasWorkspacePermission(activeAgent(state.session)?.role, "provider-keys.manage")
 }
 
-function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, setSlackDirty, setKeyDirty }: {
+function githubGuards(state: SettingsState, provider: boolean, writing: boolean) {
+  return {
+    repository: state.saved?.workspaceRepo || "",
+    leaveBlocked: state.dirty || state.managing || provider,
+    switchingBlocked: state.pending || provider || writing,
+  }
+}
+
+function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, setSlackDirty, setKeyDirty, githubEdit, setGithubEdit }: {
   state: SettingsState; email: string
+  githubEdit?: GithubEdit; setGithubEdit(value?: GithubEdit): void
   setKeyDirty(value: boolean): void
   setTeamDirty(value: boolean): void; setSlackDirty(value: boolean): void
   setNameDirty(value: boolean): void; setScheduleDirty(value: boolean): void
 }) {
   const { setup, submit } = useOnboarding(state)
-  const owner = useWorkspaceOwner()
+  const canManageKeys = useChannelKeyAccess()
   const models = useModels()
   const providers = useProviders(models.refresh)
   const [switching, setSwitching] = useState(false)
   const writing = usePendingWorkRequests()
   const { inactive, editing, dirty } = editFlags(state, switching, providers.editing)
+  const github = githubGuards(state, providers.editing, writing)
   const reviewModel = setup && models.status === "ready" && !selectedModel(models, state.draft.model)
   return (
     <>
@@ -212,7 +231,7 @@ function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, se
             <h1>Settings</h1>
             <p className="lead">{setup
               ? "Connect a provider, choose a model and open your first conversation. You can change these settings anytime."
-              : "Manage connections and set defaults for your agent."}</p>
+              : "Choose a provider and model for new requests."}</p>
             <details className="settings-jumps">
               <summary>Jump to a section</summary>
               <nav className="heading-spectrum" aria-label="Jump to a settings section"><SectionLinks /></nav>
@@ -220,36 +239,40 @@ function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, se
           </div>
           <Section section={sections[0]}>
             <Account email={email} />
-            <AgentSwitcher disabled={state.pending || providers.editing || writing} dirty={dirty} onPendingChange={setSwitching} />
+            <AgentSwitcher disabled={github.switchingBlocked || githubEdit === "app" || githubEdit === "code"} dirty={dirty} onPendingChange={setSwitching} />
           </Section>
-          <Section section={sections[1]} description="Manage who can use this workspace and its agents. Invitations are independent of connected channels.">
-            <WorkspaceTeamPanel disabled={inactive} onDirtyChange={setTeamDirty} />
-          </Section>
-          <Section section={sections[2]} description="Save name and schedule changes here, separately from agent defaults.">
-            <AgentName disabled={inactive} onDirtyChange={setNameDirty} />
-            <AgentAutomations disabled={inactive} onDirtyChange={setScheduleDirty} />
-          </Section>
-          <Section section={sections[3]} description="Bring your own API key or sign in to OpenCode. You don’t need an OpenCode account to use a provider key.">
+          <Section section={sections[1]} description="Bring your own API key or sign in to OpenCode. You don’t need an OpenCode account to use a provider key.">
             <Providers providers={providers} disabled={inactive} />
           </Section>
           <form id="settings" onSubmit={event => { event.preventDefault(); if (!editing && !reviewModel) submit() }}>
             <fieldset className="settings-fieldset" disabled={inactive} aria-busy={inactive}>
               <legend className="sr-only">Agent settings</legend>
-              <Section section={sections[4]}>
+              <Section section={sections[2]}>
                 <ModelChoice state={state} catalogue={models} />
                 <Progress state={state} />
               </Section>
-              <Section section={sections[5]} description="Existing workspaces keep their files and branches.">
+              <Section section={sections[3]} description="Existing workspaces keep their files and branches.">
                 <RepositoryChoice state={state} />
               </Section>
-              <Section section={sections[6]} description="Set limits for new requests and decide which commands need approval.">
+              <Section section={sections[4]} description="Set limits for new requests and decide which commands need approval.">
                 {state.saved?.policyBounds ? <Policy state={state} /> : <p>Ask your operator to enable policy editing for this agent.</p>}
               </Section>
             </fieldset>
           </form>
+          <Section section={sections[5]} description="Save name and schedule changes here, separately from agent defaults.">
+            <AgentName disabled={inactive} onDirtyChange={setNameDirty} />
+            <AgentAutomations disabled={inactive} onDirtyChange={setScheduleDirty} />
+          </Section>
+          <Section section={sections[6]} description="Workspace roles apply to all agents. Slack access is separate.">
+            <WorkspaceTeamPanel disabled={inactive} onDirtyChange={setTeamDirty} />
+          </Section>
           <Section section={sections[7]} description="Use Work in your browser with no other channels connected.">
-            {owner && <OpenAIChannel disabled={inactive} onDirtyChange={setKeyDirty} />}
+            {canManageKeys && <OpenAIChannel disabled={inactive} onDirtyChange={setKeyDirty} />}
             <SlackAccess disabled={inactive} onDirtyChange={setSlackDirty} />
+          </Section>
+          <Section section={sections[8]}>
+            <GithubPanel disabled={inactive} leaveBlocked={github.leaveBlocked}
+              edit={githubEdit} onEdit={setGithubEdit} repository={github.repository} />
           </Section>
         </main>
       </div>

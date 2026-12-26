@@ -1,9 +1,7 @@
 import { sha256Hex } from "./control-auth"
-import { slackAccess } from "./slack-access"
+import { slackDispatchAccess } from "./slack-dispatch-access"
 import type { Env } from "./env"
 import { logEvent } from "./log"
-import { admitSlackActor } from "./slack-actor"
-import { resolveChannelAgent } from "./tenancy"
 import { conversationStub } from "./worker-routes"
 import { backend } from "./blood/backend"
 import type {
@@ -153,34 +151,6 @@ function claimDelivery(storage: DurableObjectStorage): Promise<Pending | undefin
   })
 }
 
-type DispatchAuthorization = "allowed" | "denied" | "retry"
-
-/**
- * Re-check identity at dispatch, not only at ingress: a receipt may outlive a
- * binding change. Strict mode accepts only the key the current binding owns;
- * an unreadable database retries instead of delivering or silently dropping.
- */
-async function dispatchAllowed(env: Env, input: Intake): Promise<DispatchAuthorization> {
-  const { event: source } = input.dispatch
-  if (!admitSlackActor(env, source, input.teamID)) return "denied"
-  const resolution = await resolveChannelAgent(env, input.teamID, source.channel)
-  const resolutionInput = resolution.state === "resolved"
-    ? { state: resolution.state, agent: resolution.agent }
-    : { state: resolution.state }
-  const gate = backend.slackIntakeResolutionGate({
-    key: input.key,
-    resolution: resolutionInput,
-    tenancyPresent: Boolean(env.TENANCY),
-    tenancyMode: env.TENANCY_MODE ?? null,
-  })
-  if (gate.action === "retry") {
-    logEvent("tenancy.unavailable", { conversationKey: input.key })
-    return "retry"
-  }
-  if (gate.action === "denied") return "denied"
-  return slackAccess(env, { ...source, team: input.teamID }, input.key, "dispatch")
-}
-
 async function forwardingResult(response: Response): Promise<DispatchResult> {
   const http = backend.slackIntakeForwardHttpPlan({ ok: response.ok, status: response.status })
   if (http.result !== null) {
@@ -192,7 +162,8 @@ async function forwardingResult(response: Response): Promise<DispatchResult> {
 }
 
 async function forward(env: Env, row: Pending, signal: AbortSignal): Promise<DispatchResult> {
-  const authorization = await dispatchAllowed(env, row.input)
+  const { key, teamID, dispatch: { event: { user, channel } } } = row.input
+  const authorization = await slackDispatchAccess(env, { key, teamID, user, channel })
   if (authorization === "retry") return INTAKE.retryAccess
   if (authorization === "denied") return INTAKE.denied
   signal.throwIfAborted()

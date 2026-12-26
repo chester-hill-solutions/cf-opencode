@@ -249,7 +249,7 @@ export async function handleEmailAuthRoute(
   async function execute(index: number): Promise<Response> {
     switch (steps[index]) {
       case "limit": {
-        const limited = await enforceRateLimit(env.AUTH_RATE_LIMIT, request, emailLayout().ratePrefix + path)
+        const limited = await enforceRateLimit(env.AUTH_RATE_LIMIT, request, `${emailLayout().ratePrefix}${path}`)
         return limited ?? execute(index + 1)
       }
       case "verify":

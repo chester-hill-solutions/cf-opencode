@@ -10,7 +10,10 @@ function fixture(initial: Partial<ConversationState>) {
   let value: unknown = { seen: [], pending: {}, ...initial }
   const calls: string[] = []
   const storage: KeyValueStorage = {
-    async get<T>() { calls.push("read"); return value as T },
+    async get<T>(key: string) {
+      calls.push(key === "state" ? "read" : key)
+      return key === "state" ? value as T : undefined
+    },
     async put(_, next) { calls.push("write"); value = next },
     async delete() { calls.push("delete"); return true },
   }
@@ -21,7 +24,7 @@ test("a claimed head is protected while a waiting tail can still be cancelled", 
   const { store, calls } = fixture({ phase: "admitting", queue: [head, tail], turns: [turn, { ...turn, id: "other", queueID: "other" }] })
   expect(await store.cancelQueuedTurn("t")).toBe("not_queued")
   expect(await store.cancelQueuedTurn("other")).toBe("removed")
-  expect(calls).toEqual(["read", "read", "write"])
+  expect(calls).toEqual(["delegationRecord:t", "read", "delegationRecord:other", "read", "write"])
   expect((await store.get()).queue).toEqual([head])
   expect((await store.getTurn("other"))?.state).toBe("cancelled")
 })

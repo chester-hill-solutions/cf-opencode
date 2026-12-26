@@ -64,9 +64,12 @@ async function replay(page: Page) {
 
 async function work(page: Page) {
   await page.goto(origin + "/workspace/")
-  const trigger = button(page, "Review objective")
+  await button(page, "Saved goal").waitFor()
+  const trigger = button(page, "Review local receipt")
   await trigger.press("Enter")
-  await page.getByRole("dialog", { name: "Objective review" }).waitFor()
+  await page.getByRole("dialog", { name: "Review local receipt" }).waitFor()
+  await page.getByText("Local file · Read only · Nothing uploaded", { exact: true }).waitFor()
+  await page.getByText(/For a plan saved to your account/).waitFor()
   await capture(page, "open")
   await page.getByText("How to create a receipt").press("Enter")
   await page.getByText("bun --no-env-file scripts/objective-pilot.ts").waitFor()
@@ -104,7 +107,7 @@ async function work(page: Page) {
   await capture(page, "invalid")
   await page.keyboard.press("Escape")
   await page.getByRole("dialog").waitFor({ state: "hidden" })
-  await page.waitForFunction(() => document.activeElement?.textContent?.trim() === "Review objective")
+  await page.waitForFunction(() => document.activeElement?.textContent?.trim() === "Review local receipt")
   await button(page, "New conversation").waitFor()
 }
 
@@ -113,11 +116,11 @@ async function chat(page: Page) {
   const prompt = page.getByRole("textbox", { name: "Message" })
   await prompt.fill("Unsent message")
   if (await button(page, "Open history").isVisible()) await button(page, "Open history").click()
-  await button(page, "Review objective").click()
+  await button(page, "Review local receipt").click()
   await open(page, receipt)
   await page.getByText("Local checks passed").waitFor()
   await page.keyboard.press("Escape")
-  await button(page, "Review objective").click()
+  await button(page, "Review local receipt").click()
   await button(page, "Open JSON receipt").waitFor()
   assert(!await page.locator("body").innerText().then(text => text.includes(receipt.goal)))
   assert(!await page.evaluate(goal => JSON.stringify([sessionStorage, localStorage]).includes(goal), receipt.goal))

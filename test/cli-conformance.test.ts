@@ -4,6 +4,7 @@ import { client, CliError } from "../tools/cli/client"
 import { ConversationStore } from "../src/state"
 import { newTurn, turnDigest } from "../src/turns"
 import { waitCanReturn } from "../src/work-progress"
+import { defaultConversationKey, defaultTenantKey } from "./helpers/tenant-api-key"
 
 /**
  * R1-4c conformance: the reference client's own code, unchanged, against the
@@ -12,8 +13,10 @@ import { waitCanReturn } from "../src/work-progress"
  */
 
 const realFetch = globalThis.fetch
+let tenantToken = ""
 
-beforeAll(() => {
+beforeAll(async () => {
+  tenantToken = await defaultTenantKey(env)
   // Route the client's global fetch at the Worker under test.
   globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
     SELF.fetch(input as string, init)) as typeof fetch
@@ -23,7 +26,7 @@ afterAll(() => {
   globalThis.fetch = realFetch
 })
 
-const api = () => client({ baseUrl: "https://harness.test", token: "test-token" })
+const api = () => client({ baseUrl: "https://harness.test", token: tenantToken })
 
 async function queued(key: string) {
   await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, runtime) => {
@@ -37,14 +40,14 @@ async function queued(key: string) {
 
 describe("CLI against the public API", () => {
   test("submit returns a turn, status and questions answer from it", async () => {
-    await queued("cli:submit")
-    const submitted = await api().submit("cli:submit", { text: "work", idempotencyKey: "cli-1" }) as {
+    await queued(defaultConversationKey("cli:submit"))
+    const submitted = await api().submit(defaultConversationKey("cli:submit"), { text: "work", idempotencyKey: "cli-1" }) as {
       turn: { id: string; state: string }
     }
     expect(submitted.turn.id).toMatch(/^turn_/)
     expect(submitted.turn.state).toBe("queued")
 
-    const status = await api().status("cli:submit", submitted.turn.id) as { turn: { id: string; output: unknown } }
+    const status = await api().status(defaultConversationKey("cli:submit"), submitted.turn.id) as { turn: { id: string; output: unknown } }
     expect(status.turn.id).toBe(submitted.turn.id)
     expect(status.turn.output).toEqual({ available: false, replay: "none" })
 
@@ -52,17 +55,17 @@ describe("CLI against the public API", () => {
 
   test("questions distinguishes nothing-asked from cannot-tell", async () => {
     // No session: nothing can be blocked, so the answer is an empty list.
-    const idle = await api().questions("cli:idle") as { questions: unknown[] }
+    const idle = await api().questions(defaultConversationKey("cli:idle")) as { questions: unknown[] }
     expect(idle.questions).toEqual([])
     // A running turn with no reachable runtime is a 503, never [].
-    await queued("cli:blocked")
-    const unavailable = await api().questions("cli:blocked").catch((error: unknown) => error)
+    await queued(defaultConversationKey("cli:blocked"))
+    const unavailable = await api().questions(defaultConversationKey("cli:blocked")).catch((error: unknown) => error)
     expect(unavailable).toBeInstanceOf(CliError)
     expect((unavailable as InstanceType<typeof CliError>).status).toBe(503)
   })
 
   test("lists durable work and reads the latest reply through the public routes", async () => {
-    const key = "cli:work"
+    const key = defaultConversationKey("cli:work")
     const older = newTurn({ delivery: "queue", digest: "private-digest", state: "queued" })
     const active = newTurn({ delivery: "queue", digest: "private-digest", state: "running" })
     const completed = newTurn({ delivery: "queue", digest: "private-digest", state: "completed" })
@@ -110,28 +113,28 @@ describe("CLI against the public API", () => {
 
   test("turn inspection requires the API token", async () => {
     const denied = await client({ baseUrl: "https://harness.test", token: "invalid" })
-      .turns("cli:work").catch((error: unknown) => error)
+      .turns(defaultConversationKey("cli:work")).catch((error: unknown) => error)
     expect(denied).toMatchObject({ status: 401 })
   })
 
   test("a repeated key replays and different content is a contract error", async () => {
-    await queued("cli:replay")
-    const first = await api().submit("cli:replay", { text: "work", idempotencyKey: "same" }) as { turn: { id: string } }
-    const replay = await api().submit("cli:replay", { text: "work", idempotencyKey: "same" }) as {
+    await queued(defaultConversationKey("cli:replay"))
+    const first = await api().submit(defaultConversationKey("cli:replay"), { text: "work", idempotencyKey: "same" }) as { turn: { id: string } }
+    const replay = await api().submit(defaultConversationKey("cli:replay"), { text: "work", idempotencyKey: "same" }) as {
       replayed: boolean
       turn: { id: string }
     }
     expect(replay.replayed).toBe(true)
     expect(replay.turn.id).toBe(first.turn.id)
 
-    const conflict = await api().submit("cli:replay", { text: "different", idempotencyKey: "same" }).catch((error: unknown) => error)
+    const conflict = await api().submit(defaultConversationKey("cli:replay"), { text: "different", idempotencyKey: "same" }).catch((error: unknown) => error)
     expect(conflict).toBeInstanceOf(CliError)
     expect((conflict as InstanceType<typeof CliError>).status).toBe(409)
     expect((conflict as InstanceType<typeof CliError>).code).toBe("idempotency_conflict")
   })
 
   test("a legacy orphaned queue receipt reports a failed turn and replays without starting a runtime", async () => {
-    const key = "cli:orphaned-receipt"
+    const key = defaultConversationKey("cli:orphaned-receipt")
     const digest = await turnDigest({ text: "follow up", delivery: "queue" })
     const turn = newTurn({ delivery: "queue", digest, state: "queued", queueID: "dropped-queue-entry" })
     const stub = env.CONVERSATION.getByName(key)
@@ -147,16 +150,16 @@ describe("CLI against the public API", () => {
   })
 
   test("cancel targets the queued turn the client named", async () => {
-    await queued("cli:cancel")
-    const { turn } = await api().submit("cli:cancel", { text: "work" }) as { turn: { id: string } }
-    const cancelled = await api().cancel("cli:cancel", turn.id) as {
+    await queued(defaultConversationKey("cli:cancel"))
+    const { turn } = await api().submit(defaultConversationKey("cli:cancel"), { text: "work" }) as { turn: { id: string } }
+    const cancelled = await api().cancel(defaultConversationKey("cli:cancel"), turn.id) as {
       cancellation: { queuedCleared: boolean; settled: boolean }
     }
     expect(cancelled.cancellation).toMatchObject({ queuedCleared: true, settled: true })
   })
 
   test("an unknown turn is a 404 the client surfaces as a contract error", async () => {
-    const missing = await api().status("cli:missing", "turn_nope").catch((error: unknown) => error)
+    const missing = await api().status(defaultConversationKey("cli:missing"), "turn_nope").catch((error: unknown) => error)
     expect(missing).toBeInstanceOf(CliError)
     expect((missing as InstanceType<typeof CliError>).status).toBe(404)
   })
@@ -165,15 +168,15 @@ describe("CLI against the public API", () => {
   test("a turn survives a fresh handle and reports recovery without internal ids", async () => {
     // Reconnect-after-reset is covered in test/worker.test.ts; what the client
     // adds is reading persisted state rather than anything held in memory.
-    await queued("cli:restart")
-    const { turn } = await api().submit("cli:restart", { text: "work" }) as { turn: { id: string } }
-    await runInDurableObject(env.CONVERSATION.getByName("cli:restart"), async (_instance, runtime) => {
+    await queued(defaultConversationKey("cli:restart"))
+    const { turn } = await api().submit(defaultConversationKey("cli:restart"), { text: "work" }) as { turn: { id: string } }
+    await runInDurableObject(env.CONVERSATION.getByName(defaultConversationKey("cli:restart")), async (_instance, runtime) => {
       await new ConversationStore(runtime.storage).transitionTurn(turn.id, {
         recovery: { available: true, fromTurnID: "turn_prev", verifiedAt: Date.now(), restored: false },
       })
     })
 
-    const reread = await api().status("cli:restart", turn.id) as {
+    const reread = await api().status(defaultConversationKey("cli:restart"), turn.id) as {
       turn: { id: string; recovery: { available: boolean; fromTurnID: string | null; restored: boolean } }
     }
     expect(reread.turn.id).toBe(turn.id)

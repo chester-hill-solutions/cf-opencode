@@ -34,12 +34,14 @@
 
 import { spawn } from "bun"
 import { brokerConfig } from "./src/provider-proxy-config"
+import { gitCloneEnvironment } from "./src/git-clone-env"
 import { createHash, randomBytes } from "node:crypto"
 import {
   constants,
   chownSync,
   chmodSync,
   existsSync,
+  lchownSync,
   lstatSync,
   readFileSync,
   readlinkSync,
@@ -60,6 +62,7 @@ import {
 } from "./src/accounting-policy"
 import { bearerAuthorized } from "./src/control-auth"
 import { browserMcpEnvironment } from "./src/browser-mcp"
+import { g1cSyntheticContainerEnvironment } from "./src/g1c-synthetic"
 import { BROWSER_TUNNEL_ENV, browserTunnelFromEnv, startBrowserTunnel, type BrowserTunnel } from "./src/browser-tunnel"
 import {
   browserAttachmentConfig,
@@ -73,7 +76,7 @@ import { logEvent } from "./src/log"
 import { parseWorkspacePreflight, type WorkspacePreflight } from "./src/workspace-preflight"
 import { WorkspacePublishStale, WorkspaceRepositoryHost, invokeRepositoryAction } from "./workspace-repository"
 import { parseWorkspaceRevision } from "./src/workspace-revision"
-import { parseCommitRequest } from "./src/workspace-commit"
+import { committedWorkspaceRevision, parseCommitRequest, workspaceCommitArgs } from "./src/workspace-commit"
 import { parseWorkspaceRepositoryBinding, repositoryConflictDetail, WorkspaceRepositoryConflictError, WorkspaceRepositoryValidationError, type WorkspaceRepositoryReceipt } from "./src/workspace-repository"
 import { invokeWorkspaceCheckSnapshot, workspaceCheckSnapshotInput } from "./workspace-check-snapshot"
 import { WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH } from "./src/workspace-check-snapshot"
@@ -84,7 +87,7 @@ import { WorkspaceCompositeError } from "./workspace-composite"
 import { parseWorkspacePatchRevision } from "./src/workspace-patch"
 import { streamWorkspaceCheckSnapshot, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "./src/workspace-check-stream"
 import { WORKSPACE_REVIEW_CHANGES_PATH } from "./src/workspace-review-changes"
-import { createLifecycleGate, stopChild } from "./control-lifecycle"
+import { createLifecycleGate, launchOpenCode, openCodeRunning, stopChild } from "./control-lifecycle"
 import { assertSafeArchiveMembers, linkStaysInside, safeRelativeLink } from "./src/tar"
 import {
   parseWorkspaceIdentity,
@@ -111,7 +114,6 @@ const CONTROL_TOKEN = process.env.CONTROL_TOKEN ?? ""
 let workspaceRepo = process.env.WORKSPACE_REPO ?? ""
 let workspaceBranch = process.env.WORKSPACE_BRANCH ?? "main"
 /** GitHub token for cloning private repositories; memory only, never persisted. */
-let githubToken = ""
 const MARKER = `${STATE_ROOT}/initialized`
 /** The unprivileged user that owns the workspace and runs OpenCode. */
 const AGENT_UID = Number(process.env.AGENT_UID ?? 1001)
@@ -132,7 +134,9 @@ const repositoryHost = new WorkspaceRepositoryHost({
   workspace: WORKSPACE, stateRoot: STATE_ROOT, runDir: RUN_DIR,
   perform: input => invokeRepositoryAction(input, asAgentCommand),
   // Read at clone time: /configure may set the token after this host is built.
-  authorization: () => githubToken,
+  // A scoped proxy grant is preferred for the bound clone too; the real token
+  // remains only for runtimes without GitEgress (explicit fallback).
+  authorization: () => process.env.GIT_PROXY_TOKEN ?? "",
 })
 
 /** The binding-conflict response, with the container's bounded reason. */
@@ -266,10 +270,10 @@ function workspaceCommitRoute(request: Request): Promise<Response> {
     try {
       const added = await runCommitGit(["add", "--", ...parsed.paths])
       if (added.code !== 0) return Response.json({ error: "git add refused the paths", detail: added.output }, { status: 409, headers })
-      const committed = await runCommitGit(["commit", "--no-verify", "-m", parsed.message, "--", ...parsed.paths])
+      const committed = await runCommitGit(workspaceCommitArgs(parsed))
       if (committed.code !== 0) return Response.json({ error: "nothing to commit or the commit was refused", detail: committed.output }, { status: 409, headers })
-      const head = await runCommitGit(["rev-parse", "HEAD"])
-      return Response.json({ committed: true, commit: head.code === 0 ? head.output.trim() : "", paths: parsed.paths }, { headers })
+      const revision = await committedWorkspaceRevision(committed.output, runCommitGit)
+      return Response.json({ committed: true, ...revision, paths: parsed.paths }, { headers })
     } catch { return Response.json({ error: "commit unavailable" }, { status: 503, headers }) }
   })
 }
@@ -471,7 +475,7 @@ async function opencodeFetch(path: string, init?: { method?: string; body?: unkn
   if (!nativeWorkspaceAvailable()) {
     return Response.json({ error: "native workspace is not ready" }, { status: 503 })
   }
-  if (!opencode || opencode.exitCode !== null) {
+  if (!openCodeRunning(opencode)) {
     return Response.json({ error: "OpenCode is not running" }, { status: 503 })
   }
   return fetch(`http://127.0.0.1:${OPENCODE_PORT}${path}`, {
@@ -485,26 +489,41 @@ async function opencodeFetch(path: string, init?: { method?: string; body?: unkn
   })
 }
 
-/** Clone arguments, adding a credential header for private GitHub repositories. */
-function cloneArgs(repo: string): string[] {
-  const auth = githubToken && /^https:\/\/github\.com\//.test(repo)
-  const encoded = Buffer.from(`x-access-token:${githubToken}`).toString("base64")
-  return [
-    ...(auth
-      ? ["-c", `http.https://github.com/.extraheader=AUTHORIZATION: basic ${encoded}`]
-      : []),
-    "clone",
-    "--depth",
-    "1",
-    "--branch",
-    workspaceBranch,
-    repo,
-  ]
+/** Clone arguments; credentials travel in {@link cloneEnvironment}, never argv. */
+export function cloneArgs(repo: string, branch = workspaceBranch): string[] {
+  return ["clone", "--depth", "1", "--branch", branch, repo]
 }
 
-export async function waitFor(url: string, attempts = 150, headers?: Record<string, string>): Promise<void> {
+/** GitHub-only credential injection for a clone of `repo`. */
+function cloneEnvironmentFor(repo: string): Record<string, string> {
+  if (!/^https:\/\/github\.com\//.test(repo)) return {}
+  return gitCloneEnvironment(repo, process.env.GIT_PROXY_TOKEN)
+}
+
+/**
+ * Clone as root so the credential environment stays outside the agent's UID.
+ * The caller copies the result into /workspace and hands ownership back.
+ */
+function cloneWorkspace(repo: string, target: string) {
+  return spawn(["git", ...cloneArgs(repo), target], {
+    env: {
+      PATH: "/usr/local/bin:/usr/bin:/bin",
+      HOME: STATE_ROOT,
+      LC_ALL: "C",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_TERMINAL_PROMPT: "0",
+      ...cloneEnvironmentFor(repo),
+    },
+    stdout: "ignore",
+    stderr: "pipe",
+  })
+}
+
+export async function waitFor(url: string, attempts = 150, headers?: Record<string, string>, child?: Bun.Subprocess): Promise<void> {
   const deadline = performance.now() + attempts * 200
   for (let attempt = 0; attempt < attempts; attempt++) {
+    if (child && !openCodeRunning(child)) throw new Error("OpenCode exited during readiness")
     const remaining = deadline - performance.now()
     if (remaining <= 0) break
     try {
@@ -519,7 +538,7 @@ export async function waitFor(url: string, attempts = 150, headers?: Record<stri
     const pause = Math.min(200, deadline - performance.now())
     if (attempt + 1 < attempts && pause > 0) await Bun.sleep(pause)
   }
-  throw new Error(`${url} did not become ready`)
+  throw new Error("OpenCode did not become ready")
 }
 
 function expectedWorkspace() {
@@ -710,7 +729,7 @@ function waitForWorkspaceReadiness(
 
 async function ensureStow(): Promise<void> {
   if (stow && stow.exitCode === null && stowReadiness) return
-  if (opencode && opencode.exitCode === null) {
+  if (openCodeRunning(opencode)) {
     await stopChild(opencode, "OpenCode")
     opencode = undefined
     opencodePassword = ""
@@ -867,7 +886,7 @@ function setBrowserUnavailable(reason: string, config?: BrowserAttachmentConfig)
 
 async function startOpencode(): Promise<void> {
   if (!nativeWorkspaceAvailable()) throw new Error("native workspace readiness is required before OpenCode")
-  if (!opencode || opencode.exitCode !== null) {
+  if (!openCodeRunning(opencode)) {
     if (opencode) {
       opencode = undefined
       opencodeGeneration = undefined
@@ -877,14 +896,9 @@ async function startOpencode(): Promise<void> {
     // Worker and container can share it; otherwise generate a per-start secret.
     opencodePassword = process.env.OPENCODE_PASSWORD ?? randomBytes(32).toString("base64url")
     opencodeGeneration = randomBytes(24).toString("base64url")
-    opencode = spawn(
+    opencode = launchOpenCode(
       asAgentCommand(["bun", "/app/runtime/opencode/server.ts"]),
-      {
-        cwd: WORKSPACE,
-        env: buildOpencodeEnv(process.env, opencodePassword, stowReadiness),
-        stdout: "inherit",
-        stderr: "inherit",
-      },
+      WORKSPACE, buildOpencodeEnv(process.env, opencodePassword, stowReadiness),
     )
   }
   // A surviving process still needs a fresh health proof after a previous
@@ -892,9 +906,23 @@ async function startOpencode(): Promise<void> {
   opencodeEventPersistence = false
   // 900 attempts x 200ms: first boot in a large bound workspace legitimately
   // takes longer than the old 60s window to answer /api/info.
-  await waitFor(`http://127.0.0.1:${OPENCODE_PORT}/api/info`, 900, basicAuth(opencodePassword))
-  if (!nativeWorkspaceAvailable()) throw new Error("native workspace exited during OpenCode readiness")
+  await verifyOpenCode(opencode)
   opencodeEventPersistence = true
+}
+
+async function verifyOpenCode(child: Bun.Subprocess): Promise<void> {
+  const start = performance.now()
+  try {
+    await waitFor(`http://127.0.0.1:${OPENCODE_PORT}/api/info`, 900, basicAuth(opencodePassword), child)
+    if (!nativeWorkspaceAvailable()) throw new Error("native workspace exited during OpenCode readiness")
+    if (!openCodeRunning(child)) throw new Error("OpenCode exited during readiness")
+  } catch {
+    const reasonCode = !openCodeRunning(child) ? "early_exit"
+      : nativeWorkspaceAvailable() ? "timeout" : "workspace_unavailable"
+    logEvent("opencode.failed", { stage: "readiness", reasonCode, durationMs: Math.round(performance.now() - start) })
+    throw new Error("OpenCode failed readiness")
+  }
+  logEvent("opencode.ready", { durationMs: Math.round(performance.now() - start) })
 }
 
 /**
@@ -931,6 +959,7 @@ export function buildOpencodeEnv(
     ...browserMcpEnvironment(source),
     ...opencodeAgentToolEnvironment(source),
     ...opencodeWorkspaceStatusEnvironment(source),
+    ...g1cSyntheticContainerEnvironment(source),
   }
   if (source.LANG) env.LANG = source.LANG
   if (source.TERM) env.TERM = source.TERM
@@ -941,7 +970,7 @@ export function buildOpencodeEnv(
 function opencodeAgentToolEnvironment(source: Record<string, string | undefined>): Record<string, string> {
   const { ABOITEAU_ORIGIN, ABOITEAU_CONVERSATION, ABOITEAU_TOOL_TOKEN } = source
   if (!ABOITEAU_ORIGIN || !ABOITEAU_CONVERSATION || !ABOITEAU_TOOL_TOKEN) return {}
-  return { ABOITEAU_ORIGIN, ABOITEAU_CONVERSATION, ABOITEAU_TOOL_TOKEN }
+  return { ABOITEAU_ORIGIN, ABOITEAU_CONVERSATION, ABOITEAU_TOOL_TOKEN, ...(source.ABOITEAU_GITHUB_CONSENT === "1" ? { ABOITEAU_GITHUB_CONSENT: "1" } : {}) }
 }
 
 function opencodeWorkspaceStatusEnvironment(source: Record<string, string | undefined>): Record<string, string> {
@@ -963,7 +992,6 @@ type ContainerConfiguration = {
   model?: string
   brokerToken?: string
   permissions?: PermissionLists
-  githubToken?: string
   workspaceRepository?: unknown
 }
 
@@ -1316,6 +1344,32 @@ function chownTreeRequired(path: string, uid: number, gid: number): void {
   }
 }
 
+/**
+ * Hand a freshly cloned tree to the agent without following repository symlinks.
+ * `cp -a` preserves root ownership, so the whole tree needs an lchown walk.
+ */
+function chownTreeBestEffort(path: string, uid: number, gid: number): void {
+  try {
+    lchownSync(path, uid, gid)
+  } catch {
+    /* best effort: a path may disappear while a repository is being cloned */
+  }
+  let directory = false
+  try {
+    directory = lstatSync(path).isDirectory()
+  } catch {
+    return
+  }
+  if (!directory) return
+  let entries: string[] = []
+  try {
+    entries = readdirSync(path)
+  } catch {
+    return
+  }
+  for (const entry of entries) chownTreeBestEffort(`${path}/${entry}`, uid, gid)
+}
+
 /** The workspace belongs to the agent. */
 function fixWorkspacePermissions(): void {
   if (!existsSync(WORKSPACE)) return
@@ -1369,7 +1423,7 @@ async function startRuntime(): Promise<Response> {
   }
   if (boundWorkspace) {
     try {
-      if (repositoryHost.selection()?.status === "pending" && opencode?.exitCode === null) throw new WorkspaceRepositoryConflictError()
+      if (repositoryHost.selection()?.status === "pending" && openCodeRunning(opencode)) throw new WorkspaceRepositoryConflictError()
       repositoryReceipt = await repositoryHost.prepare()
       fixWorkspacePermissions()
     } catch (error) {
@@ -1378,10 +1432,7 @@ async function startRuntime(): Promise<Response> {
     timer.mark("workspaceRepository")
   } else if (!initialized() && workspaceRepo) {
     const tmp = `/tmp/workspace-clone-${randomBytes(8).toString("hex")}`
-    const clone = spawn(asAgentCommand(["git", ...cloneArgs(workspaceRepo), tmp]), {
-      stdout: "ignore",
-      stderr: "pipe",
-    })
+    const clone = cloneWorkspace(workspaceRepo, tmp)
     const cloneError = await new Response(clone.stderr as ReadableStream).text()
     const code = await clone.exited
     if (code !== 0) return fail("workspace clone failed", 500, cloneError.trim().slice(-600))
@@ -1394,6 +1445,7 @@ async function startRuntime(): Promise<Response> {
     rmSync(tmp, { recursive: true, force: true })
     if (copied !== 0) return fail("workspace copy failed", 500)
     timer.mark("copy")
+    chownTreeBestEffort(WORKSPACE, AGENT_UID, AGENT_GID)
     fixWorkspacePermissions()
     try {
       await assertWorkspaceLinks()
@@ -1428,7 +1480,7 @@ async function startRuntime(): Promise<Response> {
     return fail("OpenCode failed readiness", 503)
   }
   timer.mark("opencode")
-  if (!opencode || opencode.exitCode !== null || !opencodeGeneration || !nativeWorkspaceAvailable()) {
+  if (!openCodeRunning(opencode) || !opencodeGeneration || !nativeWorkspaceAvailable()) {
     await stopChild(opencode, "OpenCode")
     opencode = undefined
     opencodePassword = ""
@@ -1627,7 +1679,7 @@ if (import.meta.main) Bun.serve({
       if (!nativeWorkspaceAvailable()) {
         return Response.json({ error: "native workspace is not ready" }, { status: 503 })
       }
-      if (!opencode || opencode.exitCode !== null) {
+      if (!openCodeRunning(opencode)) {
         return Response.json({ error: "OpenCode is not running" }, { status: 503 })
       }
       const target = `http://127.0.0.1:${OPENCODE_PORT}${url.pathname.slice("/opencode".length)}${url.search}`
@@ -1658,6 +1710,7 @@ if (import.meta.main) Bun.serve({
     if (url.pathname === "/configure" && request.method === "POST") {
       return enqueueLifecycle(async () => {
       const settings = (await request.json()) as ContainerConfiguration
+      if (Object.hasOwn(settings, "githubToken")) return Response.json({ error: "githubToken is not accepted" }, { status: 400 })
       let broker: string | undefined
       try {
         const binding = settings.workspaceRepository === undefined ? repositoryHost.selection() : parseWorkspaceRepositoryBinding(settings.workspaceRepository)
@@ -1669,7 +1722,6 @@ if (import.meta.main) Bun.serve({
         }
         // Both paths need it: a binding clones through the bounded Git runner, and
         // a general workspace clones the default repository. Neither persists it.
-        if (typeof settings.githubToken === "string") githubToken = settings.githubToken
         // Reattaching trusted binding metadata while observing busy work must
         // not rewrite its effective model or permissions.
         if (settings.workspaceRepository === undefined || Object.hasOwn(settings, "model") || Object.hasOwn(settings, "permissions")) broker = writeOpencodeConfig(settings.model, settings.permissions, settings.brokerToken)
@@ -1685,7 +1737,7 @@ if (import.meta.main) Bun.serve({
     if (url.pathname === "/status") {
       return Response.json({
         initialized: initialized(),
-        running: opencode?.exitCode === null,
+        running: openCodeRunning(opencode),
         s3: nativeWorkspaceAvailable(), browser: browserAttachment,
         stateCheckpoint: true,
       })
@@ -1882,7 +1934,7 @@ if (import.meta.main) Bun.serve({
       const tmp = "/tmp/seed-state.tar.gz"
       if (!request.body) return Response.json({ error: "empty seed body" }, { status: 400 })
       const canSeed = () =>
-        (!opencode || opencode.exitCode !== null) &&
+        !openCodeRunning(opencode) &&
         (!stow || stow.exitCode !== null) &&
         !initialized() &&
         !existsSync(`${STATE_ROOT}/stow/identity.json`)

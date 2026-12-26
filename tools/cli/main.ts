@@ -20,7 +20,9 @@
  *   cf-opencode questions --conversation <key>
  *   cf-opencode answer  --conversation <key> --question <id> [--turn <id>] [--decision <decision>] [--answer JSON]
  *
- * Environment: CF_OPENCODE_URL and API_TOKEN. Output is JSON on stdout.
+ * Environment: CF_OPENCODE_URL and ABOITEAU_API_KEY (a tenant API key, never the
+ * operator token). Conversation keys must be tenant-namespaced
+ * (`tenant:<tenantID>:agent:<agentID>:<suffix>`). Output is JSON on stdout.
  */
 import { readFile, writeFile } from "node:fs/promises"
 import { client, CliError, type AnswerBody, type CliClient, type Delivery } from "./client"
@@ -70,12 +72,12 @@ export interface RunOptions {
 export async function run(argv: string[], options: RunOptions = { env: {} }): Promise<unknown> {
   const url = options.env.url
   const token = options.env.token
-  if (!url || !token) throw new Error("CF_OPENCODE_URL and API_TOKEN are required")
+  if (!url || !token) throw new Error("CF_OPENCODE_URL and ABOITEAU_API_KEY are required")
   const { command, options: flags } = parse(argv)
   const api = client({ baseUrl: url, token })
   const conversation = required(flags, "conversation")
   if (command === "link") return linkCommand(api, url, conversation, required(flags, "turn"))
-  return dispatch(api, command, conversation, flags)
+  return dispatch(api, command, conversation, { flags, argv })
 }
 
 async function linkCommand(api: CliClient, baseURL: string, conversation: string, turnID: string) {
@@ -87,8 +89,14 @@ async function linkCommand(api: CliClient, baseURL: string, conversation: string
   return { conversation, turnID, url }
 }
 
-async function submitCommand(api: CliClient, conversation: string, flags: Options): Promise<unknown> {
-  const key = optional(flags, "key")
+function submitKey(flags: Options, argv: string[]) {
+  if (argv.some(arg => arg.startsWith("--key="))) throw new Error("Use --key <value> with a space.")
+  if (argv.indexOf("--key") !== argv.lastIndexOf("--key")) throw new Error("Use --key <value> only once.")
+  return flags.key === undefined ? undefined : required(flags, "key")
+}
+
+async function submitCommand(api: CliClient, conversation: string, flags: Options, argv: string[]): Promise<unknown> {
+  const key = submitKey(flags, argv)
   const delivery = optional(flags, "delivery") as Delivery | undefined
   const model = flags.model === undefined ? undefined : required(flags, "model")
   const text = await submitText(flags)
@@ -202,9 +210,9 @@ async function waitCommand(api: CliClient, conversation: string, flags: Options)
   }
 }
 
-function dispatch(api: CliClient, command: string, conversation: string, flags: Options): Promise<unknown> {
+function dispatch(api: CliClient, command: string, conversation: string, { flags, argv }: { flags: Options; argv: string[] }): Promise<unknown> {
   switch (command) {
-    case "submit": return submitCommand(api, conversation, flags)
+    case "submit": return submitCommand(api, conversation, flags, argv)
     case "turns": return api.turns(conversation)
     case "status": return api.status(conversation, required(flags, "turn"))
     case "read": return api.reply(conversation, required(flags, "turn"))
@@ -219,11 +227,13 @@ function dispatch(api: CliClient, command: string, conversation: string, flags: 
 if (import.meta.main) {
   try {
     const payload = await run(process.argv.slice(2), {
-      env: { url: process.env.CF_OPENCODE_URL, token: process.env.API_TOKEN },
+      env: { url: process.env.CF_OPENCODE_URL, token: process.env.ABOITEAU_API_KEY },
     })
     process.stdout.write(`${JSON.stringify(payload)}\n`)
   } catch (error) {
-    const message = error instanceof CliError ? `${error.status} ${error.code}` : error instanceof Error ? error.message : String(error)
+    const message = error instanceof CliError
+      ? `${error.status} ${error.code}${error.retryAfter ? ` retry-after=${error.retryAfter}` : ""}`
+      : error instanceof Error ? error.message : String(error)
     process.stderr.write(`cf-opencode: ${message}\n`)
     process.exitCode = 1
   }

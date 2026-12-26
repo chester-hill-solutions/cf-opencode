@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { backend } from "../blood/backend"
+import type { CheckRows } from "./workspace-check-ports"
 import type { ConversationStore } from "../state"
 import { WorkspaceCheckValidationError, type WorkspaceCheckIntent } from "../workspace-check"
 import { WorkspaceRepositoryValidationError } from "../workspace-repository"
@@ -40,7 +41,7 @@ function parseRecord(value: unknown): WorkspaceProjectSetupRecord {
 
 export class WorkspaceProjectSetupReportStore {
   constructor(private readonly options: {
-    storage: DurableObjectStorage; store: Pick<ConversationStore, "get">
+    storage: CheckRows; store: Pick<ConversationStore, "get">
     admission<T>(task: () => Promise<T>): Promise<T>; getIntent(id: string): Promise<WorkspaceCheckIntent | undefined>
   }) {}
 

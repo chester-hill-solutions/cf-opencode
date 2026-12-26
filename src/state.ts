@@ -1,3 +1,8 @@
+import { observePermissions } from "./conversation/permission-dispatch"
+import { controlConflict } from "./conversation/control-receipts"
+import { writeState, archivedTurn, collectExpired, TURN_REPLY_PREFIX, TURN_WORK_ORDER_PREFIX } from "./turn-receipts"
+import { withRepositorySettlement } from "./provider-channel/repository-turn"
+import { abandonTransition } from "./recovery"
 /**
  * Per-conversation state, stored in the Durable Object's SQLite-backed storage.
  * Transport-neutral: Slack targets and HTTP/SSE consumers share it.
@@ -18,18 +23,18 @@ import { parseWorkspaceControlEvent, workspaceControlEventKey, type WorkspaceCon
 import { protectedPatch, storedConversation } from "./blood/state-read.js"
 import { clearRequest, rememberBatch, reuseNotification, syncSnapshot, updateNotification } from "./blood/state-permissions.js"
 import { freshWorkspaceRepositoryState, repositoryAcknowledgement, repositorySelection } from "./blood/state-repository.js"
-import { defaultDepth, freshActivity, queueInsertion, validActivityTime, cancellationTarget, claimedHead, eligibleTurn, failurePhase, idleAfterRemoval, ownsHead, recordFailure, settleCancellation, settlement } from "./blood/state-queue.js"
+import { defaultDepth, freshActivity, queueInsertion, validActivityTime, claimedHead, eligibleTurn, failurePhase, idleAfterRemoval, ownsHead, recordFailure, settleCancellation, settlement } from "./blood/state-queue.js"
 import { holdDecision, reuseHold } from "./blood/state-holds.js"
-import { archiveCandidate, commandCode, eventPolicy, hasTurnOutput, latestReply, validEventID } from "./blood/state-events.js"
+import { archiveCandidate, commandCode, eventPolicy, latestReply, validEventID } from "./blood/state-events.js"
 import { benignTombstone, claimedHistory, hasBenignSlackControlHistory, purgeTombstones } from "./state-events.js"
 export { hasBenignSlackControlHistory, isBenignSlackControlTombstones } from "./state-events.js"
 import type { WorkOrder } from "./work-order"
+import { deleteDelegationRecord, readDelegationRecord, type DelegationRecord } from "./delegation-ledger"
 import type { WorkspaceRevisionBlock } from "./workspace-revision"
-import { abandonedTurn, admitTurn, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, transitionedTurn, turnByID, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnRecord } from "./turns"
+import { abandonedTurn, admitTurn, existingTurnKey, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, transitionedTurn, turnByID, turnOutput, waitingTarget, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnFailureReason, type TurnRecord } from "./turns"
 
 import {
   canTransition,
-  STATE_VERSION,
   type BenignSlackControlCommand,
   type BudgetReservation,
   type ConversationPhase,
@@ -60,16 +65,11 @@ export type WorkspaceRepositorySelectionResult = {
   binding?: WorkspaceRepositoryBinding
 }
 
-export const TURN_REPLY_PREFIX = "turnReply:"
-const TURN_WORK_ORDER_PREFIX = "turnWorkOrder:"
-type ArchivedWorkOrder = { turnID: string; order: WorkOrder }
+export { TURN_REPLY_PREFIX } from "./turn-receipts"
 
-function removedTurnArchiveKeys(previous: readonly TurnRecord[] = [], next: readonly TurnRecord[] = []): string[] {
-  const retained = new Set(next.map(turn => turn.id))
-  return previous.filter(turn => eventPolicy.discard(retained.has(turn.id))).flatMap(turn => [
-    TURN_REPLY_PREFIX + turn.id,
-    ...(eventPolicy.discardWorkOrder(Boolean(turn.hasWorkOrder)) ? [TURN_WORK_ORDER_PREFIX + turn.id] : []),
-  ])
+function blocksEvent(ts: unknown, now: number, strict: boolean) {
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts < 0 || ts > now) return strict
+  return eventPolicy.blocked(now, ts)
 }
 
 export class ConversationStore {
@@ -97,7 +97,8 @@ export class ConversationStore {
    */
   private async read(): Promise<ConversationState> {
     const state = await this.storage.get<ConversationState>("state")
-    return storedConversation(state)
+    // A pre-queue singleton is no longer eligible for admission.
+    return storedConversation(state && !Array.isArray(state.queue) ? { ...state, queue: [] } : state)
   }
 
   /**
@@ -106,29 +107,19 @@ export class ConversationStore {
    * untouched) plus the caller's result.
    */
   private transact<T>(
-    task: (state: ConversationState) => { next?: ConversationState; result: T; workOrder?: ArchivedWorkOrder },
+    task: (state: ConversationState) => { next?: ConversationState; result: T; prune?: boolean },
   ): Promise<T> {
     return this.serial(async () => {
       const state = await this.read()
-      const { next, result, workOrder } = task(state)
-      if (next) await this.writeState(state, next, workOrder)
+      const { next, result, prune } = task(state)
+      if (next) await writeState(this.storage, state, next, { prune })
       return result
     })
   }
 
-  private async writeState(previous: ConversationState, next: ConversationState, workOrder?: ArchivedWorkOrder): Promise<void> {
-    const removed = previous.turns === next.turns ? [] : removedTurnArchiveKeys(previous.turns, next.turns)
-    // State and its exact-turn archives share one SQLite write batch.
-    await Promise.all([
-      this.storage.put("state", { ...next, stateVersion: STATE_VERSION }),
-      ...removed.map(key => this.storage.delete(key)),
-      ...(workOrder ? [this.storage.put(TURN_WORK_ORDER_PREFIX + workOrder.turnID, workOrder.order)] : []),
-    ])
-  }
-
   /** Read the latest state. Reads may interleave; mutations are serialized. */
   async get(): Promise<ConversationState> {
-    return this.read()
+    return withRepositorySettlement(this.storage, await this.read())
   }
 
   /** First selection wins; an identical retry remains idempotent even after admission. */
@@ -197,7 +188,7 @@ export class ConversationStore {
   }
 
   /** Check whether an event id is blocked by a persistent tombstone. */
-  private async isTombstoned(eventID: string): Promise<boolean> {
+  async isTombstoned(eventID: string, strict = false): Promise<boolean> {
     const now = Date.now()
     const today = new Date(now)
     const dates = [today, new Date(now - 24 * 60 * 60 * 1000)]
@@ -205,9 +196,7 @@ export class ConversationStore {
       const store = await this.storage.get<Record<string, unknown>>(`tombstones:${date.toISOString().slice(0, 10)}`)
       const value = store?.[eventID]
       const ts = benignTombstone(value) ? value.at : value
-      if (eventPolicy.blocked(now, ts)) {
-        return true
-      }
+      if (store && Object.hasOwn(store, eventID) && blocksEvent(ts, now, strict)) return true
     }
     return false
   }
@@ -231,9 +220,10 @@ export class ConversationStore {
   }
 
   /** Merge fields into the latest state instead of writing a stale snapshot. */
-  async patch(patch: Partial<ConversationState>): Promise<ConversationState> {
+  async patch(patch: Partial<ConversationState>, guard?: (current: Readonly<ConversationState>) => boolean): Promise<ConversationState> {
     if (protectedPatch(patch)) throw new WorkspaceRepositoryConflictError()
     return this.transact((state) => {
+      if (guard && !guard(state)) throw new Error("Conversation state changed before patch")
       const next = { ...state, ...patch }
       return { next, result: next }
     })
@@ -243,21 +233,26 @@ export class ConversationStore {
    * Persist a proposal before contacting Settings. Retries reuse the current
    * ID, while a possibly dispatched reservation is never replaced.
    */
-  async ensureBudgetReservation(proposedID: string): Promise<BudgetReservation> {
+  async ensureBudgetReservation(proposedID: string, queueID?: string): Promise<BudgetReservation> {
     return this.transact((state) => {
+      if (queueID !== undefined && state.queue?.[0]?.id !== queueID) throw new Error("queued admission withdrawn")
       if (reuseHold(state)) return { result: state.budgetReservation }
-      const reservation = { reservationID: proposedID, dispatched: false }
+      const reservation = { reservationID: proposedID, dispatched: false, queueID }
       return { next: { ...state, budgetReservation: reservation }, result: reservation }
     })
   }
 
   /** Attach Settings' origin day without replacing another or dispatched hold. */
-  async setBudgetReservationDate(reservationID: string, date: string): Promise<boolean> {
+  async setBudgetReservationDate(reservationID: string, date: string, queueID?: string): Promise<boolean> {
     return this.transact((state) => {
       const decision = holdDecision("date", state, { reservationID, date })
-      if (!decision.write) return decision
+      const reservation = state.budgetReservation
+      if (!decision.result || !reservation) return { result: false }
+      // A late grant may date its own withdrawn proposal for release only.
+      if (reservation.cancelled && (!queueID || reservation.queueID !== queueID || reservation.date)) return { result: false }
+      if (reservation.date === date && reservation.queueID === queueID) return { result: true }
       return {
-        next: { ...state, budgetReservation: { ...decision.write, date } },
+        next: { ...state, budgetReservation: { ...reservation, date, queueID } },
         result: true,
       }
     })
@@ -273,8 +268,15 @@ export class ConversationStore {
     return this.transact((state) => {
       const decision = holdDecision("dispatch", state, { reservationID, date }, options)
       if (!decision.write) return decision
-      return { next: dispatchConversationTurn(state, decision.write, turnBaseline, options), result: true }
+      if (decision.write.cancelled) return { result: false }
+      return { next: dispatchConversationTurn(state, decision.write, turnBaseline, options), result: true, prune: Boolean(options.turn) }
     })
+  }
+
+  /** Capture and compare the same unprojected cancellation evidence at commit. */
+  recoveryState(): Promise<ConversationState> { return this.read() }
+  commitAbandon(expectedOwner: string): Promise<boolean> {
+    return this.transact(state => abandonTransition(state, expectedOwner))
   }
 
   /** Clear only the same reference after an acknowledged Settings release. */
@@ -354,21 +356,41 @@ export class ConversationStore {
     })
   }
 
+  async lookupTurnKey(key: string, digest: string) {
+    const state = await this.get()
+    const now = Date.now()
+    return existingTurnKey(state, key, digest, now) ?? archivedTurn(this.storage, key, digest, now)
+  }
+
   /** Record one accepted turn; key, record and retention share one write. */
-  async beginTurn(turn: TurnRecord, options: { key?: string; active?: boolean; workOrder?: WorkOrder } = {}): Promise<TurnBeginResult> {
+  async beginTurn(turn: TurnRecord, options: { key?: string; active?: boolean; workOrder?: WorkOrder; delegation?: DelegationRecord } = {}): Promise<TurnBeginResult> {
     const order = options.workOrder
     const entry: TurnRecord = order ? { ...turn, hasWorkOrder: true } : turn
-    return this.transact<TurnBeginResult>((state) => {
-      const { next, result } = admitTurn(state, entry, options)
-      return { next, result, workOrder: order ? { turnID: turn.id, order } : undefined }
+    return this.serial(async () => {
+      const state = await this.read()
+      const now = Date.now()
+      const { next, result } = admitTurn(state, entry, { ...options, now })
+      if (!next) return result
+      if (options.key) {
+        const prior = await archivedTurn(this.storage, options.key, turn.digest, now) ??
+          await controlConflict(this.storage, options.key, now)
+        if (prior) return prior
+        await collectExpired(this.storage, now)
+      }
+      await writeState(this.storage, state, next, { workOrder: order ? { turnID: turn.id, order } : undefined, delegation: options.delegation, prune: true })
+      return result
     })
   }
 
   async abandonTurn(id: string, key?: string): Promise<boolean> {
-    return this.transact((state) => {
+    const removed = await this.transact((state) => {
       const next = abandonedTurn(state, id, key)
       return next ? { next, result: true } : { result: false }
     })
+    if (!removed) return false
+    const record = await readDelegationRecord(this.storage, id)
+    if (record) await deleteDelegationRecord(this.storage, record)
+    return true
   }
 
   async transitionTurn(
@@ -391,7 +413,7 @@ export class ConversationStore {
     })
   }
 
-  async getTurn(id: string): Promise<TurnRecord | undefined> { return turnByID(await this.read(), id) }
+  async getTurn(id: string): Promise<TurnRecord | undefined> { return turnByID(await this.get(), id) }
 
   async turnWorkOrder(turn: TurnRecord): Promise<WorkOrder | undefined> {
     return turn.hasWorkOrder ? this.storage.get<WorkOrder>(TURN_WORK_ORDER_PREFIX + turn.id) : undefined
@@ -399,17 +421,19 @@ export class ConversationStore {
 
   /** Remove a waiting item and record cancellation in one serialized write. */
   async cancelQueuedTurn(id: string): Promise<"removed" | "removed_head" | "not_queued"> {
+    const delegation = await readDelegationRecord(this.storage, id)
     return this.transact((state) => {
-      const target = cancellationTarget(state, id)
-      if (!target) return { result: "not_queued" }
-      const without = withoutQueueEntry(state, target.index)
+      const target = waitingTarget(state, id)
+      if (!target?.without || (target.claimed && !delegation)) return { result: "not_queued" }
+      const { turn, index, claimed, without } = target
       const moved = transitionedTurn(without, id, {
+        reservationID: claimed ? without.budgetReservation?.reservationID : turn.reservationID,
         state: "cancelled",
         finishedAt: Date.now(),
         cancellation: { requested: true, observedStop: false, settled: true },
       })
       if (!moved) return { result: "not_queued" }
-      return { next: moved.next, result: target.result }
+      return { next: moved.next, result: index === 0 ? "removed_head" : "removed" }
     })
   }
 
@@ -430,6 +454,11 @@ export class ConversationStore {
     })
   }
 
+  /** Serialized state transition for feature-owned retry-state helpers. */
+  update<T>(task: (state: ConversationState) => { next?: ConversationState; result: T; prune?: boolean }): Promise<T> {
+    return this.transact(task)
+  }
+
   async observeTurnStop(id: string): Promise<void> {
     await this.transact((state) => {
       const cancellation = eligibleTurn("observe", state, id)?.cancellation
@@ -441,13 +470,15 @@ export class ConversationStore {
     })
   }
 
-  async settleTurnRecord(id: string, failed: boolean): Promise<void> {
+  async settleTurnRecord(id: string, failed: boolean, failureReason?: TurnFailureReason): Promise<void> {
     await this.transact((state) => {
       const turn = eligibleTurn("settle", state, id)
       if (!turn) return { result: undefined }
       const cancellation = turn.cancellation
+      const outcome = settlement(cancellation, failed)
       const moved = transitionedTurn(state, id, {
-        state: settlement(cancellation, failed),
+        state: outcome,
+        ...(outcome === "failed" && failureReason ? { failureReason } : {}),
         finishedAt: Date.now(),
         ...settleCancellation(cancellation),
       })
@@ -539,15 +570,15 @@ export class ConversationStore {
   /** Read a reply and its live cursor without interleaving a log rollover. */
   async readTurnOutput(id: string, includeWorkOrder = false) {
     return this.serial(async () => {
-      const state = await this.read()
+      const state = await this.get()
       const turn = turnByID(state, id)
       if (!turn) return undefined
       const [events, workOrder] = await Promise.all([this.eventsAfter(0), includeWorkOrder ? this.turnWorkOrder(turn) : undefined])
       const cursor = events.at(-1)?.seq ?? 0
       const latest = latestReply(events, id)
-      const reply = latest ? latest.text : await this.storage.get<string>(TURN_REPLY_PREFIX + id)
-      const hasOutput = hasTurnOutput(reply, events, id)
-      return { state, turn, reply, cursor, hasOutput, workOrder }
+      const text = latest ? latest.text : await this.storage.get(TURN_REPLY_PREFIX + id)
+      const reply = typeof text === "string" ? text : undefined
+      return { state, turn, reply, cursor, output: turnOutput(turn, text), workOrder }
     })
   }
 
@@ -565,13 +596,12 @@ export class ConversationStore {
     await this.rememberPermissions([requestID], sessionID)
   }
 
-  /** Record several pending permissions with one read and one write. */
   async rememberPermissions(requestIDs: string[], sessionID: string): Promise<void> {
     if (!rememberBatch(requestIDs)) return
-    await this.transact((state) => {
-      const pending = { ...state.pending }
-      for (const requestID of requestIDs) pending[requestID] = sessionID
-      return { next: { ...state, pending }, result: undefined }
+    await this.serial(async () => {
+      const state = await this.read()
+      const added = await observePermissions(this.storage, state, sessionID, requestIDs)
+      await writeState(this.storage, state, { ...state, pending: { ...state.pending, ...added } }, {})
     })
   }
 
@@ -581,16 +611,18 @@ export class ConversationStore {
 
   /** Apply only a successful current-session permission snapshot; prune resolved requests. */
   async syncPermissions(sessionID: string, requestIDs: string[]): Promise<void> {
-    await this.transact((state) => {
-      if (!syncSnapshot(state, sessionID, requestIDs)) return { result: undefined }
-      const pending = Object.fromEntries(requestIDs.map((id) => [id, sessionID]))
+    await this.serial(async () => {
+      const state = await this.read()
+      if (state.sessionID !== sessionID) return
+      const pending = await observePermissions(this.storage, state, sessionID, requestIDs)
+      if (!syncSnapshot(state, sessionID, requestIDs)) return
       const permissionNotifications = Object.fromEntries(requestIDs.map((id) => {
         const saved = state.permissionNotifications?.[id]
         return [id, reuseNotification(state, id, sessionID, saved) ? saved : {
           sessionID, delivered: false, attempts: 0, nextAttemptAt: 0,
         }]
       }))
-      return { next: { ...state, pending, permissionNotifications }, result: undefined }
+      await writeState(this.storage, state, { ...state, pending, permissionNotifications }, {})
     })
   }
 

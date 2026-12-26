@@ -10,7 +10,7 @@ export type ActorEnv = Pick<Env, "SLACK_TEAM_ID" | "SLACK_ALLOWED_USERS" | "SLAC
 interface Principal { user?: string; channel?: string; team?: string }
 interface Access { teamID: string; bindings: string[]; policy: SlackPolicy | null }
 type Result = "allowed" | "denied" | "retry"
-type Phase = "intake" | "dispatch" | "approval" | "link"
+type Phase = "intake" | "dispatch" | "approval" | "link" | "history"
 
 async function currentMember(env: ActorEnv, channel: string, user: string): Promise<Result> {
   const signal = AbortSignal.timeout(5000)
@@ -23,7 +23,7 @@ async function currentMember(env: ActorEnv, channel: string, user: string): Prom
 export async function slackAccess(env: ActorEnv, actor: Principal, key: string | undefined, phase: Phase): Promise<Result> {
   if (!admitSlackActor(env, actor, actor.team)) return "denied"
   const agent = backend.slackAccessPlan("target", { key, channel: actor.channel, user: Boolean(actor.user) })
-  if (typeof agent === "string") return agent
+  if (typeof agent === "string") return phase === "history" ? "denied" : agent
   if (!env.SETTINGS) return "retry"
   try {
     const response = await workspaceDirectory({ SETTINGS: env.SETTINGS }, agent.tenantID).fetch(workspaceAction("slack-check"), {
@@ -33,8 +33,15 @@ export async function slackAccess(env: ActorEnv, actor: Principal, key: string |
     const result = await response.json<Access>()
     // Read policy inside the directory catch. Later list errors reject the
     // returned promise, as distinct from directory failures which retry.
+    if (result.policy === null) return legacyAccess(env, actor, phase)
     return verifyPolicy(env, actor, result, { policy: result.policy, phase })
   } catch { return "retry" }
+}
+
+// Legacy delivery did not require membership. An additional read always does.
+function legacyAccess(env: ActorEnv, actor: Principal, phase: Phase): Result | Promise<Result> {
+  if (phase !== "history") return "allowed"
+  return actor.channel && actor.user ? currentMember(env, actor.channel, actor.user) : "denied"
 }
 
 interface PolicyContext { policy: SlackPolicy | null; phase: Phase }

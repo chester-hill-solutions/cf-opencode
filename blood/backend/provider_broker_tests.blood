@@ -43,3 +43,13 @@ test "broker retains uncertain holds and settles before replying" {
     assert p.kind == "chat" && p.mode == "model" && p.prefix == "chatcmpl-"
     assert p.status == "completed" && !p.store && !p.background && p.includeUsage
 }
+
+test "broker rechecks a consumed slot without creating another" {
+    assert provider_broker_admission(1, 0, 0.0, 2) == 0
+    assert provider_broker_admission(1, 0, 8.0, 2) == 1
+    assert provider_broker_admission(1, 0, 9.0, 2) == 0
+    assert provider_broker_admission(1, 1, 8.0, 2) == 0
+    assert provider_broker_admission(1, 0, 1.5, 1) == 0
+    assert provider_broker_admission(1, 0, -1.0, 0) == 0
+    assert provider_broker_admission(1, 0, 1.0, -1) == 0
+}

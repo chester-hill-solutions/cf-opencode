@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest"
-import { env, runInDurableObject } from "cloudflare:test"
+import { env, runInDurableObject, SELF } from "cloudflare:test"
 import {
   ALERT_SOURCE_LIMIT,
   AlertSourceLimitError,
@@ -29,12 +29,7 @@ function tenancy(): TenancyDatabase {
   return env.TENANCY
 }
 
-/** Strict: D1 bound, no explicit legacy window. */
 const strictEnv = (): AlertSourceEnv => ({ TENANCY: tenancy(), SETTINGS: env.SETTINGS })
-/** Legacy: no registry, the global DO is the only source. */
-const legacyEnv = (): AlertSourceEnv => ({ SETTINGS: env.SETTINGS })
-/** Explicit migration window: D1 bound but legacy still selected. */
-const migrationEnv = (): AlertSourceEnv => ({ TENANCY: tenancy(), TENANCY_MODE: "legacy", SETTINGS: env.SETTINGS })
 
 function pathOf(input: Request | string | URL): string {
   return new URL(input instanceof Request ? input.url : String(input)).pathname
@@ -156,8 +151,8 @@ describe("agent enumeration", () => {
     })).rejects.toThrow("d1 down")
   })
 
-  it("has no agents when there is no registry (legacy)", async () => {
-    expect(await listAgents({})).toEqual([])
+  it("fails instead of returning an empty registry when D1 is missing", async () => {
+    await expect(listAgents({})).rejects.toThrow(/TENANCY/)
   })
 })
 
@@ -234,25 +229,6 @@ describe("strict aggregation", () => {
   })
 })
 
-describe("legacy aggregation", () => {
-  it("reads the global DO exactly as the pre-tenancy cron", async () => {
-    await register(A)
-    await seed(GLOBAL, { metrics: { "turn.failed": 100 }, spendUSD: 99, budgetUSD: 1000 })
-    await seed(agentSettingsName(A), { metrics: { "turn.failed": 2 }, spendUSD: 1, budgetUSD: 10 })
-
-    for (const source of [legacyEnv(), migrationEnv()]) {
-      const result = await collectAlertSources(source)
-      expect(result.metrics).toEqual({ "turn.failed": 100 })
-      expect(result.spendUSD).toBe(99)
-      expect(result.budgetUSD).toBe(1000)
-      expect(result.sources).toEqual([GLOBAL])
-      expect(result.failures).toEqual([])
-      expect(result.rejectedAgents).toBe(0)
-      expect(result.residual).toEqual([])
-    }
-  })
-})
-
 describe("fan-out limits", () => {
   it("runs exactly at the cap and fails visibly above it", async () => {
     let reads = 0
@@ -299,5 +275,46 @@ describe("fan-out limits", () => {
     expect(result.sources).toHaveLength(7)
     // Two agents at a time, each with at most three Settings requests.
     expect(peak).toBeLessThanOrEqual(6)
+  })
+})
+
+
+describe("strict-tenancy operator metrics route", () => {
+  it("aggregates counters across per-agent Settings DOs instead of only the global DO", async () => {
+    await register(A)
+    await register(B)
+    await seed(agentSettingsName(A), { metrics: { "quota.storage_rejected": 2 } })
+    await seed(agentSettingsName(B), { metrics: { "quota.storage_rejected": 3, "quota.unavailable": 1 } })
+    await seed(GLOBAL, { metrics: { "quota.storage_rejected": 99 } })
+    const response = await SELF.fetch("https://harness.test/api/metrics", {
+      headers: { authorization: "Bearer test-token" },
+    })
+    expect(response.status).toBe(200)
+    const body = await response.json() as { date: string; metrics: Record<string, number>; sources: number; rejectedAgents: number; failures: unknown[] }
+    expect(body.date).toBe(new Date().toISOString().slice(0, 10))
+    expect(body.metrics).toEqual({ "quota.storage_rejected": 5, "quota.unavailable": 1 })
+    expect(body.sources).toBe(2)
+    expect(body.rejectedAgents).toBe(0)
+    expect(body.failures).toEqual([])
+  })
+
+  it("reads the requested UTC day from every agent DO", async () => {
+    await register(A)
+    await register(B)
+    const past = "2026-01-02"
+    for (const [agent, value] of [[A, 2], [B, 3]] as const) {
+      await runInDurableObject(settings(agentSettingsName(agent)), async (_instance, state) => {
+        await state.storage.put(`metric:${past}:quota.storage_rejected`, value)
+        await state.storage.put(`metric:${today()}:quota.storage_rejected`, 99)
+      })
+    }
+    await seed(GLOBAL, { metrics: { "quota.storage_rejected": 50 } })
+    const response = await SELF.fetch(`https://harness.test/api/metrics?date=${past}`, {
+      headers: { authorization: "Bearer test-token" },
+    })
+    expect(response.status).toBe(200)
+    const body = await response.json() as { date: string; metrics: Record<string, number> }
+    expect(body.date).toBe(past)
+    expect(body.metrics).toEqual({ "quota.storage_rejected": 5 })
   })
 })

@@ -172,12 +172,12 @@ try {
   const nativeBackupDestination = await mkdtemp(join(tmpdir(), "aboiteau-stow-native-backup-destination-"))
   const nativeBackupInterrupted = await mkdtemp(join(tmpdir(), "aboiteau-stow-native-backup-interrupted-"))
   const nativeToEmbeddedWorkspace = await coldRestoreWorkspace(
-    async name => (await nativePhase(name, { directory: nativeBackupSource })).observed,
+    async (name, snapshot) => (await nativePhase(name, { directory: nativeBackupSource, snapshot })).observed,
     async (name, payload) => (await embeddedPhase(name, "backup-native-dest", payload)).observed,
     async (name, payload) => (await embeddedPhase(name, "backup-native-interrupt", payload)).observed,
   )
   const embeddedToNativeWorkspace = await coldRestoreWorkspace(
-    async name => (await embeddedPhase(name, "backup-embedded-source")).observed,
+    async (name, payload) => (await embeddedPhase(name, "backup-embedded-source", payload)).observed,
     async (name, payload) => (await nativePhase(name, { directory: nativeBackupDestination, snapshot: payload })).observed,
     async (name, payload) => (await nativePhase(name, { directory: nativeBackupInterrupted, snapshot: payload })).observed,
   )

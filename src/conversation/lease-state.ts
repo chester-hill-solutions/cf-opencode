@@ -1,5 +1,6 @@
 /** Durable conversation-side lease intent. The record check runs in blood/backend/lease_state.blood. */
 import { backend } from "../blood/backend"
+import type { QuotaRefusal } from "../tenancy-quota-contract"
 
 export interface ConversationLeaseRecord {
   version: 1
@@ -8,6 +9,14 @@ export interface ConversationLeaseRecord {
   requestStartedAt: number
   acknowledgedUntil?: number
   errorCode?: "capacity" | "authority_unavailable" | "stopped_unconfirmed"
+}
+
+/** A typed quota/capacity refusal from the central lease authority. */
+export class LeaseQuotaRefusedError extends Error {
+  constructor(readonly refusal: QuotaRefusal) {
+    super(refusal.error)
+    this.name = "LeaseQuotaRefusedError"
+  }
 }
 
 export function isConversationLeaseRecord(value: unknown): value is ConversationLeaseRecord {

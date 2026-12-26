@@ -26,7 +26,7 @@ const USAGE = `Usage:
     --out <existing private evidence directory> [--json]
   bun scripts/workspace-check.ts observe --out <evidence directory> [--json]
 
-Authentication: ABOITEAU_API_TOKEN environment variable, never passed to Linux.
+Authentication: ABOITEAU_API_KEY environment variable, never passed to Linux.
 Report authentication: CHECK_COLLECTOR_TOKEN and CHECK_COLLECTOR_ID; reporting is explicit and never automatic.
 Checks run on committed files. Setup supports only the pinned offline Bun fixture profile.
 Setup runs offline. report-setup sends metadata from existing private evidence only.
@@ -202,7 +202,7 @@ export async function runWorkspaceCheck(args: string[], options: CLIOptions = {}
   let target: ReturnType<typeof workspaceAPITarget>
   let initial: ReturnType<typeof parseWorkspaceCheckRequest>
   try {
-    target = workspaceAPITarget(values.get("--url"), values.get("--conversation"), options.token ?? process.env.ABOITEAU_API_TOKEN)
+    target = workspaceAPITarget(values.get("--url"), values.get("--conversation"), options.token ?? process.env.ABOITEAU_API_KEY)
     if (!/^[1-9][0-9]{0,5}$/.test(values.get("--timeout-ms") ?? "")) throw new Error()
     initial = parseWorkspaceCheckRequest({ requestID: crypto.randomUUID(), expectedBindingID: values.get("--binding-id") ?? "11111111-1111-4111-8111-111111111111", commitOID: values.get("--commit"), imageID: values.get("--image"), timeoutMs: Number(values.get("--timeout-ms")), argv })
   } catch { return failure("Use an authenticated HTTPS origin (or HTTP loopback), a valid conversation, full commit, pinned image ID, bounded timeout and explicit argv.") }

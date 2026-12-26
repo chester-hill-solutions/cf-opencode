@@ -1,6 +1,9 @@
 import type { InternetPolicy } from "./internet-policy"
 /** Harness-wide settings, stored in the singleton Settings Durable Object. */
 
+import { DENY_COMMANDS, EXEC_FLAG_DENIES } from "./permissions"
+import type { TurnDeadlineAdminConfig, TurnDeadlineOverride } from "./turn-deadline"
+import { turnDeadlineSettingsPatch } from "./turn-deadline-settings"
 import { backend } from "./blood/backend"
 import type { AgentPolicy, AgentPolicyBounds } from "./agent-preferences"
 
@@ -31,6 +34,10 @@ export interface HarnessSettings {
   ownerPolicy?: Partial<AgentPolicy>
   internet?: InternetPolicy
   internetBounds?: InternetPolicy
+  /** Operator turn-deadline authority and defaults. Absent or disabled observes only. */
+  turnDeadline?: TurnDeadlineAdminConfig
+  /** Optional agent defaults within the operator caps; never grants authority. */
+  turnDeadlineAgent?: TurnDeadlineOverride
   /** First-run connection state; written by the onboarding API, never by PUT. */
   onboarding: OnboardingState
   /** Bumped on every save; conversation DOs restart when it changes. */
@@ -57,6 +64,7 @@ export const DEFAULT_ALLOW = backend.defaultAllow()
 export const DEFAULT_ASK = backend.defaultAsk()
 
 export const DEFAULT_DENY = backend.defaultDeny()
+DEFAULT_DENY.splice(DENY_COMMANDS.length, 0, ...EXEC_FLAG_DENIES)
 
 export const DEFAULT_POLL_SECONDS = backend.defaultPollSeconds() as 2
 
@@ -68,12 +76,14 @@ export interface SettingsDefaults {
 }
 
 export function defaultSettings(env: SettingsDefaults): HarnessSettings {
-  return backend.defaultSettings<HarnessSettings>({
+  const defaults = backend.defaultSettings<HarnessSettings>({
     WORKSPACE_REPO: env.WORKSPACE_REPO,
     WORKSPACE_BRANCH: env.WORKSPACE_BRANCH,
     OPENCODE_MODEL: env.OPENCODE_MODEL,
     POLL_SECONDS: env.POLL_SECONDS,
   })
+  defaults.permissions.deny = [...DEFAULT_DENY]
+  return defaults
 }
 
 /**
@@ -96,5 +106,10 @@ export function validateSettings(
   input: unknown,
   base: HarnessSettings,
 ): { ok: true; value: HarnessSettings } | { ok: false; error: string } {
-  return backend.validateSettings(input, base)
+  const result = backend.validateSettings(input, base)
+  if (!result.ok) return result
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { ok: false, error: "body must be an object" }
+  const deadline = turnDeadlineSettingsPatch(input as Record<string, unknown>, base)
+  if (!deadline.ok) return deadline
+  return { ok: true, value: { ...result.value, ...deadline.fields } }
 }

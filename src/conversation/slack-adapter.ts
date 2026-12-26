@@ -1,16 +1,18 @@
 import { makeClient } from "../opencode"
 import type { ConversationEvent } from "../events"
-import type { SlackContextMessage } from "../adapters/slack"
+import { initialSlackHistory, readHistoryResponse, slackHistoryPrompt, type HistoryBudget } from "./slack-history"
+import { slackHistorySource } from "../slack-history-source"
+import { dispatchPromptID } from "./session-host"
+import { slackRetrieval, type HistoryHost } from "./slack-retrieval"
 import type { BudgetReservation, SlackTarget } from "../state"
-import type { ConversationStore } from "../state"
+import type { ConversationState, ConversationStore } from "../state"
 import { benignSlackControlCommand } from "../state"
-import { readSlackWorkspaceProfile, slackWorkspaceDiscardRequestID, slackWorkspacePublishRequestID, type SlackWorkspaceCommandServices } from "../slack-workspace-commands"
+import { readSlackWorkspaceProfile, slackWorkspaceDiscardRequestID, slackWorkspacePublishRequestID, type SlackPublicationScope, type SlackWorkspaceCommandServices } from "../slack-workspace-commands"
 import type { SlackAccessRequester, SlackEventRequest } from "./requests"
-import type { TurnObservation } from "../turn-observation"
 import { conversationProgress } from "../work-progress"
 import { turnDigest, type TurnRecord } from "../turns"
-import type { ConversationAdmissions } from "./admissions"
-import type { ConversationBudgetReservations } from "./budget-reservations"
+import { isBusyPhase, ownsDispatchNotice, type AcceptedDispatch, type ConversationAdmissions } from "./admissions"
+import type { BudgetReservationResult } from "./budget-reservations"
 import type { ConversationControlPlane } from "./control-plane"
 import type { ConversationRuntimeUpgrades } from "./runtime-upgrades"
 import type { ConversationTurnExecution } from "./turn-execution"
@@ -21,9 +23,8 @@ import type { HarnessSettings } from "../settings"
 import { logEvent } from "../log"
 import { parseModelRef, type Env } from "../env"
 import { checkSlackImageModel, downloadSlackImage, type ImageModelCheck, type SlackImageAttachment } from "../slack-images"
-import { handleSlackCommand } from "../slack-commands"
-import { isBusyPhase } from "./admissions"
-import { renderMemoryContext, type MemoryContext, type MemoryServices } from "./memory-port"
+import { handleSlackCommand, type SlackTurnObservation } from "../slack-commands"
+import { personalMemoryUser, renderMemoryContext, scopedMemoryContext, type MemoryContext, type MemoryServices } from "./memory-port"
 import { slackStopOutcome, slackStopRequested, type SlackNoticeBlocks } from "../slack-notices"
 import type { DeliveryControlResult } from "./delivery-controls"
 import { readWorkspaceCheckBytes } from "./workspace-checks"
@@ -32,16 +33,20 @@ import { isWorkspaceRetry } from "./slack-workspace-context"
 import { backend } from "../blood/backend"
 
 type OpenCodeClient = ReturnType<typeof makeClient>
+type SlackPrecheck = ReturnType<typeof backend.slackAdapterPrecheck>
+type SlackTurnMetadata = Pick<TurnRecord, "slackAccessRequester" | "slackHistorySource">
 
 export type { SlackEventRequest } from "./requests"
 
 export interface ConversationSlackAdapterOptions {
+  history?: HistoryHost
   startup?: import("./startup-context").StartupMetadata
   store: ConversationStore
   sessions: Pick<ConversationSessions, "ensure" | "baseline">
   admissions: Pick<ConversationAdmissions,
-    "withLock" | "claim" | "enqueue" | "finishLocal" | "resumeDispatched" | "recordAccepted" | "active">
-  budget: Pick<ConversationBudgetReservations, "acquire"> & {
+    "withLock" | "claim" | "enqueue" | "finishLocal" | "resumeDispatched" | "recordAccepted" | "active" |
+    "generation" | "startStreamIfCurrent">
+  budget: { acquire(): Promise<Exclude<BudgetReservationResult, { kind: "quota_refused" | "quota_unavailable" }>> } & {
     markDispatched(reservation: BudgetReservation, baseline: string | undefined, turn: TurnRecord): Promise<boolean>
   }
   controlPlane: Pick<ConversationControlPlane, "pendingForms" | "replyToForm">
@@ -57,10 +62,11 @@ export interface ConversationSlackAdapterOptions {
     publish?: SlackWorkspaceCommandServices["publish"]
     publishStatus?: SlackWorkspaceCommandServices["publishStatus"]
     publishReviewed?: SlackWorkspaceCommandServices["publishReviewed"]
+    prepareReviewed?: SlackWorkspaceCommandServices["prepareReviewed"]
     check(argv: string[], target: SlackTarget, eventID: string | undefined, checkTarget?: Parameters<SlackWorkspaceCommandServices["check"]>[1]): Promise<string>
     checks(target: SlackTarget): Promise<string>
   }
-  observation(): Promise<TurnObservation>
+  observation(state: ConversationState, target: SlackTarget, source?: TurnRecord["slackHistorySource"]): Promise<SlackTurnObservation>
   scheduler: Pick<ConversationScheduler, "schedule">
   recovery: Pick<ConversationRecoveryActions, "active">
   /** Whether an execution is already warm; asking must never start one. */
@@ -73,7 +79,7 @@ export interface ConversationSlackAdapterOptions {
   /** Team and user memory; absent when the harness has no memory store wired. */
   memory?: MemoryServices
   usageToday(): Promise<{ date: string; costUSD: number; reservedUSD: number; input: number; output: number; historicalUsageUnreconciled?: boolean; unknownReconciliationCount?: number }>
-  deliver(event: ConversationEvent, options?: { slack?: boolean }): Promise<void>
+  deliver(event: ConversationEvent, options?: { slack?: boolean; slackOwner?: (state: ConversationState) => boolean }): Promise<void>
   waitUntil(promise: Promise<unknown>): void
   conversationKey(): string
   env(): Pick<Env, "SLACK_BOT_TOKEN" | "SLACK_BOT_USER_ID" | "WORKSPACE_STATUS_ORIGIN" | "WORKSPACE_STATUS_PROVIDERS">
@@ -81,7 +87,9 @@ export interface ConversationSlackAdapterOptions {
 
 /** Slack event policy, commands, model/session controls, and delivery. */
 export class ConversationSlackAdapter {
-  constructor(private readonly options: ConversationSlackAdapterOptions) {}
+  constructor(private readonly options: ConversationSlackAdapterOptions) {
+    options.history?.install(slackRetrieval(options.history, options, this.slack.bind(this)))
+  }
 
   async handleControl(text: string, input: SlackEventRequest, target: SlackTarget): Promise<void> {
     const eventID = backend.slackAdapterControlEventId({
@@ -90,12 +98,14 @@ export class ConversationSlackAdapter {
       channel: target.channel,
       ts: String(input.event.ts),
     })
-    const workspaceServices = this.workspaceServices(target, eventID, input.eventID)
+    const workspaceServices = this.workspaceServices(target, input, eventID)
+    const personalUser = personalMemoryUser(input.event, target.channel)
     const memory = this.options.memory
     await handleSlackCommand(text, {
       getState: async () => {
         const state = await this.options.store.get()
-        return { ...state, ...conversationProgress(state), turnObservation: await this.options.observation() }
+        const source = slackHistorySource(this.options.conversationKey(), input)
+        return { ...state, ...conversationProgress(state), turnObservation: await this.options.observation(state, target, source) }
       },
       runtime: () => ({ warm: this.options.runtimeWarm() }),
       getDefaultModel: async () => (await this.options.settings()).model,
@@ -122,15 +132,16 @@ export class ConversationSlackAdapter {
       }),
       ...(workspaceServices ? { workspace: workspaceServices } : {}),
       ...(memory ? { memory: {
-        context: () => memory.context(input.event.user),
+        personal: Boolean(personalUser),
+        context: () => scopedMemoryContext(memory, personalUser),
         remember: (scope, text) => memory.remember(scope, text, input.event.user),
-        forget: (scope, index) => memory.forget(scope, index, input.event.user),
+        forget: selection => memory.forget(selection, personalUser),
       } } : {}),
     })
   }
 
   /** Full workspace controls stay on the check channel; read-only review also activates on allowlisted channels. */
-  private workspaceServices(target: SlackTarget, eventID: string, rawEventID: string | undefined): SlackWorkspaceCommandServices | undefined {
+  private workspaceServices(target: SlackTarget, input: SlackEventRequest, eventID: string): SlackWorkspaceCommandServices | undefined {
     const workspace = this.options.workspaceCommands
     if (!workspace) return undefined
     const enabled = workspace.enabled ? workspace.enabled(target) : true
@@ -140,14 +151,18 @@ export class ConversationSlackAdapter {
       reviewEnabled: !enabled && workspace.reviewEnabled ? workspace.reviewEnabled(target) : false,
       hasReview: Boolean(workspace.review),
     })
-    if (plan.mode === "full") return this.fullWorkspaceServices(workspace, target, eventID, rawEventID)
+    if (plan.mode === "full") return this.fullWorkspaceServices(workspace, target, input, eventID)
     if (plan.mode === "review") return this.reviewOnlyWorkspaceServices(workspace)
     return undefined
   }
 
   private fullWorkspaceServices(
-    workspace: NonNullable<ConversationSlackAdapterOptions["workspaceCommands"]>, target: SlackTarget, eventID: string, rawEventID: string | undefined,
+    workspace: NonNullable<ConversationSlackAdapterOptions["workspaceCommands"]>, target: SlackTarget, input: SlackEventRequest, eventID: string,
   ): SlackWorkspaceCommandServices {
+    const publicationScope: SlackPublicationScope = {
+      actor: input.event.user ?? "", team: input.teamID ?? "", channel: target.channel,
+      thread: target.replyTs ?? input.event.thread_ts ?? input.event.ts ?? "",
+    }
     return {
       ...(workspace.workspace ? { workspace: workspace.workspace } : {}),
       discardRequestID: () => slackWorkspaceDiscardRequestID(this.options.conversationKey(), eventID),
@@ -156,8 +171,10 @@ export class ConversationSlackAdapter {
       ...(workspace.publish ? { publish: workspace.publish } : {}),
       ...(workspace.publishStatus ? { publishStatus: workspace.publishStatus } : {}),
       ...(workspace.publishReviewed ? { publishReviewed: workspace.publishReviewed } : {}),
+      prepareReviewed: workspace.prepareReviewed,
+      publicationScope: () => publicationScope,
       publishRequestID: () => slackWorkspacePublishRequestID(this.options.conversationKey(), eventID),
-      check: (argv, checkTarget) => workspace.check(argv, target, rawEventID, checkTarget),
+      check: (argv, checkTarget) => workspace.check(argv, target, input.eventID, checkTarget),
       checks: () => workspace.checks(target),
     }
   }
@@ -203,16 +220,31 @@ export class ConversationSlackAdapter {
       botUserId: this.options.env().SLACK_BOT_USER_ID ?? "",
     })
     if (pre.ignore) return Response.json({ ok: true })
-    const files = event.files ?? []
-    const hasImage = pre.hasImage
+    const target = backend.slackAdapterTarget({ channel: pre.channel, replyTs: input.replyTs ?? "" })
     if (await this.options.upgrades.hasPending()) {
-      const target = backend.slackAdapterTarget({ channel: pre.channel, replyTs: input.replyTs ?? "" })
       const plan = backend.slackAdapterUpgradePending()
       await this.postChunked(target.channel, plan.message, target.replyTs).catch(() => {})
       return Response.json({ error: plan.error }, { status: plan.status })
     }
-    const state = await this.options.store.get()
-    const route = backend.slackAdapterRoute({
+    return this.routeMessage(input, target, pre)
+  }
+
+  private async routeMessage(input: SlackEventRequest, target: SlackTarget, pre: SlackPrecheck) {
+    const route = this.eventRoute(input, pre, await this.options.store.get())
+    if (route.ignore) return Response.json({ ok: true })
+    const eventID = route.eventIDPresent ? route.eventID : undefined
+    const provenance = pre.commandValid ? benignSlackControlCommand(pre.commandName) : undefined
+    if (eventID && !(await this.options.store.claimEvent(eventID, provenance))) return Response.json({ ok: true, duplicate: true })
+    if (route.patchEngaged) await this.options.store.patch({ slackEngaged: true })
+    if (!pre.commandValid) return this.admitMessage(input, target, pre)
+    if (eventID) await this.options.store.markTombstone(eventID, provenance)
+    await this.handleControl(pre.text, { ...input, ...(eventID ? { eventID } : {}) }, target)
+    return Response.json({ ok: true, command: true })
+  }
+
+  private eventRoute(input: SlackEventRequest, pre: SlackPrecheck, state: ConversationState) {
+    const { event } = input
+    return backend.slackAdapterRoute({
       eventType: event.type ?? "",
       channel: pre.channel,
       ts: event.ts ?? "",
@@ -223,75 +255,36 @@ export class ConversationSlackAdapter {
       slackEngaged: Boolean(state.slackEngaged),
       commandValid: pre.commandValid,
     })
-    if (route.ignore) return Response.json({ ok: true })
-    const target: SlackTarget = backend.slackAdapterTarget({ channel: pre.channel, replyTs: input.replyTs ?? "" })
-    const command = pre.commandValid
-    const provenance = command ? benignSlackControlCommand(pre.commandName) : undefined
-    const eventID = route.eventIDPresent ? route.eventID : undefined
-    if (eventID && !(await this.options.store.claimEvent(eventID, provenance))) return Response.json({ ok: true, duplicate: true })
-    if (route.patchEngaged) await this.options.store.patch({ slackEngaged: true })
+  }
 
-    if (command) {
-      if (eventID) await this.options.store.markTombstone(eventID, provenance)
-      await this.handleControl(pre.text, { ...input, ...(eventID ? { eventID } : {}) }, target)
-      return Response.json({ ok: true, command: true })
-    }
-
-    const requester = slackAccessRequester(input, target, pre.text, this.options.env().WORKSPACE_STATUS_PROVIDERS)
-    let prompt = this.secureAccessBrief(pre.text), sessionID = ""
+  private async admitMessage(input: SlackEventRequest, target: SlackTarget, pre: SlackPrecheck) {
+    const { event } = input
+    const hasImage = pre.hasImage
+    const metadata = this.slackTurnMetadata(input, target, pre.text)
+    let prepared: { immediate: string; queued: string }
+    let sessionID = ""
     let baseline: string | undefined
     let imageAttachment: SlackImageAttachment | undefined
     try {
-      prompt = await this.buildPrompt({ channel: event.channel ?? "", ts: event.ts ?? "", threadTs: event.thread_ts, text: pre.text, user: event.user })
+      prepared = await this.buildPrompt(event, target.channel, pre.text)
     } catch (error) {
       logEvent("admission.failed", { transport: "slack", stage: "context" })
       if (hasImage) return this.refuseSlackTurn(target, input.eventID, backend.slackAdapterMessage({ key: "image_context_failed" }))
-      return this.queueSlackResponse({ prompt, target, requester, eventID: input.eventID, priorError: error })
+      return this.queueSlackResponse({ prompt: this.secureAccessBrief(pre.text), target, metadata, eventID: input.eventID, priorError: error })
     }
 
     if (!(await this.options.admissions.claim())) {
       if (hasImage) return this.refuseSlackTurn(target, input.eventID, backend.slackAdapterMessage({ key: "image_busy" }))
-      return this.queueSlackResponse({ prompt, target, requester, eventID: input.eventID })
+      return this.queueSlackResponse({ prompt: prepared.queued, target, metadata, eventID: input.eventID })
     }
 
+    const generation = this.options.admissions.generation
     if (hasImage) {
-      try {
-        sessionID = await this.options.sessions.ensure(pre.text, "slack", target)
-      } catch (error) {
-        this.options.admissions.finishLocal()
-        await this.options.store.advance("idle")
-        const message = backend.slackAdapterMessage({
-          key: error instanceof Error && error.message.includes("container capacity reached") ? "image_session_start" : "image_session_model",
-        })
-        return this.refuseSlackTurn(target, input.eventID, message)
-      }
-
-      let check: ImageModelCheck
-      let catalogueUnavailable = false
-      try {
-        check = await this.checkImageModel(sessionID)
-      } catch {
-        catalogueUnavailable = true
-        check = checkSlackImageModel(undefined, undefined)
-      }
-      if (check.status !== "compatible") {
-        this.options.admissions.finishLocal()
-        await this.options.store.advance("idle")
-        await this.postChunked(target.channel, this.imageCompatibilityMessage(check, catalogueUnavailable), target.replyTs).catch(() => {})
-        if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
-        return Response.json({ ok: true, image: "model-incompatible" })
-      }
-      try {
-        imageAttachment = await downloadSlackImage(files, this.options.env().SLACK_BOT_TOKEN ?? "")
-      } catch (error) {
-        this.options.admissions.finishLocal()
-        await this.options.store.advance("idle")
-        await this.postChunked(target.channel, backend.slackAdapterMessage({ key: "image_invalid", detail: String(this.errorMessage(error)) }), target.replyTs).catch(() => {})
-        if (input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
-        return Response.json({ ok: true, image: "invalid" })
-      }
+      const image = await this.prepareImage(input, target, pre)
+      if (image instanceof Response) return image
+      sessionID = image.sessionID
+      imageAttachment = image.imageAttachment
     }
-
     try {
       if (!sessionID) sessionID = await this.options.sessions.ensure(pre.text, "slack", target)
       baseline = await this.options.sessions.baseline(sessionID)
@@ -306,42 +299,104 @@ export class ConversationSlackAdapter {
       // Startup failed before any budget hold or provider dispatch. Clear the
       // persisted admission claim before enqueueing so FIFO drain can proceed.
       await this.options.store.patch({ phase: "idle", admissionID: undefined, admissionStartedAt: undefined })
-      return this.queueSlackResponse({ prompt, target, requester, eventID: input.eventID, priorError: error, advanceOnFailure: true })
+      return this.queueSlackResponse({ prompt: prepared.queued, target, metadata, eventID: input.eventID, priorError: error, advanceOnFailure: true })
     }
 
+    return this.dispatchMessage({ target, eventID: input.eventID, sessionID, generation, baseline, prompt: prepared.immediate, metadata, imageAttachment })
+  }
+
+  private async prepareImage(input: SlackEventRequest, target: SlackTarget, pre: SlackPrecheck) {
+    let sessionID: string
+    try {
+      sessionID = await this.options.sessions.ensure(pre.text, "slack", target)
+    } catch (error) {
+      this.options.admissions.finishLocal()
+      await this.options.store.advance("idle")
+      const message = backend.slackAdapterMessage({
+        key: error instanceof Error && error.message.includes("container capacity reached") ? "image_session_start" : "image_session_model",
+      })
+      return this.refuseSlackTurn(target, input.eventID, message)
+    }
+
+    let check: ImageModelCheck
+    let catalogueUnavailable = false
+    try {
+      check = await this.checkImageModel(sessionID)
+    } catch {
+      catalogueUnavailable = true
+      check = checkSlackImageModel(undefined, undefined)
+    }
+    if (check.status !== "compatible") {
+      await this.refuseSlackReservation(target, input.eventID, this.imageCompatibilityMessage(check, catalogueUnavailable))
+      return Response.json({ ok: true, image: "model-incompatible" })
+    }
+    try {
+      const imageAttachment = await downloadSlackImage(input.event.files ?? [], this.options.env().SLACK_BOT_TOKEN ?? "")
+      return { sessionID, imageAttachment }
+    } catch (error) {
+      await this.refuseSlackReservation(target, input.eventID, backend.slackAdapterMessage({ key: "image_invalid", detail: String(this.errorMessage(error)) }))
+      return Response.json({ ok: true, image: "invalid" })
+    }
+  }
+
+  private async dispatchMessage(input: {
+    target: SlackTarget; eventID?: string; sessionID: string; generation: number; baseline?: string
+    prompt: string; metadata: SlackTurnMetadata; imageAttachment?: SlackImageAttachment
+  }) {
+    const { target, sessionID, generation, baseline, prompt, metadata } = input
     const reservation = await this.options.budget.acquire()
     const detail = "message" in reservation ? String(reservation.message) : ""
     const decision = backend.slackAdapterReservationDecision({ kind: reservation.kind, message: detail })
     if (decision.action === "refuse") return this.refuseSlackReservation(target, input.eventID, decision.message)
     if (decision.action === "resume") {
-      imageAttachment = undefined
       await this.options.admissions.resumeDispatched()
       return this.refuseSlackTurn(target, input.eventID, decision.message)
     }
     if (reservation.kind !== "granted") return this.refuseSlackReservation(target, input.eventID, decision.message)
-    if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, await slackTurn(prompt, "accepted", requester)))) {
+    const turn = await slackTurn(prompt, "accepted", metadata)
+    if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, turn))) {
       return this.refuseSlackReservation(target, input.eventID, backend.slackAdapterMessage({ key: "mark_dispatched_failed" }))
     }
+    const dispatch = { sessionID, generation, turnID: turn.id, reservationID: reservation.reservation.reservationID, reservationDate: reservation.reservation.date }
     try {
       await this.options.withClient((client) => client.session.prompt({
-        sessionID, text: prompt,
+        sessionID, text: prompt, id: dispatchPromptID(dispatch.reservationID),
         delivery: "queue",
-        metadata: this.options.startup?.(sessionID, reservation.reservation.reservationID, "slack"),
-        ...(imageAttachment ? { files: [imageAttachment] } : {}),
+        metadata: this.options.startup?.(sessionID, dispatch.reservationID, "slack"),
+        ...(input.imageAttachment ? { files: [input.imageAttachment] } : {}),
       }))
     } catch (error) {
-      imageAttachment = undefined
-      await this.options.admissions.recordAccepted(baseline, "ambiguous")
-      if (input.eventID) await this.options.store.markTombstone(input.eventID).catch(() => {})
-      await this.options.deliver({ type: "error", message: backend.slackAdapterMessage({ key: "dispatch_unknown", detail: String(this.errorMessage(error)) }) }).catch(() => {})
+      input.imageAttachment = undefined
+      if (await this.recordSlackDispatch(dispatch, baseline, input.eventID, "ambiguous")) await this.ambiguousNotice(dispatch, error)
       return Response.json({ ok: true, unconfirmed: true })
     }
-    imageAttachment = undefined
-    await this.options.admissions.recordAccepted(baseline, "acknowledged")
-    if (input.eventID) await this.options.store.markTombstone(input.eventID).catch(() => {})
-    const settings = await this.options.settings().catch(() => undefined)
-    if (settings?.streaming) this.options.waitUntil(this.options.turnExecution.startStream(sessionID))
+    input.imageAttachment = undefined
+    if (await this.recordSlackDispatch(dispatch, baseline, input.eventID, "acknowledged")) {
+      await this.startSlackStream(dispatch, sessionID)
+    }
     return Response.json({ ok: true, sessionID })
+  }
+
+  private async startSlackStream(owner: AcceptedDispatch, sessionID: string) {
+    const settings = await this.options.settings().catch(() => undefined)
+    if (settings?.streaming) await this.options.admissions.startStreamIfCurrent(owner, () => this.options.waitUntil(this.options.turnExecution.startStream(sessionID)))
+  }
+
+  private async recordSlackDispatch(
+    owner: AcceptedDispatch, baseline: string | undefined, eventID: string | undefined, outcome: "ambiguous" | "acknowledged",
+  ) {
+    const recorded = await this.options.admissions.recordAccepted(baseline, outcome, owner)
+    // Delivery may have reached the provider even if another turn now owns the conversation.
+    if (eventID) await this.options.store.markTombstone(eventID).catch(() => {})
+    return recorded !== false
+  }
+
+  private async ambiguousNotice(owner: AcceptedDispatch, error: unknown) {
+    const slackOwner = (state: ConversationState) => ownsDispatchNotice(state, owner)
+    if (!slackOwner(await this.options.store.get())) return
+    await this.options.deliver({
+      type: "error", turnID: owner.turnID, message: backend.slackAdapterMessage({ key: "dispatch_unknown", detail: String(this.errorMessage(error)) }),
+    }, { slackOwner }).catch(() => {})
   }
 
   private async refuseSlackTurn(target: SlackTarget, eventID: string | undefined, message: string): Promise<Response> {
@@ -356,19 +411,28 @@ export class ConversationSlackAdapter {
     return this.refuseSlackTurn(target, eventID, message)
   }
 
-  private async enqueueSlackTurn(prompt: string, target: SlackTarget, requester?: SlackAccessRequester) {
-    return this.options.admissions.enqueue(prompt, target, { turn: await slackTurn(prompt, "queued", requester) })
+  private slackTurnMetadata(input: SlackEventRequest, target: SlackTarget, text: string): SlackTurnMetadata {
+    const requester = slackAccessRequester(input, target, text, this.options.env().WORKSPACE_STATUS_PROVIDERS)
+    const source = slackHistorySource(this.options.conversationKey(), input)
+    return {
+      ...(requester ? { slackAccessRequester: requester } : {}),
+      ...(source ? { slackHistorySource: source } : {}),
+    }
+  }
+
+  private async enqueueSlackTurn(prompt: string, target: SlackTarget, metadata: SlackTurnMetadata) {
+    return this.options.admissions.enqueue(prompt, target, { turn: await slackTurn(prompt, "queued", metadata) })
   }
 
   private async queueSlackResponse(input: {
     prompt: string
     target: SlackTarget
-    requester?: SlackAccessRequester
+    metadata: SlackTurnMetadata
     eventID?: string
     priorError?: unknown
     advanceOnFailure?: boolean
   }): Promise<Response> {
-    const queued = await this.enqueueSlackTurn(input.prompt, input.target, input.requester)
+    const queued = await this.enqueueSlackTurn(input.prompt, input.target, input.metadata)
     const accepted = queued.kind === "enqueued"
     if (!accepted) {
       if (input.advanceOnFailure) await this.options.store.advance("idle")
@@ -389,20 +453,10 @@ export class ConversationSlackAdapter {
 
   private async postStopNotice(result: DeliveryControlResult, turnID: string, target: SlackTarget): Promise<void> {
     const notice = slackStopRequested(result)
-    const body = backend.slackAdapterStopPostBody({
-      channel: target.channel,
-      hasReplyTs: target.replyTs !== undefined,
-      replyTs: target.replyTs ?? "",
-      text: notice.text,
-      blocks: notice.blocks,
-    })
+    const destination = { channel: target.channel, hasReplyTs: target.replyTs !== undefined, replyTs: target.replyTs ?? "" }
+    const body = backend.slackAdapterStopPostBody({ ...destination, text: notice.text, blocks: notice.blocks })
     const { ts } = await this.slack("chat.postMessage", body)
-    const stored = backend.slackAdapterStopStoreNotice({
-      channel: target.channel,
-      hasReplyTs: target.replyTs !== undefined,
-      replyTs: target.replyTs ?? "",
-      ts: ts ?? null,
-    })
+    const stored = backend.slackAdapterStopStoreNotice({ ...destination, ts: ts ?? null })
     if (!stored.record || !stored.value) return
     await this.options.store.transitionTurn(turnID, { slackStopNotice: stored.value })
     // A quick stop may have settled while Slack acknowledged the first post.
@@ -429,13 +483,13 @@ export class ConversationSlackAdapter {
     await this.options.store.transitionTurn(turnID, { slackStopNotice: undefined })
   }
 
-  async deliverToSlack(event: ConversationEvent): Promise<void> {
+  async deliverToSlack(event: ConversationEvent, owns?: (state: ConversationState) => boolean): Promise<void> {
     if (event.type === "settled" && event.turnID && this.settledDeliveryRefresh()) {
       this.refreshStopNotice(event.turnID)
       return
     }
     const state = await this.options.store.get()
-    if (!state.slack) return
+    if (!state.slack || (owns && !owns(state))) return
     const action = backend.slackAdapterDeliveryAction({
       eventType: event.type,
       hasToken: Boolean(this.options.env().SLACK_BOT_TOKEN),
@@ -511,14 +565,16 @@ export class ConversationSlackAdapter {
     await this.slack("chat.postMessage", body)
   }
 
-  async slack(method: string, body: Record<string, unknown>, attempt = 0): Promise<Record<string, any>> {
+  async slack(method: string, body: Record<string, unknown>, attempt = 0, history?: HistoryBudget): Promise<Record<string, any>> {
     const token = this.options.env().SLACK_BOT_TOKEN
     if (!token) throw new Error(backend.slackAdapterMessage({ key: "slack_token_missing" }))
     const res = await fetch(`https://slack.com/api/${method}`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
       body: JSON.stringify(body),
+      ...(history ? { signal: history.signal } : {}),
     })
+    if (history) return readHistoryResponse(res, history, attempt, () => this.slack(method, body, attempt + 1, history))
     const retry = backend.slackAdapterApiRetry({
       method,
       status: res.status,
@@ -530,15 +586,7 @@ export class ConversationSlackAdapter {
       await sleep(retry.delayMs)
       return this.slack(method, body, attempt + 1)
     }
-    const json = await res.json() as { ok?: boolean; error?: string }
-    const result = backend.slackAdapterApiResult({
-      method,
-      ok: Boolean(json.ok),
-      hasError: json.error !== undefined && json.error !== null,
-      error: json.error === undefined || json.error === null ? "" : String(json.error),
-    })
-    if (!result.ok) throw new Error(result.error)
-    return json as Record<string, any>
+    return checkedSlackResponse(method, await res.json<Record<string, unknown>>())
   }
 
   private async usageText(): Promise<string> {
@@ -570,7 +618,8 @@ export class ConversationSlackAdapter {
       const state = await this.requireIdle()
       const model = parseModelRef(ref)
       if (!model) throw new Error(backend.slackAdapterMessage({ key: "model_ref_invalid" }))
-      if (state.sessionID) await this.options.withClient((client) => client.session.switchModel({ sessionID: state.sessionID!, model }), false)
+      const { sessionID } = state
+      if (sessionID) await this.options.withClient((client) => client.session.switchModel({ sessionID, model }), false)
       await this.options.store.patch({ modelOverride: ref })
     })
   }
@@ -621,35 +670,23 @@ export class ConversationSlackAdapter {
     return backend.slackAdapterQueueFailure({ result, priorError: String(this.errorMessage(priorError)) })
   }
 
-  private async buildPrompt(input: {
-    channel: string
-    ts: string
-    threadTs?: string
-    text: string
-    user?: string
-  }): Promise<string> {
-    // Memory and Slack context are independent reads; one round trip, not two.
-    const [messages, memory] = await Promise.all([
-      this.fetchContext(input.channel, input.ts, input.threadTs),
-      this.memoryContext(input.user),
+  private async buildPrompt(event: SlackEventRequest["event"], channel: string, text: string) {
+    const input = { channel, ts: event.ts ?? "", threadTs: event.thread_ts, text }
+    const [history, memory, workspace] = await Promise.all([
+      initialSlackHistory(input, this.options.env().SLACK_BOT_USER_ID ?? "", this.slack.bind(this)),
+      this.memoryContext(personalMemoryUser(event, channel)),
+      this.workspaceBrief(),
     ])
-    const prompt = backend.slackAdapterPromptContext({
-      channel: input.channel,
-      threadTs: input.threadTs ?? "",
-      text: input.text,
-      messages,
-      botUserId: this.options.env().SLACK_BOT_USER_ID ?? "",
-      excludeTs: input.ts,
-    })
-    // Soul, then memory, then the workspace brief, then the message: stability
-    // first, so the volatile part of the prompt stays at the end.
-    const remembered = renderMemoryContext(memory)
-    return backend.slackAdapterPromptFinal({
-      remembered,
-      workspaceBrief: await this.workspaceBrief(),
+    const prompt = slackHistoryPrompt(input, history, Boolean(this.options.history))
+    const compose = (notes: MemoryContext | undefined) => backend.slackAdapterPromptFinal({
+      remembered: renderMemoryContext(notes),
+      workspaceBrief: workspace,
       prompt,
       workspaceStatusOrigin: Boolean(this.options.env().WORKSPACE_STATUS_ORIGIN),
     })
+    // FIFO replays the persisted text verbatim. Keep the soul, but never freeze
+    // revocable notes into a queued turn or its digest.
+    return { immediate: compose(memory), queued: compose(memory && { team: [], user: [] }) }
   }
 
   private secureAccessBrief(prompt: string): string {
@@ -662,7 +699,7 @@ export class ConversationSlackAdapter {
   private memoryContext(user: string | undefined): Promise<MemoryContext | undefined> {
     const memory = this.options.memory
     if (!memory) return Promise.resolve(undefined)
-    return memory.context(user).catch(() => undefined)
+    return scopedMemoryContext(memory, user).catch(() => undefined)
   }
 
   /** Where this conversation works; sent with every prompt, not gated by the check channel. */
@@ -693,23 +730,22 @@ export class ConversationSlackAdapter {
     }
   }
 
-  private async fetchContext(channel: string, ts: string, threadTs: string | undefined): Promise<SlackContextMessage[]> {
-    try {
-      if (threadTs) {
-        const res = await this.slack("conversations.replies", { channel, ts: threadTs, limit: 60 })
-        return (res.messages ?? []) as SlackContextMessage[]
-      }
-      const res = await this.slack("conversations.history", { channel, latest: ts, inclusive: false, limit: 20 })
-      return ((res.messages ?? []) as SlackContextMessage[]).reverse()
-    } catch {
-      return []
-    }
-  }
-
   private errorMessage(error: unknown): string {
     if (error instanceof Error) return error.message
     try { return JSON.stringify(error) } catch { return String(error) }
   }
+}
+
+function checkedSlackResponse(method: string, json: Record<string, unknown>) {
+  const error = json.error ?? null
+  const result = backend.slackAdapterApiResult({
+    method,
+    ok: Boolean(json.ok),
+    hasError: error !== null,
+    error: String(error ?? ""),
+  })
+  if (!result.ok) throw new Error(result.error)
+  return json
 }
 
 function sleep(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)) }
@@ -738,9 +774,10 @@ function slackAccessRequester(input: SlackEventRequest, target: SlackTarget, tex
   return Object.assign(identity, workspaceContext) as SlackAccessRequester
 }
 
-async function slackTurn(text: string, state: "accepted" | "queued", requester?: SlackAccessRequester) {
+async function slackTurn(text: string, state: "accepted" | "queued", metadata: SlackTurnMetadata) {
+  const requester = metadata.slackAccessRequester
   const digest = await turnDigest({ text, delivery: "queue" })
-  return backend.slackAdapterTurn<TurnRecord>({
+  const turn = backend.slackAdapterTurn<TurnRecord>({
     id: crypto.randomUUID(),
     now: Date.now(),
     digest,
@@ -748,4 +785,5 @@ async function slackTurn(text: string, state: "accepted" | "queued", requester?:
     hasRequester: requester !== undefined,
     requester: requester ?? null,
   })
+  return metadata.slackHistorySource ? { ...turn, slackHistorySource: metadata.slackHistorySource } : turn
 }

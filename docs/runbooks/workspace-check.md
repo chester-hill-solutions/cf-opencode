@@ -31,9 +31,9 @@ Commit the changes to be checked and obtain the full 40- or 64-character commit 
 an explicit command, timeout and a new evidence directory:
 
 ```sh
-export ABOITEAU_API_TOKEN='your-api-token'
+export ABOITEAU_API_KEY='your-tenant-api-key'
 bun scripts/workspace-check.ts run \
-  --url https://your-worker.example --conversation task-123 \
+  --url https://your-worker.example --conversation tenant:default:agent:default:task-123 \
   --binding-id 11111111-1111-4111-8111-111111111111 \
   --commit FULL_COMMIT_SHA \
   --image sha256:LOCAL_CHECKER_IMAGE_ID \
@@ -44,8 +44,10 @@ bun scripts/workspace-check.ts run \
 `--binding-id` is optional: absent it, the CLI reads and freezes the server's
 current bound identity. Authentication is environment-only and remains in the
 outside collector. HTTPS is required except for HTTP loopback. Redirects are
-refused. The shared administrative bearer is still the API authorization
-boundary; this feature adds no per-user or per-repository access control.
+refused. A tenant API key with the required conversation capabilities is the
+authorization boundary for the tenant-namespaced conversation; the operator
+token is refused on these routes. This feature adds no per-user or
+per-repository access control.
 Use a service running this revision with its matching source-export agent image;
 the repository changes alone do not deploy that service.
 
@@ -166,16 +168,60 @@ and timeout. The queue freezes the current committed input; a pass describes
 that committed tree only. Working edits, baseline comparison and test/config
 review remain unverified. A cold or busy workspace refuses a new export.
 
+In browser Work, open Review for a bound workspace and use **Request check**.
+The request is bound to the observed commit and tree. The server chooses the
+collector image and timeout and returns a distinct refusal when the workspace is
+cold, busy, stale or the collector is unavailable. A queued or claimed check
+does not show a result until the collector's verified receipt is retained.
+Retries of the same request reuse its idempotency key and do not duplicate the
+check.
+
 The runner uses its own host-only `CHECK_COLLECTOR_TOKEN`, distinct from the API
 token, plus a fixed collector UUID and immutable checker image ID. A durable
 global owner allows one unresolved attempt. Its private journal survives process
 restarts; lost acknowledgements reuse the same attempt. Existing or uncertain
-attempts never automatically rerun. A cleanup-only reconciliation can release
-ownership after independently observing Docker absence, while retaining the
-original result. Reset/deletion refuses unresolved attempts.
+attempts never automatically rerun. For an interrupted Docker check, keep the original private evidence
+directory. Use `readWorkspaceCheckHandle` and `consumeWorkspaceCheckOutput`
+locally to acknowledge independent stdout/stderr byte offsets. Only the first
+64 KiB per stream captured before loss can be replayed from the private
+`stdout.stream` and `stderr.stream` files. Docker still uses
+`--log-driver none`, with no bind mount or alternate logging path. If the
+collector loses the attached streams, later output is unavailable and the checker is
+never reattached or relaunched. The reader reports per-stream truncation as
+`proven` only when the original collector durably observed bytes beyond 64
+KiB. Without that evidence, even a full 64 KiB prefix is `unknown`.
+The reader always reports `eof: false`: neither the retained prefix nor an
+empty read proves stream EOF, command exit, or that no later bytes existed.
+Acknowledged stdout/stderr offsets advance independently. A lost acknowledgement
+may repeat bytes, but cannot cause another execution.
+
+Explicit `stopWorkspaceCheck` verifies the handle and labels before removing
+the immutable container ID. For running checks it requires an observed local
+Linux cgroup v2 and verifies it emptied or was removed. Reconciliation requires
+a matching cleanup witness or confirmed receipt as well as Docker absence.
+Without a witness, a replacement refuses removal. The original collector
+still enforces its execution deadline by requesting a kill of its own immutable
+ID. Missing evidence leaves the owner blocked; do not delete journals or replay
+the request. Reset/deletion refuses unresolved attempts.
 
 The service verifies receipt identity and captured log hashes, encrypts those
 logs in R2, and persists an outbox addressed to the initiating Slack thread.
 Delivery retries do not execute checks again. Slack gets the bounded outcome,
 commit, exit and freshness summary; repository-controlled raw output is never
 rendered into Slack. See [runner and release readiness](../evidence/slack-check-runner-readiness-2026-11-15.md).
+
+### Original Work turn
+
+For an embedded turn with a retained check completion, read `GET /turns/:id`
+on the original conversation. `turn.workspaceCheck` identifies the request,
+binding and commit and reports the recorded outcome, nullable exit code,
+cleanup evidence, and observed and captured byte counts per stream. Output
+is redacted and argv is withheld. Counts cover only bytes the collector saw.
+A timeout can have a null exit code. A missing observation gives no evidence
+of termination and never authorizes another start. In particular, losing the
+collector before it saved a receipt can leave only local retained prefixes.
+
+The dispatcher validates the exact attempt and source before accepting the
+completion. Replaying it leaves the successor unchanged. Native accounting
+remains pending until independent machine evidence arrives; Docker wall time
+does not establish a billable measurement.

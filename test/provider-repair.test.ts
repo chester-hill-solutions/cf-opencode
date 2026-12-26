@@ -8,6 +8,7 @@ import type { Env } from "../src/env"
 import type { Conversation } from "../src/conversation"
 import type { CredentialEntry } from "@opencode/client"
 import type { ConversationProviderRepair } from "../src/conversation/provider-repair"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 const CHANNEL = "C0A5YNXLP6C", sourceID = "cred_new", oldID = "cred_old", oldKey = "FAKE_EXPIRED_KEY", newKey = "FAKE_REPLACEMENT_KEY"
 const API = { authorization: "Bearer test-token", "content-type": "application/json" }
@@ -16,7 +17,7 @@ const service = (instance: Conversation) => Reflect.get(instance, "providerRepai
 async function fixture(instance: Conversation, state: DurableObjectState) {
   Reflect.set(Reflect.get(instance, "env"), "SLACK_CANARY_CHANNEL", CHANNEL)
   const store = new ConversationStore(state.storage)
-  const settings = await (await env.SETTINGS.getByName("global").fetch("https://settings/get")).json() as { version: number }
+  const settings = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/get")).json() as { version: number }
   await store.patch({ phase: "idle", sessionID: "ses_history", lastReply: "retained history", settingsVersion: settings.version })
   let credentials: CredentialEntry[] = [credential(oldID, oldKey), { ...credential("cred_custom_other", "FAKE_CUSTOM"), integrationID: "other" }]
   let history = ["retained-user", "retained-assistant-error"]
@@ -95,16 +96,17 @@ async function preview(instance: Conversation) {
 }
 const apply = (instance: Conversation, body: unknown) => instance.fetch(new Request("https://conversation/providers/repair", { method: "POST", body: JSON.stringify(body) }))
 beforeEach(async () => {
-  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll())
-  await env.SETTINGS.getByName("global").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }) })
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll())
+  await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }) })
 })
 
 describe("scoped provider credential repair", () => {
   it("authenticates public repair, restricts the canary thread and preserves method handling", async () => {
-    const path = "https://harness.test/api/conversations/other-thread/providers/repair?sourceCredentialID=" + sourceID
+    const path = `https://harness.test/api/conversations/${encodeURIComponent(defaultConversationKey("other-thread"))}/providers/repair?sourceCredentialID=${sourceID}`
+    const auth = await defaultTenantAuth(env)
     expect((await SELF.fetch(path)).status).toBe(401)
-    expect((await SELF.fetch(path, { headers: API })).status).toBe(404)
-    expect((await SELF.fetch(path, { method: "PUT", headers: API, body: "{}" })).status).toBe(405)
+    expect((await SELF.fetch(path, { headers: auth })).status).toBe(404)
+    expect((await SELF.fetch(path, { method: "PUT", headers: auth, body: "{}" })).status).toBe(405)
   })
 
   it("validates OpenCode keys at the issuer before the authenticated onboarding proxy mutates a runtime", async () => {

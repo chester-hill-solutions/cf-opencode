@@ -18,13 +18,21 @@ Run `bun test tests/startup-request.test.ts tests/startup-context.test.ts` after
 
 | Local fixture | Direct tools | Observed inventory |
 | --- | ---: | --- |
-| Ordinary | 12 | edit, execute, glob, grep, question, read, shell, skill, subagent, webfetch, websearch, write |
-| Scoped agent and feedback | 20 | Ordinary plus aboiteau_capabilities, commit_workspace, post_code_chat, publish_issue_triage, publish_workspace, report_harness_feedback, request_credential and use_credential |
-| Experimental full Code Mode | 4 | execute, question, skill, subagent |
+| Ordinary | 11 | edit, execute, glob, grep, question, read, shell, skill, webfetch, websearch, write |
+| Scoped agent and feedback | 19 | Ordinary plus aboiteau_capabilities, commit_workspace, post_code_chat, publish_issue_triage, publish_workspace, report_harness_feedback, request_credential and use_credential |
+| Experimental full Code Mode | 3 | execute, question, skill |
 
 These counts describe the test profiles. The temporary directory omits the `/workspace`-only repository_inspect tool. Provider choices, MCP connections, workspace status and agent permissions can also change the inventory. The experimental flag stays off in the shipped defaults. Reducing the direct list further needs evidence that scoped approvals, capability checks and task results survive the change.
 
 The pinned loader rejects configured absolute file paths and resolves `server.ts` from each plugin directory. This supersedes the [older loader observation](runtime-plugin-paths-2026-11-24.md). The tests verify both directory resolution and a nonempty live fixture catalog. The candidate image requires the normal image review and rollout before hosted agents receive this behavior.
+
+## One agent per workspace turn
+
+The [workspace runtime](../../runtime/opencode/options.ts) enforces zero native child depth on every start. The [host permission rules](../../src/permissions.ts) deny the native `subagent` action and the plugin removes that tool. It removes pinned delegation guidance from the initial system template, including Muse's instruction to proactively split work. These checks also apply to automated and restored workspace turns. Separate user-authorized Work branches continue through the host's scoped grants. A prompt, repository instruction or ordinary command approval cannot grant a native child.
+
+The native scheduler remains available. A model can create a reminder for the current session. The plugin refuses to create prompts targeting another session. The native schema still describes child targets, but the runtime checks depth at creation and dispatch. A stored child-target timer or a Code Mode action sending to a child pauses with a failed outcome when that check runs. To continue, use a prompt in the originating session or request a separate authorized branch. Existing timers targeting an already-created session are left intact. Aboiteau schedules and webhooks continue through the host queue.
+
+The [loopback fixture](../../tests/startup-request.test.ts) supplies an unsolicited native tool call, restarts over the same database with permissive project settings, checks a retained owner timer and observes a child-target Code Mode send fail when it fires. It also verifies the scheduler accepts an owner prompt and rejects a sibling session under full Code Mode. These controls cover host-managed model tools. Trusted shell access, local plugins and separate SDK clients still require their own trust boundaries.
 
 ## Follow-up for settings and preflight
 

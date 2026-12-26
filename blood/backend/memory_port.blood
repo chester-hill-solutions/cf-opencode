@@ -23,7 +23,7 @@ namespace aboiteau.backend
 //     -> {"team":...,"user":...} (nullish entries -> [])
 //   memory_port_remember_body {scope?,text?,user?}
 //     -> JSON request body text in field order with user/by when truthy
-//   memory_port_forget_body {scope?,index?,user?}
+//   memory_port_forget_body {scope?,index?,expectedId?,user?}
 //     -> JSON request body text in field order with user when truthy
 //   memory_port_write_outcome {ok,payload?}
 //     -> {"ok":true,"entry":...} | {"ok":false,"error":...}
@@ -120,7 +120,7 @@ pub fn memory_port_remember_body_value(document: std.json.Value) -> Option<str> 
     .Some(out)
 }
 
-/// Ordered forget body: action, scope, index, then user when user is truthy.
+/// Ordered forget body: action, scope, index, expectedId, then user when user is truthy.
 pub fn memory_port_forget_body_value(document: std.json.Value) -> Option<str> {
     if !document.is_object() { return .None }
     let out: str = "{"
@@ -131,6 +131,10 @@ pub fn memory_port_forget_body_value(document: std.json.Value) -> Option<str> {
     }
     let out = match ca_opt_field(document, "index") {
         .Some(value) => ca_member(out, "index", ca_raw_json(value)),
+        .None => out,
+    }
+    let out = match ca_opt_field(document, "expectedId") {
+        .Some(value) => ca_member(out, "expectedId", ca_raw_json(value)),
         .None => out,
     }
     let out = match ca_opt_field(document, "user") {

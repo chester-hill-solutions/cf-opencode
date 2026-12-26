@@ -1,9 +1,11 @@
-import { expect, it } from "vitest"
+import { beforeEach, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationStore } from "../src/state"
 import { newTurn } from "../src/turns"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
-const headers = { authorization: "Bearer test-token" }
+const headers = { authorization: "" }
+beforeEach(async () => { headers.authorization = (await defaultTenantAuth(env)).authorization })
 const base = (key: string) => `https://harness.test/api/conversations/${encodeURIComponent(key)}`
 
 async function readEvents(key: string, lastEventID: number): Promise<string> {
@@ -28,7 +30,7 @@ async function readEvents(key: string, lastEventID: number): Promise<string> {
 }
 
 it("reconnects Work reply and approval state after a Conversation DO abort", async () => {
-  const key = "work-reply:restart"
+  const key = defaultConversationKey("work-reply:restart")
   const stub = env.CONVERSATION.getByName(key)
   const turn = newTurn({ delivery: "queue", digest: "active-reply", state: "running" })
 

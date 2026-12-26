@@ -1,4 +1,5 @@
 import { backend } from "../blood/backend"
+import type { ArchiveObject } from "./archive-repository"
 import { brokerAccess, brokerModel, eligibleBroker } from "../provider-channel/broker"
 import { isBrokerTurn } from "../provider-channel/broker-key"
 import { StartupContext } from "./startup-context"
@@ -31,7 +32,7 @@ type OpenCodeClient = ReturnType<typeof makeClient>
 type RepositoryBinding = ReturnType<typeof parseWorkspaceRepositoryBinding>
 type ReadinessEnv = Partial<Pick<Env, "SETTINGS">> & Pick<Env,
   "PROVIDER_CHANNEL_MODES" | "CONTAINER_URL" | "CHECKPOINTS" | "CONVERSATION" | "VAULT_MASTER_KEY" |
-  "ALLOW_PLAINTEXT_ARCHIVES" | "WORKSPACE_ID" | "TENANCY" | "TENANCY_MODE">
+  "ALLOW_PLAINTEXT_ARCHIVES" | "WORKSPACE_ID" | "TENANCY">
 
 export interface ConversationReadinessOptions {
   storage: DurableObjectStorage
@@ -45,7 +46,8 @@ export interface ConversationReadinessOptions {
   env(): ReadinessEnv
   configuration: {
     settings(): Promise<HarnessSettings>
-    githubToken(): Promise<string | undefined>
+    /** True when the runtime installs GitEgress, so /configure carries no real token. */
+    gitProxyAvailable?(): boolean
   }
   activity: {
     pumping(): boolean
@@ -104,6 +106,11 @@ function workspaceRestoreQuery(checkpoint: { split?: boolean; state?: unknown },
   return backend.readinessWorkspaceRestoreQuery({
     checkpoint: { split: checkpoint.split, state: Boolean(checkpoint.state) }, requiresSource,
   })
+}
+
+/** Only an explicit no-proxy runtime keeps the real token in /configure. */
+export function configureGithubToken(skipCredentials: boolean, proxyAvailable: boolean, token: string | undefined): string | undefined {
+  return skipCredentials || proxyAvailable ? undefined : token
 }
 
 function sourceRestoreTransportCode(error: unknown): "timeout" | "network" {
@@ -183,7 +190,7 @@ export class ConversationReadiness {
     await this.options.store.patch(plan.clearPatch as Partial<ConversationState>)
   }
 
-  private async restoreWorkspaceArchive(control: ContainerPort, archive: R2ObjectBody, query: string): Promise<number> {
+  private async restoreWorkspaceArchive(control: ContainerPort, archive: ArchiveObject, query: string): Promise<number> {
     const workspace = await this.options.checkpoints.decryptBody(archive.body, archive.customMetadata?.encrypted === "1", archive.customMetadata)
     const startedAt = Date.now()
     const restored = await control.fetch("http://container/restore" + query, {
@@ -216,7 +223,7 @@ export class ConversationReadiness {
     return restoreWorkspaceMs
   }
 
-  private async restoreStateArchive(control: ContainerPort, state: R2ObjectBody | null): Promise<number | undefined> {
+  private async restoreStateArchive(control: ContainerPort, state: ArchiveObject | null): Promise<number | undefined> {
     if (!state) return undefined
     const stateArchive = await this.options.checkpoints.decryptBody(
       state.body, state.customMetadata?.encrypted === "1", state.customMetadata,
@@ -538,16 +545,12 @@ export class ConversationReadiness {
       busy: progress.busy,
     })
     if (!plan.configure) return
-    // The token is used by the bounded clone only: a binding clones through the
-    // control server's Git runner, and the general default clone does the same.
-    // It is never written into the checkout or handed to the agent's shell, so
-    // repository-controlled code cannot read it.
-    const githubToken = progress.skipCredentials ? undefined : await this.options.configuration.githubToken()
+    // Git credentials stay behind the scoped GitEgress grant.
     const body = backend.readinessConfigureBody({
       brokerToken: progress.brokerToken === undefined ? null : progress.brokerToken,
       settings: progress.settings, repository: progress.repository ?? null,
       bindingOnly: plan.bindingOnly,
-      githubToken: githubToken === undefined ? null : githubToken,
+      githubToken: null,
     })
     const configured = await control.fetch("http://container/configure", {
       method: "POST",

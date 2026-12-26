@@ -1156,4 +1156,3 @@ pub fn message_accepted_response_abi(input: [u8], mut out: [u8]) -> i32 {
 pub fn wasm_message_accepted_response(input: [u8], mut out: [u8]) -> i32 {
     message_accepted_response_abi(input, mut out)
 }
-

@@ -529,6 +529,7 @@ export interface MemoryCheckOutJson {
 }
 
 export interface MemoryActionJson {
+  expectedId: string | null
   valid: boolean
   action: string
   scope: string

@@ -3,7 +3,7 @@ import { backend } from "./blood/backend"
 /** Retry an async operation with linear backoff. */
 export async function withRetries<T>(
   fn: () => Promise<T>,
-  options: { attempts?: number; delayMs?: number } = {},
+  options: { attempts?: number; delayMs?: number; shouldRetry?: (error: unknown) => boolean } = {},
 ): Promise<T> {
   const attempts = options.attempts ?? backend.linearRetryAttempts()
   const delayMs = options.delayMs
@@ -16,6 +16,7 @@ export async function withRetries<T>(
       return await fn()
     } catch (error) {
       lastError = error
+      if (options.shouldRetry && !options.shouldRetry(error)) throw error
       if (step === "callAndWaitOnFailure") {
         await new Promise((resolve) => setTimeout(resolve, backend.linearRetryDelay(attempt, delayMs)))
       }

@@ -8,13 +8,13 @@ Generated from [@aboiteau/ui](../../packages/ui/src/index.ts) 0.1.0 and the [CHS
 
 | Highest observed use | Component files | Component names |
 | --- | ---: | ---: |
-| Direct | 26 | 63 |
-| Composed | 4 | 12 |
-| Gallery | 62 | 210 |
+| Direct | 29 | 75 |
+| Composed | 4 | 13 |
+| Gallery | 59 | 197 |
 | Tests | 0 | 0 |
 | Unseen | 0 | 37 |
 
-Product code reaches **75 names across 30 files**. The [gallery](../../web/ui-kit.tsx) reaches 279 names including 69 also in product code. Coverage here means a reachable value reference. A conditional child may never appear in a particular session.
+Product code reaches **88 names across 33 files**. The [gallery](../../web/ui-kit.tsx) reaches 279 names including 82 also in product code. Coverage here means a reachable value reference. A conditional child may never appear in a particular session.
 
 Product components with no gallery reference — `InkField`, `SecretInput`, `Dial`, `InputGroupText`, `InputGroupTextarea`, `SidebarTrigger`.
 
@@ -76,7 +76,7 @@ Links open the component implementation and prop definitions. Local files are ma
 | [label](../../packages/ui/src/components/ui/label.tsx) | – | `Label` | – | – | – |
 | [checkbox](../../packages/ui/src/components/ui/checkbox.tsx) | `Checkbox` | – | – | – | – |
 | [switch](../../packages/ui/src/components/ui/switch.tsx) | – | – | `Switch` | – | – |
-| [radio-group](../../packages/ui/src/components/ui/radio-group.tsx) | – | – | `RadioGroup`, `RadioGroupItem` | – | – |
+| [radio-group](../../packages/ui/src/components/ui/radio-group.tsx) | `RadioGroup`, `RadioGroupItem` | – | – | – | – |
 | [slider](../../packages/ui/src/components/ui/slider.tsx) | – | – | `Slider` | – | – |
 | [dial](../../packages/ui/src/components/dial.tsx) ★ | `Dial` | – | – | – | – |
 | [input-otp](../../packages/ui/src/components/ui/input-otp.tsx) | – | – | `InputOTP`, `InputOTPGroup`, `InputOTPSlot`, `InputOTPSeparator` | – | – |
@@ -114,7 +114,7 @@ Links open the component implementation and prop definitions. Local files are ma
 | File | Direct | Composed | Gallery | Tests | Unseen |
 | --- | --- | --- | --- | --- | --- |
 | [dialog](../../packages/ui/src/components/ui/dialog.tsx) | `Dialog`, `DialogDescription`, `DialogHeader`, `DialogTitle`, `DialogTrigger` | `DialogClose`, `DialogOverlay` | `DialogFooter` | – | – |
-| [alert-dialog](../../packages/ui/src/components/ui/alert-dialog.tsx) | – | – | `AlertDialog`, `AlertDialogAction`, `AlertDialogCancel`, `AlertDialogDescription`, `AlertDialogFooter`, `AlertDialogHeader`, `AlertDialogOverlay`, `AlertDialogTitle`, `AlertDialogTrigger` | – | `AlertDialogContent`, `AlertDialogMedia` |
+| [alert-dialog](../../packages/ui/src/components/ui/alert-dialog.tsx) | `AlertDialog`, `AlertDialogCancel`, `AlertDialogDescription`, `AlertDialogFooter`, `AlertDialogHeader`, `AlertDialogTitle` | `AlertDialogOverlay` | `AlertDialogAction`, `AlertDialogTrigger` | – | `AlertDialogContent`, `AlertDialogMedia` |
 | [sheet](../../packages/ui/src/components/ui/sheet.tsx) | – | `Sheet`, `SheetClose`, `SheetDescription`, `SheetHeader`, `SheetTitle` | `SheetContent`, `SheetFooter`, `SheetTrigger` | – | – |
 | [drawer](../../packages/ui/src/components/ui/drawer.tsx) | – | – | `Drawer`, `DrawerClose`, `DrawerContent`, `DrawerDescription`, `DrawerFooter`, `DrawerHeader`, `DrawerOverlay`, `DrawerPortal`, `DrawerSwipeHandle`, `DrawerTitle`, `DrawerTrigger` | – | – |
 | [popover](../../packages/ui/src/components/ui/popover.tsx) | `Popover`, `PopoverTrigger` | – | `PopoverDescription`, `PopoverHeader`, `PopoverTitle` | – | – |
@@ -137,7 +137,7 @@ Links open the component implementation and prop definitions. Local files are ma
 | [spinner](../../packages/ui/src/components/ui/spinner.tsx) | `Spinner` | – | – | – | – |
 | [empty](../../packages/ui/src/components/ui/empty.tsx) | `Empty`, `EmptyDescription`, `EmptyHeader`, `EmptyMedia`, `EmptyTitle` | – | `EmptyContent` | – | – |
 | [metric-card](../../packages/ui/src/components/ui/metric-card.tsx) | – | – | `MetricCard` | – | – |
-| [description-list](../../packages/ui/src/components/ui/description-list.tsx) | – | – | `DescriptionList`, `DescriptionDetails`, `DescriptionItem`, `DescriptionTerm` | – | – |
+| [description-list](../../packages/ui/src/components/ui/description-list.tsx) | `DescriptionList`, `DescriptionDetails`, `DescriptionItem`, `DescriptionTerm` | – | – | – | – |
 | [item](../../packages/ui/src/components/ui/item.tsx) | – | – | `Item`, `ItemActions`, `ItemContent`, `ItemDescription`, `ItemGroup`, `ItemMedia`, `ItemSeparator`, `ItemTitle` | – | `ItemFooter`, `ItemHeader` |
 | [kbd](../../packages/ui/src/components/ui/kbd.tsx) | `Kbd` | – | `KbdGroup` | – | – |
 | [table](../../packages/ui/src/components/ui/table.tsx) | – | – | `Table`, `TableBody`, `TableCaption`, `TableCell`, `TableFooter`, `TableHead`, `TableHeader`, `TableRow` | – | – |
@@ -166,6 +166,7 @@ A shared wrapper is counted where it is defined. Work and Chat share a bundle. S
 | `InputGroupInput` | [ComboboxInput](../../packages/ui/src/components/ui/combobox.tsx) |
 | `DialogClose` | [Dialog](../../packages/ui/src/components/ui/dialog.tsx) |
 | `DialogOverlay` | [Dialog](../../packages/ui/src/components/ui/dialog.tsx) |
+| `AlertDialogOverlay` | [AlertDialog](../../packages/ui/src/components/ui/alert-dialog.tsx) |
 | `Sheet` | [Sidebar](../../packages/ui/src/components/ui/sidebar.tsx) |
 | `SheetClose` | [Sheet](../../packages/ui/src/components/ui/sheet.tsx) |
 | `SheetDescription` | [Sidebar](../../packages/ui/src/components/ui/sidebar.tsx) |
@@ -182,12 +183,16 @@ These named top-level views include internal React compositions. A dash in the l
 | Source | Reachable views | Direct kit references |
 | --- | --- | --- |
 | [auth/reset-password.tsx](../../web/auth/reset-password.tsx) | `ResetPasswordPage`, `ResetPasswordView`, `AuthCard`, `Feedback`, `AuthSubmitForm`, `RequestResetView` | `Status`, `Button`, `LinkButton`, `Input`, `Field`, `FieldDescription`, `FieldLabel`, `Alert`, `AlertDescription`, `AlertTitle` |
-| [auth/verify-email.tsx](../../web/auth/verify-email.tsx) | `VerifyEmailPage`, `VerifyEmailView` | `Status`, `Button`, `LinkButton`, `Alert`, `AlertDescription`, `AlertTitle` |
+| [auth/verify-email.tsx](../../web/auth/verify-email.tsx) | `VerifyEmailPage`, `VerifyEmailView`, `VerificationStatus` | `Status`, `Button`, `LinkButton`, `Alert`, `AlertDescription`, `AlertTitle` |
 | [chat/app.tsx](../../web/chat/app.tsx) | `ChatWorkspace`, `ChatContent`, `HistoryList`, `AgentMenu` | `Typography`, `Button`, `LinkButton`, `Toolbar`, `Sidebar`, `SidebarContent`, `SidebarFooter`, `SidebarHeader`, `SidebarMenu`, `SidebarMenuButton`, `SidebarMenuItem`, `SidebarProvider`, `SidebarTrigger`, `Popover`, `PopoverTrigger`, `Alert`, `AlertDescription`, `Spinner`, `Empty`, `EmptyDescription` |
 | [chat/composer.tsx](../../web/chat/composer.tsx) | `ChatInput` | `InputGroup`, `InputGroupAddon`, `InputGroupButton`, `InputGroupText`, `InputGroupTextarea`, `Alert`, `AlertDescription`, `Kbd` |
 | [chat/message.tsx](../../web/chat/message.tsx) | `ChatMessage`, `BlockView`, `CopyText` | `Typography`, `Button`, `CodeBlock` |
-| [chat/thread.tsx](../../web/chat/thread.tsx) | `ChatThread`, `ThreadBody`, `Exchange`, `Prompt`, `Loading`, `Reply`, `EmptyReply`, `ThreadStart`, `Welcome`, `Attention`, `ActiveControls` | `Logo`, `Status`, `Typography`, `Button`, `LinkButton`, `Alert`, `AlertDescription`, `Spinner`, `Empty`, `EmptyDescription`, `EmptyHeader`, `EmptyMedia`, `EmptyTitle`, `Bubble`, `Message`, `MessageScroller` |
+| [chat/questions.tsx](../../web/chat/questions.tsx) | `Attention` | `Button`, `Alert`, `AlertDescription` |
+| [chat/thread.tsx](../../web/chat/thread.tsx) | `ChatThread`, `ThreadBody`, `Exchange`, `Prompt`, `Loading`, `Reply`, `EmptyReply`, `ThreadStart`, `Welcome`, `ActiveControls` | `Logo`, `Status`, `Typography`, `Button`, `LinkButton`, `Alert`, `AlertDescription`, `Spinner`, `Empty`, `EmptyDescription`, `EmptyHeader`, `EmptyMedia`, `EmptyTitle`, `Bubble`, `Message`, `MessageScroller` |
 | [home.tsx](../../web/home.tsx) | `MarketingPage`, `MarketingHero`, `BranchExample`, `TaskWorkflow`, `Controls`, `Harness` | `InkField`, `Status`, `LinkButton` |
+| [objective/goal-dialog.tsx](../../web/objective/goal-dialog.tsx) | `GoalLauncher`, `GoalDialog`, `Content`, `Current`, `Resume`, `DraftEditor`, `Actions`, `DraftActions` | `Button`, `Input`, `Field`, `FieldLabel`, `Dialog`, `DialogDescription`, `DialogHeader`, `DialogTitle` |
+| [objective/goal-response-view.tsx](../../web/objective/goal-response-view.tsx) | `GoalResponse`, `ReadResponse`, `Receipt`, `Cost`, `Decision`, `ResponseStatus`, `Offer`, `ConfirmRequest` | `Status`, `Button`, `Textarea`, `RadioGroup`, `RadioGroupItem`, `Field`, `FieldLabel` |
+| [objective/goal-view.tsx](../../web/objective/goal-view.tsx) | `Summary`, `SavedGoal`, `LinkRow`, `Evidence`, `GoalFields`, `Decisions` | `Status`, `Button`, `Input`, `Textarea`, `Field`, `FieldDescription`, `FieldLabel` |
 | [objective/panel.tsx](../../web/objective/panel.tsx) | `ObjectivePanel`, `ReviewContents`, `SnapshotHeader`, `Instructions` | `Button`, `Dialog`, `DialogDescription`, `DialogHeader`, `DialogTitle`, `DialogTrigger` |
 | [objective/report.tsx](../../web/objective/report.tsx) | `Report`, `Scope`, `Worker`, `Facts`, `Integration`, `Revision`, `Recovery`, `ExecutionRecovery` | `Status` |
 | [onboarding/app.tsx](../../web/onboarding/app.tsx) | `SetupAction` | `Button` |
@@ -195,6 +200,7 @@ These named top-level views include internal React compositions. A dash in the l
 | [settings/app.tsx](../../web/settings/app.tsx) | `SettingsApp`, `Preferences`, `Section`, `Account`, `ManagedPreferences`, `Editor`, `SectionLinks`, `Progress`, `SaveFooter` | `Status`, `Button`, `Input`, `Checkbox`, `Field`, `FieldDescription`, `FieldLabel` |
 | [settings/automations.tsx](../../web/settings/automations.tsx) | `AgentAutomations`, `AutomationPanel`, `ManagementActions`, `ScheduleList`, `SourcePanel`, `SourceChooser`, `ScheduleRow`, `ScheduleActions`, `ConfirmRemove`, `ScheduleButtons` | `Button`, `Input`, `NativeSelect`, `Field`, `FieldLabel` |
 | [settings/destination-test.tsx](../../web/settings/destination-test.tsx) | `DestinationTest`, `Outcome` | `Status`, `Input`, `Field`, `FieldDescription`, `FieldLabel` |
+| [settings/github-panel.tsx](../../web/settings/github-panel.tsx) | `GithubPanel`, `Panel`, `SavedStatus`, `AppStatus`, `Controls`, `Disconnect`, `Connect`, `AppInstructions`, `TokenField`, `Actions`, `ConnectActions` | `Status`, `Button`, `Input`, `SecretInput`, `Field`, `FieldDescription`, `FieldLabel` |
 | [settings/internet.tsx](../../web/settings/internet.tsx) | `InternetAccess`, `InternetEditor`, `Restrictions`, `InternetOptions`, `NetworkImpact`, `HostPatterns` | `Status`, `Textarea`, `Field`, `FieldDescription`, `FieldError`, `FieldLabel` |
 | [settings/invitation-page.tsx](../../web/settings/invitation-page.tsx) | `InvitationPage`, `InvitationContent`, `Expired`, `ReviewInvite`, `Joined`, `InvitationFailure` | `Status`, `Button`, `LinkButton` |
 | [settings/model-choice.tsx](../../web/settings/model-choice.tsx) | `ModelChoice`, `ModelSearch` | `Button`, `Dial`, `Field`, `FieldDescription`, `FieldLabel`, `Combobox`, `ComboboxContent`, `ComboboxEmpty`, `ComboboxInput`, `ComboboxItem`, `ComboboxList` |
@@ -208,7 +214,8 @@ These named top-level views include internal React compositions. A dash in the l
 | [settings/schedule-editor.tsx](../../web/settings/schedule-editor.tsx) | `ScheduleEditor` | `Button`, `Checkbox` |
 | [settings/slack-access.tsx](../../web/settings/slack-access.tsx) | `SlackAccess`, `PolicyEditor`, `Constraints`, `Summary`, `Audience`, `Edit`, `Review` | `Button`, `Checkbox` |
 | [settings/slack-editor.tsx](../../web/settings/slack-editor.tsx) | `SlackEditor`, `AccessMode`, `Members`, `Conversations`, `ChannelList` | `Button`, `Input`, `Checkbox`, `Field`, `FieldDescription`, `FieldError`, `FieldLabel` |
-| [settings/team-directory.tsx](../../web/settings/team-directory.tsx) | `ConfirmChange`, `Directory`, `Person` | `Status`, `Button` |
+| [settings/team-access.tsx](../../web/settings/team-access.tsx) | `InvitationAccess`, `YourAccess`, `RoleChange` | `Status`, `DescriptionList`, `DescriptionDetails`, `DescriptionItem`, `DescriptionTerm` |
+| [settings/team-directory.tsx](../../web/settings/team-directory.tsx) | `ConfirmChange`, `Effect`, `Directory`, `Person` | `Status`, `Button`, `AlertDialog`, `AlertDialogCancel`, `AlertDialogDescription`, `AlertDialogFooter`, `AlertDialogHeader`, `AlertDialogTitle` |
 | [settings/webhook-details.tsx](../../web/settings/webhook-details.tsx) | `HookEndpoint`, `Copy`, `HookSecret`, `HookHistory`, `Delivery` | `Button`, `Input`, `SecretInput`, `Field`, `FieldLabel` |
 | [settings/webhook-editor.tsx](../../web/settings/webhook-editor.tsx) | `WebhookEditor`, `HookBody`, `ConfirmChange`, `HookForm`, `TestHook` | `Button`, `Input`, `Checkbox`, `Field`, `FieldLabel` |
 | [settings/workspace-team.tsx](../../web/settings/workspace-team.tsx) | `WorkspaceTeamPanel`, `People`, `CopyLink`, `PeopleGate`, `InviteForm` | `Button`, `Input`, `NativeSelect`, `Field`, `FieldLabel` |
@@ -219,7 +226,7 @@ These named top-level views include internal React compositions. A dash in the l
 | [workspace.tsx](../../web/workspace.tsx) | `WorkspaceEntry` | – |
 | [workspace/app.tsx](../../web/workspace/app.tsx) | `WorkspaceApp`, `WorkspaceSession`, `SignedInWorkspace`, `ConnectedRow`, `OverviewStatus`, `BranchRecovery`, `RecoverRequests`, `ConversationsSection`, `ConversationList`, `UsageSection` | `Status`, `Button`, `LinkButton`, `Input`, `Field`, `FieldLabel`, `Alert`, `AlertDescription`, `AlertTitle` |
 | [workspace/automation-settings.tsx](../../web/workspace/automation-settings.tsx) | `PreviewTimes`, `ScheduleTime`, `ScheduleSummary` | `Status` |
-| [workspace/question-card.tsx](../../web/workspace/question-card.tsx) | `QuestionCard`, `PermissionQuestion`, `FormQuestion` | `Button` |
+| [workspace/question-card.tsx](../../web/workspace/question-card.tsx) | `QuestionCard`, `PermissionQuestion`, `DecisionScope`, `FormQuestion` | `Button`, `Textarea` |
 | [workspace/question-field.tsx](../../web/workspace/question-field.tsx) | `QuestionFieldInput`, `MultiField`, `FieldDescription`, `ChoiceField`, `NumberField`, `FieldFrame`, `SecretField`, `TextField` | `SecretInput` |
 | [workspace/schedule-fields.tsx](../../web/workspace/schedule-fields.tsx) | `ScheduleFields`, `Pattern`, `Days` | `Input`, `NativeSelect`, `Checkbox`, `Field`, `FieldLabel` |
 | [workspace/work-automation-editor.tsx](../../web/workspace/work-automation-editor.tsx) | `WorkAutomationEditor`, `MissedRunPolicyField` | `Button`, `Textarea`, `Field`, `FieldLabel` |
@@ -231,8 +238,8 @@ These named top-level views include internal React compositions. A dash in the l
 | [workspace/work-order-fields.tsx](../../web/workspace/work-order-fields.tsx) | `WorkRequestFields`, `WorkOrderFields` | `Textarea`, `Field`, `FieldLabel` |
 | [workspace/work-order-review.tsx](../../web/workspace/work-order-review.tsx) | `WorkOrderReview`, `WorkOrderResult`, `WorkOrderFacts` | `Field`, `FieldDescription`, `FieldLabel` |
 | [workspace/work-panel.tsx](../../web/workspace/work-panel.tsx) | `WorkPanel`, `WorkAttentionSection`, `WorkAttention`, `FreshWorkRepository`, `RecentTurns`, `WorkspaceTools`, `WorkSourceRecovery`, `DownloadSource`, `BaseCommit`, `RestoreFailure`, `WorkDiagnostics`, `WorkSummary`, `ProgressSummary` | `Status`, `Button` |
-| [workspace/work-publication.tsx](../../web/workspace/work-publication.tsx) | `WorkPublication`, `PublicationResult`, `PublicationControls`, `PublishSelection`, `SlackPublishCommand`, `PublicationFeedback` | `Status`, `Button`, `LinkButton`, `Input`, `Field`, `FieldLabel` |
-| [workspace/work-questions.tsx](../../web/workspace/work-questions.tsx) | `WorkQuestions` | `Button` |
+| [workspace/work-publication.tsx](../../web/workspace/work-publication.tsx) | `WorkPublication`, `PublicationResult`, `PublicationControls`, `PublishSelection`, `SlackPublishCommand`, `PublicationFeedback`, `GithubAccessLink` | `Status`, `Button`, `LinkButton`, `Input`, `Field`, `FieldLabel` |
+| [workspace/work-questions.tsx](../../web/workspace/work-questions.tsx) | `WorkQuestions`, `QuestionStatus` | `Button` |
 | [workspace/work-readiness.tsx](../../web/workspace/work-readiness.tsx) | `WorkReadiness`, `InspectionStatus`, `RepositorySelection`, `InspectionFailure`, `InspectionSummary`, `InspectionDetails`, `Findings`, `Suggestions`, `RepositoryFacts`, `ProjectFacts` | `Status`, `Button` |
 | [workspace/work-repository-binding.tsx](../../web/workspace/work-repository-binding.tsx) | `WorkRepositoryBinding`, `BranchContent`, `Recovery`, `FreshConversation` | `Button` |
 | [workspace/work-review-changes.tsx](../../web/workspace/work-review-changes.tsx) | `WorkReviewChanges`, `InspectionItem`, `InspectionBody`, `ChangedFiles`, `ChangeGroup`, `Diff` | `Status`, `Button`, `Accordion`, `AccordionContent`, `AccordionItem`, `AccordionTrigger`, `CodeBlock` |

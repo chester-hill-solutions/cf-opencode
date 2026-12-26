@@ -1,3 +1,4 @@
+import { channelHoldPricing } from "../src/provider-channel/pricing"
 import { expect, spyOn, test } from "bun:test"
 import { wasm } from "../src/blood/runtime"
 import { backend } from "../src/blood/backend"
@@ -17,7 +18,11 @@ const { AgentProviderStore } = await import("../src/agent-provider-store" as str
 }
 
 function settings(fetch: (url: string, init: { body: string }) => Promise<Response>) {
-  return { SETTINGS: { getByName: () => ({ fetch }) } }
+  return { SETTINGS: { getByName: () => ({
+    fetch: (url: string, init: { body: string }) => url === "https://settings/get"
+      ? Response.json({ dailyBudgetUSD: 0 })
+      : fetch(url, init),
+  }) } }
 }
 
 test("model billing matches JS binary64 at context and cache boundaries", () => {
@@ -96,7 +101,7 @@ test("reservation status and acknowledgement gate usage before release", async (
   expect(await reserveModel(env, agent, "job")).toEqual(hold)
   await settleModel(env, agent, hold, charge)
   expect(effects).toEqual([
-    ["/usage/reserve", { conversationID: hold.conversationID, reservationID: "job", costUSD: 0.266 }],
+    ["/usage/reserve", { conversationID: hold.conversationID, reservationID: "job", costUSD: 0.266, pricing: channelHoldPricing("broker-call") }],
     ["/usage", { conversationID: hold.conversationID, date: hold.date, ...charge, sourceID: "job", sessionID: "job" }],
     ["/usage/release", hold],
   ])

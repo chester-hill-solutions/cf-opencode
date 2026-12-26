@@ -1,6 +1,7 @@
 import { SELF } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
 import { MAX_JSON_BYTES } from "../src/request-body"
+import { defaultConversationKey } from "./helpers/tenant-api-key"
 
 const request = (path: string, body: BodyInit, method = "POST") => SELF.fetch("https://test" + path, {
   method, body, headers: { authorization: "Bearer test-token", "content-type": "text/plain" },
@@ -8,11 +9,11 @@ const request = (path: string, body: BodyInit, method = "POST") => SELF.fetch("h
 
 describe("edge request body limits", () => {
   it("bounds raw forwarding, adapters and JSON parsers independently of Content-Type", async () => {
-    const bytes = new Uint8Array(MAX_JSON_BYTES + 1)
+    const bytes = new Uint8Array(MAX_JSON_BYTES + 1), key = encodeURIComponent(defaultConversationKey("C1:1"))
     for (const path of [
       "/api/settings", "/api/onboarding/opencode/integrations/fixture/connect/key", "/api/tenants",
-      "/api/agent/triage", "/api/agent/publish", "/api/agent/code-chat", "/api/conversations/C1:1/messages",
-      "/api/conversations/C1:1/workspace/publish", "/api/conversations/C1:1/workspace/sync", "/mcp", "/mcp/branches",
+      "/api/agent/triage", "/api/agent/publish", "/api/agent/code-chat", `/api/conversations/${key}/messages`,
+      `/api/conversations/${key}/workspace/publish`, `/api/conversations/${key}/workspace/sync`, "/mcp", "/mcp/branches",
     ]) {
       const result = await request(path, bytes)
       expect(result.status, path).toBe(413)

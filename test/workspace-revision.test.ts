@@ -1,4 +1,4 @@
-import { expect, it, vi } from "vitest"
+import { beforeEach, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { client } from "../tools/cli/client"
 import { ConversationStore, type BudgetReservation } from "../src/state"
@@ -6,12 +6,16 @@ import type { ConversationAdmissions } from "../src/conversation/admissions"
 import type { ConversationBudgetReservations } from "../src/conversation/budget-reservations"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { runtimeCache } from "./helpers/runtime-cache"
+import { newTurn, turnDigest, TURN_RETENTION_COUNT, TURN_RETENTION_MS } from "../src/turns"
+import { defaultConversationKey, defaultTenantKey } from "./helpers/tenant-api-key"
 
 const repository = "https://github.com/example/revision"
 const sessionID = "ses_reviewed"
 const base = "a".repeat(40), commit = "b".repeat(40), tree = "c".repeat(40), prior = "d".repeat(40), moved = "e".repeat(40)
 const origin = "https://harness.test"
 const headers = { authorization: "Bearer test-token", "content-type": "application/json" }
+let tenantToken = ""
+beforeEach(async () => { tenantToken = await defaultTenantKey(env); headers.authorization = "Bearer " + tenantToken })
 type Submitted = { turn: { id: string; state: string } }
 
 async function fixture(key: string) {
@@ -27,14 +31,22 @@ async function fixture(key: string) {
   return { binding, input: { text: "Tighten the regression check", idempotencyKey: "request-one", revision: { bindingID: binding.bindingID, base, commit, tree, remoteHead: prior } } }
 }
 
-function send(key: string, body: unknown, token = "test-token") {
-  return SELF.fetch(`${origin}/api/conversations/${key}/messages`, {
+function messages(key: string, body: unknown, suffix: "" | "/replay", token = tenantToken) {
+  return SELF.fetch(`${origin}/api/conversations/${key}/messages${suffix}`, {
     method: "POST", headers: { ...headers, authorization: `Bearer ${token}` }, body: JSON.stringify(body),
   })
 }
 
+function send(key: string, body: unknown, token?: string) {
+  return messages(key, body, "", token)
+}
+
+function lookup(key: string, body: unknown) {
+  return messages(key, body, "/replay")
+}
+
 it("exposes Manual Sync by default and saves Keep synced without starting a cold workspace", async () => {
-  const key = "revision:sync-mode"
+  const key = defaultConversationKey("revision:sync-mode")
   await fixture(key)
   const url = `${origin}/api/conversations/${key}/workspace/sync`
   expect((await SELF.fetch(url)).status).toBe(401)
@@ -111,12 +123,12 @@ async function runQueued(key: string, binding: WorkspaceRepositoryReceipt, obser
 }
 
 it("admits a revision once and dispatches it to the same session after verifying the remote ancestor and reviewed tree", async () => {
-  const key = "revision:accepted"
+  const key = defaultConversationKey("revision:accepted")
   const { binding, input } = await fixture(key)
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation((url, init) => SELF.fetch(url as string, init))
   let first: Submitted
   try {
-    const cli = client({ baseUrl: origin, token: "test-token" })
+    const cli = client({ baseUrl: origin, token: tenantToken })
     first = await cli.revise(key, input) as Submitted
     expect(first).toMatchObject({ turn: { state: "queued", revision: input.revision } })
     expect(await cli.revise(key, input)).toMatchObject({ replayed: true, turn: { id: first.turn.id } })
@@ -135,7 +147,7 @@ it.each([
   { reason: "REMOTE_UNVERIFIED", remote: null, tree, failRemote: true },
   { reason: "CHECKOUT_CHANGED", remote: prior, tree: moved },
 ])("blocks $reason durably before spending or dispatch, and leaves the next queued turn in place", async (observed) => {
-  const key = `revision:block:${observed.reason}`
+  const key = defaultConversationKey(`revision:block:${observed.reason}`)
   const { binding, input } = await fixture(key)
   const first = await send(key, input)
   expect(first.status).toBe(202)
@@ -154,7 +166,7 @@ it.each([
 })
 
 it("rechecks the branch after budget acquisition and returns the hold if it moved", async () => {
-  const key = "revision:remote-before-dispatch"
+  const key = defaultConversationKey("revision:remote-before-dispatch")
   const { binding, input } = await fixture(key)
   expect((await send(key, input)).status).toBe(202)
   const run = await runQueued(key, binding, { remote: prior, expectedAncestor: prior, tree, remoteAfterReserve: moved })
@@ -165,7 +177,7 @@ it("rechecks the branch after budget acquisition and returns the hold if it move
 })
 
 it("returns a retained undispatched hold when the next attempt discovers a stale revision", async () => {
-  const key = "revision:retry-hold"
+  const key = defaultConversationKey("revision:retry-hold")
   const { binding, input } = await fixture(key)
   expect((await send(key, input)).status).toBe(202)
   const failedMarker = await runQueued(key, binding, { remote: prior, expectedAncestor: prior, tree, failDispatchMarker: true })
@@ -178,12 +190,13 @@ it("returns a retained undispatched hold when the next attempt discovers a stale
 })
 
 it("rejects a key owned by an unguarded follow-up and reports displaced revisions as cancelled", async () => {
-  const key = "revision:replace"
+  const key = defaultConversationKey("revision:replace")
   const { input } = await fixture(key)
   await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
     await new ConversationStore(state.storage).enqueue({ id: "interrupt-queue", enqueuedAt: Date.now(), source: "http",
       text: "ordinary interrupt follow-up", idempotencyKey: "interrupt-key", attempts: 0, nextAttemptAt: Date.now() + 60_000 })
   })
+  expect((await lookup(key, { ...input, idempotencyKey: "interrupt-key" })).status).toBe(409)
   const conflict = await send(key, { ...input, idempotencyKey: "interrupt-key" })
   expect(conflict.status).toBe(409)
   expect(await conflict.json()).toEqual({ ok: false, error: "idempotency_conflict", code: "WORKSPACE_REVISION_KEY_CONFLICT" })
@@ -195,7 +208,7 @@ it("rejects a key owned by an unguarded follow-up and reports displaced revision
 })
 
 it("requires authorization, one stable idempotency key, and an explicit remote expectation", async () => {
-  const key = "revision:validation"
+  const key = defaultConversationKey("revision:validation")
   const { input } = await fixture(key)
   expect((await send(key, input, "invalid")).status).toBe(401)
   expect((await send(key, { ...input, idempotencyKey: undefined })).status).toBe(400)
@@ -204,4 +217,157 @@ it("requires authorization, one stable idempotency key, and an explicit remote e
   const accepted = await send(key, { ...input, revision: { ...input.revision, remoteHead: null } })
   expect(accepted.status).toBe(202)
   expect(await accepted.json()).toMatchObject({ turn: { revision: { remoteHead: null } } })
+})
+
+async function snapshot(key: string) {
+  return runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, { storage }) => ({
+    rows: [...await storage.list()], alarm: await storage.getAlarm(),
+  }))
+}
+
+async function expectRevisionReplay(response: Response, turn: object) {
+  expect(response.status).toBe(200)
+  const receipt = await response.json()
+  expect(receipt).toMatchObject({ ok: true, replayed: true, duplicate: true, turn })
+  expect(receipt).not.toHaveProperty("sessionID")
+  expect(receipt).not.toHaveProperty("turn.revision.sessionID")
+  return receipt
+}
+
+it("looks up the historical revision digest without admitting work, borrowing runtime or scheduling a wake", async () => {
+  const key = defaultConversationKey("revision:identity")
+  const { input, binding } = await fixture(key)
+  const revision = { bindingID: binding.bindingID, base, commit, tree, remoteHead: null }
+  const original = { ...input, user: "Reviewer", revision }
+  const response = await send(key, original)
+  expect(response.status).toBe(202)
+  const first = await response.json<Submitted & { queue: { id: string } }>()
+  const prompt = "Reviewer: " + input.text
+  const digest = await turnDigest({ delivery: "revision", text: JSON.stringify([revision, prompt]) })
+  const effects: string[] = []
+  await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, { storage }) => {
+    const store = new ConversationStore(storage)
+    expect((await store.get()).queue).toMatchObject([{ id: first.queue.id, text: prompt }])
+    expect(await store.getTurn(first.turn.id)).toMatchObject({ digest, revision: { ...revision, sessionID } })
+    await store.patch({ sessionID: "ses_unrelated" })
+    const fail = (what: string) => () => { effects.push(what); throw new Error("Unexpected " + what) }
+    instance.transport = fail("runtime")
+    Reflect.get(instance, "admissions").enqueue = fail("admission")
+    Reflect.get(instance, "scheduler").schedule = fail("schedule")
+  })
+  const normalized = { ...original, text: "  " + input.text + "  ", replaceQueue: false, delivery: "queue",
+    revision: { remoteHead: null, commit, tree, base, bindingID: binding.bindingID } }
+  const before = await snapshot(key)
+  const remote = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected remote call"))
+  try {
+    for (const request of [lookup, send]) {
+      const replay = await expectRevisionReplay(await request(key, normalized), { id: first.turn.id, state: "queued", revision })
+      expect(replay).toMatchObject({ queued: true, queue: { id: first.queue.id, position: 1, depth: 1 } })
+      expect(JSON.stringify(replay)).not.toContain("ses_unrelated")
+    }
+    expect(remote).not.toHaveBeenCalled()
+    expect(effects).toEqual([])
+    expect(await snapshot(key)).toEqual(before)
+  } finally { remote.mockRestore() }
+})
+
+it("replays an accepted revision before session and maintenance checks while refusing fresh submissions", async () => {
+  const key = defaultConversationKey("revision:maintenance")
+  const { input } = await fixture(key)
+  const { turn } = await (await send(key, input)).json<Submitted>()
+  const fresh = { ...input, idempotencyKey: "different-key" }
+  let pending = true
+  await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, { storage }) => {
+    await new ConversationStore(storage).patch({ sessionID: undefined })
+    Reflect.get(instance, "providerRepair").hasPending = async () => pending
+  })
+  for (const blocked of [true, false]) {
+    pending = blocked
+    for (const request of [send, lookup]) await expectRevisionReplay(await request(key, input), { id: turn.id, state: "queued" })
+    const refused = await send(key, fresh)
+    expect(refused.status).toBe(409)
+    expect(await refused.json()).toMatchObject({ code: blocked ? "PROVIDER_REPAIR_PENDING" : "WORKSPACE_REVISION_SESSION_UNAVAILABLE" })
+    const missing = await lookup(key, fresh)
+    expect(missing.status).toBe(410)
+    expect(await missing.json()).toMatchObject({ error: "submission_key_missing", disposition: "missing" })
+  }
+})
+
+it("distinguishes revision changes and rejects invalid options on both public endpoints", async () => {
+  const key = defaultConversationKey("revision:conflicts")
+  const { input } = await fixture(key)
+  const { revision } = input
+  const { turn } = await (await send(key, input)).json<Submitted>()
+  const changed = [{ bindingID: crypto.randomUUID() }, { base: moved }, { commit: moved }, { tree: moved }, { remoteHead: null }]
+    .map(change => ({ ...input, revision: { ...revision, ...change } }))
+  const invalid = [{ revision: { ...revision, remoteHead: undefined } }, { revision: { ...revision, extra: 1 } },
+    { revision: { ...revision, tree: "short" } }, { revision: null }, { idempotencyKey: undefined }, { replaceQueue: true },
+    { delivery: "interrupt" }, { delivery: "steer" }, { workOrder: { context: "extra" } }, { model: "foo/bar" }, { nativeCheckGrant: "synthetic" }]
+  const before = await snapshot(key)
+  for (const request of [lookup, send]) {
+    for (const body of [...changed, { ...input, user: "Other" }, { ...input, text: "Other" }]) {
+      const conflict = await request(key, body)
+      expect(conflict.status).toBe(409)
+      expect(await conflict.json()).toMatchObject({ error: "idempotency_conflict", turnID: turn.id })
+    }
+    for (const options of invalid) expect((await request(key, { ...input, ...options })).status).toBe(400)
+  }
+  expect(await snapshot(key)).toEqual(before)
+})
+
+it.each(["queue", "steer"])("keeps revision keys separate from %s keys in both directions", async delivery => {
+  const key = defaultConversationKey("revision:alias-" + delivery)
+  const { input } = await fixture(key)
+  const { text, idempotencyKey } = input
+  const other = { text, delivery, idempotencyKey: "ordinary" }
+  await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, { storage }) => {
+    await new ConversationStore(storage).patch({ phase: "running", runStartedAt: Date.now(),
+      budgetReservation: { reservationID: "synthetic-hold", date: "2026-12-13", dispatched: true } })
+    Reflect.get(Reflect.get(instance, "deliveryControls"), "options").steer = async () => {}
+  })
+  expect((await send(key, other)).status).toBe(delivery === "queue" ? 202 : 200)
+  expect((await send(key, input)).status).toBe(202)
+  const before = await snapshot(key)
+  for (const request of [lookup, send]) {
+    for (const body of [{ ...input, idempotencyKey: other.idempotencyKey }, { ...other, idempotencyKey }]) {
+      const conflict = await request(key, body)
+      expect(conflict.status).toBe(409)
+      expect(await conflict.json()).toMatchObject({ error: "idempotency_conflict" })
+    }
+  }
+  expect(await snapshot(key)).toEqual(before)
+})
+
+it("recovers a blocked revision across restart and pruning until the seven-day boundary", async () => {
+  const key = defaultConversationKey("revision:archive")
+  const { input, binding } = await fixture(key)
+  const start = Date.now()
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start)
+  const stub = () => env.CONVERSATION.getByName(key)
+  try {
+    const { turn } = await (await send(key, input)).json<Submitted>()
+    const run = await runQueued(key, binding, { remote: moved, expectedAncestor: prior, tree })
+    expect(run.dispatched).toBe(false)
+    await expect(runInDurableObject(stub(), (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+    const failed = { id: turn.id, state: "failed" }
+    await expectRevisionReplay(await lookup(key, input), { ...failed, revision: { blocked: "WORKSPACE_REVISION_REMOTE_CHANGED" } })
+    clock.mockReturnValue(start + TURN_RETENTION_MS + 1)
+    await runInDurableObject(stub(), async (_instance, { storage }) => {
+      const store = new ConversationStore(storage)
+      for (let index = 0; index < TURN_RETENTION_COUNT; index++) {
+        await store.beginTurn(newTurn({ state: "completed", delivery: "queue", digest: "other-" + index }))
+      }
+      expect(await store.getTurn(turn.id)).toBeUndefined()
+      await store.patch({ sessionID: undefined })
+    })
+    clock.mockReturnValue(start + 7 * 86_400_000 - 1)
+    const before = await snapshot(key)
+    for (const request of [lookup, send]) {
+      await expectRevisionReplay(await request(key, input), failed)
+      expect((await request(key, { ...input, revision: { ...input.revision, commit: moved } })).status).toBe(409)
+    }
+    expect(await snapshot(key)).toEqual(before)
+    clock.mockReturnValue(start + 7 * 86_400_000)
+    expect((await lookup(key, input)).status).toBe(410)
+  } finally { clock.mockRestore() }
 })

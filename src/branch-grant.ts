@@ -2,7 +2,7 @@ import { z } from "zod"
 import { branchAuthorization } from "./blood/api-branch-mcp"
 import { backend } from "./blood/backend"
 import { constantTimeEqual, sha256Hex } from "./control-auth"
-import { agentBelongsToTenant, tenancyMode, validTenantID, type TenancyEnv } from "./tenancy"
+import { agentBelongsToTenant, validTenantID, type TenancyEnv } from "./tenancy"
 import { validBaseCommit } from "./workspace-repository"
 
 export const branchSlot = z.string().regex(/^[a-z][a-z0-9-]{0,27}$/)
@@ -66,15 +66,14 @@ export async function branchScope(grant: z.infer<typeof branchGrant>) {
 }
 
 interface GrantEnv extends TenancyEnv {
-  API_TOKEN?: string
-  MCP_TOKEN?: string
+  OPERATOR_TOKEN?: string
   BRANCH_MCP_GRANTS?: string
 }
 
 async function authorize(request: Request, env: GrantEnv, config: string) {
   const authorization = request.headers.get("authorization")
   const token = backend.branchBearerToken(authorization)
-  if (token === null || !backend.branchTokenAllowed(authorization, env.API_TOKEN ?? null, env.MCP_TOKEN ?? null)) {
+  if (token === null || !backend.branchTokenAllowed(authorization, env.OPERATOR_TOKEN ?? null, null)) {
     return undefined
   }
   const digest = await sha256Hex(token)
@@ -97,10 +96,7 @@ export async function resolveBranchScope(request: Request, env: GrantEnv): Promi
     const grant = await authorize(request, env, env.BRANCH_MCP_GRANTS)
     if (!grant) return new Response(null, { status: branchAuthorization.status({}) })
     if (!env.TENANCY) return new Response(null, { status: branchAuthorization.status({ authorized: true }) })
-    const facts = { authorized: true, tenancyPresent: true, tenancyMode: tenancyMode(env) }
-    // Only query D1 if a positive lookup could authorize this request.
-    const preflight = branchAuthorization.status({ ...facts, agentBelongs: true })
-    if (preflight !== 200) return new Response(null, { status: preflight })
+    const facts = { authorized: true, tenancyPresent: true, tenancyMode: "strict" }
     const status = branchAuthorization.status({ ...facts, agentBelongs: await agentBelongsToTenant(env.TENANCY, grant) })
     if (status !== 200) return new Response(null, { status })
     return await branchScope(grant)

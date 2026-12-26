@@ -1,7 +1,7 @@
 import { sha256Hex } from "./control-auth"
 import { projectObjective } from "./blood/api-objective-plan"
 import type { BranchTarget } from "./branch-grant"
-import { turnDigest } from "./turns"
+import { turnDigest } from "./turn-policy"
 
 export const objectiveSlots = ["contract", "consumer"] as const
 export type ObjectiveSlot = typeof objectiveSlots[number]

@@ -1,6 +1,6 @@
 import { mkdir, symlink, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
-import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS } from "../../src/workspace-check-snapshot"
+import { workspaceCheckStdin, verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS } from "../../src/workspace-check-snapshot"
 import { isWorkspaceOfflineSetup } from "../../src/workspace-offline-setup"
 import { installOfflineFixture, type OfflineSetupOptions } from "./offline-setup"
 
@@ -17,10 +17,20 @@ async function readInput(): Promise<unknown> {
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)))
 }
 
+function optionalStdin(record: Record<string, unknown>) {
+  const keys = Object.keys(record).sort().join(",")
+  if (keys === "argv,snapshot") return undefined
+  const value = record.stdinPath
+  if (keys !== "argv,snapshot,stdinPath") throw new Error("input")
+  if (typeof value !== "string" || !value) throw new Error("stdin")
+  return value
+}
+
 function parseBootstrapInput(input: unknown) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("input")
   const record = input as Record<string, unknown>
-  if (Object.keys(record).sort().join(",") !== "argv,snapshot" || !Array.isArray(record.argv) || record.argv.length > 64) throw new Error("input")
+  const stdinPath = optionalStdin(record)
+  if (!Array.isArray(record.argv) || record.argv.length > 64) throw new Error("input")
   let argvBytes = 0
   const argv = record.argv.map(arg => {
     if (typeof arg !== "string" || arg.length > 2048 || /[\u0000-\u001f\u007f]/.test(arg)) throw new Error("argv")
@@ -28,11 +38,14 @@ function parseBootstrapInput(input: unknown) {
     return arg
   })
   if (!argv[0] || argv[0].startsWith("-") || argvBytes > 8192) throw new Error("argv")
-  return { argv, snapshot: record.snapshot }
+  return { argv, snapshot: record.snapshot, stdinPath }
 }
 
 export async function stageWorkspace(workspace: string, value: unknown) {
-  const input = parseBootstrapInput(value)
+  return (await stageCommand(workspace, parseBootstrapInput(value))).argv
+}
+
+async function stageCommand(workspace: string, input: ReturnType<typeof parseBootstrapInput>) {
   // The checker stages links itself, so it is one of the few consumers that may accept them.
   const snapshot = await verifyWorkspaceCheckSnapshot(input.snapshot, { regularFilesOnly: false })
   for (const file of snapshot.files) {
@@ -43,13 +56,15 @@ export async function stageWorkspace(workspace: string, value: unknown) {
   // Create every link parent before placing any links in the workspace.
   for (const link of snapshot.symlinks) await mkdir(dirname(join(workspace, link.path)), { recursive: true, mode: 0o700 })
   for (const link of snapshot.symlinks) await symlink(link.target, join(workspace, link.path))
-  return input.argv
+  const stdin = input.stdinPath ? new Blob([workspaceCheckStdin(snapshot, input.stdinPath)]) : "ignore" as const
+  return { argv: input.argv, stdin }
 }
 
 /** Dispatch the one exact setup sentinel or preserve ordinary explicit argv execution. */
 export async function executeBootstrap(value: unknown, workspace = "/workspace", setupOptions: OfflineSetupOptions = {}): Promise<number> {
   const input = parseBootstrapInput(value)
   if (isWorkspaceOfflineSetup(input.argv)) {
+    if (input.stdinPath) return 125
     try {
       const snapshot = await verifyWorkspaceCheckSnapshot(input.snapshot, { regularFilesOnly: false })
       const installed = await installOfflineFixture(snapshot, workspace, setupOptions)
@@ -58,10 +73,10 @@ export async function executeBootstrap(value: unknown, workspace = "/workspace",
       return 125
     }
   }
-  const argv = await stageWorkspace(workspace, input)
+  const { argv, stdin } = await stageCommand(workspace, input)
   // Release the staged snapshot heap before starting the bounded test process.
   Bun.gc(true)
-  const child = Bun.spawn(argv, { cwd: "/workspace", stdin: "ignore", stdout: "inherit", stderr: "inherit", env: {
+  const child = Bun.spawn(argv, { cwd: "/workspace", stdin, stdout: "inherit", stderr: "inherit", env: {
     PATH: "/usr/local/bin:/usr/bin:/bin", TMPDIR: "/tmp", BUN_OPTIONS: "", BUN_INSTALL_AUTO: "disable",
   } })
   return child.exited

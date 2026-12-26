@@ -163,8 +163,8 @@ export default Plugin.define({
     let local: LocalVault | undefined;
     try {
       local = openLocalVault();
-    } catch (error) {
-      process.stderr.write(`secret intake disabled: ${error instanceof Error ? error.message : "vault unavailable"}\n`);
+    } catch {
+      process.stderr.write("secret intake disabled: vault unavailable\n");
       return;
     }
     if (!local) return;

@@ -1,21 +1,34 @@
-import { afterEach, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createExecutionContext, env, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test"
 import { Conversation } from "../src/conversation"
 import { ConversationSlackAdapter } from "../src/conversation/slack-adapter"
 import worker from "../src/index"
-import { ConversationStore } from "../src/state"
+import { ConversationStore, type ConversationState } from "../src/state"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { signedSlackEvent } from "./helpers/slack-events"
+import { seedTenantBinding } from "./helpers/tenancy-fixtures"
+import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
+import { DEFAULT_AGENT } from "../src/vault"
+import { conversationKey } from "../src/tenancy"
 import { usageLogResponse } from "./helpers/usage-log"
 
 const secret = "long-turn-synthetic-signing-secret"
-const user = "U_LONG_TURN"
+const user = "ULONGTURN"
+const teamID = "TLONGTURN"
+const otherUser = "UOTHER"
 const channel = `CLONG${crypto.randomUUID().replaceAll("-", "").slice(0, 8).toUpperCase()}`
 const thread = "1710000000.000148"
-const key = `${channel}:${thread}`
-const api = { authorization: "Bearer test-token" }
+const key = conversationKey(DEFAULT_AGENT, `${channel}:${thread}`)
+
+beforeEach(async () => {
+  await seedTenantBinding(env, { teamID, channelID: channel, agent: DEFAULT_AGENT })
+  const token = await issueTestTenantKey(env, tenantKeyScope(DEFAULT_AGENT.tenantID, DEFAULT_AGENT.agentID), undefined, "long turn fixture")
+  api.authorization = "Bearer " + token
+})
+const operator = { authorization: "Bearer test-token" }
+const api = { ...operator }
 const slackToken = "xoxb-synthetic-long-turn"
 const finalReply = "**Tool finished after approval**"
 
@@ -35,21 +48,18 @@ function signSlackInteraction(payload: Record<string, unknown>) {
   })()
 }
 
-async function signedMention(eventID: string, text: string) {
-  return signedSlackEvent({ type: "app_mention", channel, channel_type: "channel", ts: thread, user, text },
-    { secret, eventID, teamID: "T_LONG_TURN" })
-}
-
-async function sendMention(eventID: string, text: string) {
+async function sendMention(eventID: string, text: string, ts = thread, actor = user) {
+  const request = await signedSlackEvent({ type: "app_mention", channel, channel_type: "channel", ts,
+    ...(ts === thread ? {} : { thread_ts: thread }), user: actor, text }, { secret, eventID, teamID })
   const ctx = createExecutionContext()
-  const response = await worker.fetch(await signedMention(eventID, text),
-    { ...env, API_TOKEN: "test-token", SLACK_SIGNING_SECRET: secret, SLACK_ALLOWED_USERS: user }, ctx)
+  const response = await worker.fetch(request,
+    { ...env, OPERATOR_TOKEN: "test-token", SLACK_SIGNING_SECRET: secret, SLACK_ALLOWED_USERS: user + "," + otherUser }, ctx)
   await waitOnExecutionContext(ctx)
   expect(response.status).toBe(200)
 }
 
 async function deliverSlackEvent(eventID: string) {
-  const mailbox = env.SETTINGS.getByName(`slack-intake:${key}`)
+  const mailbox = env.SETTINGS.getByName(`slack-intake:${channel}:${thread}`)
   await runInDurableObject(mailbox, async (instance, state) => {
     const pendingKey = `slack-intake:pending:${eventID}`
     const firstDue = await state.storage.transaction(async txn => {
@@ -66,6 +76,45 @@ function readTurns() {
   return SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(key)}/turns`, { headers: api })
 }
 
+/** Redelivery from another author must leave exactly two distinct waiting turns. */
+async function queueAnotherReply() {
+  const thirdEventID = `Ev-long-other-${crypto.randomUUID()}`
+  const thirdTs = "1710000000.000150"
+  await sendMention(thirdEventID, "Another follow-up", thirdTs, otherUser)
+  await deliverSlackEvent(thirdEventID)
+  await vi.waitFor(async () => {
+    expect(await (await readTurns()).json()).toMatchObject({ queueDepth: 2, settlementBlocked: true })
+  })
+  await sendMention(thirdEventID, "Another follow-up", thirdTs, otherUser)
+  const queued = await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) =>
+    (await new ConversationStore(state.storage).get()).queue?.map(item => item.turnID))
+  const [secondID, thirdID] = queued ?? []
+  if (!secondID || !thirdID || secondID === thirdID) throw new Error("Expected two distinct queued turns")
+  return { secondID, thirdID, thirdEventID, thirdTs }
+}
+
+function expectRetainedSources(state: ConversationState, queue: string[], expected: { id: string; source: object }[]) {
+  expect(state.queue?.map(item => item.turnID)).toEqual(queue)
+  for (const { id, source } of expected) {
+    expect(state.turns?.find(turn => turn.id === id)).toHaveProperty("slackHistorySource", source)
+  }
+}
+
+async function expectPrivateSources(turnID: string, eventTs: string) {
+  const base = `https://harness.test/api/conversations/${encodeURIComponent(key)}`
+  const denied = await SELF.fetch(base + "/debug", { headers: api })
+  expect(denied.status).toBe(403)
+  expect(await denied.json()).toMatchObject({ code: "operator_required" })
+  for (const path of ["", "/debug", "/turns", "/turns/" + turnID]) {
+    const response = await SELF.fetch(base + path, { headers: path === "/debug" ? operator : api })
+    expect(response.status, path).toBe(200)
+    const body = await response.text()
+    if (path === "/debug") expect(JSON.parse(body)).toHaveProperty("turnObservation")
+    expect(body, path).not.toContain("slackHistorySource")
+    expect(body, path).not.toContain(eventTs)
+  }
+}
+
 function loseFirstCommittedUsageAck(instance: object, evidence: { reports: number; committedReceipt?: unknown }) {
   type SettingsStub = { fetch(input: Request | string | URL, init?: RequestInit): Promise<Response> }
   type SettingsNamespace = { getByName(name: string): SettingsStub }
@@ -75,7 +124,7 @@ function loseFirstCommittedUsageAck(instance: object, evidence: { reports: numbe
   const wrapped: SettingsNamespace = {
     getByName(name) {
       const stub = original.getByName(name)
-      if (name !== "global") return stub
+      if (name !== "tenant:default:agent:default") return stub
       return { async fetch(input, init) {
         const url = new URL(input instanceof Request ? input.url : input instanceof URL ? input.toString() : input)
         if (url.pathname !== "/usage" || (input instanceof Request ? input.method : init?.method ?? "GET") !== "POST") {
@@ -96,7 +145,7 @@ function loseFirstCommittedUsageAck(instance: object, evidence: { reports: numbe
 
 it("keeps long-turn activity, approval, queue and settlement distinct across reconnect", async () => {
   const originalNow = Date.now
-  const globalSettings = env.SETTINGS.getByName("global")
+  const globalSettings = env.SETTINGS.getByName("tenant:default:agent:default")
   const originalSettings = await (await globalSettings.fetch("https://settings/get")).json() as { streaming?: boolean }
   await globalSettings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false }) })
   let conversation = env.CONVERSATION.getByName(key)
@@ -131,6 +180,9 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
     const request = input instanceof Request ? input : new Request(String(input), init)
     const url = new URL(request.url)
     if (url.hostname === "slack.com") {
+      if (url.pathname === "/api/conversations.history" || url.pathname === "/api/conversations.replies") {
+        return Response.json({ ok: true, messages: [] })
+      }
       if (url.pathname.endsWith("/conversations.members")) return Response.json({ ok: true, members: [user] })
       if (url.pathname.endsWith("/chat.postMessage")) {
         const body = await request.json<Record<string, unknown>>()
@@ -237,7 +289,7 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
   Object.defineProperty(Conversation.prototype, "transport", { configurable: true, writable: true, value: container })
   const connectRuntime = () => runInDurableObject(conversation, async (instance) => {
     instance.transport = container
-    Object.assign(Reflect.get(instance, "env"), { SLACK_SIGNING_SECRET: secret, SLACK_ALLOWED_USERS: user,
+    Object.assign(Reflect.get(instance, "env"), { SLACK_SIGNING_SECRET: secret, SLACK_ALLOWED_USERS: user + "," + otherUser,
       SLACK_BOT_TOKEN: slackToken, SLACK_BOT_USER_ID: "UBOT" })
     const adapter = Reflect.get(instance, "slackAdapter") as ConversationSlackAdapter
     adapter.postChunked = async (_target, text) => { replies.push(text) }
@@ -312,7 +364,8 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
     })
 
     const secondEventID = `Ev-long-successor-${crypto.randomUUID()}`
-    await sendMention(secondEventID, "Queue a successor behind the tool")
+    const secondTs = "1710000000.000149"
+    await sendMention(secondEventID, "Queue a successor behind the tool", secondTs)
     await deliverSlackEvent(secondEventID)
     await vi.waitFor(async () => {
       const turns = await (await readTurns()).json<{
@@ -356,10 +409,10 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
 
     const cardBlocks = card?.blocks as Array<Record<string, unknown>>
     const callbackContext = createExecutionContext()
-    const callback = await worker.fetch(await signSlackInteraction({ type: "block_actions", team: { id: "T_LONG_TURN" },
+    const callback = await worker.fetch(await signSlackInteraction({ type: "block_actions", team: { id: teamID },
       user: { id: user }, channel: { id: channel }, message: { ts: card?.ts, text: String(card?.text ?? "Approval needed"), blocks: cardBlocks },
       actions: [{ action_id: "oc_perm_once", text: { type: "plain_text", text: "Approve once" }, value: JSON.stringify(button) }] }),
-      { ...env, API_TOKEN: "test-token", SLACK_SIGNING_SECRET: secret, SLACK_BOT_TOKEN: slackToken }, callbackContext)
+      { ...env, OPERATOR_TOKEN: "test-token", SLACK_SIGNING_SECRET: secret, SLACK_BOT_TOKEN: slackToken }, callbackContext)
     expect(callback.status).toBe(200)
     await waitOnExecutionContext(callbackContext)
     expect(slackUpdates).toHaveLength(1)
@@ -379,7 +432,7 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
     }, { timeout: 5_000 })
     expect(usageReceipt.reports).toBe(1)
     expect(usageReceipt.committedReceipt).toMatchObject({ ok: true })
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     const conversationID = await runInDurableObject(conversation, async (_instance, state) => state.id.toString())
     const reservationID = await runInDurableObject(conversation, async (_instance, state) =>
       (await new ConversationStore(state.storage).get()).budgetReservation?.reservationID)
@@ -396,22 +449,31 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
     expect(firstTurnLedger.sources).toHaveLength(1)
     expect(firstTurnLedger.retirement).toBeUndefined()
 
+    const { secondID, thirdID, thirdEventID, thirdTs } = await queueAnotherReply()
+    const rootSource = { key, teamID, user, channel, eventID: firstEventID, ts: thread, isDm: false }
+    const secondSource = { ...rootSource, eventID: secondEventID, ts: secondTs, threadTs: thread }
+    const thirdSource = { ...secondSource, user: otherUser, eventID: thirdEventID, ts: thirdTs }
+    const successors = [{ id: secondID, source: secondSource }, { id: thirdID, source: thirdSource }]
+
     // Interrupt again after the ledger committed but before its acknowledgement.
     await interrupt()
+    const restarted = await runInDurableObject(conversation, (_instance, state) => new ConversationStore(state.storage).get())
+    expectRetainedSources(restarted, [secondID, thirdID], [{ id: turnID, source: rootSource }, ...successors])
+    await expectPrivateSources(thirdID, thirdTs)
     expect(prompts).toBe(1)
     expect(permissionReplies).toHaveLength(1)
     runtimeUnavailable = true
     const outageQuestions = await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(key)}/questions`, { headers: api })
     expect(outageQuestions.status).toBe(503)
     const outageTurns = await readTurns()
-    expect(await outageTurns.json()).toMatchObject({ queueDepth: 1, settlementBlocked: true, attention: "settlement" })
+    expect(await outageTurns.json()).toMatchObject({ queueDepth: 2, settlementBlocked: true, attention: "settlement" })
     runtimeUnavailable = false
     usageAcknowledged = true
     await observeTurn()
     const settledFirst = await (await readTurns()).json<{
       phase: string; queueDepth: number; settlementBlocked: boolean; turns: Array<{ id: string; state: string; accounting: { state: string } }>
     }>()
-    expect(settledFirst).toMatchObject({ phase: "idle", queueDepth: 1, settlementBlocked: false })
+    expect(settledFirst).toMatchObject({ phase: "idle", queueDepth: 2, settlementBlocked: false })
     expect(settledFirst.turns).toContainEqual(expect.objectContaining({ id: turnID,
       state: "completed", accounting: { state: "settled" } }))
     const retiredLedger = await runInDurableObject(settings, async (_instance, runtime) => {
@@ -431,9 +493,12 @@ it("keeps long-turn activity, approval, queue and settlement distinct across rec
         phase: string; queueDepth: number; turns: Array<{ id: string; state: string }>
       }>()
       expect(status.phase).toBe("running")
-      expect(status.queueDepth).toBe(0)
+      expect(status.queueDepth).toBe(1)
       expect(status.turns.filter(turn => turn.state === "completed")).toHaveLength(1)
     }, { timeout: 5_000 })
+    const promoted = await runInDurableObject(conversation, (_instance, state) => new ConversationStore(state.storage).get())
+    expect(promoted.turnID).toBe(secondID)
+    expectRetainedSources(promoted, [thirdID], successors)
     expect(prompts).toBe(2)
     expect(permissionReplies).toHaveLength(1)
     const finalPosts = slackPosts.filter(post => post.markdown_text === finalReply)

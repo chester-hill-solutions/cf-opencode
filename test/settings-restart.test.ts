@@ -5,15 +5,15 @@ import type { ConversationState } from "../src/state"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { runtimeCache } from "./helpers/runtime-cache"
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = (name = "tenant:default:agent:default") => env.SETTINGS.getByName(name)
 
-async function resetSettings(): Promise<number> {
-  await runInDurableObject(settings(), async (_instance, runtime) => runtime.storage.deleteAll())
-  const saved = await settings().fetch("https://settings/put", {
+async function resetSettings(name = "tenant:default:agent:default"): Promise<number> {
+  await runInDurableObject(settings(name), async (_instance, runtime) => runtime.storage.deleteAll())
+  const saved = await settings(name).fetch("https://settings/put", {
     method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }),
   })
   expect(saved.ok).toBe(true)
-  const current = await (await settings().fetch("https://settings/get")).json() as { version: number }
+  const current = await (await settings(name).fetch("https://settings/get")).json() as { version: number }
   await env.CHECKPOINTS.delete(ACCOUNT_STATE_KEY)
   await env.CHECKPOINTS.put(ACCOUNT_STATE_KEY, new Uint8Array([7, 8, 9]), {
     customMetadata: { encrypted: "1" },
@@ -248,7 +248,7 @@ describe("settings-driven container restart", () => {
   })
 
   it("keeps the source runtime alive until an in-flight onboarding request finishes", async () => {
-    const version = await resetSettings()
+    const version = await resetSettings("global")
     const stub = env.CONVERSATION.getByName("onboarding")
     await seedConversation(stub, version)
     const result = await runInDurableObject(stub, async (instance) => {
@@ -299,7 +299,7 @@ describe("settings-driven container restart", () => {
   })
 
   it("holds the restart fence until the onboarding snapshot stream is fully buffered", async () => {
-    const version = await resetSettings()
+    const version = await resetSettings("global")
     const stub = env.CONVERSATION.getByName("onboarding")
     await seedConversation(stub, version)
     const result = await runInDurableObject(stub, async (instance) => {

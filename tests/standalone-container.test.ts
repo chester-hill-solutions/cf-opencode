@@ -1,0 +1,221 @@
+import { expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
+import { chmod, link, lstat, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { redactError } from "../deploy/standalone/container/probe"
+
+const root = join(import.meta.dir, "../deploy/standalone/container")
+const read = (name: string) => readFileSync(join(root, name), "utf8")
+const profileScript = join(root, "ensure-profile.ts")
+
+async function runProfile(directory: string) {
+  const child = Bun.spawn([process.execPath, profileScript, directory], { stdout: "pipe", stderr: "pipe" })
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+  ])
+  return { exitCode, stdout, stderr }
+}
+
+async function tempState() {
+  const directory = await mkdtemp(join(tmpdir(), "container-profile-"))
+  await chmod(directory, 0o700)
+  return directory
+}
+
+test("container profile pins the Bun 1.4.5 base and builds the reviewed standalone fixture", () => {
+  const dockerfile = read("Dockerfile")
+  const harness = readFileSync(join(import.meta.dir, "../Dockerfile"), "utf8")
+  const base = harness.match(/FROM(?: --platform=\S+)? (oven\/bun:1\.4\.5-slim@sha256:[0-9a-f]{64})/)?.[1]
+  expect(base).toBeDefined()
+  const pins = [...dockerfile.matchAll(/FROM (oven\/bun:1\.4\.5-slim@sha256:[0-9a-f]{64})/g)].map(match => match[1])
+  expect(pins).toHaveLength(2)
+  expect(pins.every(pin => pin === base)).toBe(true)
+  expect(dockerfile).toContain("ARG SOURCE_REVISION=1c5770439b7ccf3ae9e2c1ddc411942100b8b36a")
+  expect(dockerfile).toContain("git -C /src rev-parse HEAD")
+  expect(dockerfile).toContain("bun install --frozen-lockfile --ignore-scripts")
+  expect(dockerfile).toContain("scripts/standalone-install/build.ts")
+  expect(dockerfile).toContain("USER 10001:10001")
+  expect(dockerfile).toContain("COPY --from=builder --chown=0:0 /home/aboiteau/bundle /opt/aboiteau-bundle")
+  expect(dockerfile).not.toContain("--chown=10001:10001 /home/aboiteau/bundle")
+  expect(dockerfile).toContain("chown -R 0:0 /opt/aboiteau-bundle")
+  expect(dockerfile).toContain("find /opt/aboiteau-bundle -type d -exec chmod 0755 {} +")
+  expect(dockerfile).toContain("find /opt/aboiteau-bundle -type f ! -path /opt/aboiteau-bundle/bin/aboiteau -exec chmod 0644 {} +")
+  expect(dockerfile).toContain("chmod 0755 /opt/aboiteau-bundle/bin/aboiteau")
+  expect(dockerfile).toContain("COPY --chown=0:0 ensure-profile.ts /opt/aboiteau-container/ensure-profile.ts")
+  expect(dockerfile).toContain("COPY --chown=0:0 entrypoint.sh /usr/local/bin/aboiteau-entrypoint")
+  expect(dockerfile).toContain("COPY --chown=0:0 probe.ts /opt/aboiteau-probe/probe.ts")
+  expect(dockerfile).toContain("findutils")
+  expect(dockerfile).toContain("Pinned-source build recipe, not a reproducibility claim")
+  expect(dockerfile).toContain("STATE_DIRECTORY=/data/aboiteau/state")
+  expect(dockerfile).toContain("ABOITEAU_FIXTURE_BINDING=1")
+  expect(dockerfile).toContain('ENTRYPOINT ["/usr/local/bin/aboiteau-entrypoint"]')
+  expect(dockerfile).not.toMatch(/ENV\s+[^\n]*(TOKEN|SECRET|PASSWORD)/i)
+})
+
+test("container entrypoint validates the read-only bundle, only prepares the data root as root and drops for install/profile", () => {
+  const entrypoint = read("entrypoint.sh")
+  expect(entrypoint).toContain("APP_UID=10001")
+  expect(entrypoint).toContain("APP_GID=10001")
+  expect(entrypoint).toContain("DATA_ROOT=/data")
+  expect(entrypoint).toContain("umask 077")
+  expect(entrypoint).toContain("validate_bundle")
+  expect(entrypoint).toContain("stat -c '%u:%g:%a' \"$BUNDLE\"")
+  expect(entrypoint).toContain("stat -c '%u:%g:%a' \"$BIN\"")
+  expect(entrypoint).toContain('find "$BUNDLE" \\( -type l -o ! -user 0 -o ! -group 0 \\)')
+  expect(entrypoint).toContain('find "$BUNDLE" -type d ! -perm 0755')
+  expect(entrypoint).toContain('find "$BUNDLE" -type f ! -path "$BIN" ! -perm 0644')
+  expect(entrypoint).toContain('if [ -L "$DATA_ROOT" ]')
+  expect(entrypoint).toContain('chown "$APP_UID:$APP_GID" "$DATA_ROOT"')
+  expect(entrypoint).toContain('chmod 0700 "$DATA_ROOT"')
+  const chownCommands = entrypoint.split("\n").map(line => line.trim()).filter(line => line.startsWith("chown "))
+  const chmodCommands = entrypoint.split("\n").map(line => line.trim()).filter(line => line.startsWith("chmod "))
+  expect(chownCommands).toEqual(['chown "$APP_UID:$APP_GID" "$DATA_ROOT"'])
+  expect(chmodCommands).toEqual(['chmod 0700 "$DATA_ROOT"'])
+  expect(entrypoint).not.toMatch(/\bPROFILE=/)
+  expect(entrypoint).not.toContain(".fixture-binding.json.tmp")
+  expect(entrypoint).not.toContain("head -c 32 /dev/urandom")
+  expect(entrypoint).not.toMatch(/>(\s*)"\$PROFILE"/)
+  expect(entrypoint).not.toMatch(/(?:chown|chmod)[^\n]*(?:\$STATE_DIR|\$PROFILE|\$INSTALL_ROOT|\$DATA_ROOT\/)/)
+  expect(entrypoint).toContain('if [ ! -d "$STATE_DIR" ] || [ -L "$STATE_DIR" ]')
+  expect(entrypoint).toContain("stat -c '%u:%g:%a' \"$STATE_DIR\"")
+  expect(entrypoint).toContain('run_as_app "$BIN" install "$INSTALL_ROOT" "$BUNDLE"')
+  expect(entrypoint).toContain('run_as_app env HOME=/tmp "$BUN" --no-env-file --no-install "$PROFILE_HELPER" "$STATE_DIR"')
+  expect(entrypoint).toContain('export STATE_DIRECTORY="$STATE_DIR"')
+  expect(entrypoint).toContain("export ABOITEAU_FIXTURE_BINDING=1")
+  expect(entrypoint).toContain('exec setpriv --reuid="$APP_UID" --regid="$APP_GID" --clear-groups -- "$INSTALL_ROOT/current/bin/aboiteau"')
+  expect(entrypoint).not.toMatch(/echo[^\n]*(\$developer|\$reader|\$PROFILE|\$tmp|fixture-binding)/i)
+})
+
+test("container profile helper creates owner-only profiles as the invoking uid with O_EXCL and O_NOFOLLOW", () => {
+  const helper = read("ensure-profile.ts")
+  expect(helper).toContain("randomBytes(32).toString(\"base64url\")")
+  expect(helper).toContain("constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW")
+  expect(helper).toContain("constants.O_RDONLY | constants.O_NOFOLLOW")
+  expect(helper).toContain("entry.nlink === 1")
+  expect(helper).toContain("(entry.mode & 0o7777) === 0o600")
+  expect(helper).not.toContain("console.")
+  expect(helper).not.toMatch(/process\.stdout/)
+  expect(helper).not.toMatch(/writeFileSync\([^\n]*developerToken/)
+})
+
+test("container probe enumerates all TCP/UDP sockets on loopback and redacts before truncation", () => {
+  const probe = read("probe.ts")
+  expect(probe).toContain('const AUTHORITY = "127.0.0.1:8787"')
+  expect(probe).toContain('const LISTENER = "0100007F:2253"')
+  expect(probe).toContain('const EXPECTED_LISTENERS = ["tcp4:" + LISTENER]')
+  for (const table of ["/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"]) {
+    expect(probe).toContain(table)
+  }
+  expect(probe).toContain("exactSet")
+  expect(probe).toContain("tcpListeners")
+  expect(probe).toContain("udpBound")
+  expect(probe).toContain("entry.state === \"0A\"")
+  expect(probe).toContain('socketPort(entry.local) !== "0000"')
+  expect(probe).toContain('export function redactError')
+  expect(probe).toMatch(/raw\.replace\([^\n]*<redacted>[\s\S]*\.slice\(0, 120\)/)
+  expect(probe).not.toContain("error.message.slice(0, 120)")
+  expect(probe).toContain('const APP_UID = 10001')
+  expect(probe).toContain('const APP_GID = 10001')
+  expect(probe).toContain("writeFile(REFERENCE, JSON.stringify({ turnID, inode: platform.databaseInode })")
+  expect(probe).not.toMatch(/console\.(?:log|error)\([^\n]*(?:Token|profile\b)/)
+  expect(probe).not.toMatch(/developerToken\s*[:=]\s*["'][A-Za-z0-9_-]{32,}/)
+  expect(probe).not.toMatch(/readerToken\s*[:=]\s*["'][A-Za-z0-9_-]{32,}/)
+})
+
+test("container profile docs use pinned-source wording and scope live observation honestly", () => {
+  const acceptance = readFileSync(join(import.meta.dir, "../docs/container-profile-acceptance.md"), "utf8")
+  const evidence = readFileSync(join(import.meta.dir, "../docs/evidence/475-railway-container-2026-12-19.md"), "utf8")
+  expect(acceptance).toContain("pinned-source build recipe")
+  expect(acceptance).toContain("reproducibility.status=not_run")
+  expect(acceptance).toContain("unversioned")
+  expect(acceptance).toContain("mutable")
+  expect(acceptance).not.toContain("## Implementation and reproducible build")
+  expect(evidence).toContain("Post-observation hardening")
+  expect(evidence).toContain("not re-deployed")
+})
+
+test("ensure-profile creates an ephemeral owner-only profile, never logs tokens and leaves a valid existing profile unchanged", async () => {
+  const directory = await tempState()
+  try {
+    const first = await runProfile(directory)
+    expect(first.exitCode).toBe(0)
+    expect(first.stdout).toBe("")
+    expect(first.stderr).toBe("")
+    const path = join(directory, "fixture-binding.json")
+    const entry = await stat(path)
+    expect(entry.isFile()).toBe(true)
+    expect(entry.nlink).toBe(1)
+    expect(entry.uid).toBe(process.getuid?.() ?? -1)
+    expect(entry.gid).toBe(process.getgid?.() ?? -1)
+    expect(entry.mode & 0o777).toBe(0o600)
+    const raw = await readFile(path, "utf8")
+    const parsed = JSON.parse(raw) as { developerToken: string; readerToken: string }
+    expect(Object.keys(parsed).sort()).toEqual(["developerToken", "readerToken"])
+    expect(parsed.developerToken).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(parsed.readerToken).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(parsed.developerToken).not.toBe(parsed.readerToken)
+    expect(await readdir(directory)).toEqual(["fixture-binding.json"])
+    expect(first.stdout).toBe("")
+    expect(first.stderr).toBe("")
+    const second = await runProfile(directory)
+    expect(second.exitCode).toBe(0)
+    expect(await readFile(path, "utf8")).toBe(raw)
+    expect(await readdir(directory)).toEqual(["fixture-binding.json"])
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("ensure-profile refuses linked, shared, malformed, wide-mode and unsafe-directory profiles without touching targets", async () => {
+  const directory = await tempState()
+  const donor = await tempState()
+  try {
+    const target = join(donor, "target")
+    await writeFile(target, "sentinel", { mode: 0o644 })
+    await chmod(target, 0o644)
+    const profile = join(directory, "fixture-binding.json")
+    await symlink(target, profile)
+    const linked = await runProfile(directory)
+    expect(linked.exitCode).not.toBe(0)
+    expect(linked.stdout).toBe("")
+    expect(linked.stderr).not.toContain("sentinel")
+    expect(await readFile(target, "utf8")).toBe("sentinel")
+    expect((await lstat(target)).mode & 0o777).toBe(0o644)
+    expect(await readdir(directory)).toEqual(["fixture-binding.json"])
+    await rm(profile)
+    await writeFile(profile, "not json", { mode: 0o600 })
+    await chmod(profile, 0o600)
+    expect((await runProfile(directory)).exitCode).not.toBe(0)
+    expect(await readFile(profile, "utf8")).toBe("not json")
+    await chmod(profile, 0o644)
+    expect((await runProfile(directory)).exitCode).not.toBe(0)
+    expect((await lstat(profile)).mode & 0o777).toBe(0o644)
+    await chmod(profile, 0o600)
+    const duplicate = join(directory, "duplicate")
+    await link(profile, duplicate)
+    expect((await runProfile(directory)).exitCode).not.toBe(0)
+    await rm(duplicate)
+    await chmod(directory, 0o755)
+    expect((await runProfile(directory)).exitCode).not.toBe(0)
+    await chmod(directory, 0o700)
+    const linkedState = join(donor, "state-link")
+    await symlink(directory, linkedState)
+    expect((await runProfile(linkedState)).exitCode).not.toBe(0)
+    expect(await readdir(donor)).toEqual(["state-link", "target"])
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+    await rm(donor, { recursive: true, force: true })
+  }
+})
+
+test("probe error redaction removes token-shaped runs across the truncation boundary", () => {
+  const token = "A".repeat(43)
+  const boundary = redactError(new Error("x".repeat(115) + token))
+  expect(boundary).not.toContain("A")
+  expect(boundary.length).toBeLessThanOrEqual(120)
+  const prefixed = redactError(new Error("Bearer " + token + " suffix"))
+  expect(prefixed).not.toContain(token)
+  expect(prefixed).toContain("<redacted>")
+  expect(redactError("unknown failure")).toBe("unknown failure")
+})

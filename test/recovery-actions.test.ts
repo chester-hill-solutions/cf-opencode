@@ -1,6 +1,19 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { backend } from "../src/blood/backend"
 import { ConversationRecoveryActions, type RecoveryActionsOptions } from "../src/conversation/recovery-actions"
+
+async function inspectedSnapshot(recovery: ConversationRecoveryActions, action: string) {
+  const response = await recovery.inspect()
+  expect(response.status).toBe(200)
+  const preview = await response.json<{ snapshotID: string; actions: string[] }>()
+  expect(preview.actions).toContain(action)
+  expect(preview.snapshotID).toMatch(/^[a-f0-9]{64}$/)
+  return preview.snapshotID
+}
+
+function ledger(conversationID: string, retirement?: unknown) {
+  return { conversationID, snapshotID: "a".repeat(64), holds: [], legacyRows: [], blockers: [], retirement }
+}
 
 describe("recovery action fences", () => {
   it("samples status only until the first matching telemetry probe", () => {
@@ -15,7 +28,7 @@ describe("recovery action fences", () => {
   for (const drift of ["epoch", "owner"] as const) {
     it(`refuses ${drift} drift before reopening or scheduling, and releases the lock`, async () => {
       const calls: string[] = []
-      const current = { sessionID: "s", budgetReservation: { reservationID: "r", dispatched: true } }
+      const current = { sessionID: "s", budgetReservation: { reservationID: "r", dispatched: true, date: "2026-01-01" } }
       const txn = {
         async get(key: string) {
           calls.push(key)
@@ -37,19 +50,27 @@ describe("recovery action fences", () => {
           calls.push("lock")
           try { return await task() } finally { calls.push("unlock") }
         },
-        store: { get: async () => current },
+        store: { get: async () => current, recoveryState: async () => current },
+        usage: { ledger: async () => {
+          calls.push("ledger")
+          return ledger("conversation")
+        } },
         storage: { transaction: (fn: (t: typeof txn) => Promise<void>) => fn(txn) },
-        jobs: { epoch: async () => 7, scheduleRecovery: async () => { calls.push("schedule") } },
+        jobs: { evidence: async () => ({ sealed: false }), epoch: async () => 7, scheduleRecovery: async () => { calls.push("schedule") } },
       } as unknown as RecoveryActionsOptions)
-      recovery.status = async () => ({
-        snapshotID: "same",
-        get actions() { calls.push("actions"); return ["retry"] },
+      const snapshot = await inspectedSnapshot(recovery, "retry")
+      expect(calls).toEqual(["ledger"])
+      calls.length = 0
+      const check = backend.recoveryActionFence
+      const fence = vi.spyOn(backend, "recoveryActionFence").mockImplementation(input => {
+        calls.push(input.stage)
+        return check(input)
       })
-      const response = await recovery.act("retry", "same")
+      const response = await recovery.act("retry", snapshot).finally(() => fence.mockRestore())
       expect(response.status).toBe(503)
       expect(await response.json()).toEqual({ error: `recovery ${drift} changed`, retryable: true })
       expect(calls).toEqual([
-        "lock", "actions", "actions", "actions", "actions", "conversationJobEpoch",
+        "lock", "ledger", "entry", "ledger", "retry", "conversationJobEpoch",
         ...(drift === "owner" ? ["state"] : []), "unlock",
       ])
       expect(recovery.active).toBe(false)
@@ -58,7 +79,7 @@ describe("recovery action fences", () => {
 })
 
 
-function cancellation(calls: string[], result: unknown, retirement?: unknown) {
+async function cancellation(calls: string[], result: unknown, retirement?: unknown) {
   const budgetReservation = {
     reservationID: "r", dispatched: false,
     get date() { calls.push("captured"); return "2026-99-88" },
@@ -68,8 +89,13 @@ function cancellation(calls: string[], result: unknown, retirement?: unknown) {
     conversationID: "c",
     live: () => ({ admitting: false, pumping: false, activeJobs: 0 }),
     withAdmissionLock: run,
-    usage: { serialize: run },
+    usage: { serialize: run, ledger: async () => ledger("c", retirement) },
+    jobs: { evidence: async () => ({ sealed: false }) },
     store: {
+      // Snapshot reads use persisted data; only the captured proposal probes the date getter.
+      recoveryState: async () => ({
+        phase: "admitting", budgetReservation: { reservationID: "r", dispatched: false, date: "2026-99-88" },
+      }),
       get: async () => ({ budgetReservation }),
       clearUndispatchedBudgetProposal: async () => { calls.push("clear"); return true },
     },
@@ -78,11 +104,8 @@ function cancellation(calls: string[], result: unknown, retirement?: unknown) {
       return { ok: true, json: async () => result }
     } },
   } as unknown as RecoveryActionsOptions)
-  recovery.status = async () => ({
-    snapshotID: "same", actions: ["cancel_before_dispatch"],
-    authority: { snapshotID: "a".repeat(64), retirement },
-  })
-  return recovery.act("cancel_before_dispatch", "same")
+  const snapshot = await inspectedSnapshot(recovery, "cancel_before_dispatch")
+  return recovery.act("cancel_before_dispatch", snapshot)
 }
 
 it("checks receipt getters in order and preserves shape-only date validation", async () => {

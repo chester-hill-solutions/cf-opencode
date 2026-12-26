@@ -1,10 +1,13 @@
 import { backend } from "../blood/backend"
-import { errorMessage } from "./mutation"
+import { errorMessage } from "./error-message"
 import { ConversationStore, type BudgetReservation, type ConversationState } from "../state"
 import type { ConversationUsage } from "./usage"
-import { classifyRecovery, recoveryQueueSummary, recoverySnapshotID, type RecoveryAuthority, type RecoverySchedulerEvidence } from "../recovery"
+import { classifyRecovery, consistentOwner, recoveryOwner, recoveryQueueSummary, recoverySnapshotID, type RecoveryAuthority, type RecoverySchedulerEvidence } from "../recovery"
 import { traceId } from "../telemetry"
 import { emitConversationTelemetry } from "./telemetry"
+import { captureRecheckPause, retryRecheckPause, RecheckConflict, type RecheckPause } from "./session-recheck"
+
+export { orphanFreeState } from "../recovery"
 
 type UnknownRecord = Record<string, unknown>
 
@@ -35,7 +38,7 @@ export interface RecoveryActionsOptions {
   /** Destroy the container and release its lease; used only by force_stop. */
   forceStop(): Promise<{ stopped: boolean; released: boolean }>
   /** Retire a reservation without measured usage; used only by abandon. */
-  abandonReservation(reservation: BudgetReservation): Promise<boolean>
+  abandonReservation(reservation: BudgetReservation, owner: string): Promise<boolean>
   jobs: RecoveryJobsPort
 }
 
@@ -60,6 +63,13 @@ function actionEvidence(status: UnknownRecord, expectedSnapshotID: string, actio
   const snapshot = status.snapshotID === expectedSnapshotID
   const allowed = snapshot && Array.isArray(status.actions) && Boolean(status.actions.includes(action))
   return { snapshot, allowed }
+}
+
+function stopRefusal(status: UnknownRecord, expectedSnapshotID: string, action: "force_stop" | "abandon") {
+  const evidence = actionEvidence(status, expectedSnapshotID, action)
+  const retirement = isRecord(status.authority) ? status.authority.retirement : undefined
+  if (action === "abandon" && isRecord(retirement) && retirement.operatorReceiptID !== undefined) evidence.allowed = false
+  return backend.recoveryActionFence({ stage: "force", ...evidence })
 }
 
 function failure(error: unknown): Response {
@@ -161,15 +171,18 @@ function cancellationEvidence(current: ConversationState, refreshed: UnknownReco
   return { ok: true as const, captured: captured.value, authority: checked.value }
 }
 
-/** Drop the pending prompts and delivery records a dead turn can never consume. */
-export function orphanFreeState(state: ConversationState): Pick<ConversationState, "pending" | "permissionNotifications"> {
-  return backend.recoveryOrphanFreeState<Pick<ConversationState, "pending" | "permissionNotifications">>({
-    state: {
-      sessionID: state.sessionID,
-      pending: state.pending,
-      permissionNotifications: state.permissionNotifications,
-    },
-  })
+function ownerConflict(state: ConversationState): Response {
+  const error = consistentOwner(state) ? "recovery owner changed" : "Cannot verify this turn owns the reservation. No turn was abandoned."
+  return Response.json({ error }, { status: 409 })
+}
+
+function retryFailure(error: unknown): Response {
+  if (error instanceof RecheckConflict) return Response.json({ error: error.message }, { status: 409 })
+  return Response.json({ error: errorMessage(error), retryable: true }, { status: 503 })
+}
+
+function retryConflict(pause: RecheckPause | undefined, message: string): Error {
+  return pause ? new RecheckConflict() : new Error(message)
 }
 
 /** Recovery status and operator actions for one conversation. */
@@ -182,8 +195,17 @@ export class ConversationRecoveryActions {
     return this.recoveryAction
   }
 
-  async status(): Promise<UnknownRecord> {
-    const state = await this.options.store.get()
+  private async currentStatus(): Promise<UnknownRecord> {
+    return this.status(await this.options.store.recoveryState())
+  }
+
+  private async captureActionStatus() {
+    const state = await this.options.store.recoveryState()
+    const pause = await captureRecheckPause(this.options.storage, state)
+    return { status: await this.status(state), pause }
+  }
+
+  private async status(state: ConversationState): Promise<UnknownRecord> {
     const localReservation = isRecord(state.budgetReservation) &&
       typeof state.budgetReservation.reservationID === "string"
       ? state.budgetReservation.reservationID
@@ -251,7 +273,7 @@ export class ConversationRecoveryActions {
 
   async inspect(): Promise<Response> {
     try {
-      return Response.json(await this.status())
+      return Response.json(await this.currentStatus())
     } catch (error) {
       return failure(error)
     }
@@ -262,8 +284,7 @@ export class ConversationRecoveryActions {
     this.emitActionTelemetry("recovery.started", action, "started")
     try {
       const response = await this.options.withAdmissionLock(() => {
-        if (action === "force_stop") return this.forceStopOwned(expectedSnapshotID)
-        if (action === "abandon") return this.abandonOwned(expectedSnapshotID)
+        if (action === "force_stop" || action === "abandon") return this.forceStopOwned(expectedSnapshotID, action)
         return this.actOwned(action, expectedSnapshotID)
       })
       const durationMs = Date.now() - startedAt
@@ -278,53 +299,45 @@ export class ConversationRecoveryActions {
     }
   }
 
-  /** Stop a wedged runtime and release its lease; accounting is left untouched. */
-  private async forceStopOwned(expectedSnapshotID: string, action: "force_stop" | "abandon" = "force_stop"): Promise<Response> {
+  /** Keep the recovery fence through the optional retirement of this exact dispatch. */
+  private async forceStopOwned(expectedSnapshotID: string, action: "force_stop" | "abandon"): Promise<Response> {
     const live = this.options.live()
     const busy = backend.recoveryActionGate({ stage: "busy", fact: Boolean(live.pumping || this.recoveryAction) })
     if (busy) return reply(busy)
-    const status = await this.status()
-    const refusal = backend.recoveryActionFence({ stage: "force", ...actionEvidence(status, expectedSnapshotID, action) })
+    const current = await this.options.store.recoveryState()
+    const status = await this.status(current)
+    const refusal = stopRefusal(status, expectedSnapshotID, action)
     if (refusal) return reply(refusal, status)
+    if (action === "abandon" && !await this.canAbandon(current)) {
+      return ownerConflict(current)
+    }
     this.recoveryAction = true
     try {
       const stopped = await this.options.forceStop()
-      return reply(backend.recoveryActionGate({ stage: "stop", fact: Boolean(stopped.stopped && stopped.released) }))
+      const response = reply(backend.recoveryActionGate({ stage: "stop", fact: Boolean(stopped.stopped && stopped.released) }))
+      if (action === "abandon" && backend.recoveryStopSucceeded(response.status)) return await this.abandonOwned(current)
+      return response
     } finally {
       this.recoveryAction = false
     }
   }
 
-  /**
-   * Give up on a wedged turn: stop the runtime and release the lease (the same
-   * path as force_stop), retire the reservation, then return to idle so an
-   * operator can discard the session or continue.
-   */
-  private async abandonOwned(expectedSnapshotID: string): Promise<Response> {
-    const stopped = await this.forceStopOwned(expectedSnapshotID, "abandon")
-    if (!backend.recoveryStopSucceeded(stopped.status)) return stopped
-    const current = await this.options.store.get()
-    if (current.budgetReservation) {
-      const released = await this.options.abandonReservation(current.budgetReservation)
-      const refusal = backend.recoveryActionGate({ stage: "release", fact: Boolean(released) })
-      if (refusal) return reply(refusal)
-    }
-    if (current.turnID) {
-      await this.options.store.transitionTurn(current.turnID, {
-        state: "failed",
-        finishedAt: Date.now(),
-        cancellation: { requested: true, observedStop: true, settled: true },
-      }).catch(() => undefined)
-    }
-    await this.options.store.patch({
-      phase: "idle",
-      runStartedAt: undefined,
-      settlementError: undefined,
-      closedTurn: undefined,
-      turnRetry: undefined,
-      turnID: undefined,
-      ...orphanFreeState(current),
-    })
+  private async canAbandon(current: ConversationState): Promise<boolean> {
+    return await this.ownsDispatch(current) && !this.options.live().pumping
+  }
+
+  private async ownsDispatch(captured: ConversationState): Promise<boolean> {
+    return consistentOwner(captured) && recoveryOwner(captured) === recoveryOwner(await this.options.store.recoveryState())
+  }
+
+  /** Settings can replay its retirement if the local commit fails. Keep the hold until then. */
+  private async abandonOwned(current: ConversationState): Promise<Response> {
+    if (!await this.ownsDispatch(current)) return ownerConflict(current)
+    const owner = recoveryOwner(current)
+    const committed = current.budgetReservation
+      ? await this.options.abandonReservation(current.budgetReservation, owner)
+      : await this.options.store.commitAbandon(owner).catch(() => false)
+    if (!committed) return Response.json({ error: "abandonment was not confirmed", retryable: true }, { status: 503 })
     return reply(backend.recoveryActionGate({ stage: "abandoned" }))
   }
 
@@ -350,7 +363,7 @@ export class ConversationRecoveryActions {
         stage: "busy", fact: Boolean(live.admitting || live.pumping || this.recoveryAction || live.activeJobs > 0),
       })
       if (busy) return reply(busy)
-      const status = await this.status()
+      const { status, pause } = await this.captureActionStatus()
       const entry = backend.recoveryActionFence({ stage: "entry", ...actionEvidence(status, expectedSnapshotID, action) })
       if (entry) return reply(entry, status)
       const current = await this.options.store.get()
@@ -358,7 +371,7 @@ export class ConversationRecoveryActions {
       const local = current.budgetReservation
       const reservation = required(local, backend.recoveryActionGate({ stage: "reservation", fact: Boolean(local) }))
       if (!reservation.ok) return reservation.response
-      if (action === "retry") return this.retryOwned(current, reservation.value, expectedSnapshotID)
+      if (action === "retry") return this.retryOwned(current, reservation.value, expectedSnapshotID, pause)
       return this.cancelOwned(current, expectedSnapshotID)
     }
     return action === "cancel_before_dispatch" ? this.options.usage.serialize(perform) : perform()
@@ -368,7 +381,7 @@ export class ConversationRecoveryActions {
     return this.options.usage.serialize(async () => {
       try {
         this.recoveryAction = true
-        const refreshed = await this.status()
+        const refreshed = await this.currentStatus()
         const snapshot = refreshed.snapshotID === expectedSnapshotID
         const refusal = backend.recoveryActionFence({ stage: "sealed", snapshot, allowed: snapshot && refreshed.kind === "sealed_idle" })
         if (refusal) return reply(refusal, refreshed)
@@ -383,25 +396,25 @@ export class ConversationRecoveryActions {
     })
   }
 
-  private async retryOwned(current: ConversationState, reservation: BudgetReservation, expectedSnapshotID: string): Promise<Response> {
+  private async retryOwned(current: ConversationState, reservation: BudgetReservation, expectedSnapshotID: string, pause: RecheckPause | undefined): Promise<Response> {
     const dispatch = backend.recoveryActionGate({ stage: "dispatch", fact: reservation.dispatched === true })
     if (dispatch) return reply(dispatch)
     try {
       this.recoveryAction = true
-      const refreshed = await this.status()
+      const refreshed = await this.currentStatus()
       // Re-read ownership only after the refreshed status has been observed.
       const retry = retryFence(refreshed, await this.options.store.get(), current, { reservation, snapshotID: expectedSnapshotID })
       if (retry) return reply(retry, refreshed)
       const epoch = await this.options.jobs.epoch()
       await this.options.storage.transaction(async (txn) => {
         const epochError = backend.recoveryTransactionRefusal("epoch", await txn.get<number>("conversationJobEpoch") === epoch)
-        if (epochError) throw new Error(epochError)
+        if (epochError) throw retryConflict(pause, epochError)
         const liveState = await txn.get<ConversationState>("state")
         const liveReservation = liveState?.budgetReservation
         const ownerError = backend.recoveryTransactionRefusal("owner",
           sameReservation(liveReservation, reservation) && liveState?.sessionID === current.sessionID)
-        if (ownerError) throw new Error(ownerError)
-        await this.reopenClosedTurn(txn, liveState)
+        if (ownerError) throw retryConflict(pause, ownerError)
+        await this.reopenClosedTurn(txn, liveState, epoch, pause)
         await this.options.jobs.scheduleRecovery(Date.now(), {
           reservationID: reservation.reservationID,
           reservationDate: reservation.date,
@@ -411,7 +424,7 @@ export class ConversationRecoveryActions {
       })
       return reply(backend.recoveryActionGate({ stage: "scheduled" }))
     } catch (error) {
-      return failure(error)
+      return retryFailure(error)
     } finally {
       this.recoveryAction = false
     }
@@ -424,7 +437,7 @@ export class ConversationRecoveryActions {
     if (occupied) return reply(occupied)
     this.recoveryAction = true
     try {
-      const refreshed = await this.status()
+      const refreshed = await this.currentStatus()
       const cancel = backend.recoveryActionFence({ stage: "cancel", ...actionEvidence(refreshed, expectedSnapshotID, "cancel_before_dispatch") })
       if (cancel) return reply(cancel, refreshed)
       const checked = cancellationEvidence(current, refreshed)
@@ -458,11 +471,13 @@ export class ConversationRecoveryActions {
   }
 
   /** Lift the seals an operator retry must lift before it re-observes the turn. */
-  private async reopenClosedTurn(txn: DurableObjectTransaction, state: ConversationState | undefined): Promise<void> {
-    await txn.delete("lifecycleJobsSealed")
+  private async reopenClosedTurn(txn: DurableObjectTransaction, state: ConversationState | undefined, epoch: number, pause: RecheckPause | undefined): Promise<void> {
     if (!state) return
-    if (!state.lifecycleJobsSealed && !state.closedTurn) return
-    await txn.put("state", { ...state, lifecycleJobsSealed: false, closedTurn: undefined, settlementProgress: undefined })
+    const paused = await retryRecheckPause(txn, state, epoch, pause)
+    await txn.delete("lifecycleJobsSealed")
+    if (!paused && !state.lifecycleJobsSealed && !state.closedTurn) return
+    await txn.put("state", { ...state, lifecycleJobsSealed: false, closedTurn: undefined, settlementProgress: undefined,
+      ...(paused ? { settlementError: undefined } : {}) })
   }
 
   async runAction<T>(operation: () => Promise<T>): Promise<T> {

@@ -4,10 +4,13 @@
  * this module only decides exposure; it holds no secret. The origin and key
  * rules run in blood/backend/agent_tool_config.blood.
  */
+import { parseConversationKey } from "./tenancy"
+import { githubConsentActive } from "./github-consent-mode"
 import { backend } from "./blood/backend"
 import { agentToolToken, workspaceStatusToken } from "./agent-tool-token"
 
 export interface AgentToolEnv {
+  VAULT_GITHUB_CONSENT?: string
   AGENT_TOOLS_ORIGIN?: string
   AGENT_TOOLS_CONVERSATIONS?: string
   WORKSPACE_STATUS_ORIGIN?: string
@@ -32,5 +35,6 @@ export function agentToolEnvironment(env: AgentToolEnv, key: string | undefined,
     ABOITEAU_ORIGIN: origin,
     ABOITEAU_CONVERSATION: key,
     ABOITEAU_TOOL_TOKEN: agentToolToken(controlToken),
+    ...(githubConsentActive(env) && parseConversationKey(key) ? { ABOITEAU_GITHUB_CONSENT: "1" } : {}),
   }
 }

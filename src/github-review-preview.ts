@@ -5,7 +5,7 @@ import { backend } from "./blood/backend"
 
 interface GitHubReviewPreviewOptions {
   binding: () => Promise<WorkspaceRepositoryBinding | undefined>
-  token: () => Promise<string | undefined>
+  token: (repository: string) => Promise<string | undefined>
 }
 
 interface PreviewReplyPlan {
@@ -46,10 +46,11 @@ export async function githubReviewPreview(request: Request, options: GitHubRevie
     throw new TypeError(bindingPlan.error)
   }
 
+  if (!binding) throw new Error("Missing GitHub review binding")
   const repository = bindingPlan.repository
   try {
     const snapshot = await readGitHubReviewSnapshot({
-      repository, pullNumber: inputPlan.input.pullNumber, token: await options.token(),
+      repository, pullNumber: inputPlan.input.pullNumber, token: await options.token(binding.repository),
     })
     return replyPlan(backend.githubReviewPreviewResultPlan({
       input: inputPlan.input,

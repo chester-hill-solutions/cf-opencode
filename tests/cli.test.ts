@@ -40,6 +40,12 @@ beforeAll(() => {
       if (url.pathname.includes("/conflict/")) {
         return Response.json({ error: "idempotency_conflict", turnID: "turn_1" }, { status: 409 })
       }
+      if (url.pathname.includes("/limited/")) {
+        return Response.json(
+          { error: { code: "RATE_LIMITED", message: "Too many requests, please try again later." } },
+          { status: 429, headers: { "retry-after": "60" } },
+        )
+      }
       if (url.pathname.endsWith(`${WORKSPACE_SOURCE_CHECKPOINT}/patch`)) {
         const sha256 = await sourceCheckpointSHA256(patch)
         return new Response(patch, { headers: { "x-aboiteau-source-sha256": sha256 } })
@@ -91,8 +97,16 @@ describe("reference client", () => {
     expect(failed.code).toBe("idempotency_conflict")
   })
 
+  test("surfaces nested contract error codes and Retry-After", async () => {
+    const failed = await api().submit("limited", { text: "x" }).catch((error: unknown) => error) as CliError
+    expect(failed).toBeInstanceOf(CliError)
+    expect(failed.status).toBe(429)
+    expect(failed.code).toBe("RATE_LIMITED")
+    expect(failed.retryAfter).toBe("60")
+  })
+
   test("run requires credentials and a conversation", async () => {
-    await expect(run(["status"], { env: {} })).rejects.toThrow("CF_OPENCODE_URL and API_TOKEN")
+    await expect(run(["status"], { env: {} })).rejects.toThrow("CF_OPENCODE_URL and ABOITEAU_API_KEY")
     await expect(run(["status"], { env: { url: baseUrl, token: "t" } })).rejects.toThrow("--conversation")
   })
 
@@ -116,6 +130,38 @@ describe("reference client", () => {
       env: { url: baseUrl, token: "t" },
     })
     expect(payload).toMatchObject({ ok: true, path: "/api/conversations/c/messages" })
+    expect(seen.at(-1)?.body).toEqual({ text: "work" })
+  })
+
+  test("submit rejects a missing or empty --key value before sending work", async () => {
+    const options = { env: { url: baseUrl, token: "t" } }
+    const args = ["submit", "--conversation", "c", "--text", "work", "--key"]
+    const count = seen.length
+    for (const rest of [[], [""], ["--delivery", "interrupt"]]) {
+      await expect(run([...args, ...rest], options)).rejects.toThrow("--key is required")
+    }
+    const submit = ["submit", "--conversation", "c"]
+    await expect(run([...submit, "--file", "missing-fixture.md", "--key", ""], options)).rejects.toThrow("--key is required")
+    await expect(run([...submit, "--issue", "invalid-issue", "--key"], options)).rejects.toThrow("--key is required")
+    expect(seen).toHaveLength(count)
+    const key = "Case:preserved_9-2"
+    await run([...args, key], options)
+    expect(seen.at(-1)?.body).toEqual({ text: "work", idempotencyKey: key })
+  })
+
+  test("submit rejects --key= syntax and repeated keys before resolving any source", async () => {
+    const options = { env: { url: baseUrl, token: "t" } }
+    const args = ["submit", "--conversation", "c"]
+    const count = seen.length
+    for (const source of [["--text", "work"], ["--file", "missing-fixture.md"], ["--issue", "invalid-issue"]]) {
+      for (const flags of [["--key="], ["--key=abc"], ["--key", "A", "--key=B"]]) {
+        await expect(run([...args, ...source, ...flags], options)).rejects.toThrow("Use --key <value> with a space")
+      }
+      for (const flags of [["A", "--key", "B"], ["A", "--key", "A"], ["", "--key", "B"], ["--key", "B"], ["A", "--key"]]) {
+        await expect(run([...args, ...source, "--key", ...flags], options)).rejects.toThrow("Use --key <value> only once")
+      }
+    }
+    expect(seen).toHaveLength(count)
   })
 
   test("submits selected work order details through the existing CLI request", async () => {
@@ -156,13 +202,13 @@ describe("reference client", () => {
     await mkdir(bin)
     const ghLog = join(directory, "gh.log")
     const gh = join(bin, "gh")
-    await writeFile(gh, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$GH_LOG\"\nprintf '%s' \"${API_TOKEN+present}\" > \"$GH_TOKEN_STATE\"\nprintf '%s' \"$GH_PROMPT_DISABLED\" > \"$GH_PROMPT_STATE\"\nif [ \"$GH_EXIT\" = \"1\" ]; then exit 7; fi\nprintf '%s' \"$GH_JSON\"\n")
+    await writeFile(gh, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$GH_LOG\"\nprintf '%s' \"${ABOITEAU_API_KEY+present}\" > \"$GH_TOKEN_STATE\"\nprintf '%s' \"$GH_PROMPT_DISABLED\" > \"$GH_PROMPT_STATE\"\nif [ \"$GH_EXIT\" = \"1\" ]; then exit 7; fi\nprintf '%s' \"$GH_JSON\"\n")
     await chmod(gh, 0o755)
     const invoke = async (url: string, extraEnv: Record<string, string> = {}) => {
       const proc = Bun.spawn([process.execPath, "tools/cli/main.ts", "submit", "--conversation", "issue-conv", "--issue", url, "--key", "issue-key", "--model", "provider/model", "--delivery", "steer"], {
         cwd: process.cwd(),
         env: {
-          ...process.env, CF_OPENCODE_URL: baseUrl, API_TOKEN: "private-api-token",
+          ...process.env, CF_OPENCODE_URL: baseUrl, ABOITEAU_API_KEY: "private-api-token",
           PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, GH_LOG: ghLog,
           GH_TOKEN_STATE: join(directory, "gh-token-state"), GH_PROMPT_STATE: join(directory, "gh-prompt-state"),
           GH_JSON: JSON.stringify({ title: "Resolved title", body: "Resolved body", url: "https://github.com/Canonical/Repo/issues/42" }),
@@ -209,7 +255,7 @@ describe("reference client", () => {
       ]) {
         const oldCount = seen.length
         const proc = Bun.spawn([process.execPath, "tools/cli/main.ts", "submit", "--conversation", "issue-conv", ...args], {
-          cwd: process.cwd(), env: { ...process.env, CF_OPENCODE_URL: baseUrl, API_TOKEN: "private-api-token", PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, GH_LOG: ghLog }, stdout: "pipe", stderr: "pipe",
+          cwd: process.cwd(), env: { ...process.env, CF_OPENCODE_URL: baseUrl, ABOITEAU_API_KEY: "private-api-token", PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, GH_LOG: ghLog }, stdout: "pipe", stderr: "pipe",
         })
         expect(await proc.exited).not.toBe(0)
         expect(await new Response(proc.stderr).text()).toContain("--issue")

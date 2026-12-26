@@ -3,7 +3,8 @@ import { readPublicGitHead } from "./public-git-refs"
 import type { WorkspaceRevisionSelection } from "./workspace-revision"
 import {
   invalidPublication as invalid, PUBLICATION_PULL_URL as PULL_URL, publicationInteger as integerField,
-  publicationString as stringField, WorkspacePublicationError, type PullRequest,
+  PUBLICATION_COMMIT as COMMIT, PUBLICATION_UUID as UUID, publicationString as stringField,
+  isDraftRejectionStatus, WorkspacePublicationError, type DraftRejectionStatus, type PullRequest,
 } from "./workspace-publication-contract"
 
 export { parsePublicationReceipt, WorkspacePublicationError, type PublicationReceipt, type PullRequest } from "./workspace-publication-contract"
@@ -21,11 +22,15 @@ export interface PublicationRequest {
   revision?: WorkspaceRevisionSelection
   title?: string
   body?: string
+  resolveDraftRejection?: true
 }
 
 /** A publish request. `requestID` makes a retry the same publication.
  * Validation runs in blood/backend/workspace_publication.blood. */
 export function parsePublicationRequest(value: unknown): PublicationRequest {
+  if (value && typeof value === "object" && "resolveDraftRejection" in value) {
+    return parseDraftResolution(value)
+  }
   const result = backend.parsePublicationRequest(value)
   if (!result.ok || result.requestID === undefined) {
     throw new WorkspacePublicationError("INVALID_PUBLICATION", result.message)
@@ -35,6 +40,12 @@ export function parsePublicationRequest(value: unknown): PublicationRequest {
   if (result.title !== undefined) request.title = result.title
   if (result.body !== undefined) request.body = result.body
   return request
+}
+
+function parseDraftResolution(value: { resolveDraftRejection: unknown }): PublicationRequest {
+  if (Array.isArray(value) || value.resolveDraftRejection !== true || Object.keys(value).length !== 2 ||
+      !("requestID" in value) || !Object.hasOwn(value, "requestID") || !Object.hasOwn(value, "resolveDraftRejection")) invalid()
+  return { requestID: stringField(value.requestID, UUID), resolveDraftRejection: true }
 }
 
 /** `owner/repo` from a canonical GitHub URL; the binding already validated it. */
@@ -77,6 +88,11 @@ async function github(fetcher: typeof fetch, token: string | undefined, path: st
 
 function unexpectedReferences(): WorkspacePublicationError {
   return new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub returned an unexpected branch reference result.")
+}
+
+function referenceRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw unexpectedReferences()
+  return value as Record<string, unknown>
 }
 
 function matchingBranch(matches: unknown, branch: string): string | null {
@@ -123,6 +139,65 @@ async function openPullRequest(input: PullLookup): Promise<PullRequest | undefin
   return found.length === 0 ? undefined : githubPull(found[0], input)
 }
 
+export class DraftCreateRejected extends WorkspacePublicationError {
+  constructor(readonly status: DraftRejectionStatus) {
+    super("GITHUB_UNAVAILABLE", "GitHub refused the draft pull request.")
+  }
+}
+
+type RecoveryLookup = {
+  repository: string
+  branch: string
+  baseBranch: string
+  commit: string
+  token: string
+  fetcher?: typeof fetch
+}
+
+/** A competing open pull or a closed pull for the exact revision needs manual reconciliation. */
+export async function checkDraftRecovery(input: RecoveryLookup): Promise<"clear" | "competing" | PullRequest> {
+  const { owner, repo } = repositoryIdentity(input.repository)
+  const fetcher = input.fetcher ?? fetch
+  const lookup: PullLookup = { fetcher, token: input.token, owner, repo, branch: input.branch,
+    expected: { commit: input.commit, baseBranch: input.baseBranch } }
+  const query = new URLSearchParams({ head: owner + ":" + input.branch, state: "all", per_page: "100" })
+  const response = await github(fetcher, input.token, "/repos/" + owner + "/" + repo + "/pulls?" + query)
+  if (!response.ok || response.headers.has("link")) {
+    await response.body?.cancel().catch(() => {})
+    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub pull request history could not be verified.")
+  }
+  return checkPullHistory(await response.json().catch(() => undefined), lookup)
+}
+
+function checkPullHistory(rows: unknown, lookup: PullLookup): "clear" | "competing" | PullRequest {
+  if (!Array.isArray(rows)) throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub returned unexpected pull request history.")
+  let matching: PullRequest | undefined
+  for (const row of rows) {
+    const result = checkHistoricalPull(row, lookup)
+    if (!result) continue
+    if (result === "competing" || matching) return "competing"
+    matching = result
+  }
+  return matching ?? "clear"
+}
+
+function checkHistoricalPull(row: unknown, lookup: PullLookup): "competing" | PullRequest | undefined {
+  const raw = referenceRecord(row)
+  const head = referenceRecord(raw.head)
+  const base = referenceRecord(raw.base)
+  if (!plausibleRecoveryHead(head, lookup) || typeof base.ref !== "string") return "competing"
+  const exact = head.sha === lookup.expected?.commit && base.ref === lookup.expected?.baseBranch
+  if (raw.state === "closed") return exact ? "competing" : undefined
+  return raw.state === "open" && exact ? githubPull(raw, lookup) : "competing"
+}
+
+function plausibleRecoveryHead(head: Record<string, unknown>, lookup: PullLookup): boolean {
+  const repository = referenceRecord(head.repo).full_name
+  const fullName = lookup.owner + "/" + lookup.repo
+  return head.ref === lookup.branch && typeof head.sha === "string" && COMMIT.test(head.sha) &&
+    typeof repository === "string" && repository.toLowerCase() === fullName.toLowerCase()
+}
+
 /**
  * Return the open pull request for `branch`, or open a draft one.
  *
@@ -137,6 +212,8 @@ export async function ensureDraftPullRequest(input: {
   body: string
   token: string
   commit?: string
+  /** Journal the attempt after lookup, immediately before the only create call. */
+  permitCreate?: () => Promise<boolean>
   fetcher?: typeof fetch
 }): Promise<PullRequest> {
   const fetcher = input.fetcher ?? fetch
@@ -145,16 +222,29 @@ export async function ensureDraftPullRequest(input: {
   const lookup: PullLookup = { fetcher, token: input.token, owner, repo, branch: input.branch, expected }
   const existing = await openPullRequest(lookup)
   if (existing) return existing
+  if (input.permitCreate && !await input.permitCreate()) {
+    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "The earlier draft creation is unresolved.")
+  }
   const response = await github(fetcher, input.token, `/repos/${owner}/${repo}/pulls`, {
     method: "POST",
     body: JSON.stringify({ title: input.title, head: input.branch, base: input.baseBranch, draft: true, body: input.body }),
   })
   if (response.ok) return githubPull(await response.json().catch(() => undefined), lookup)
   await response.body?.cancel().catch(() => {})
-  // A concurrent attempt may have won between the lookup and the create.
-  const raced = await openPullRequest(lookup).catch(() => undefined)
-  if (raced) return raced
-  throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", `GitHub rejected the pull request (${response.status}).`)
+  return recoverFailedDraftCreate(input, lookup, response.status)
+}
+
+async function recoverFailedDraftCreate(input: Omit<RecoveryLookup, "commit"> & { commit?: string }, lookup: PullLookup, status: number) {
+  // A competing or historical pull means that a refusal alone cannot resolve the attempt.
+  if (input.commit && isDraftRejectionStatus(status)) {
+    const recovery = await checkDraftRecovery({ ...input, commit: input.commit })
+    if (recovery === "clear") throw new DraftCreateRejected(status)
+    if (recovery !== "competing") return recovery
+  } else {
+    const raced = await openPullRequest(lookup).catch(() => undefined)
+    if (raced) return raced
+  }
+  throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub rejected the pull request (" + status + ").")
 }
 export interface PullRequestComment {
   id: number
@@ -173,8 +263,22 @@ function commentPrefix(lookup: CommentLookup): string {
   return `https://github.com/${lookup.owner}/${lookup.repo}/issues/${lookup.pullNumber}#issuecomment-`
 }
 
+function rateLimitFailure(response: Response): boolean {
+  if (response.status === 429) return true
+  if (response.status !== 403) return false
+  return response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")
+}
+
+function commentFailure(response: Response, message: string): WorkspacePublicationError {
+  const failure = rateLimitFailure(response) ? "rate_limited"
+    : [401, 403, 404].includes(response.status) ? "permission_denied"
+      : response.status === 410 ? "invalid_reference"
+        : response.status >= 500 ? "unavailable" : "unknown"
+  return new WorkspacePublicationError("GITHUB_UNAVAILABLE", message, { failure, status: response.status })
+}
+
 function unexpectedComment(): WorkspacePublicationError {
-  return new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub returned an unexpected comment.")
+  return new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub returned an unexpected comment.", { failure: "invalid_reference" })
 }
 
 function pullRequestComment(value: unknown, lookup: CommentLookup): PullRequestComment {
@@ -190,12 +294,20 @@ function pullRequestComment(value: unknown, lookup: CommentLookup): PullRequestC
 
 interface ListedComment extends PullRequestComment {
   body: string | null
+  author: string | null
+}
+
+function commentAuthor(raw: Record<string, unknown>): string | null {
+  const user = raw.user
+  if (!user || typeof user !== "object" || Array.isArray(user)) return null
+  const login = (user as Record<string, unknown>).login
+  return typeof login === "string" ? login : null
 }
 
 function listedComment(value: unknown, lookup: CommentLookup): ListedComment {
   const parsed = pullRequestComment(value, lookup)
   const raw = value as Record<string, unknown>
-  return { ...parsed, body: typeof raw.body === "string" ? raw.body : null }
+  return { ...parsed, body: typeof raw.body === "string" ? raw.body : null, author: commentAuthor(raw) }
 }
 
 async function listPullRequestCommentsPage(input: {
@@ -207,15 +319,16 @@ async function listPullRequestCommentsPage(input: {
   const response = await github(input.fetcher, input.token,
     `/repos/${owner}/${repo}/issues/${pullNumber}/comments?per_page=100&page=${page}`)
   if (!response.ok) {
+    const error = commentFailure(response, `GitHub comment lookup failed (${response.status}).`)
     await response.body?.cancel().catch(() => {})
-    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", `GitHub comment lookup failed (${response.status}).`)
+    throw error
   }
   const found: unknown = await response.json().catch(() => undefined)
   if (!Array.isArray(found)) throw unexpectedComment()
   const listed = [...comments, ...found.map((entry) => listedComment(entry, input.lookup))]
   if (!response.headers.get("link")?.includes('rel="next"')) return listed
   if (page >= MAX_COMMENT_PAGES) {
-    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub comment lookup exceeded the page limit.")
+    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", "GitHub comment lookup exceeded the page limit.", { failure: "unknown" })
   }
   return listPullRequestCommentsPage(input, page + 1, listed)
 }
@@ -240,34 +353,110 @@ async function writePullRequestComment(input: {
     body: JSON.stringify({ body: input.body }),
   })
   if (!response.ok) {
+    const error = commentFailure(response, `GitHub comment write failed (${response.status}).`)
     await response.body?.cancel().catch(() => {})
-    throw new WorkspacePublicationError("GITHUB_UNAVAILABLE", `GitHub comment write failed (${response.status}).`)
+    throw error
   }
   return pullRequestComment(await response.json().catch(() => undefined), input.lookup)
+}
+
+function markerLines(body: string | null): string[] {
+  if (body === null) return []
+  const markers: string[] = []
+  for (const line of body.split("\n").slice(0, 2)) {
+    if (!line.startsWith("<!-- aboiteau-review-evidence")) break
+    markers.push(line)
+  }
+  return markers
+}
+
+function commentMatches(comment: ListedComment, markers: readonly string[], author?: string): boolean {
+  if (!markerLines(comment.body).some((line) => markers.includes(line))) return false
+  return author === undefined || comment.author?.toLowerCase() === author.toLowerCase()
+}
+
+interface CommentWriteInput {
+  pullNumber: number
+  marker: string
+  aliases?: string[]
+  body: string
+  existingID?: number
+  author?: string
+}
+
+function invalidMarker(markers: readonly string[]): boolean {
+  return markers.some((marker) => marker.length === 0 || marker.length > 512)
+}
+
+function invalidPullNumber(value: number): boolean {
+  return !Number.isSafeInteger(value) || value < 1
+}
+
+function invalidBodyLength(body: string): boolean {
+  return body.length === 0 || body.length > 65536
+}
+
+function invalidExistingID(id: number | undefined): boolean {
+  return id !== undefined && (!Number.isSafeInteger(id) || id < 1)
+}
+
+function invalidAuthor(author: string | undefined): boolean {
+  return author !== undefined && (author.length === 0 || author.length > 100)
+}
+
+function invalidReference(input: CommentWriteInput): boolean {
+  const markers = [input.marker, ...(input.aliases ?? [])]
+  return invalidPullNumber(input.pullNumber) || invalidBodyLength(input.body) ||
+    invalidExistingID(input.existingID) || invalidAuthor(input.author) || invalidMarker(markers)
+}
+
+function validCommentWriteInput(input: CommentWriteInput): void {
+  if (invalidReference(input)) invalid()
+}
+
+async function patchStoredComment(input: {
+  fetcher: typeof fetch; token: string; lookup: CommentLookup; existingID: number; body: string
+}): Promise<PullRequestComment | undefined> {
+  try {
+    return await writePullRequestComment({ fetcher: input.fetcher, token: input.token, lookup: input.lookup,
+      method: "PATCH", path: `/repos/${input.lookup.owner}/${input.lookup.repo}/issues/comments/${input.existingID}`,
+      body: input.body })
+  } catch (error) {
+    if (error instanceof WorkspacePublicationError && [404, 410].includes(error.httpStatus ?? 0)) return undefined
+    throw error
+  }
 }
 
 /**
  * Post the marked evidence comment, or update the existing one in place.
  *
- * The marker binds the comment to one publication revision, so a retry
- * after a lost response updates the same record instead of duplicating it.
+ * The canonical and request markers bind the comment to one publication
+ * revision, so a retry or that revision's later publication updates the same
+ * comment instead of duplicating it. Only an exact marker line from the
+ * connected GitHub login is updated; quoted or foreign comments are ignored.
  */
 export async function upsertPullRequestComment(input: {
   repository: string
   pullNumber: number
   token: string
   marker: string
+  aliases?: string[]
+  existingID?: number
+  author?: string
   body: string
   fetcher?: typeof fetch
 }): Promise<PullRequestComment> {
-  if (!Number.isSafeInteger(input.pullNumber) || input.pullNumber < 1 ||
-      input.marker.length === 0 || input.marker.length > 512 ||
-      input.body.length === 0 || input.body.length > 65536) invalid()
+  validCommentWriteInput(input)
   const { owner, repo } = repositoryIdentity(input.repository)
   const lookup: CommentLookup = { owner, repo, pullNumber: input.pullNumber }
   const fetcher = input.fetcher ?? fetch
+  if (input.existingID !== undefined) {
+    const patched = await patchStoredComment({ fetcher, token: input.token, lookup, existingID: input.existingID, body: input.body })
+    if (patched) return patched
+  }
+  const markers = [input.marker, ...(input.aliases ?? [])]
   const listed = await listPullRequestComments({ fetcher, token: input.token, lookup })
-  const existing = listed.find((comment) => comment.body?.includes(input.marker))
+  const existing = listed.find((comment) => commentMatches(comment, markers, input.author))
   if (existing) {
     return writePullRequestComment({ fetcher, token: input.token, lookup, method: "PATCH",
       path: `/repos/${owner}/${repo}/issues/comments/${existing.id}`, body: input.body })

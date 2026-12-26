@@ -33,12 +33,13 @@ export function workspacePatchHeader(repository: string, revision: WorkspacePatc
 export function parseWorkspacePatch(
   bytes: Uint8Array<ArrayBuffer>,
   expectedRepository?: string,
+  options?: { requireDiffBytes: boolean },
 ): { revision: WorkspacePatchRevision; diff: Uint8Array<ArrayBuffer> } {
   const result = backend.parseWorkspacePatch(bytes, expectedRepository)
   if (result.code === 1) throw new Error("The file has no Aboiteau patch metadata.")
   if (result.code === 2) throw new Error("The patch belongs to a different repository.")
   if (result.code === 3) throw new Error("The patch exceeds the 4 MiB size limit.")
-  if (result.code === 4) {
+  if (result.code === 4 || invalidRequiredCount(bytes, result, options)) {
     throw new Error("The patch byte count does not match its header. Refresh Review and download the patch again.")
   }
   if (result.code === 5) throw new Error("A patch requires the full reviewed base, commit and tree IDs.")
@@ -48,4 +49,12 @@ export function parseWorkspacePatch(
     revision: { base: result.base, commit: result.commit, tree: result.tree },
     diff: bytes.subarray(result.diff_offset),
   }
+}
+
+// Blood checks a supplied count. New snapshots also require it to be present.
+function invalidRequiredCount(bytes: Uint8Array, result: { code: number; diff_offset: number }, options?: { requireDiffBytes: boolean }): boolean {
+  if (result.code !== 0 || !options?.requireDiffBytes) return false
+  const header = new TextDecoder().decode(bytes.subarray(0, result.diff_offset - 2))
+  const metadata: unknown = JSON.parse(header.slice(header.indexOf("\n") + 1))
+  return !metadata || typeof metadata !== "object" || !("diffBytes" in metadata) || metadata.diffBytes !== bytes.byteLength - result.diff_offset
 }

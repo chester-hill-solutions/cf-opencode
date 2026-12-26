@@ -6,7 +6,7 @@ const USAGE = `Usage:
   bun scripts/workspace-preflight.ts --workspace <directory> [--json]
   bun scripts/workspace-preflight.ts --url <origin> --conversation <key> [--json]
 
-Remote authentication: ABOITEAU_API_TOKEN environment variable.
+Remote authentication: ABOITEAU_API_KEY environment variable.
 Inspection never installs dependencies, runs checks, or starts a cold workspace.
 Exit codes: 0 inspected (verification still required), 2 blocked, 1 request/error.`
 
@@ -122,8 +122,8 @@ export async function runWorkspacePreflight(args: string[], options: CliOptions 
       } catch {
         return failure("Use an HTTPS origin (or HTTP loopback) and a valid conversation key; omit URL credentials, paths and query strings.")
       }
-      const token = options.token ?? process.env.ABOITEAU_API_TOKEN
-      if (!token || /[\r\n]/.test(token)) return failure("Set ABOITEAU_API_TOKEN to use the authenticated API.")
+      const token = options.token ?? process.env.ABOITEAU_API_KEY
+      if (!token || /[\r\n]/.test(token)) return failure("Set ABOITEAU_API_KEY to use the authenticated API.")
       url.pathname = `/api/conversations/${encodeURIComponent(conversation!)}/workspace/preflight`
       const request = new Request(url.toString(), {
         headers: { authorization: `Bearer ${token}`, accept: "application/json" },
@@ -133,7 +133,7 @@ export async function runWorkspacePreflight(args: string[], options: CliOptions 
       const response = await (options.fetcher ?? ((input) => fetch(input)))(request)
       if (response.status === 401 || response.status === 403) {
         await response.body?.cancel().catch(() => {})
-        return failure("API authentication was refused. Check ABOITEAU_API_TOKEN and workspace access.")
+        return failure("API authentication was refused. Check ABOITEAU_API_KEY and workspace access.")
       }
       const value = await boundedJson(response)
       if (!response.ok) {

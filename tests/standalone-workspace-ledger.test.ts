@@ -109,6 +109,32 @@ test("ledger commits atomically, rolls back, and survives close/reopen", async (
   } finally { await rm(directory, { recursive: true, force: true }) }
 })
 
+test("a SQLite automatic rollback preserves the original error and permits a fresh transaction", async () => {
+  const directory = await privateDirectory()
+  try {
+    const opened = await provisionAndOpen(directory)
+    try {
+      // Install the fault only after normal schema validation on the ledger connection.
+      const fault = new Database(join(directory, "workspace-tools.sqlite"), { create: false, readwrite: true })
+      try {
+        fault.exec(`CREATE TRIGGER abort_wake BEFORE INSERT ON kv WHEN NEW.key = 'wake'
+          BEGIN SELECT RAISE(ROLLBACK, 'injected wake failure'); END`)
+      } finally {
+        fault.close()
+      }
+      await expect(opened.transaction(async tx => {
+        await tx.put("receipt", "held")
+        await tx.put("wake", "pending")
+      })).rejects.toThrow("injected wake failure")
+      expect(await opened.transaction(tx => tx.list())).toEqual(new Map())
+      await opened.transaction(tx => tx.put("next", "committed"))
+      expect(await opened.transaction(tx => tx.get("next"))).toBe("committed")
+    } finally {
+      await opened.close()
+    }
+  } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
 test("concurrent identical plugin calls claim one durable edit and preserve its terminal receipt", async () => {
   const directory = await privateDirectory()
   let releaseEdit: (() => void) | undefined
@@ -171,7 +197,9 @@ test("concurrent identical plugin calls claim one durable edit and preserve its 
     expect(replay && JSON.parse(replay.content)).toEqual({ status: "committed", revisionID: committedID, parentRevision: base })
     expect(editCalls).toBe(1)
     const changedInput = { expectedRevision: base, edits: [{ path: "README.md", text: "different\n" }] }
+    const beforeConflict = await reopened.transaction(transaction => transaction.list())
     await expect(tools.get(workspaceToolNames.edit)?.execute(changedInput, context)).rejects.toThrow("identity was reused with different input")
+    expect(await reopened.transaction(transaction => transaction.list())).toEqual(beforeConflict)
     await reopened.close()
   } finally { releaseEdit?.(); await rm(directory, { recursive: true, force: true }) }
 })

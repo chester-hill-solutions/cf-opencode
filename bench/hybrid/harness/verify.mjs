@@ -35,9 +35,32 @@ async function submit(path, codemode = false) {
 }
 try {
   await server.listen()
-  const first = await submit("/submit")
+  const replay = process.argv.includes("--event-contract")
+  const first = await submit(replay ? "/drop" : "/submit")
   assert.equal(first.receipt.accepted, true)
   await server.getWorker().evictDurableObject("Probe", { name: "one-task" })
+  if (replay) {
+    const cursor = first.replay.prefix.at(-1).seq
+    const resumed = await requestJSON("/resume?after=" + cursor)
+    assert.notEqual(resumed.instance, first.instance)
+    assert.deepEqual(resumed.history, first.replay.history)
+    assert.deepEqual(resumed.rows, first.replay.full.slice(cursor))
+    assert.deepEqual(resumed.usage, first.usage)
+    assert.equal(resumed.modelCalls, 2)
+    assert.equal(resumed.toolReads, 1)
+    console.log(JSON.stringify({ ...first.replay, receipt: first.receipt, usage: first.usage,
+      cursor, suffix: resumed.rows, modelCalls: resumed.modelCalls, toolReads: resumed.toolReads }))
+  } else {
+    await verifySubmissions(first)
+  }
+} catch (error) {
+  console.error(server.getLogs().slice(-12))
+  throw error
+} finally {
+  await server.close()
+}
+
+async function verifySubmissions(first) {
   const second = await submit("/submit")
   assert.equal(second.receipt.accepted, false)
   assert.notEqual(second.instance, first.instance)
@@ -57,7 +80,7 @@ try {
     assert.deepEqual(codeAfterEviction.result, codeFirst.result)
     assert.deepEqual(codeAfterEviction.events, codeFirst.events)
     assert.deepEqual(codeAfterEviction.usage, codeFirst.usage)
-    const initialAccounting = await accountingRequest("/accounting/start")
+    const initialAccounting = await requestJSON("/accounting/start")
     assert.equal(initialAccounting.stage, "ack-dropped")
     assert.equal(initialAccounting.receipt.accepted, true)
     assert.equal(initialAccounting.receipt.operationId, initialAccounting.reservationID)
@@ -79,7 +102,7 @@ try {
 
     await server.getWorker().evictDurableObject("Probe", { name: "accounting" })
     await server.getWorker().evictDurableObject("Settings", { name: "global" })
-    const reconciled = await accountingRequest("/accounting/reconcile")
+    const reconciled = await requestJSON("/accounting/reconcile")
     assert.notEqual(reconciled.instance, initialAccounting.instance)
     assert.equal(reconciled.operationId, initialAccounting.reservationID)
     assert.equal(reconciled.result.operationId, initialAccounting.reservationID)
@@ -114,14 +137,9 @@ try {
     assert.equal(reconciled.nativeBinding, false)
     console.log(JSON.stringify({ schemaVersion: 3, direct: { first, afterEviction: second }, codemode: { first: codeFirst, afterEviction: codeAfterEviction }, accounting: { initial: initialAccounting, reconciled } }, null, 2))
   }
-} catch (error) {
-  console.error(server.getLogs().slice(-12))
-  throw error
-} finally {
-  await server.close()
 }
 
-async function accountingRequest(path) {
+async function requestJSON(path) {
   const response = await server.fetch(path, { method: "POST", signal: AbortSignal.timeout(45000) })
   assert.equal(response.status, 200, (await response.clone().text()).slice(0, 3000))
   return response.json()

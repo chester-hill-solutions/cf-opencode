@@ -6,6 +6,7 @@ import { notifyTabs, scopeKey } from "../shared/agent-scope"
 import { refreshSession, signOut, switchAgent, useSession, type BrowserSession } from "../shared/session"
 import { SiteHeader } from "../shared/site-header"
 import { AuthForm } from "../shared/token-form"
+import { InvitationAccess } from "./team-access"
 import { agentApi } from "./agent-api"
 import type { Invitation } from "./workspace-invite"
 
@@ -54,7 +55,7 @@ function InvitationFailure({ kind, retry }: { kind: "wrong" | "expired" | "retry
   const [message, setMessage] = useState("")
   if (kind === "wrong") return (
     <>
-      <p role="alert">This account can’t accept the invitation. Sign in with the invited email address.</p>
+      <p role="alert">This invitation isn’t available to this account. Check that you signed in with the invited email address. If it matches, ask a workspace administrator for a new link.</p>
       <Button variant="outline" onPress={() => { void signOut().catch(() => setMessage("Couldn’t sign out. Try again.")) }}>
         Use another account
       </Button>
@@ -124,8 +125,8 @@ function ReviewInvite({ invitation, session }: { invitation: Invitation; session
   const { view } = state
   return (
     <>
-      <p>Join <strong>{view.workspaceName}</strong> as {view.role === "admin" ? "an administrator" : "a member"}.</p>
-      <p>{view.role === "admin" ? "You can manage agents, channels and members." : "You can work with this workspace’s agents and conversations."}</p>
+      <p>Join <strong>{view.workspaceName}</strong> <code>({view.workspaceID})</code></p>
+      <InvitationAccess role={view.role} joining />
       <p>Expires {new Date(view.expiresAt).toLocaleString()}</p>
       <Button isDisabled={state.kind === "accepting"} pending={state.kind === "accepting"} pendingLabel="Joining…"
         onPress={() => void accept(view)}>Accept invitation</Button>

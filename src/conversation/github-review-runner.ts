@@ -1,6 +1,7 @@
 import { recheckGitHubReviewSource, runGitHubReviewReport, type GitHubReviewReportOutcome, type GitHubReviewReportSource } from "../github-review-report"
-import { GitHubReviewAccounting, gitHubReviewUsageCost, type GitHubReviewProviderConfig, type GitHubReviewUsage } from "./github-review-accounting"
+import { GitHubReviewAccounting, gitHubReviewPricing, gitHubReviewUsageCost, type GitHubReviewProviderConfig, type GitHubReviewUsage } from "./github-review-accounting"
 import { GitHubReviewJournal, type PendingReview, type ReviewReceipt, type ReviewScope } from "./github-review-journal"
+import { reservationUSDForBound, type HoldPricing } from "../spend-catalog"
 import { backend } from "../blood/backend"
 
 export interface GitHubReviewRunnerOptions {
@@ -9,7 +10,7 @@ export interface GitHubReviewRunnerOptions {
   accounting: GitHubReviewAccounting
   lock<T>(task: () => Promise<T>): Promise<T>
   scope(): Promise<ReviewScope | undefined>
-  token(): Promise<string | undefined>
+  token(repository: string): Promise<string | undefined>
   configuration(): GitHubReviewProviderConfig | undefined
   providerCredential(): Promise<string | undefined>
   fetchProvider(request: Request): Promise<Response>
@@ -18,6 +19,10 @@ export interface GitHubReviewRunnerOptions {
 
 type Admission = { reason?: string; recheck(source: GitHubReviewReportSource): Promise<string | undefined> }
 type ReviewReservation = NonNullable<PendingReview["reservation"]>
+function reviewPricing(reservation: ReviewReservation | undefined, config: GitHubReviewProviderConfig) {
+  return reservation?.pricing ?? gitHubReviewPricing(config)?.pricing
+}
+
 type ReservationPatch = { reservation: ReviewReservation }
 type MarkReceipt = { reservation: { id: string; date?: string }; source: GitHubReviewReportSource }
 type DispatchPatch = { phase: "dispatching"; reservation: ReviewReservation }
@@ -54,7 +59,7 @@ export class GitHubReviewRunner {
     if (!await this.isCurrent(run)) return this.finish(run, { kind: "blocked", reason: "admission_denied" }, "rule_or_scope_changed")
 
     const intent = { conversationID: this.options.conversationID, task: run.rule.task, rule: run.rule, event: run.event }
-    const github = { token: await this.options.token() }
+    const github = { token: await this.options.token(run.rule.scope.repository) }
     const admission: Admission = { recheck: (source) => recheckGitHubReviewSource(intent, source, github) }
     const outcome = await runGitHubReviewReport(intent, {
       github,
@@ -72,10 +77,17 @@ export class GitHubReviewRunner {
   }
 
   private async admit(run: PendingReview, config: GitHubReviewProviderConfig, source: GitHubReviewReportSource, admission: Admission): Promise<boolean> {
+    const pricing = reviewPricing(run.reservation, config)
+    if (!pricing) {
+      admission.reason = "price_unknown"
+      return false
+    }
     const active = await this.options.lock(async () => {
       if (!await this.isCurrent(run)) return undefined
       const plan = backend.githubReviewRunnerAdmitPlan<{ phase: "reserving"; reservation: ReviewReservation }>({ run, config })
-      return this.options.journal.update(run.runID, plan.patch)
+      const reservation = { ...plan.patch.reservation, pricing }
+      if (!run.reservation) reservation.costUSD = reservationUSDForBound(pricing.worstCaseUSD)
+      return this.options.journal.update(run.runID, { ...plan.patch, reservation })
     })
     if (!active) {
       admission.reason = "rule_or_scope_changed"
@@ -86,8 +98,11 @@ export class GitHubReviewRunner {
       admission.reason = gate.reason
       return false
     }
-    const result = await this.options.accounting.reserve(gate.runID, gate.costUSD)
-    const decision = backend.githubReviewRunnerReservePlan<QueuedPatch, ReviewReservation>({ active, result })
+    if (!active.reservation) return false
+    const result = await this.reserveReview(gate.runID, active.reservation, pricing)
+    const decision = backend.githubReviewRunnerReservePlan<QueuedPatch, ReviewReservation>({
+      active: result.kind === "granted" ? { ...active, reservation: result.reservation } : active, result,
+    })
     if (decision.action === "error") throw new Error(decision.error)
     if (decision.action === "denied") {
       admission.reason = decision.reason
@@ -143,6 +158,49 @@ export class GitHubReviewRunner {
     return true
   }
 
+  // A pre-upgrade reservation may carry the old exact cost without pricing and
+  // no Settings hold (crash before reserve). Try the original cost first so an
+  // existing legacy hold is adopted; an invalid-pricing refusal normalizes to
+  // the rounded catalog bound and persists it before retrying once.
+  private async reserveReview(
+    runID: string,
+    reservation: ReviewReservation,
+    pricing: HoldPricing,
+  ): Promise<
+    { kind: "granted"; date: string; reservation: ReviewReservation }
+    | { kind: "denied" } | { kind: "retry" }
+  > {
+    const prepared = { ...reservation, pricing }
+    const first = await this.options.accounting.reserve(runID, prepared.costUSD, pricing)
+    if (first.kind !== "invalid_pricing") {
+      return this.reserveOutcome(first, prepared)
+    }
+    const required = Math.max(prepared.costUSD, reservationUSDForBound(pricing.worstCaseUSD))
+    if (!Number.isFinite(required) || required === prepared.costUSD) return { kind: "retry" }
+    const normalized = { ...prepared, costUSD: required }
+    await this.options.journal.update(runID, { reservation: normalized })
+    return this.reserveOutcome(await this.options.accounting.reserve(runID, normalized.costUSD, pricing), normalized)
+  }
+
+  private reserveOutcome(
+    result: { kind: "granted"; date: string } | { kind: "denied" } | { kind: "invalid_pricing" } | { kind: "retry" },
+    reservation: ReviewReservation,
+  ): { kind: "granted"; date: string; reservation: ReviewReservation }
+    | { kind: "denied" } | { kind: "retry" } {
+    if (result.kind === "granted") return { kind: "granted", date: result.date, reservation }
+    if (result.kind === "denied") return { kind: "denied" }
+    return { kind: "retry" }
+  }
+
+  private async recoverReservation(runID: string, reservation: ReviewReservation) {
+    const pricing = reviewPricing(reservation, reservation.config)
+    if (!pricing) return { action: "abort" as const }
+    const result = await this.reserveReview(runID, reservation, pricing)
+    return backend.githubReviewRunnerRecoveryPlan<ReservationPatch>({
+      reservation: result.kind === "granted" ? result.reservation : reservation, result,
+    })
+  }
+
   private async settleReservation(run: PendingReview, outcome: GitHubReviewReportOutcome): Promise<boolean> {
     const { accounting, journal } = this.options
     const plan = backend.githubReviewRunnerSettlementPlan<ReviewReservation, GitHubReviewUsage>({
@@ -151,8 +209,7 @@ export class GitHubReviewRunner {
     if (plan.action === "done") return true
     let date = plan.date
     if (plan.needsRecovery) {
-      const recovered = await accounting.reserve(run.runID, plan.reservation.costUSD)
-      const decision = backend.githubReviewRunnerRecoveryPlan<ReservationPatch>({ reservation: plan.reservation, result: recovered })
+      const decision = await this.recoverReservation(run.runID, plan.reservation)
       if (decision.action === "abort") return false
       if (decision.action === "done") return true
       date = decision.date

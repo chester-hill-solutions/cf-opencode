@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto"
 import type { ContainerPort } from "../opencode"
-import type { ConversationState, ConversationStore } from "../state"
-import type { ConversationCheckpoints } from "./checkpoints"
+import type { ConversationStore } from "../state"
+import type { CheckPersistence } from "./workspace-check-ports"
 import { DEFAULT_CHUNK_SIZE, encryptBytes, encryptedLength, encryptTransform } from "../archive-crypto"
 import {
   parseWorkspaceCheckIntent, parseWorkspaceCheckRequest, workspaceCheckRequestSHA256,
   WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckRequest,
 } from "../workspace-check"
 import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
-import { verifyWorkspaceCheckSnapshot, workspaceCheckObjectOID, WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot, type WorkspaceCheckSnapshotIdentity } from "../workspace-check-snapshot"
+import { verifyWorkspaceCheckSnapshot, workspaceCheckObjectOID,
+  WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot, type WorkspaceCheckSnapshotIdentity } from "../workspace-check-snapshot"
 import { streamWorkspaceCheckSnapshot, verifyWorkspaceCheckStream, WORKSPACE_CHECK_BYTES_HEADER, WORKSPACE_CHECK_DIGEST_HEADER, WORKSPACE_CHECK_EXPORT_TIMEOUT_MS, WORKSPACE_CHECK_FORMAT_HEADER, WORKSPACE_CHECK_STREAM_FORMAT } from "../workspace-check-stream"
 import { WORKSPACE_OFFLINE_SETUP_LOCKFILE, WORKSPACE_OFFLINE_SETUP_MANIFEST, workspaceOfflineSetupInputs } from "../workspace-offline-setup"
 import type { WorkspaceOfflineSetupRecord, WorkspaceOfflineSetupReport } from "../workspace-offline-setup-report"
@@ -16,7 +17,10 @@ import { WorkspaceOfflineSetupReportStore } from "./workspace-offline-setup-repo
 import type { WorkspaceProjectSetupApproval } from "../workspace-project-setup-report"
 import { projectSetupSourceObserver, type WorkspaceCheckSourceObserver } from "./workspace-project-setup-source"
 import { WorkspaceProjectSetupReportStore } from "./workspace-project-setup-report-store"
-import { CheckError, checkHeadRequest, checkedHead, snapshotRequest, type CheckReadOptions } from "./workspace-check-source"
+import { bindingDecision, matchesWorkspaceCheckTurnOwner, cancel, uploadDescriptor,
+  CheckError, checkHeadRequest, checkedHead, snapshotRequest, type CheckReadOptions,
+  type WorkspaceCheckTurnOwner, type EmbeddedWorkspaceCheckSource } from "./workspace-check-source"
+import { CHECK_UUID } from "../workspace-check-dispatch"
 import { WorkspaceGitHubCI } from "./workspace-github-ci"
 import type { SettingsHandle } from "../vault"
 import { WORKSPACE_PATCH_MAX_BYTES, type WorkspacePatchRevision } from "../workspace-patch"
@@ -37,38 +41,20 @@ function streamSetupInput(tree: VerifiedStreamTree, path: string, expectedOID: s
   const result = backend.workspaceChecksStreamSetupInput({ tree, path, expectedOID })
   if (!result.ok) throw new Error(result.message)
 }
-export interface WorkspaceCheckTurnOwner {
-  turnID: string
-  sessionID: string
-  operationID: string
-  revisionID: string
-}
-export interface EmbeddedWorkspaceCheckSource {
-  snapshot(revisionID: string, binding: WorkspaceCheckIntent["binding"]): Promise<WorkspaceCheckSnapshot>
-  head(binding: WorkspaceCheckIntent["binding"]): Promise<{ revisionID: string; commit: string; tree: string }>
-}
-function bindingDecision(state: ConversationState, binding: WorkspaceCheckIntent["binding"]) {
-  return backend.workspaceChecksBindingDecision({
-    workspaceRepository: state.workspaceRepository ?? null,
-    binding: binding ?? null,
-  }).kind
-}
-/** Check the recorded owner and repository before a native check claims work or applies its result. */
-export function matchesWorkspaceCheckTurnOwner(state: ConversationState, owner: WorkspaceCheckTurnOwner,
-  binding: WorkspaceCheckIntent["binding"]): boolean {
-  return backend.workspaceChecksTurnOwnerMatches({ state, owner, binding })
-}
-export { CheckError } from "./workspace-check-source"
+export type { WorkspaceCheckTurnOwner, EmbeddedWorkspaceCheckSource } from "./workspace-check-source"
+
+export { CheckError, matchesWorkspaceCheckTurnOwner } from "./workspace-check-source"
 export class WorkspacePatchExportError extends Error {
   constructor(readonly status: 409 | 413) { super("Workspace patch export refused.") }
 }
 interface WorkspaceChecksOptions {
   id: string
-  storage: DurableObjectStorage
+  storage: CheckPersistence["storage"]
   store: ConversationStore
   settings(): SettingsHandle | undefined
-  bucket: R2Bucket
-  checkpoints: Pick<ConversationCheckpoints, "cryptoKey" | "decryptBody" | "keyId">
+  fixedLengthStream(bytes: number): ReadableWritablePair<Uint8Array, Uint8Array>
+  bucket: CheckPersistence["bucket"]
+  checkpoints: CheckPersistence["checkpoints"]
   admission<T>(operation: () => Promise<T>): Promise<T>
   usage<T>(operation: () => Promise<T>): Promise<T>
   isWarm(): boolean
@@ -90,7 +76,6 @@ function freshnessResponse(intent: WorkspaceCheckIntent, status: "current" | "st
 function reply(value: unknown, status = 200): Response {
   return Response.json(value, { status, headers: { "cache-control": "no-store" } })
 }
-function cancel(stream: ReadableStream<Uint8Array> | null): void { try { void stream?.cancel().catch(() => {}) } catch {} }
 async function within<T>(operation: Promise<T>, timeoutMs = 30_000): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
@@ -133,20 +118,6 @@ export async function readWorkspaceCheckBytes(stream: ReadableStream<Uint8Array>
 
 async function readJSON(stream: ReadableStream<Uint8Array> | null, limit: number, timeoutMs = 30_000): Promise<unknown> {
   return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(await readWorkspaceCheckBytes(stream, limit, timeoutMs)))
-}
-
-function uploadDescriptor(response: Response) {
-  const body = response.body
-  const decision = backend.workspaceChecksUploadDescriptor({
-    bodyPresent: body !== null,
-    bytesHeader: response.headers.get(WORKSPACE_CHECK_BYTES_HEADER),
-    digest: response.headers.get(WORKSPACE_CHECK_DIGEST_HEADER),
-  })
-  if (!decision.ok || !body) {
-    cancel(body)
-    throw new CheckError(decision.status, decision.code)
-  }
-  return { bytes: decision.bytes, digest: decision.digest, body }
 }
 
 /** Immutable export intents only. This module never executes or accepts check results. */
@@ -334,7 +305,7 @@ export class ConversationWorkspaceChecks {
     if (observer) await observer.legacy(source)
     return source
   }
-  private async readStoredStream(intent: WorkspaceCheckIntent, object: R2Object, body: ReadableStream<Uint8Array>, { metadata, observer }: { metadata: Record<string, string>; observer?: WorkspaceCheckSourceObserver }) {
+  private async readStoredStream(intent: WorkspaceCheckIntent, object: { size: number; etag: string }, body: ReadableStream<Uint8Array>, { metadata, observer }: { metadata: Record<string, string>; observer?: WorkspaceCheckSourceObserver }) {
     const length = backend.workspaceChecksStoredStreamLength({
       sourceBytes: metadata.sourceBytes ?? null,
       objectSize: object.size,
@@ -349,7 +320,11 @@ export class ConversationWorkspaceChecks {
       this.verifyStreamValue(intent, value, metadata.sourceSHA256 ?? null, observer)
       source = value
     }, observer?.stream, observer?.object)
-    await body.pipeThrough(verified).pipeTo(new WritableStream(), { signal: AbortSignal.timeout(WORKSPACE_CHECK_EXPORT_TIMEOUT_MS) })
+    // Release the verification deadline before the collector can lose its host.
+    const abort = new AbortController()
+    const timer = setTimeout(() => abort.abort(), WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)
+    try { await body.pipeThrough(verified).pipeTo(new WritableStream(), { signal: abort.signal }) }
+    finally { clearTimeout(timer) }
     if (!source) throw new Error("source verification incomplete")
     return { ...(source as WorkspaceCheckSnapshotIdentity), etag: object.etag }
   }
@@ -611,11 +586,12 @@ export class ConversationWorkspaceChecks {
       source = value
     }, observer?.stream, observer?.object)
     const customMetadata = await this.sourceMetadata(intent, digest, { sourceFormat: WORKSPACE_CHECK_STREAM_FORMAT, sourceBytes: String(bytes) })
-    const fixed = new FixedLengthStream(encryptedLength(bytes))
+    const fixed = this.options.fixedLengthStream(encryptedLength(bytes))
     const abort = new AbortController()
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)])
+    // A completed export must not keep the object alive until the upload deadline.
+    const timer = setTimeout(() => abort.abort(), WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)
     try {
-      const piping = body.pipeThrough(verified).pipeThrough(encryptTransform(key)).pipeTo(fixed.writable, { signal })
+      const piping = body.pipeThrough(verified).pipeThrough(encryptTransform(key)).pipeTo(fixed.writable, { signal: abort.signal })
       const storing = this.options.bucket.put(this.sourceKey(intent.requestID), fixed.readable, { customMetadata, onlyIf: { etagDoesNotMatch: "*" } })
         .then(result => { if (!result) throw new Error("source already exists") })
       await Promise.all([piping, storing])
@@ -624,7 +600,7 @@ export class ConversationWorkspaceChecks {
     } catch {
       abort.abort()
       return this.recoverUpload(intent, digest, observer)
-    }
+    } finally { clearTimeout(timer) }
   }
   private async recoverUpload(intent: WorkspaceCheckIntent, digest: string, observer?: WorkspaceCheckSourceObserver) {
     const acknowledged = await this.storedSource(intent, observer)
@@ -682,6 +658,17 @@ export class ConversationWorkspaceChecks {
     if (!response.ok) { cancel(response.body); throw new CheckError(409, "WORKSPACE_CHECK_HEAD_UNAVAILABLE") }
     return checkedHead(await readJSON(response.body, 16 * 1024, CONSTANTS.headTimeoutMs), binding, target)
   }
+
+  /** Read-only Review can observe Stow without a VM. Publication and ancestry
+   * checks still require the warm checkout through reviewHead. */
+  async reviewSourceHead(binding: WorkspaceCheckIntent["binding"]): Promise<{ commit: string; tree: string; observedAt: number; revisionID?: string } | null> {
+    if (!this.options.embeddedSource) return this.reviewHead(binding)
+    try {
+      const { commit, tree, revisionID } = await this.embeddedHead(binding)
+      return { commit, tree, revisionID, observedAt: Date.now() }
+    } catch { return null }
+  }
+
   /** Sample committed metadata from a warm checkout for review without creating a check. */
   async reviewHead(binding: WorkspaceCheckIntent["binding"], ancestor?: string): Promise<{ commit: string; tree: string; observedAt: number } | null> {
     if (!this.options.isWarm()) return null
@@ -733,7 +720,7 @@ export class ConversationWorkspaceChecks {
     return bindingDecision(await this.options.store.get(), binding) === "match"
   }
   /** Selects committed metadata from an already warm, idle, bound checkout. */
-  async currentHead(target?: WorkspaceCheckRequest["target"]): Promise<{ binding: WorkspaceCheckIntent["binding"]; commit: string }> {
+  async currentHead(target?: WorkspaceCheckRequest["target"]): Promise<{ binding: WorkspaceCheckIntent["binding"]; commit: string; tree: string }> {
     return this.options.admission(async () => {
       const state = await this.options.store.get()
       const binding = parseWorkspaceRepositoryReceipt(state.workspaceRepository)
@@ -742,7 +729,7 @@ export class ConversationWorkspaceChecks {
       if (!warmGate.ok) throw new CheckError(warmGate.status, warmGate.code)
       return this.options.usage(() => this.options.useWarmRuntime(async () => {
         const head = await this.readHead(binding, { target })
-        return { binding, commit: head.commit }
+        return { binding, commit: head.commit, tree: head.tree }
       }))
     })
   }
@@ -757,19 +744,26 @@ export class ConversationWorkspaceChecks {
     }
   }
   private async routeRequest(request: Request): Promise<Response> {
-    const route = backend.workspaceChecksRoute({
-      pathname: new URL(request.url).pathname, method: request.method, bodyPresent: Boolean(request.body),
-    })
-    if (route.kind === "method_not_allowed") return new Response(route.message, { status: route.status, headers: { allow: route.allow } })
-    if (route.kind === "error") return reply({ error: route.message, code: route.code }, route.status)
-    if (route.kind === "create") return this.create(publicCheckRequest(await readJSON(request.body, 16 * 1024)))
-    const intent = await this.get(route.id)
-    const action = backend.workspaceChecksGetAction({ intent: intent ?? null, operation: route.operation })
+    const segments = new URL(request.url).pathname.split("/").filter(Boolean)
+    if (segments.length === 2) {
+      if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
+      if (!request.body) throw new WorkspaceCheckValidationError()
+      return this.create(publicCheckRequest(await readJSON(request.body, 16 * 1024)))
+    }
+    const id = segments[2], operation = segments[3]
+    if (!id || !CHECK_UUID.test(id)) throw new CheckError(400, "INVALID_WORKSPACE_CHECK")
+    if (segments.length > 4 || (operation !== undefined && operation !== "source" && operation !== "freshness")) throw new CheckError(404, "WORKSPACE_CHECK_NOT_FOUND")
+    return this.readCheck(request, id, operation)
+  }
+  private async readCheck(request: Request, id: string, operation?: "source" | "freshness"): Promise<Response> {
+    if (request.method !== "GET") return new Response("method not allowed", { status: 405, headers: { allow: "GET" } })
+    const intent = await this.get(id)
+    const action = backend.workspaceChecksGetAction({ intent: intent ?? null, operation: operation ?? null })
     if (action.kind === "error") throw new CheckError(action.status, action.code)
     if (!intent) throw new CheckError(404, "WORKSPACE_CHECK_NOT_FOUND")
     if (action.kind === "reply") return reply(action.body)
     if (action.kind === "freshness") return this.freshness(intent)
-    return this.options.admission(() => this.sourceResponse(route.id))
+    return this.options.admission(() => this.sourceResponse(id))
   }
   private async sourceResponse(id: string): Promise<Response> {
     const retained = await this.get(id)

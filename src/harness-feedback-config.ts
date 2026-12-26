@@ -1,3 +1,4 @@
+import { g1cSyntheticContainerEnvironment } from "./g1c-synthetic.js"
 import { feedbackConfig } from "./blood/api-feedback-config.js"
 import { agentToolEnvironment, workspaceStatusEnvironment } from "./agent-tool-config.js"
 import { browserContainerEnvironment, type BrowserContainerSource } from "./browser-mcp.js"
@@ -9,8 +10,8 @@ import type { WorkspacePreflightFeedback } from "./workspace-preflight.js"
 
 type FeedbackEnv = Pick<Env, "HARNESS_FEEDBACK_REPOSITORY" | "HARNESS_FEEDBACK_BASE_BRANCH" |
   "HARNESS_FEEDBACK_GITHUB_TOKEN" | "HARNESS_FEEDBACK_REPORT_TOKEN" | "HARNESS_FEEDBACK_WEBHOOK_SECRET" |
-  "HARNESS_FEEDBACK_REPORTERS" | "HARNESS_FEEDBACK_ORIGIN" | "HARNESS_FEEDBACK_PUBLIC_ISSUE_READ" | "API_TOKEN" | "MCP_TOKEN" | "CHECK_COLLECTOR_TOKEN" |
-  "AGENT_TOOLS_ORIGIN" | "AGENT_TOOLS_CONVERSATIONS" | "WORKSPACE_STATUS_ORIGIN">
+  "HARNESS_FEEDBACK_REPORTERS" | "HARNESS_FEEDBACK_ORIGIN" | "HARNESS_FEEDBACK_PUBLIC_ISSUE_READ" | "OPERATOR_TOKEN" | "CHECK_COLLECTOR_TOKEN" |
+  "VAULT_GITHUB_CONSENT" | "AGENT_TOOLS_ORIGIN" | "AGENT_TOOLS_CONVERSATIONS" | "WORKSPACE_STATUS_ORIGIN" | "G1_SYNTHETIC_PROVIDER">
 
 export function feedbackRepository(env: FeedbackEnv) {
   const slug = env.HARNESS_FEEDBACK_REPOSITORY
@@ -33,7 +34,7 @@ export function feedbackReportToken(env: FeedbackEnv): string | undefined {
   const text = `${token}`
   const alphabet = /^[A-Za-z0-9_-]+$/.test(text)
   if (!feedbackConfig.token(text.length, alphabet, false)) return
-  const collision = [env.API_TOKEN, env.MCP_TOKEN, env.CHECK_COLLECTOR_TOKEN,
+  const collision = [env.OPERATOR_TOKEN, env.CHECK_COLLECTOR_TOKEN,
     env.HARNESS_FEEDBACK_GITHUB_TOKEN, env.HARNESS_FEEDBACK_WEBHOOK_SECRET].includes(token)
   return feedbackConfig.token(text.length, alphabet, collision) ? token : undefined
 }
@@ -79,6 +80,7 @@ export function containerStartupEnvironment(env: FeedbackEnv & BrowserContainerS
     ...agentToolEnvironment(env, key, controlToken),
     ...workspaceStatusEnvironment(env, key, controlToken),
     ...(isBranchConversation(key) ? {} : browserContainerEnvironment(env)),
+    ...g1cSyntheticContainerEnvironment(env),
     ...(controlToken ? { CONTROL_TOKEN: controlToken } : {}),
   }
 }

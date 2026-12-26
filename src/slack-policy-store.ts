@@ -3,6 +3,7 @@ import { accessResponse } from "./agent-access-grant"
 import { sha256Hex } from "./control-auth"
 import type { Env } from "./env"
 import type { SlackPolicy } from "./slack-policy"
+import { hasWorkspacePermission } from "./workspace-permissions"
 import type { TeamRole } from "./workspace-team"
 import type { TenancyDatabase } from "./tenancy"
 
@@ -48,6 +49,7 @@ export async function slackPolicyStore(target: Target, agentID: string, change: 
   if (load.action === "reply") return reply(load)
   const { bound, channels } = await readScope(db, tenantID, agentID)
   const { teamID } = bound
+  if (!internal && !hasWorkspacePermission(role, "slack.manage")) return accessResponse({ role: "restricted" })
   const gate = plan("gate", { teamID, internal, role, policy: internal ? strictInput(saved?.policy) : undefined })
   if (gate.action === "reply") return reply(gate)
   const operator = gate.action === "operator" ? plan("operator", {

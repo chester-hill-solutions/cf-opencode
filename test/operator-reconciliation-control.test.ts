@@ -5,7 +5,7 @@ import type { ConversationState } from "../src/state"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 
 const API = { authorization: "Bearer test-token" }
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 const sessionID = "ses_operator_control"
 
 function json(value: unknown, status = 200): Response {
@@ -224,7 +224,7 @@ describe("operator reconciliation control plane", () => {
       local: { historicalUsageUnreconciled: boolean; operatorReconciliation: { kind: string; actualCostUSD: number | null } }
     }
     expect(recovery.local).toMatchObject({ historicalUsageUnreconciled: true, operatorReconciliation: { kind: "acknowledged_unknown", actualCostUSD: null } })
-    const usageToday = await (await call("/api/usage")).json() as Record<string, unknown>
+    const usageToday = await (await settings().fetch("https://settings/usage/today")).json() as Record<string, unknown>
     expect(usageToday).toMatchObject({ historicalUsageUnreconciled: true, unknownReconciliationCount: 1 })
   })
 

@@ -58,7 +58,10 @@ test("delivery shares the stamped copy, preserves empty turns and defers Slack o
   const publish = vi.fn()
   const deliverToSlack = vi.fn()
   const get = vi.fn().mockResolvedValue({ turnID: "stored" })
-  const target = { store: { get, appendEvent }, eventStream: { publish }, slackAdapter: { deliverToSlack } }
+  const target = {
+    store: { get, appendEvent }, eventStream: { publish }, slackAdapter: { deliverToSlack },
+    serializeEvent: methods["serializeEvent"], eventTail: Promise.resolve(),
+  }
   const deliver = methods["deliver"]
   await Reflect.apply(deliver, target, [event])
   const copy = appendEvent.mock.calls[0]?.[0]

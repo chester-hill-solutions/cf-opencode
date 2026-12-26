@@ -59,7 +59,7 @@ test("routes the installed OpenCode client through the exact isolated model, tok
   expect(brokerConfig("other/model")).toBeUndefined()
   const settings = config?.providers["aboiteau-proxy"]?.settings
   if (!settings) throw new Error("missing proxy settings")
-  const model = chat.configure(settings).model(channelModel)
+  const model = chat.model(channelModel, settings)
   async function transport(url: string | Request | URL, init?: RequestInit) {
     const request = url instanceof Request ? new Request(url, init) : new Request(String(url), init)
     const body = await authorizeProviderRequest(request, grant.scope)
@@ -73,6 +73,11 @@ test("routes the installed OpenCode client through the exact isolated model, tok
       result: { content: "Fixture", finishReason: "stop", usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 } },
     }, input.stream)
   }
-  const response = await ai.generate({ model, prompt: "Test", fetch: Object.assign(transport, { preconnect() {} }) })
-  expect(response.text).toBe("Fixture")
+  const response = await ai.generate({
+    model, prompt: "Test", http: { fetch: Object.assign(transport, { preconnect() {} }) },
+  })
+  const text = response.message.content
+    .map(part => part.type === "text" ? part.text : "")
+    .join("")
+  expect(text).toBe("Fixture")
 })

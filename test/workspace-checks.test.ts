@@ -6,6 +6,7 @@ import { ConversationStore } from "../src/state"
 import type { WorkspaceCheckIntent, WorkspaceCheckRequest } from "../src/workspace-check"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { workspaceCheckObjectOID, verifyWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 import { readWorkspaceCheckBytes, type WorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { runtimeCache } from "./helpers/runtime-cache"
@@ -106,8 +107,9 @@ function get(instance: Conversation, id: string, suffix = "") {
 }
 
 beforeEach(async () => {
-  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll())
-  await env.SETTINGS.getByName("global").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }) })
+  API.authorization = (await defaultTenantAuth(env)).authorization
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll())
+  await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }) })
 })
 
 describe("immutable workspace check exports", () => {
@@ -142,15 +144,56 @@ describe("immutable workspace check exports", () => {
       expect((await create(instance, f.request)).status).toBe(409)
       const current = await checks.freshness(intent)
       expect(await current.json()).toMatchObject({ status: "current", observedCommitOID: f.snapshot.commit })
+      const url = "https://conversation/workspace/review"
+      const { bindingID, baseCommit: base } = f.binding
+      const { commit, tree } = f.snapshot
+      const summary = () => instance.fetch(new Request(url + "/summary?" + new URLSearchParams({ bindingID, base, commit, tree })))
+      const review = await instance.fetch(new Request(url))
+      const initial = await review.json()
+      expect(initial).toMatchObject({ head: { commit, tree }, checks: [{ comparison: "matches", status: "exported", result: null }] })
+      expect(JSON.stringify(initial)).not.toContain(owner.revisionID)
+      const download = await summary()
+      expect(download.status).toBe(200)
+      expect(await download.text()).toContain("This revision is unverified")
       const embeddedSource = checks.options.embeddedSource
+      let samples = 0
+      checks.options.embeddedSource = { ...embeddedSource, async head() {
+        return ++samples === 1 ? { revisionID, commit, tree } : { revisionID: crypto.randomUUID(), commit: "b".repeat(40), tree }
+      } }
+      const moved = await summary()
+      expect(moved.status).toBe(409)
+      await moved.body?.cancel()
+      samples = 0
+      checks.options.embeddedSource = { ...embeddedSource, async head() {
+        return { revisionID: ++samples === 1 ? revisionID : crypto.randomUUID(), commit, tree }
+      } }
+      const substituted = await summary()
+      expect(substituted.status).toBe(409)
+      await substituted.body?.cancel()
+      samples = 0
+      const raced = await instance.fetch(new Request(url))
+      expect(raced.status).toBe(503)
+      await raced.body?.cancel()
+      checks.options.embeddedSource = { ...embeddedSource, async head() { throw new Error("Stow unavailable") } }
+      checks.options.isWarm = () => true
+      expect(await (await instance.fetch(new Request(url))).json()).toMatchObject({ head: null, checks: [{ comparison: "unknown" }] })
+      checks.options.isWarm = () => false
       checks.options.embeddedSource = undefined
       const unavailable = await checks.freshness(intent)
       expect(await unavailable.json()).toMatchObject({ status: "unknown", observedCommitOID: null, observedTreeOID: null })
       checks.options.embeddedSource = embeddedSource
       expect(warmRuntimeCalls).toBe(0)
       revisionID = crypto.randomUUID()
+      const changed = await (await instance.fetch(new Request(url))).json()
+      expect(changed).toMatchObject({ head: { commit, tree }, checks: [{ comparison: "different", status: "exported" }] })
+      expect(JSON.stringify(changed)).not.toContain(revisionID)
       const stale = await checks.freshness(intent)
       expect(await stale.json()).toMatchObject({ status: "stale", observedCommitOID: f.snapshot.commit, observedTreeOID: f.snapshot.tree })
+      revisionID = owner.revisionID
+      const ownerKey = "workspaceCheckOwner:" + f.request.requestID
+      await state.storage.delete(ownerKey)
+      expect(await (await instance.fetch(new Request(url))).json()).toMatchObject({ checks: [{ comparison: "unknown" }] })
+      await state.storage.put(ownerKey, owner)
       await checks.assertTurnOwner(owner)
       await expect(checks.assertTurnOwner(owner, { ...f.binding, bindingID: crypto.randomUUID() })).rejects.toThrow()
       await f.store.patch({ turns: [{ id: turnID, state: "running", acceptedAt: Date.now(), startedAt: Date.now(), sessionID, reservationID: operationID,
@@ -251,11 +294,11 @@ describe("immutable workspace check exports", () => {
     })
   })
   it("authenticates and keeps status/source/freshness and unsupported methods passive", async () => {
-    const id = crypto.randomUUID(), key = "checks-public-cold"
+    const id = crypto.randomUUID(), key = defaultConversationKey("checks-public-cold")
     const url = `https://harness.test/api/conversations/${key}${PATH}`
     expect((await SELF.fetch(`${url}/${id}`)).status).toBe(401)
     expect((await SELF.fetch("https://harness.test/api/conversations/bad%2Fkey/workspace/checks", { method: "POST", headers: API, body: "{}" })).status).toBe(400)
-    const before = await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()
+    const before = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/conversations")).json()
     for (const suffix of ["", "/source", "/freshness"]) expect((await SELF.fetch(`${url}/${id}${suffix}`, { headers: API })).status).toBe(404)
     const method = await SELF.fetch(`${url}/${id}`, { method: "POST", headers: API, body: JSON.stringify({ outcome: "passed" }) })
     expect(method.status).toBe(405)
@@ -265,11 +308,11 @@ describe("immutable workspace check exports", () => {
       expect((await state.storage.list()).size).toBe(0)
       expect(await state.storage.getAlarm()).toBeNull()
     })
-    expect(await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()).toEqual(before)
+    expect(await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/conversations")).json()).toEqual(before)
   })
 
   it("exports through the public API with encrypted storage, exact source identity and no session/provider", async () => {
-    const key = "checks-public-export"
+    const key = defaultConversationKey("checks-public-export")
     let request!: WorkspaceCheckRequest
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => { request = (await fixture(instance, state)).request })
     const url = `https://harness.test/api/conversations/${key}${PATH}`
@@ -298,7 +341,7 @@ describe("immutable workspace check exports", () => {
   it("does not enter normal preparation or checkpoint paths when settings changed on a warm workspace", async () => {
     await runInDurableObject(env.CONVERSATION.getByName("checks-no-settings-application"), async (instance, state) => {
       const f = await fixture(instance, state)
-      const settings = env.SETTINGS.getByName("global")
+      const settings = env.SETTINGS.getByName("tenant:default:agent:default")
       const version = (await (await settings.fetch("https://settings/get")).json() as { version: number }).version
       await f.store.patch({ settingsVersion: version })
       await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ workspaceBranch: "changed-global-base" }) })
@@ -341,7 +384,7 @@ describe("immutable workspace check exports", () => {
   })
 
   it("rejects an ordinary review if the binding changes during the head read", async () => {
-    const key = "review-binding-moved"
+    const key = defaultConversationKey("review-binding-moved")
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
       const { snapshot, store, request } = await fixture(instance, state)
       expect((await create(instance, request)).status).toBe(201)
@@ -360,7 +403,7 @@ describe("immutable workspace check exports", () => {
   })
 
   it("keeps cold Review passive and restores the selected binding only on explicit action", async () => {
-    const key = "checks-review-restore"
+    const key = defaultConversationKey("checks-review-restore")
     const url = `https://harness.test/api/conversations/${key}/workspace/review/restore`
     expect((await SELF.fetch(url, { method: "POST", body: "{}" })).status).toBe(401)
     expect((await SELF.fetch(url, { headers: API })).status).toBe(405)

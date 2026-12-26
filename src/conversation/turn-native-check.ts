@@ -5,6 +5,7 @@ import type { WorkspaceCheckExecution } from "../workspace-check-dispatch"
 import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
 import type { ConversationStore } from "../state"
 import { workspaceCheckRequestID, type ConversationWorkspaceCheckDispatcher } from "./workspace-check-dispatcher"
+import type { NativeToolCall } from "./native-check-tools"
 import type { ConversationWorkspaceChecks, EmbeddedWorkspaceCheckSource, WorkspaceCheckTurnOwner } from "./workspace-checks"
 import type { OperatorNativeCheckGrants } from "./native-check-grants"
 import type { EmbeddedNativeWriter } from "./turn-native-writer"
@@ -25,7 +26,7 @@ export interface EmbeddedNativeChecks {
   connect(port: TurnNativeChecks): void
 }
 
-export interface NativeToolCall { sessionID: string; messageID: string; callID: string }
+export type { NativeToolCall } from "./native-check-tools"
 interface Options {
   store: ConversationStore
   checks: ConversationWorkspaceChecks
@@ -33,7 +34,7 @@ interface Options {
   host: EmbeddedNativeChecks
   config(): { imageID: string; timeoutMs: number }
   admission<T>(operation: () => Promise<T>): Promise<T>
-  grants: Pick<OperatorNativeCheckGrants, "command" | "assertPublication">
+  grants: Pick<OperatorNativeCheckGrants, "command" | "assertPublication"> & Partial<Pick<OperatorNativeCheckGrants, "whileGranted">>
 }
 
 type NativeCheckStatus = { status: string; requestID: string; inputRevision: string }
@@ -48,39 +49,62 @@ type NativeCheckObservePlan = { kind: "result"; result: NativeCheckObserved } | 
 export class TurnNativeChecks {
   constructor(private readonly options: Options) {}
 
-  async start(revisionID: string, call: NativeToolCall) {
+  async start(revisionID: string, call: NativeToolCall, signal?: AbortSignal) {
+    signal?.throwIfAborted()
     this.validateInput(revisionID, call)
     const { owner, binding } = await this.activeOwner(revisionID, call.sessionID)
+    signal?.throwIfAborted()
     await this.options.checks.assertTurnOwner(owner, binding)
+    signal?.throwIfAborted()
     const requestID = await this.requestIDFor(owner, call)
     const argv = await this.options.grants.command(owner, requestID, binding)
     const request = await this.requestFor(owner, binding, requestID, argv)
-    await this.options.checks.exportForTurn(request, owner, () => this.assertGrantCommand(owner, requestID, binding, argv))
-    const execution = await this.options.dispatcher.enqueueExported(request)
+    await this.options.checks.exportForTurn(request, owner, async () => {
+      signal?.throwIfAborted()
+      await this.assertGrantCommand(owner, requestID, binding, argv)
+      signal?.throwIfAborted()
+    })
+    signal?.throwIfAborted()
+    const execution = await this.options.dispatcher.enqueueExported(request, null, signal)
     return backend.turnNativeCheckStartResult<{ requestID: string; inputRevision: string; status: WorkspaceCheckExecution["status"] }>({
       requestID: request.requestID, inputRevision: revisionID, execution,
     })
   }
 
-  async observe(requestID: string, sessionID: string): Promise<NativeCheckStatus> {
-    return this.options.admission(() => this.observeOwned(requestID, sessionID))
+  async observe(requestID: string, sessionID: string, signal?: AbortSignal): Promise<NativeCheckStatus> {
+    signal?.throwIfAborted()
+    const result = await this.options.admission(() => this.observeOwned(requestID, sessionID, signal))
+    signal?.throwIfAborted()
+    return result
   }
 
-  async wait(requestID: string, sessionID: string): Promise<NativeCheckStatus> {
-    const first = await this.observe(requestID, sessionID)
+  async wait(requestID: string, sessionID: string, _call?: NativeToolCall, signal?: AbortSignal): Promise<NativeCheckStatus> {
+    const first = await this.observe(requestID, sessionID, signal)
     if (!backend.turnNativeCheckShouldWait({ result: first })) return first
-    await this.options.dispatcher.waitForCompletion(requestID)
-    return this.observe(requestID, sessionID)
+    const owner = await this.ownedRequest(requestID, sessionID)
+    const wait = async (grant?: AbortSignal) => {
+      const active = signal && grant ? AbortSignal.any([signal, grant]) : grant ?? signal
+      await this.options.dispatcher.waitForCompletion(requestID, active)
+      return this.observe(requestID, sessionID, active)
+    }
+    return this.options.grants.whileGranted ? this.options.grants.whileGranted(owner, requestID, wait) : wait()
   }
 
-  private async observeOwned(requestID: string, sessionID: string): Promise<NativeCheckObserved> {
-    const identity = backend.turnNativeCheckRequestIdGate({ id: requestID })
-    if (!identity.ok) throw new Error(identity.error)
+  private async ownedRequest(requestID: string, sessionID: string) {
     const owner = await this.options.checks.turnOwner(requestID)
     const owned = backend.turnNativeCheckOwnedGate({ owner: owner ?? null, sessionID })
     if (!owned.ok) throw new Error(owned.error)
-    const active = owner as WorkspaceCheckTurnOwner
+    return owner as WorkspaceCheckTurnOwner
+  }
+
+  private async observeOwned(requestID: string, sessionID: string, signal?: AbortSignal): Promise<NativeCheckObserved> {
+    signal?.throwIfAborted()
+    const identity = backend.turnNativeCheckRequestIdGate({ id: requestID })
+    if (!identity.ok) throw new Error(identity.error)
+    const active = await this.ownedRequest(requestID, sessionID)
+    signal?.throwIfAborted()
     await this.options.checks.assertTurnOwner(active)
+    signal?.throwIfAborted()
     const execution = await this.options.dispatcher.get(requestID)
     const job = { requestID, inputRevision: active.revisionID }
     const plan = backend.turnNativeCheckObservePlan<NativeCheckObservePlan>({
@@ -88,7 +112,7 @@ export class TurnNativeChecks {
     })
     if (plan.kind === "result") return plan.result
     const activeExecution = execution as WorkspaceCheckExecution
-    return this.observeReceipt(active, activeExecution, activeExecution.receipt as NonNullable<WorkspaceCheckExecution["receipt"]>, job)
+    return this.observeReceipt(active, activeExecution, job, signal)
   }
 
   private validateInput(revisionID: string, call: NativeToolCall): void {
@@ -123,12 +147,17 @@ export class TurnNativeChecks {
   }
 
   private async observeReceipt(owner: WorkspaceCheckTurnOwner, execution: WorkspaceCheckExecution,
-    receipt: NonNullable<WorkspaceCheckExecution["receipt"]>, job: { requestID: string; inputRevision: string }): Promise<NativeCheckObserved> {
+    job: { requestID: string; inputRevision: string }, signal?: AbortSignal): Promise<NativeCheckObserved> {
+    signal?.throwIfAborted()
+    const receipt = execution.receipt
+    if (!receipt || receipt.exitCode !== 0) return { ...job, status: "unknown" }
     await this.options.checks.assertTurnOwner(owner, receipt.binding)
     const argv = await this.options.grants.command(owner, job.requestID, receipt.binding)
+    signal?.throwIfAborted()
     const command = backend.turnNativeCheckCommandGate({ stage: "receipt", allowed: argv, argv: receipt.request.argv })
     if (!command.ok) throw new Error(command.error)
     await this.options.grants.assertPublication(owner, job.requestID, receipt.binding)
+    signal?.throwIfAborted()
     const publication = await this.options.host.publish({
       ...job, completionSHA256: execution.completionSHA256 as string,
     })

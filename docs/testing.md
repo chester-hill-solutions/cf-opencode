@@ -232,7 +232,7 @@ git fetch --no-tags origin "refs/pull/$pr/head" &&
 ```
 
 Require exit code zero, a current PR head matching the receipt's `commit`,
-and all three results (`coldRestore`, `upgrade`, `rollback`) before accepting
+and all four results (`coldRestore`, `midTurnRestore`, `upgrade`, `rollback`) before accepting
 the local proof. A newer image input or pin requires a refreshed proposal.
 The gate compares the proposal to its sole source parent, checks both exact
 repository digests for each revision, then runs the fixtures against the
@@ -241,7 +241,10 @@ pair, wrong platform, image size violation or failed transition. It leaves the
 pulled images in Docker's local cache. It does not approve workflows, change
 pins, deploy or verify which image is live. The
 [December 12 run](evidence/image-recovery-2026-12-12.md) distinguishes source
-recovery from registry qualification.
+recovery from registry qualification. The [mid-turn loss drill](evidence/turn-loss-2026-12-12.md)
+covers the last saved state after a killed sandbox. A separate Worker test
+checks that an omitted message cannot release the budget hold or trigger
+another submission during cold replay.
 
 <a id="candidate-image-and-composite-workspace-regressions"></a>
 ### Container and composite workspace regressions

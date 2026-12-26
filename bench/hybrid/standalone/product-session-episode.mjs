@@ -1,12 +1,13 @@
 import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { mkdir } from "node:fs/promises"
-import { join } from "node:path"
 import { assertAccountingPolicy } from "../../../src/accounting-policy.ts"
 import { ConversationStore } from "../../../src/state.ts"
 import { handleSettingsAccountingRequest } from "../../../src/settings-usage-ledger.ts"
 import { openStandaloneSessionAdmission } from "../../../scripts/standalone-session-admission.ts"
 import { standaloneSessionRoutes } from "../../../scripts/standalone-session-routes.ts"
+import { standaloneEditDecision } from "../../../scripts/standalone-edit-decision.ts"
+import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../../../scripts/standalone-conversation-storage.ts"
 import { standaloneSessionJobs } from "../../../scripts/standalone-session-jobs.ts"
 import { verifySessionOwner } from "../../../src/conversation/session-owner.ts"
@@ -16,9 +17,8 @@ const text = "Use CodeMode to read README.md at the current revision, append the
 const body = { text, idempotencyKey: "standalone-read-edit-restart" }
 
 /** Exercise the ordinary authenticated message path, using the pinned local model and server. */
-export async function productSessionEpisode(root, workspaceDirectory, client, native = undefined) {
-  const stateDirectory = join(root, "conversation")
-  const settingsDirectory = join(root, "settings")
+export async function productSessionEpisode(paths, client, native = undefined, joined = undefined, binding = native?.binding) {
+  const { stateDirectory, settingsDirectory, workspaceRoot: workspaceDirectory, ledgerStateDirectory } = paths
   for (const directory of [stateDirectory, settingsDirectory]) {
     await mkdir(directory, { mode: 0o700 })
     await provisionStandaloneConversationStorage(directory)
@@ -28,9 +28,8 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
   let store = new ConversationStore(readState.storage)
   // Provision the normal embedded owner and repository binding through the
   // same selection/receipt methods used by the product path.
-  if (native?.binding) {
+  if (binding) {
     await verifySessionOwner(readState, true)
-    const binding = native.binding
     const selection = { repository: binding.repository, baseBranch: binding.baseBranch, workingBranch: binding.workingBranch }
     const selected = await store.selectWorkspaceRepository(selection, binding.bindingID)
     assert.ok(selected.kind === "selected" || selected.kind === "existing")
@@ -41,13 +40,16 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
   const toolPeer = randomBytes(32).toString("base64url")
   const toolCalls = []
   const promptIDs = []
+  const settingsRequests = []
   let nativeRequestID
   let lostAck = false
   let verifyWorkspace
   const settingsPort = { async fetch(input, init) {
     const request = new Request(input, init)
     const response = await handleSettingsAccountingRequest(request, settings, {})
-    if (!lostAck && new URL(request.url).pathname === "/usage" && response?.ok) {
+    settingsRequests.push({ method: request.method, path: new URL(request.url).pathname,
+      status: response?.status ?? 404, ok: response?.ok ?? false })
+    if (!joined && !lostAck && new URL(request.url).pathname === "/usage" && response?.ok) {
       lostAck = true
       return new Response(null, { status: 503 })
     }
@@ -59,13 +61,29 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
     context: sessionID => client().session.context({ sessionID }),
     async prompt(sessionID, prompt, options) {
       promptIDs.push(options.id)
+      await joined?.beforePrompt?.({ sessionID, promptID: options.id })
       return client().session.prompt({ sessionID, text: prompt, ...options })
     },
+  }
+  async function accountingRows() {
+    return settings.transaction(async tx => ({
+      holds: [...(await tx.list({ prefix: "reservation:" })).entries()],
+      usage: [...(await tx.list({ prefix: "usage:" })).entries()],
+      retirements: [...(await tx.list({ prefix: "reservation-retired:" })).entries()],
+    }))
+  }
+  async function accounting() {
+    return { ...await accountingRows(), settingsRequests: [...settingsRequests], promptIDs: [...promptIDs] }
   }
   const openHost = () => openStandaloneSessionAdmission({
     stateDirectory, workspaceDirectory, conversationID, openCode, settings: settingsPort,
     observation: { client, verifyWorkspace: state => verifyWorkspace ? verifyWorkspace(state) : false },
-    beforeDispatch: async () => assertAccountingPolicy(await client().config.get({ location: { directory: workspaceDirectory } })),
+    beforeDispatch: async () => {
+      assertAccountingPolicy(await client().config.get({ location: { directory: workspaceDirectory } }))
+      if (!joined) return
+      // The verifier writes the controller admission from the live Settings hold here.
+      await joined.beforeDispatch({ conversationID, sessionID: (await store.get()).sessionID, accounting: await accounting() })
+    },
     recovery: { active: () => false, pumping: () => false, pendingUpgrade: async () => false,
       providerRepairPending: async () => false, workspacePending: async () => false, upgradePending: async () => false },
     delivery: { event: event => store.appendEvent(event), count: async () => {}, waitUntil: promise => { void promise } },
@@ -82,6 +100,8 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
   // The verifier choreographs the interruption, so only the reopening host
   // after the pause runs automatic wakes.
   await host.suspendWakes()
+  // The OpenCode process owns the edit ledger. Do not contend for it at startup.
+  let retiring = false
   const route = standaloneSessionRoutes({
     conversationID, apiToken, toolPeer, message: input => host.message(input),
     async startNativeWriter(input) {
@@ -95,6 +115,17 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
       }
     },
     waitNativeWriter: input => host.waitNativeWriter(input),
+    editDecision(input) {
+      const active = host
+      return standaloneEditDecision({
+        conversation: readState, activeToolOwner: call => active.activeToolOwner(call),
+        receipts: { async transaction(read) {
+          const ledger = await openStandaloneWorkspaceLedger(ledgerStateDirectory)
+          try { return await ledger.transaction(read) } finally { await ledger.close() }
+        } },
+        current: () => !retiring && active === host && active.isLive(),
+      }, input)
+    },
     async activeToolOwner(call) {
       const owner = await host.activeToolOwner(call)
       if (owner) toolCalls.push({ ...call, operationID: owner.operationID })
@@ -106,11 +137,13 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
   const post = () => fetch(messageURL, { method: "POST", headers: { authorization: "Bearer " + apiToken,
     "content-type": "application/json" }, body: JSON.stringify(admissionBody), redirect: "error" })
   const reopen = async (startWakes = false) => {
+    retiring = true
     await Promise.all([host.close(), readState.close(), settings.close()])
     readState = await openStandaloneConversationStorage(stateDirectory, conversationID)
     store = new ConversationStore(readState.storage)
     settings = await openStandaloneConversationStorage(settingsDirectory, "global")
     host = await openHost()
+    retiring = false
     if (!startWakes) await host.suspendWakes()
   }
   async function waitForAutomaticSettlement(timeoutMs = 15_000) {
@@ -136,7 +169,7 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
       assert.equal(first.replayed, false)
       const state = await store.get()
       assert.ok(state.budgetReservation?.dispatched && state.turnID === first.turn?.id)
-      return { sessionID: first.sessionID, operationID: state.budgetReservation.reservationID }
+      return { conversationID, sessionID: first.sessionID, operationID: state.budgetReservation.reservationID }
     },
     async reopenAndReplay() {
       await reopen()
@@ -180,6 +213,8 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
         retirements: await tx.list({ prefix: "reservation-retired:" }),
       }))
     },
+    async accountingRows() { return accountingRows() },
+    async accounting() { return accounting() },
     collectorRoot: native?.collectorRoot,
     interrupted: native?.interrupted,
     async settle(check) {
@@ -253,6 +288,7 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
         ...(nativeExecution ? { nativeExecution } : {}) }
     },
     async close() {
+      retiring = true
       await server.stop(true)
       await Promise.all([host.close(), readState.close(), settings.close()])
     },

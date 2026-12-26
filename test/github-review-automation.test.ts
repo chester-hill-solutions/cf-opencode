@@ -1,6 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import type { ConversationJobKind, ConversationJobPayload } from "../src/conversation/jobs"
+import { AgentProviderStore } from "../src/agent-provider-store"
+import { DEFAULT_AGENT, agentSettingsName } from "../src/vault"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 const origin = "https://harness.test"
 const ownerHeaders = { authorization: "Bearer test-token", "content-type": "application/json" }
@@ -42,9 +45,17 @@ type Upstream = {
   changeHeadOnPullRead?: number
   providerThrows?: boolean
   pullUnavailable?: boolean
+  providerUsage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
 }
 
-function mockUpstream(initialHead = headSHA, options: Pick<Upstream, "changeHeadOnPullRead" | "providerThrows" | "pullUnavailable"> = {}): Upstream {
+function providerUsage(upstream: Upstream) {
+  return {
+    prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, prompt_tokens_details: { cached_tokens: 0 },
+    ...(upstream.providerUsage ?? {}),
+  }
+}
+
+function mockUpstream(initialHead = headSHA, options: Pick<Upstream, "changeHeadOnPullRead" | "providerThrows" | "pullUnavailable" | "providerUsage"> = {}): Upstream {
   const upstream: Upstream = { providerCalls: [], currentHead: initialHead, pullReads: 0, ...options }
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const request = input instanceof Request ? input : new Request(input, init)
@@ -66,7 +77,7 @@ function mockUpstream(initialHead = headSHA, options: Pick<Upstream, "changeHead
       if (upstream.providerThrows) throw new Error("synthetic provider connection lost")
       return Response.json({
         choices: [{ finish_reason: "stop", message: { role: "assistant", content: "Review: src/change.ts adds one line.", refusal: null } }],
-        usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, prompt_tokens_details: { cached_tokens: 0 } },
+        usage: providerUsage(upstream),
       })
     }
     throw new Error(`unexpected external request: ${url.origin}${url.pathname}`)
@@ -154,11 +165,20 @@ async function eventLog(key: string) {
     await runtime.storage.get<Array<{ event: { type?: string; text?: string } }>>("events") ?? [])
 }
 
+beforeEach(async () => {
+  ownerHeaders.authorization = (await defaultTenantAuth(env)).authorization
+  const store = new AgentProviderStore(env.SETTINGS.getByName(agentSettingsName(DEFAULT_AGENT)), DEFAULT_AGENT, env.VAULT_MASTER_KEY)
+  await store.save(await store.load(), "openai", {
+    id: "cred_github_review", integrationID: "openai", active: true, label: "Review provider",
+    value: { type: "key", key: "sk-fixture-review-provider" },
+  })
+})
+
 afterEach(() => vi.restoreAllMocks())
 
 describe("GitHub review automation Worker flow", () => {
   it("deduplicates delivery and same-head replay across a durable job restart", async () => {
-    const key = `github-review:auto:${crypto.randomUUID()}`
+    const key = defaultConversationKey(`github-review:auto:${crypto.randomUUID()}`)
     const upstream = mockUpstream()
     const connection = await configureRule(key)
     const delivery = deliveryID()
@@ -198,19 +218,22 @@ describe("GitHub review automation Worker flow", () => {
       (instance as unknown as { ctx: { id: { toString(): string } } }).ctx.id.toString() + ":github-review")
     const runID = read.recent[0]?.runID
     expect(runID).toBeTruthy()
-    const settings = env.SETTINGS.getByName("global")
+    const settings = env.SETTINGS.getByName("tenant:default:agent:default")
     const accounting = await runInDurableObject(settings, async (_instance, runtime) => ({
       source: await runtime.storage.get(`usage-source:${JSON.stringify([ledgerID, "github-review", runID])}`),
       retirement: await runtime.storage.get<{ reason?: string; released?: boolean }>(`reservation-retired:${JSON.stringify([ledgerID, runID])}`),
       hold: await runtime.storage.get(`reservation:${ledgerID}`),
     }))
-    expect(accounting.source).toMatchObject({ input: 100, output: 10 })
+    expect(accounting.source).toMatchObject({
+      input: 100, output: 10, reservedUSD: 0.003,
+      priceVersion: "github-review-env-2026-12-18/fixture-model/0.02/-/0.04",
+    })
     expect(accounting.retirement).toMatchObject({ reason: "released", released: true })
     expect(accounting.hold).toBeUndefined()
   }, 20_000)
 
   it("skips a stale changed head before reservation or provider dispatch", async () => {
-    const key = `github-review:stale:${crypto.randomUUID()}`
+    const key = defaultConversationKey(`github-review:stale:${crypto.randomUUID()}`)
     const upstream = mockUpstream(changedHeadSHA)
     const connection = await configureRule(key)
     await deferReviewWake(key)
@@ -224,7 +247,7 @@ describe("GitHub review automation Worker flow", () => {
     expect((await eventLog(key)).filter(item => item.event.type === "assistant")).toHaveLength(0)
     const ledgerID = await runInDurableObject(env.CONVERSATION.getByName(key), async instance =>
       (instance as unknown as { ctx: { id: { toString(): string } } }).ctx.id.toString() + ":github-review")
-    const accounting = await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, runtime) => ({
+    const accounting = await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => ({
       hold: await runtime.storage.get("reservation:" + ledgerID),
       retirement: await runtime.storage.get(`reservation-retired:${JSON.stringify([ledgerID, read.recent[0]?.runID])}`),
     }))
@@ -233,7 +256,7 @@ describe("GitHub review automation Worker flow", () => {
   })
 
   it("releases its granted hold when the head moves before final provider dispatch", async () => {
-    const key = `github-review:post-reserve-stale:${crypto.randomUUID()}`
+    const key = defaultConversationKey(`github-review:post-reserve-stale:${crypto.randomUUID()}`)
     const upstream = mockUpstream(headSHA, { changeHeadOnPullRead: 3 })
     const connection = await configureRule(key)
     await deferReviewWake(key)
@@ -251,7 +274,7 @@ describe("GitHub review automation Worker flow", () => {
       (instance as unknown as { ctx: { id: { toString(): string } } }).ctx.id.toString() + ":github-review")
     const runID = read.recent[0]?.runID
     if (!runID) throw new Error("stale review receipt did not retain its run ID")
-    const accounting = await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, runtime) => ({
+    const accounting = await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => ({
       hold: await runtime.storage.get(`reservation:${ledgerID}`),
       retirement: await runtime.storage.get<{ reason?: string; released?: boolean }>(`reservation-retired:${JSON.stringify([ledgerID, runID])}`),
       source: await runtime.storage.get(`usage-source:${JSON.stringify([ledgerID, "github-review", runID])}`),
@@ -262,7 +285,7 @@ describe("GitHub review automation Worker flow", () => {
   })
 
   it("keeps a provider-uncertain reservation across restart and same-head replay without another call", async () => {
-    const key = `github-review:provider-uncertain:${crypto.randomUUID()}`
+    const key = defaultConversationKey(`github-review:provider-uncertain:${crypto.randomUUID()}`)
     const upstream = mockUpstream(headSHA, { providerThrows: true })
     const connection = await configureRule(key)
     await deferReviewWake(key)
@@ -289,14 +312,103 @@ describe("GitHub review automation Worker flow", () => {
       (instance as unknown as { ctx: { id: { toString(): string } } }).ctx.id.toString() + ":github-review")
     const runID = read.unconfirmed?.runID
     if (!runID) throw new Error("unconfirmed receipt did not retain its run ID")
-    const accounting = await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, runtime) => ({
-      hold: await runtime.storage.get<{ reservationID?: string }>(`reservation:${ledgerID}`),
+    const accounting = await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => ({
+      hold: await runtime.storage.get<{
+        reservationID?: string; costUSD?: number
+        pricing?: { kind?: string; model?: string; priceVersion?: string; worstCaseUSD?: number }
+      }>(`reservation:${ledgerID}`),
       retirement: await runtime.storage.get(`reservation-retired:${JSON.stringify([ledgerID, runID])}`),
       source: await runtime.storage.get(`usage-source:${JSON.stringify([ledgerID, "github-review", runID])}`),
     }))
-    expect(accounting.hold?.reservationID).toBe(runID)
+    expect(accounting.hold).toMatchObject({
+      reservationID: runID, costUSD: 0.003,
+      pricing: {
+        kind: "github-review", model: "openai/fixture-model",
+        priceVersion: "github-review-env-2026-12-18/fixture-model/0.02/-/0.04",
+      },
+    })
     expect(accounting.retirement).toBeUndefined()
     expect(accounting.source).toBeUndefined()
+  }, 20_000)
+
+  it("treats provider usage above the declared caps as unknown and retains the hold", async () => {
+    const key = defaultConversationKey(`github-review:usage-cap:${crypto.randomUUID()}`)
+    const upstream = mockUpstream(headSHA, { providerUsage: { prompt_tokens: 100, completion_tokens: 5_000, total_tokens: 5_100 } })
+    const connection = await configureRule(key)
+    await deferReviewWake(key)
+    expect((await deliver(key, connection, deliveryID())).status).toBe(202)
+    await driveReviewJob(key)
+    const read = await (await api(key, "automation/github/review")).json() as {
+      pending: unknown[]; unconfirmed: { runID: string; status: string } | null
+    }
+    expect(read.pending).toEqual([])
+    expect(read.unconfirmed).toMatchObject({ status: "unconfirmed" })
+    expect(upstream.providerCalls).toHaveLength(1)
+    const ledgerID = await runInDurableObject(env.CONVERSATION.getByName(key), async instance =>
+      (instance as unknown as { ctx: { id: string } }).ctx.id.toString() + ":github-review")
+    const runID = read.unconfirmed?.runID
+    if (!runID) throw new Error("unconfirmed receipt did not retain its run ID")
+    const accounting = await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => ({
+      hold: await runtime.storage.get<{ reservationID?: string; pricing?: { priceVersion?: string } }>(`reservation:${ledgerID}`),
+      source: await runtime.storage.get(`usage-source:${JSON.stringify([ledgerID, "github-review", runID])}`),
+    }))
+    expect(accounting.hold?.reservationID).toBe(runID)
+    expect(accounting.hold?.pricing?.priceVersion).toContain("github-review-env-2026-12-18/fixture-model")
+    expect(accounting.source).toBeUndefined()
+  }, 20_000)
+
+  it("normalizes a pre-upgrade review reservation with no existing hold instead of wedging", async () => {
+    const key = defaultConversationKey(`github-review:legacy-no-hold:${crypto.randomUUID()}`)
+    const upstream = mockUpstream(headSHA)
+    const connection = await configureRule(key)
+    await deferReviewWake(key)
+    expect((await deliver(key, connection, deliveryID())).status).toBe(202)
+    const legacyCost = (140_000 * 0.02 + 4_096 * 0.04) / 1_000_000
+    type LegacyJournal = {
+      pending: Array<{
+        runID: string
+        phase: string
+        reservation?: {
+          config: { model: string; inputUSDPerMillion: number; outputUSDPerMillion: number }
+          costUSD: number
+          pricing?: unknown
+          date?: string
+          dispatchedDate?: string
+        }
+      }>
+    }
+    const legacy = await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, runtime) => {
+      const journal = await runtime.storage.get<LegacyJournal>("githubReviewJournal")
+      const run = journal?.pending[0]
+      if (!journal || !run) throw new Error("Missing queued review")
+      run.phase = "reserving"
+      run.reservation = {
+        config: { model: "fixture-model", inputUSDPerMillion: 0.02, outputUSDPerMillion: 0.04 },
+        costUSD: legacyCost,
+      }
+      await runtime.storage.put("githubReviewJournal", journal)
+      return { runID: run.runID }
+    })
+    await driveReviewJob(key)
+    const read = await (await api(key, "automation/github/review")).json() as {
+      pending: unknown[]; recent: Array<{ runID: string; status: string; reservation?: { id: string } }>
+    }
+    expect(read.pending).toEqual([])
+    expect(read.recent[0]).toMatchObject({ runID: legacy.runID, status: "completed", reservation: { id: legacy.runID } })
+    expect(upstream.providerCalls).toHaveLength(1)
+    const ledgerID = await runInDurableObject(env.CONVERSATION.getByName(key), async instance =>
+      (instance as unknown as { ctx: { id: string } }).ctx.id.toString() + ":github-review")
+    const accounting = await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => ({
+      source: await runtime.storage.get<{ reservedUSD?: number; priceVersion?: string }>(
+        `usage-source:${JSON.stringify([ledgerID, "github-review", legacy.runID])}`),
+      retirement: await runtime.storage.get<{ released?: boolean }>(
+        `reservation-retired:${JSON.stringify([ledgerID, legacy.runID])}`),
+    }))
+    expect(accounting.source).toMatchObject({
+      reservedUSD: 0.003,
+      priceVersion: "github-review-env-2026-12-18/fixture-model/0.02/-/0.04",
+    })
+    expect(accounting.retirement).toMatchObject({ released: true })
   }, 20_000)
 
   it.each([
@@ -304,14 +416,14 @@ describe("GitHub review automation Worker flow", () => {
     ["revoked", "blocked", "source_unavailable"],
     ["budget", "blocked", "budget_denied"],
   ])("blocks a queued review when its %s gate changes", async (gate, status, reason) => {
-    const key = `github-review:${gate}:${crypto.randomUUID()}`
+    const key = defaultConversationKey(`github-review:${gate}:${crypto.randomUUID()}`)
     const upstream = mockUpstream(headSHA, { pullUnavailable: gate === "revoked" })
     const connection = await configureRule(key)
     await deferReviewWake(key)
     expect((await deliver(key, connection, deliveryID())).status).toBe(202)
     if (gate === "paused") expect((await saveRule(key, connection.bindingID, false, 1)).status).toBe(200)
     if (gate === "budget") {
-      const settings = env.SETTINGS.getByName("global")
+      const settings = env.SETTINGS.getByName("tenant:default:agent:default")
       const result = await settings.fetch("https://settings/put", { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ dailyBudgetUSD: 0.00001 }) })
       expect(result.status).toBe(200)

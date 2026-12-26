@@ -222,8 +222,7 @@ async function launch(client: Client, report: Awaited<ReturnType<typeof inspect>
   requireValid(Date.parse(report.expiresAt) > Date.now(), "Grant expired. Renew the original run and slots.")
   const { spawnSync } = await import("node:child_process")
   const env = { ...process.env }
-  delete env.API_TOKEN
-  delete env.MCP_TOKEN
+  for (const name of ["OPERATOR_TOKEN", "API_TOKEN", "MCP_TOKEN", "ABOITEAU_API_KEY"]) delete env[name]
   const child = spawnSync(client, sessionArgs(client, report.url, report.scope), { stdio: "inherit", env, shell: false })
   requireValid(!child.error, "Client unavailable. Check the executable on PATH and the supported CLI version.")
   return child.status ?? 1
@@ -232,7 +231,7 @@ async function launch(client: Client, report: Awaited<ReturnType<typeof inspect>
 function credential() {
   const token = process.env[tokenName]
   requireValid(token && /^[a-zA-Z0-9_-]{32,128}$/.test(token), "Set ABOITEAU_BRANCH_TOKEN to a valid scoped branch grant.")
-  requireValid(token !== process.env.API_TOKEN && token !== process.env.MCP_TOKEN, "Use a branch grant. Never pass operator credentials.")
+  requireValid(token !== process.env.OPERATOR_TOKEN && token !== process.env.API_TOKEN && token !== process.env.MCP_TOKEN, "Use a branch grant. Never pass operator credentials.")
   return token
 }
 

@@ -13,11 +13,8 @@ import {
   type MessageInfo,
   type TurnFailure,
 } from "../messages"
-import { createSseParser } from "../sse"
 import type { ConversationEvent } from "../events"
 import type { ConversationUsage } from "./usage"
-import type { ConversationCheckpoints } from "./checkpoints"
-import type { ConversationControlPlane } from "./control-plane"
 import { errorMessage, mutateConversation, type ConversationTransactionStorage } from "./mutation"
 import type { AdmissionJobs } from "./admissions"
 import type { HarnessSettings } from "../settings"
@@ -27,18 +24,30 @@ import { emitConversationTelemetry, type ConversationTelemetryInput } from "./te
 import { ConversationTurnRetry } from "./turn-retry"
 import type { RepositoryPermissionSummary } from "../repository-inspection"
 import { backend } from "../blood/backend"
-import type { TurnExecutionFailurePlanJson } from "../blood/api-turn-execution"
-import type { ConversationJobKind } from "./jobs"
+import type { TurnExecutionContinuationJson, TurnExecutionFailurePlanJson, TurnExecutionSettlePreludeJson } from "../blood/api-turn-execution"
+import type { ConversationJobKind } from "./job-descriptors"
+import type { TurnFailureReason } from "../turns"
+import { sessionStreamReader, streamReservation, type SessionPoll } from "./session-observation"
+
+export type Observation = { messages: MessageInfo[]; reply: string; settled: boolean; failure: TurnFailure | undefined }
 
 export type PermissionSummary = RepositoryPermissionSummary
 
-const CONSTANTS = backend.turnExecutionConstants()
+type PollObservation = Observation & {
+  pending: PermissionSummary[] | undefined
+  questions: Form[]
+  toolActivityAt: number | undefined
+}
+
+type TurnEvidence =
+  | { messages: MessageInfo[]; reason?: never }
+  | { messages?: never; reason: "turn_timed_out" }
 
 interface StreamOwner {
   token: number
   sessionID: string
   controller: AbortController
-  reader?: ReadableStreamDefaultReader<Uint8Array>
+  reader?: Pick<ReadableStreamDefaultReader<Uint8Array>, "cancel">
   cancelled: boolean
   flight: Promise<void>
 }
@@ -48,18 +57,24 @@ export interface ConversationTurnExecutionOptions {
   storage: ConversationTransactionStorage
   store: ConversationStore
   usage: Pick<ConversationUsage, "refresh" | "recordContext">
-  checkpoints: Pick<ConversationCheckpoints, "capture"> & { verify?: never } |
+  checkpoints: { capture(): Promise<boolean>; verify?: never } |
     { verify(state: ConversationState): Promise<boolean>; capture?: never }
-  controlPlane: Pick<ConversationControlPlane, "pendingForms"> & Partial<Pick<ConversationControlPlane, "applyRepositoryInspectionGrant">>
+  controlPlane: {
+    pendingForms(sessionID: string): Promise<Form[]>
+    applyRepositoryInspectionGrant?(sessionID: string, turnID: string, request: RepositoryPermissionSummary): Promise<boolean>
+  }
   runtime: {
     startup?: import("./startup-context").StartupMetadata
     openStream?(open: (port: ContainerPort) => Promise<Response>): Promise<Response>
-    withClient<T>(fn: (client: ReturnType<typeof makeClient>) => Promise<T>, recoverOnRejection?: boolean): Promise<T>
+    withClient<T>(fn: (client: ReturnType<typeof makeClient>) => Promise<T>, recoverOnRejection?: boolean,
+      poll?: SessionPoll): Promise<T>
   }
   guards: {
     recovering(): boolean
     hasPendingUpgrade(): Promise<boolean>
   }
+  /** Shared control lock; retry claim/dispatch serializes with stop and steer. */
+  withLock?<T>(task: () => Promise<T>): Promise<T>
   delivery: {
     event(event: ConversationEvent, options?: { slack?: boolean }): Promise<void>
     toSlack(event: ConversationEvent): Promise<void>
@@ -74,7 +89,7 @@ export interface ConversationTurnExecutionOptions {
   observeTimeoutMs?: number
   releaseBudgetReservation(reservation: BudgetReservation): Promise<boolean>
   finalReply?(state: ConversationState, text: string, assistantID?: string): Promise<void>
-  workspaceAccess?: Pick<import("./workspace-access").ConversationWorkspaceAccess, "observe">
+  workspaceAccess?: { observe<T extends Observation>(state: ConversationState, observed: T): Promise<T> }
   /** Host lifecycle fence for terminal observation and settlement. The observation is complete before this runs. */
   terminalFence?(state: ConversationState, continueTerminal: () => Promise<boolean>): Promise<boolean>
   waitUntil(promise: Promise<unknown>): void
@@ -86,6 +101,8 @@ export interface ConversationTurnExecutionOptions {
     traceId(): string | undefined
   }
 }
+
+const CONSTANTS = backend.turnExecutionConstants()
 
 type FormRetries = { sessionID: string; forms: Record<string, { attempts: number; nextAttemptAt: number }> }
 
@@ -106,6 +123,7 @@ export class ConversationTurnExecution {
     this.retry = new ConversationTurnRetry({
       conversationID: options.conversationID,
       store: options.store,
+      withLock: options.withLock ?? (task => task()),
       runtime: options.runtime,
       delivery: options.delivery,
       jobs: this.jobs,
@@ -176,12 +194,10 @@ export class ConversationTurnExecution {
       const reader = await this.openStreamReader(owner, openStream)
       if (!reader) return
       owner.reader = reader
-      const decoder = new TextDecoder()
-      const parse = createSseParser((message) => this.recordStreamEvent(owner, message))
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (!this.owns(owner) || done) break
-        parse(decoder.decode(value, { stream: true }))
+      const readChunk = sessionStreamReader(reader, this.options.storage, () => this.owns(owner),
+        message => this.recordStreamEvent(owner, message))
+      while (!await readChunk()) {
+        if (!this.owns(owner)) break
       }
     } catch (error) {
       if (this.owns(owner)) this.streamState = errorMessage(error)
@@ -194,7 +210,7 @@ export class ConversationTurnExecution {
   private async openStreamReader(
     owner: StreamOwner,
     openStream: NonNullable<ConversationTurnExecutionOptions["runtime"]["openStream"]>,
-  ): Promise<ReadableStreamDefaultReader<Uint8Array> | undefined> {
+  ) {
     const settings = await this.options.settings().catch(() => undefined)
     if (!backend.turnExecutionStreamSettingsGate({
       owned: this.owns(owner),
@@ -217,7 +233,7 @@ export class ConversationTurnExecution {
     return response.body.getReader()
   }
 
-  private recordStreamEvent(owner: StreamOwner, message: { event?: string; data?: string }): void {
+  private recordStreamEvent(owner: StreamOwner, message: { event?: string; data?: string }): (() => void) | undefined {
     const plan = backend.turnExecutionStreamEvent({
       event: message.event ?? "",
       data: message.data ?? "",
@@ -225,12 +241,13 @@ export class ConversationTurnExecution {
       sessionID: owner.sessionID,
       seen: Object.fromEntries(this.seenEvents),
     })
-    if (!plan.record) return
+    if (!plan.record) return undefined
     this.seenEvents.set(plan.name, plan.count)
-    if (plan.pump) void this.pumpOnce()
+    if (plan.pump) return () => this.options.waitUntil(this.pumpOnce())
     if (plan.usageRefresh && this.owns(owner)) {
-      this.options.waitUntil(this.options.usage.refresh(owner.sessionID).catch(() => {}))
+      return () => this.options.waitUntil(this.options.usage.refresh(owner.sessionID).catch(() => {}))
     }
+    return undefined
   }
 
   private async finishStream(owner: StreamOwner): Promise<void> {
@@ -238,14 +255,11 @@ export class ConversationTurnExecution {
     this.streamOwner = undefined
     this.streaming = false
     if (owner.cancelled) return
-    const state = await this.options.store.get()
+    const state = { budgetReservation: await streamReservation(this.options.storage, this.options.store) }
     const plan = backend.turnExecutionStreamEndPlan({
       state, sessionID: owner.sessionID, now: Date.now(),
     })
-    if (!plan.schedule) return
-    if (!plan.kind) return
-    if (plan.at === null) return
-    if (!plan.payload) return
+    if (!plan.schedule || !plan.kind || plan.at === null || !plan.payload) return
     await this.jobs.schedule(plan.kind as ConversationJobKind, plan.at, plan.payload)
   }
 
@@ -292,11 +306,7 @@ export class ConversationTurnExecution {
       },
     })
     const continueObservation = () => this.finishObservation(state, sessionID, observed, plan)
-    if (plan.terminal) {
-      return this.options.terminalFence
-        ? this.options.terminalFence(state, continueObservation)
-        : continueObservation()
-    }
+    if (plan.terminal && this.options.terminalFence) return this.options.terminalFence(state, continueObservation)
     return continueObservation()
   }
 
@@ -321,11 +331,11 @@ export class ConversationTurnExecution {
   private async finishObservation(
     state: ConversationState,
     sessionID: string,
-    observed: { messages: MessageInfo[]; pending: PermissionSummary[] | undefined; questions: Form[]; reply: string; failure: TurnFailure | undefined },
-    plan: { emitAssistant: boolean; event: unknown; patch: unknown; pollPermissions: boolean; terminal: boolean },
+    observed: PollObservation,
+    plan: TurnExecutionContinuationJson,
   ): Promise<boolean> {
     if (plan.emitAssistant && plan.event && plan.patch) {
-      await this.options.delivery.event(plan.event as ConversationEvent, { slack: false })
+      await this.options.delivery.event({ type: "assistant", text: observed.reply, turnID: state.turnID }, { slack: false })
       await this.options.store.patch(plan.patch as Partial<ConversationState>)
     }
     // An unavailable list is not an empty authoritative snapshot.
@@ -341,48 +351,35 @@ export class ConversationTurnExecution {
     return false
   }
 
+  /** Rechecking a replaced runtime must never resume a retry or send a prompt. */
+  recheckContext(sessionID: string) { return this.readContext(sessionID, "recheck") }
+
+  private readContext(sessionID: string, poll: "context" | "recheck"): Promise<MessageInfo[]> {
+    return this.options.runtime.withClient(client =>
+      client.session.context({ sessionID }, { signal: AbortSignal.timeout(this.observeTimeout) }),
+    poll === "context", poll) as Promise<MessageInfo[]>
+  }
+
   /** Read the session, its permissions and questions in one bounded poll. */
   private async observe(
-    state: ConversationState,
-    sessionID: string,
-    baseline: string | undefined,
-  ): Promise<{
-    messages: MessageInfo[]
-    pending: PermissionSummary[] | undefined
-    questions: Form[]
-    reply: string
-    settled: boolean
-    failure: TurnFailure | undefined
-    toolActivityAt: number | undefined
-  }> {
+    state: ConversationState, sessionID: string, baseline: string | undefined,
+  ): Promise<PollObservation> {
     const wantsForms = backend.turnExecutionObserveSlackGate({ slack: state.slack ?? null })
     const [messages, pending, questions] = await Promise.all([
-      this.options.runtime.withClient((client) =>
-        client.session.context({ sessionID }, { signal: AbortSignal.timeout(this.observeTimeout) }),
-      ) as Promise<MessageInfo[]>,
+      this.readContext(sessionID, "context"),
       this.options.runtime.withClient((client) =>
         client.permission.list({ sessionID }, { signal: AbortSignal.timeout(this.observeTimeout) }),
-      ).catch(
-        () => undefined,
-      ),
+      true, "permission").catch(() => undefined),
       wantsForms
         ? this.options.controlPlane.pendingForms(sessionID).catch(() => [] as Form[])
         : Promise.resolve([] as Form[]),
     ])
     const values = observeTurnMessages(messages, {
       baseline: baseline ?? null,
-      replyBaseline: state.turnBaseline ?? null,
       runStartedAt: state.runStartedAt,
     })
-    const observation = {
-      messages,
-      pending,
-      questions,
-      reply: values.reply,
-      settled: values.settled,
-      failure: values.failure,
-      toolActivityAt: values.toolActivityAt,
-    }
+    const { reply, settled, failure, toolActivityAt } = values
+    const observation = { messages, pending, questions, reply, settled, failure, toolActivityAt }
     return this.options.workspaceAccess?.observe(state, observation) ?? observation
   }
 
@@ -393,12 +390,12 @@ export class ConversationTurnExecution {
     messages: MessageInfo[],
   ): Promise<boolean> {
     if (!failure) {
-      await this.finishTurn(state, reply, undefined, messages)
+      await this.finishTurn(state, reply, undefined, { messages })
       return true
     }
     const outcome = await this.retry.retry(state, failure, messages)
-    if (outcome === "scheduled") return false
-    await this.finishTurn(state, reply, outcome, messages)
+    if (outcome === "scheduled" || outcome === "superseded") return false
+    await this.finishTurn(state, reply, outcome, { messages })
     return true
   }
 
@@ -426,7 +423,7 @@ export class ConversationTurnExecution {
   }
 
   async finishTimedOutTurn(state: ConversationState, reply: string, failure: TurnFailure): Promise<void> {
-    await this.finishTurn(state, reply, failure)
+    await this.finishTurn(state, reply, failure, { reason: "turn_timed_out" })
   }
 
   async pauseSettlement(message: string): Promise<void> {
@@ -447,7 +444,7 @@ export class ConversationTurnExecution {
     }).catch(() => {})
     if (plan.newlyPaused) {
       if (plan.count) await this.options.delivery.count(plan.count).catch(() => {})
-      if (plan.log) logEvent(plan.log.event, plan.log.fields)
+      if (plan.log) logEvent(plan.log.event, { conversationID: this.options.conversationID, sessionID: current.sessionID })
       if (plan.event) await this.options.delivery.event(plan.event as ConversationEvent).catch(() => {})
     }
   }
@@ -470,24 +467,25 @@ export class ConversationTurnExecution {
     await this.options.delivery.event(plan.event as ConversationEvent).catch(() => {})
   }
 
-  private async finishTurn(state: ConversationState, reply: string, failure?: TurnFailure, messages?: MessageInfo[]): Promise<void> {
-    const run = () => this.settleTurn(state, reply, failure, messages)
+  private async finishTurn(state: ConversationState, reply: string, failure: TurnFailure | undefined, evidence: TurnEvidence): Promise<void> {
+    const run = () => this.settleTurn(state, reply, failure, evidence)
     if (!this.options.tracing) return run()
     const attributes = backend.turnExecutionFinishTracePlan({
-      conversationKey: this.options.conversationKey() ?? null,
+      conversationKey: null,
       state,
       failurePresent: failure !== undefined,
       reply,
       now: Date.now(),
     })
-    return this.options.tracing.settle(attributes, run)
+    const { "conversation.key": _key, ...safeAttributes } = attributes
+    return this.options.tracing.settle(safeAttributes, run)
   }
 
   private async settleTurn(
     state: ConversationState,
     reply: string,
-    failure?: TurnFailure,
-    messages?: MessageInfo[],
+    failure: TurnFailure | undefined,
+    { messages, reason }: TurnEvidence,
   ): Promise<void> {
     await this.options.store.advance("settling")
     const currentTurn = messages ? turnMessages(messages, state.turnBaseline) : []
@@ -510,19 +508,14 @@ export class ConversationTurnExecution {
       state, reply, failure, stopped, terminalID: prelude.terminalAssistantID ?? undefined,
     })
     if (!await this.releaseSettlementBudget(state, failure)) return
-    await this.recordSettlementOutcome({ state, failure, stopped, publicReply, messages })
+    await this.recordSettlementOutcome({ state, failure, stopped, publicReply, messages, reason })
   }
 
   private async continueSettlementAccounting(
     state: ConversationState,
     failure: TurnFailure | undefined,
     messages: MessageInfo[] | undefined,
-    prelude: {
-      pauseTerminalUsage: boolean
-      reportFailureBeforePause: boolean
-      pauseMessage: string | null
-      pauseNoContext: boolean
-    },
+    prelude: TurnExecutionSettlePreludeJson,
   ): Promise<boolean> {
     if (prelude.pauseTerminalUsage) {
       if (failure && prelude.reportFailureBeforePause) {
@@ -582,6 +575,7 @@ export class ConversationTurnExecution {
   }
 
   private async recordSettlementOutcome(input: {
+    reason: TurnFailureReason | undefined
     state: ConversationState; failure: TurnFailure | undefined; stopped: boolean; publicReply: string; messages: MessageInfo[] | undefined
   }): Promise<void> {
     const { state, failure, stopped, publicReply, messages } = input
@@ -590,7 +584,7 @@ export class ConversationTurnExecution {
     })
     await this.options.store.patch(outcome.patch as Partial<ConversationState>)
     if (outcome.settleTurnRecord && state.turnID) {
-      await this.options.store.settleTurnRecord(state.turnID, outcome.failed)
+      await this.options.store.settleTurnRecord(state.turnID, outcome.failed, input.reason ?? "execution_failed")
     }
     if (failure) await this.reportTurnFailure(state, failure, stopped)
     await this.deliverSlackReply(state, publicReply)
@@ -787,9 +781,10 @@ export class ConversationTurnExecution {
 
   private async reportQuestionFailure(error: unknown): Promise<void> {
     // The failing Slack connector must not also handle its own failure event.
-    await this.emitFailurePlan(backend.turnExecutionQuestionFailurePlan({
+    const plan = backend.turnExecutionQuestionFailurePlan({
       conversationID: this.options.conversationID,
       error: errorMessage(error),
-    }))
+    })
+    await this.emitFailurePlan({ ...plan, log: { ...plan.log, fields: { conversationID: this.options.conversationID } } })
   }
 }

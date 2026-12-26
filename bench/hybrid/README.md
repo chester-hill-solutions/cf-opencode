@@ -12,6 +12,26 @@ sh bench/hybrid/run-local.sh storage
 
 Each profile installs its locked dependencies in a fresh temporary directory, binds loopback and writes a JSON receipt there. The script prints the directory and result. Allow enough space for the temporary package installation. The native storage profile needs a platform binary supplied by Stow 0.4.4. The recorded host was macOS arm64 with Node 26.3.1, Bun 1.4.4, Wrangler 4.169.0 and workerd 1.20261127.1. The workers have local fixture bindings and fixed inputs. Use them only with the local runner.
 
+Run `bunx vitest run test/hybrid-file-recovery.test.ts` to check recovery
+between two separate file tool calls in one operation. The first edit
+commits. The second loses contact either before the write or after commit,
+and immediate inspection fails. After Durable Object eviction the test
+reads both receipts. It expects the first edit to stay committed and the
+second to remain unknown until Stow can prove publication. Neither edit
+is sent again. This checks the tool boundary. Resuming a complete program
+or a pending approval needs separate qualification.
+
+For a local test of the native writer across Durable Object evictions, run
+`bunx vitest run test/hybrid-native-recovery.test.ts`. It uses the Worker
+coordinator and grants, Stow workspace operations over emulated R2, and the
+turn usage ledger. A lost publication reply must resolve to the original
+revision after another edit advances the head. A stale input must prevent
+handoff. An unverified result must keep competing writers out until the
+original collector supplies proof. Revocation then discards the output and
+retains usage. The collector and its timestamps are synthetic. This test
+covers durable job recovery only. It cannot establish actual VM starts,
+pricing, interpreter resume or comparative performance.
+
 | Capability | Local proof | Release boundary |
 | --- | --- | --- |
 | OpenCode submit, run, wait, replay | A deterministic provider calls a single read tool. The final answer must equal the stored random fixture value. Resubmitting the operation after a real DO eviction returns the original result with no new tool or model call. | The isolated fixture has no container binding. The conversation profile below covers local public admission. |
@@ -53,6 +73,100 @@ On the qualified Apple Silicon host, set `HYBRID_CHECK_VM=1` to boot a dedicated
 HYBRID_CHECK_IMAGE="$image_id" HYBRID_CHECK_VM=1 HYBRID_RESTART_HARNESS=1 sh bench/hybrid/run-local.sh mixed
 HYBRID_CHECK_IMAGE="$image_id" HYBRID_CHECK_VM=1 HYBRID_LOSE_CHECK_ACK=1 sh bench/hybrid/run-local.sh mixed
 ```
+
+## Independent edit-owner recovery (#464)
+
+[Original SQLite receipt](../../docs/evidence/hybrid-owner-recovery-464.json) ·
+[PGlite lifetime receipt](../../docs/evidence/hybrid-owner-lifetime-464.json).
+From the repository root with frozen root dependencies and both locked
+Stow packages (client and platform binary) in the Bun cache:
+
+```bash
+(
+  set -eu
+  cd bench/hybrid/storage
+  cache="$HOME/.bun/install/cache"
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  env -i PATH="$PATH" HOME="$scratch" bun --no-env-file install --offline \
+    --frozen-lockfile --ignore-scripts --cache-dir "$cache"
+)
+bun --no-env-file --no-install bench/hybrid/storage/owner-recovery.mjs
+(cd bench/hybrid/standalone/pglite && bun --no-env-file install --offline --frozen-lockfile --ignore-scripts)
+bun --no-env-file --no-install bench/hybrid/storage/owner-recovery.mjs --pglite
+bun --no-env-file --no-install test tests/managed-stow-authority.test.ts \
+  tests/managed-stow.test.ts tests/standalone-workspace-ledger.test.ts tests/work-register.test.ts
+```
+
+Run the companion writer controls with both service tests enabled:
+
+```bash
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  ABOITEAU_NATIVE_WRITER_STOW=1 ABOITEAU_NATIVE_WRITER_CANCEL_STOW=1 \
+    ABOITEAU_NATIVE_WRITER_CACHE_ROOT="$PWD/bench/hybrid/storage" \
+    ABOITEAU_NATIVE_WRITER_REPORT="$scratch/writer.json" \
+    ABOITEAU_NATIVE_WRITER_CANCEL_REPORT="$scratch/cancel.json" \
+    node --test bench/hybrid/storage/{native-writer-inspection,workspace,workspace-cancel,workspace-release,workspace-check}.test.mjs
+)
+```
+
+The owner fixture exits nonzero on a missed crash or failed assertion.
+Compare outcomes and identity relationships; synthetic revision IDs and
+the winner of the conditional write race can change. Each cut gets a fresh
+root. The tool owner dies by SIGKILL after the candidate manifest PUT,
+after the conditional head PUT, or after the workspace returns a commit
+but before the plugin receives it. A replacement owner retries the same
+call on the live service. For the two published cases the fixture withholds
+a successful inspection reply; the staged case is naturally unresolved.
+The pending SQLite or PGlite intent must survive unchanged.
+
+With the replacement plugin and ledger still open, kill Stow, reopen the
+same filesystem, verify the managed authority marker and advance the head
+once from a separate client. The result tool must identify the original
+candidate as a conflict, commit or commit respectively without writing.
+Another process replays the terminal receipt without contacting storage.
+The fixture checks exact text and binary bytes, modes, parents, changed
+input and path refusal. It also replays the earlier object race, rejects a
+dropped pagination cursor and keeps incomplete ancestry unknown.
+
+The fourth cut transfers controller generation 1 to 2 after staging,
+immediately before the conditional head PUT. The old handle's dispatch
+and disposal both fail. The write count stays at two and the head stays
+at the parent. Generation 3 recovers a conflict after the competing edit.
+Stow service starts and native writer fences are independent counters.
+
+For the lost reply, request disposal after Stow commits but before the
+tool sees the reply. The next process must find the durable `draining`
+state. Every cut requests disposal during unknown inspection. New claims
+and writes fail, but the original handle can inspect. Only a terminal
+receipt in the ledger transaction releases the binding; the controller
+disconnects after commit. A fresh process replays without connecting.
+This releases workspace access, not candidate bytes or review state (#485).
+
+[Terminal commit rejection (#464)](../../docs/evidence/hybrid-owner-rollback-464.json)
+records the `lost-reply` entry from each command above. After Stow restarts,
+read back the staged original receipt and `released` owner in one transaction.
+As in #457, hold a SQLite shared reader through COMMIT (`SQLITE_BUSY`,
+allow ten seconds) or insert a deferred PGlite foreign-key violation
+(`23503`). The callback must finish and COMMIT must fail. Check the same
+client remains connected and the unresolved intent is unchanged both
+before and after closing and reopening the controller database.
+
+Advance the generation and refuse lookup, disposal and dispatch with the
+old token. The new owner inspects the original candidate, commits the same
+receipt and disconnects once, even with repeated disposal. The count tracks
+controller release, excluding transport replacement during Stow restart.
+Both lookups together issue zero PUTs. Another process replays the receipt
+without a connection. These are known rollbacks, not power-loss tests.
+
+The fixture serializes tool PUTs and handoff on one controller database.
+It assumes exclusive directory ownership and waits for process death
+before reopening. It does not revoke credentials held by another process
+or cancel a request already in flight. Repeat with #457 directory admission
+and migration and #463 runtime interruption before claiming integration.
 
 ## Standalone native Stow process
 
@@ -101,6 +215,30 @@ edit, restarts the OpenCode server and checks the committed revision and
 edit receipt. Its JSON output includes the tested source hashes and the
 scope of its one-turn admission fixture.
 [macOS receipt](../../docs/evidence/hybrid-portable-opencode-macos-2026-12-02.json).
+
+Append `--owner-interruption` for the #464 managed-route cut. The verifier
+kills the local OpenCode server after staging, advances the SQLite fixture
+generation and resumes the outstanding HEAD request with its still-current
+ETag. After a separate edit wins, a new CodeMode prompt in the same restarted
+session must recover the original conflict without any recovery PUTs.
+This measures explicit receipt lookup, not automatic turn resumption, Linux
+PGlite ownership or machine loss.
+
+On Linux with `/usr/bin/flock`, use the same binary and digest with
+`--locked-turn` instead. Install the frozen runtime, storage and
+`bench/hybrid/standalone/pglite` dependencies first. A separate controller
+holds the PGlite directory lock and runs the scoped tools. OpenCode gets only
+the authenticated head, README.md read/edit and edit-result calls. The verifier
+checks missing and incorrect auth, invalid scope, unknown operations and stale
+generations before accepting the receipt.
+
+The verifier saves the paused HEAD request, kills OpenCode, requires a busy
+controller directory, then kills the controller separately. Its successor
+must recover the original intent and handle, reject the captured dispatch
+before the ETag changes, and exclude another controller. The competing edit
+uses a separate writer. The restarted prompt must inspect the retained conflict
+with zero recovery PUTs. This synthetic admission does not qualify automatic
+turn resumption, product accounting or machine loss.
 
 Append `--product` to that command to submit an authenticated message with
 a real budget reservation. The recorded macOS run recovered one turn and one

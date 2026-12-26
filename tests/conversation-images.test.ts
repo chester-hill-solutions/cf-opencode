@@ -55,10 +55,11 @@ function fixture() {
 
 test("qualifies four digest paths and uses the resolved IDs for cold restore, upgrade and rollback", () => {
   const f = fixture()
-  expect(f.verify()).toMatchObject({ current: { id: oldID }, candidate: { id: nextID }, coldRestore: true, upgrade: true, rollback: true })
+  expect(f.verify()).toMatchObject({ current: { id: oldID }, candidate: { id: nextID }, coldRestore: true, midTurnRestore: true, upgrade: true, rollback: true })
   expect(f.pulls).toEqual([oldDigest, nextDigest].flatMap(d => [repo + "base@" + d, repo + "evented@" + d]))
   expect(f.smokes).toEqual([
     ["bash", "scripts/smoke-container.sh", "--existing-image", nextID],
+    ["bash", "scripts/smoke-turn-loss.sh", nextID],
     ["bash", "scripts/smoke-evented-runtime.sh", "1", oldID, nextID],
     ["bash", "scripts/smoke-evented-runtime.sh", "1", nextID, oldID],
   ])
@@ -100,5 +101,9 @@ test("fails closed on an unqualified daemon, additional source files or failed r
     expect(f.pulls).toHaveLength(0)
   }
   expect(smoke.verify).toThrow()
-  expect(smoke.smokes).toHaveLength(1)
+  expect(smoke.smokes).toHaveLength(2)
+  const loss = fixture()
+  loss.state.fail = "smoke-turn-loss"
+  expect(loss.verify).toThrow()
+  expect(loss.smokes).toHaveLength(1)
 })

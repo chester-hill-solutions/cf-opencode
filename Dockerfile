@@ -23,6 +23,8 @@ FROM --platform=$BUILDPLATFORM oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3
 ARG TARGETARCH
 WORKDIR /app/runtime/opencode
 COPY runtime/opencode/package.json runtime/opencode/bun.lock ./
+# The runtime pins the maintained OpenCode core from this vendored tarball.
+COPY runtime/opencode/vendor ./vendor
 # Only the headless simulation backend is used. Keep the release parser,
 # runtime JS and the glibc binaries for the target, outside Bun's cache.
 RUN set -eu; \
@@ -116,6 +118,7 @@ COPY workspace-composite.ts ./workspace-composite.ts
 COPY --from=runtime-deps /app/runtime/opencode/ ./runtime/opencode/
 COPY runtime/opencode/server.ts runtime/opencode/options.ts ./runtime/opencode/
 COPY runtime/opencode/startup/server.ts runtime/opencode/startup/brief.ts ./runtime/opencode/startup/
+COPY runtime/opencode/g1c-fixture/server.ts ./runtime/opencode/g1c-fixture/
 COPY runtime/opencode/harness-feedback ./runtime/opencode/harness-feedback
 COPY runtime/opencode/agent-capabilities ./runtime/opencode/agent-capabilities
 COPY runtime/opencode/repository-inspection/server.ts runtime/opencode/repository-inspection/files.ts ./runtime/opencode/repository-inspection/
@@ -124,6 +127,8 @@ COPY runtime/opencode/crab-browser/server.ts ./runtime/opencode/crab-browser/ser
 # list ships an image that cannot resolve a newly imported module.
 COPY src ./src
 COPY blood/backend/aboiteau_backend.wasm ./blood/backend/aboiteau_backend.wasm
+# Runtime launch guard reuses the checked-in compatibility matrix and lock pins.
+COPY scripts/portability/packages.ts scripts/portability/matrix.json scripts/portability/runtime-guard.ts ./scripts/portability/
 COPY stow-workspace.ts ./stow-workspace.ts
 COPY control-lifecycle.ts ./control-lifecycle.ts
 RUN chmod +x entrypoint.sh

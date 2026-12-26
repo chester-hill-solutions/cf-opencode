@@ -10,7 +10,7 @@ function policyLimits({ dailyBudgetUSD, maxContainers }: AgentPolicyBounds) {
   const slots = maxContainers === 1 ? "Your operator allows one container." : `Choose 1–${maxContainers}.`
   return [
     { key: "dailyBudgetUSD", label: "Daily budget (USD)", min: 0, max: dailyBudgetUSD || 100_000,
-      hint: `${budget} The budget resets at midnight UTC. It can block new requests. Existing reservations and running work can exceed it.` },
+      hint: `${budget} The budget gates new turns and authorized broker or auxiliary calls at worst-case bounds, and resets at midnight UTC. It is not a provider spending cap; running or unpriced usage can exceed it.` },
     { key: "maxContainers", label: "Maximum concurrent containers", min: 1, max: maxContainers,
       hint: `${slots} This affects new containers. Running containers keep their slots.` },
   ] as const

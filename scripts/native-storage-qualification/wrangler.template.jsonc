@@ -1,6 +1,6 @@
 {
   // Copy to a private staging config, replace all placeholders, create a new
-  // empty bucket, then set API_TOKEN and VAULT_MASTER_KEY as Worker secrets.
+  // empty bucket, then set OPERATOR_TOKEN and VAULT_MASTER_KEY as Worker secrets.
   // Do not point this config at production buckets or use production keys.
   "$schema": "../../node_modules/wrangler/config-schema.json",
   "name": "cf-opencode-native-storage-qualification",

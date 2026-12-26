@@ -87,7 +87,7 @@ function fakeContainer(promptFailure = false, counters = { prompts: 0 }) {
 }
 
 async function clearBudgetState(): Promise<void> {
-  const stub = env.SETTINGS.getByName("global")
+  const stub = env.SETTINGS.getByName("tenant:default:agent:default")
   await runInDurableObject(stub, async (_instance, state) => {
     await state.storage.deleteAll()
   })
@@ -165,7 +165,7 @@ describe("Slack failure delivery", () => {
       }
       return { status: response.status, state, prompts: counters.prompts, posts }
     })
-    const usage = await (await env.SETTINGS.getByName("global").fetch("https://settings/usage/today"))
+    const usage = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/usage/today"))
       .json() as { reservedUSD?: number }
 
     expect(result.status).toBe(200)
@@ -180,7 +180,7 @@ describe("Slack failure delivery", () => {
   it("fails closed on a reservation conflict and tells the Slack user", async () => {
     const stub = env.CONVERSATION.getByName("C1:slack-budget-conflict")
     const conversationID = await runInDurableObject(stub, async (_instance, state) => state.id.toString())
-    await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => {
+    await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => {
       await state.storage.put(`usage:2020-01-01:reserve:${conversationID}`, {
         costUSD: 0.1,
         reserved: true,
@@ -269,7 +269,7 @@ describe("Slack failure delivery", () => {
       }
       return { state, status: response.status }
     })
-    const usage = await (await env.SETTINGS.getByName("global").fetch("https://settings/usage/today")).json() as {
+    const usage = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/usage/today")).json() as {
       reservedUSD?: number
       costUSD?: number
     }

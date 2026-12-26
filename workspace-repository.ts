@@ -3,6 +3,7 @@ import { constants, chmodSync, closeSync, createWriteStream, existsSync, fstatSy
 import { chmod, lstat, mkdir, mkdtemp, open, readlink, readdir, realpath, rm } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { randomUUID } from "node:crypto"
+import { gitProxyBaseURL } from "./src/git-clone-env"
 import { pipeline } from "node:stream/promises"
 import {
   parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryReceipt, sameWorkspaceRepositorySelection,
@@ -23,9 +24,11 @@ const environment = {
 type Action = { action: "empty" | "clone" | "copy" | "verify" | "cleanup" | "publish" | "sync"; workspace: string; staging: string; binding: WorkspaceRepositoryBinding; authorization?: string; commits?: SyncCommits; bundle?: string; revision?: WorkspaceRevisionSelection }
 type ActionResult = { baseCommit?: string; sync?: WorkspaceSyncOutcome }
 export type RepositoryCloneEnvironment = Readonly<{
-  GIT_CONFIG_COUNT: "1"
-  GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader"
+  GIT_CONFIG_COUNT: string
+  GIT_CONFIG_KEY_0: string
   GIT_CONFIG_VALUE_0: string
+  GIT_CONFIG_KEY_1?: string
+  GIT_CONFIG_VALUE_1?: string
 }>
 export type RepositoryGitRunner = (args: string[], cwd: string, environment?: RepositoryCloneEnvironment) => Promise<string>
 
@@ -92,11 +95,23 @@ const git: RepositoryGitRunner = (args, cwd, commandEnvironment) => boundedComma
 function syncGit(token?: string): RepositoryGitRunner {
   return (args, cwd) => {
     const fetch = gitSubcommand(args) === "fetch"
-    const auth = fetch && token ? githubAuthorization(token) : undefined
     return boundedCommand([...gitCommand, ...args], cwd, 30_000, {
       ...environment, GIT_ALLOW_PROTOCOL: fetch ? "https" : "",
-      ...(auth ? { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0: auth } : {}),
+      ...(fetch && token ? gitAuthorizationEnvironment(token) : {}),
     })
+  }
+}
+
+/** A scoped gpx_ token routes through the Worker proxy; a GitHub token keeps the old header. */
+function gitAuthorizationEnvironment(token: string): RepositoryCloneEnvironment {
+  if (!/^gpx_[0-9a-f]{64}$/.test(token)) throw conflict()
+  const origin = gitProxyBaseURL()
+  return {
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: `url.${origin}/.insteadOf`,
+    GIT_CONFIG_VALUE_0: "https://github.com/",
+    GIT_CONFIG_KEY_1: `http.${origin}/.extraheader`,
+    GIT_CONFIG_VALUE_1: githubAuthorization(token),
   }
 }
 
@@ -117,7 +132,7 @@ function gitSubcommand(args: string[]): string | undefined {
 }
 
 export function validRepositoryCloneCredential(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9_]{20,255}$/.test(value)
+  return typeof value === "string" && /^gpx_[0-9a-f]{64}$/.test(value)
 }
 
 /**
@@ -142,11 +157,7 @@ function githubAuthorization(authorization: string) {
 function cloneEnvironment(input: Action, binding: WorkspaceRepositoryBinding): RepositoryCloneEnvironment | undefined {
   const token = cloneAuthorization(input, binding)
   if (!token) return undefined
-  return {
-    GIT_CONFIG_COUNT: "1",
-    GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
-    GIT_CONFIG_VALUE_0: githubAuthorization(token),
-  }
+  return gitAuthorizationEnvironment(token)
 }
 
 /** Clone arguments carry only the selected public repository and branch. */
@@ -189,7 +200,7 @@ function publicationGit(token: string): RepositoryGitRunner {
     const push = operation === "push"
     return boundedCommand([...gitCommand, ...args], cwd, 90_000, {
       ...environment, GIT_ALLOW_PROTOCOL: push ? "https" : operation === "fetch" ? "file" : "",
-      ...(push ? { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0: githubAuthorization(token) } : {}),
+      ...(push ? gitAuthorizationEnvironment(token) : {}),
     })
   }
 }
@@ -412,7 +423,7 @@ export class WorkspaceRepositoryHost {
   }
   /** Push the reviewed object from Git metadata that the checkout cannot edit. */
   async publishBranch(revision: WorkspaceRevisionSelection, token: string): Promise<{ commit: string; pushed: boolean }> {
-    if (!/^[A-Za-z0-9_]{20,255}$/.test(token)) throw conflict()
+    if (!validRepositoryCloneCredential(token)) throw conflict()
     const input = this.publicationAction(revision)
     const directory = await mkdtemp("/tmp/aboiteau-publish-")
     try {
@@ -437,7 +448,7 @@ export class WorkspaceRepositoryHost {
   }
   async syncBranch(binding: WorkspaceRepositoryReceipt, commits: SyncCommits, token?: string, signal?: AbortSignal): Promise<WorkspaceSyncOutcome> {
     const receipt = this.boundReceipt(binding), intent = this.intent()
-    if (!intent || (token !== undefined && !/^[A-Za-z0-9_]{20,255}$/.test(token))) throw conflict()
+    if (!intent || (token !== undefined && !validRepositoryCloneCredential(token))) throw conflict()
     const input: Action = { action: "sync", workspace: this.options.workspace, staging: intent.staging, binding: receipt, commits }
     const initial = (await this.options.perform(input)).sync
     if (initial === "dirty" || initial === "changed") return initial

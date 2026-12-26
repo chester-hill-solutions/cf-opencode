@@ -159,6 +159,8 @@ async function intercept(context: BrowserContext) {
     "POST /api/auth/sign-in/email": signInOwner,
     "POST /api/auth/sign-out": route => { state.signedIn = false; return route.fulfill({ json: {} }) },
     ["GET " + AGENT_PREFERENCES_PATH]: preferences,
+    "GET /api/agent/connections/github": route => route.fulfill({ json: { revision: "fixture", connection: null } }),
+    "GET /api/agent/connections/github/code": route => route.fulfill({ json: { revision: "fixture", connection: null } }),
     ["PUT " + AGENT_PREFERENCES_PATH]: preferences,
     ...providerFixtures(state),
     "GET /api/work-run-transfers/results": route => route.fulfill({ json: { results: [] } }),
@@ -394,6 +396,7 @@ async function verifyRecovery(page: Page) {
   await page.goto(origin + "/workspace/?" + query + "&new=1")
   await page.getByText("This Work turn is no longer retained.").waitFor()
   assert.equal(page.url(), origin + "/workspace/?" + query)
+  await page.getByText("Workspace inspection and diagnostics", { exact: true }).press("Enter")
   assert(await page.getByText(linked, { exact: true }).isVisible())
   assert(await recover.isVisible())
   await page.goto(origin + "/workspace/?conversation=tenant:sample:agent:previous:work-123&turn=old-turn&new=1")

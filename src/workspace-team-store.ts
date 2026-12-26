@@ -1,20 +1,30 @@
 import { slackPolicyStore } from "./slack-policy-store"
 import type { Env } from "./env"
-import { generateOpaqueToken, hashOpaqueToken, verifyOpaqueToken } from "@chester-hill-solutions/auth"
+import { assertProductRoles, generateOpaqueToken, hashOpaqueToken, invitationalRolesFor, verifyOpaqueToken } from "@chester-hill-solutions/auth"
+import { canDelegate, hasWorkspacePermission } from "./workspace-permissions"
+import { logEvent } from "./log"
 import { accessResponse } from "./agent-access-grant"
 import type { DelegatedRole, TeamRole, WorkspaceTeam } from "./workspace-team"
 import type { TenancyDatabase } from "./tenancy"
 import type { SettingsEnv } from "./vault"
 import { backend } from "./blood/backend"
 
+// Keep CHS delegation checks and the displayed role matrix in agreement.
+// The single-agent compatibility grant is never a workspace membership.
+const roles = (["owner", "admin", "member"] as const).map((id, index) => ({
+  id, rank: 3 - index,
+  invites: ["admin", "member"].filter(target => canDelegate(id, target)),
+}))
+assertProductRoles(roles)
+
 type Person = { userID: string; email: string; created: number }
 type Member = Person & { role: DelegatedRole; incarnation: string }
-type Invitation = WorkspaceTeam["invitations"][number] & { hash: string; issuer: string; recipient?: string }
+type Invitation = WorkspaceTeam["invitations"][number] & { hash: string; issuer: string; issuerCreated?: number; recipient?: string }
 type Projection = { workspaceName: string; workspaceID: string; ownerID: string | null; created: number; ownerEmail: string | null }
 type Directory = { stamp: string; revision: string; members: Member[]; invitations: Invitation[] }
 type Authority = { who: Person; workspace: Projection; directory: Directory; role?: TeamRole; member?: Member }
 type Input = Record<string, unknown>
-type Context = { storage: DurableObjectStorage; env: SettingsEnv; authority: Authority; body: Input }
+type Context = { db: TenancyDatabase; storage: DurableObjectStorage; env: SettingsEnv; authority: Authority; body: Input }
 
 const team = backend.workspaceTeamConstants()
 
@@ -60,14 +70,26 @@ function view(authority: Authority): WorkspaceTeam {
   }) as WorkspaceTeam
 }
 
+function delegates(role: TeamRole | undefined, target: unknown): target is DelegatedRole {
+  return typeof target === "string" && Boolean(role && invitationalRolesFor(role, roles).includes(target))
+}
+
+function verifiedPerson(db: TenancyDatabase, user: string) {
+  return db.prepare('SELECT id userID, email, created_at created FROM "user" WHERE id=?1 AND email_verified=1').bind(user).first<Person>()
+}
+
 async function authority(storage: DurableObjectStorage, db: TenancyDatabase, tenant: string, user: string | null): Promise<Authority | null> {
   const [workspace, who, saved] = await Promise.all([
     db.prepare(`SELECT t.id workspaceID, t.name workspaceName, t.owner_user_id ownerID, t.created_at created, u.email ownerEmail
       FROM tenants t LEFT JOIN "user" u ON u.id=t.owner_user_id WHERE t.id=?1`).bind(tenant).first<Projection>(),
-    user === null ? Promise.resolve<Person>({ userID: "", email: "", created: 0 }) : db.prepare('SELECT id userID, email, created_at created FROM "user" WHERE id=?1 AND email_verified=1').bind(user).first<Person>(),
+    user === null ? { userID: "", email: "", created: 0 } : verifiedPerson(db, user),
     storage.get<Directory>(team.slot),
   ])
-  if (!workspace) return null
+  if (!workspace || !who) return null
+  return resolveAuthority(workspace, who, saved, user)
+}
+
+function resolveAuthority(workspace: Projection, who: Person, saved: Directory | undefined, user: string | null): Authority | null {
   const plan = backend.workspaceTeamAuthority({
     user,
     workspace,
@@ -78,6 +100,7 @@ async function authority(storage: DurableObjectStorage, db: TenancyDatabase, ten
   const directory = plan.directory as Directory
   const memberIndex = plan.memberIndex ?? -1
   const member = memberIndex >= 0 ? directory.members[memberIndex] : undefined
+  if (member && !delegates("owner", member.role)) return null
   return {
     who: plan.who as Person,
     workspace,
@@ -87,7 +110,9 @@ async function authority(storage: DurableObjectStorage, db: TenancyDatabase, ten
   }
 }
 
-async function commit(ctx: Context) {
+type Change = "invite" | "cancel" | "edit" | "remove" | "accept"
+async function commit(ctx: Context, action: Change, targetID: string, role: DelegatedRole) {
+  const { workspace, who } = ctx.authority
   const revision = crypto.randomUUID()
   const plan = backend.workspaceTeamCommit({
     directory: ctx.authority.directory,
@@ -97,6 +122,9 @@ async function commit(ctx: Context) {
   const directory = plan.directory as Directory
   ctx.authority.directory = directory
   await ctx.storage.put(team.slot, directory)
+  // Only server identifiers and role. Never log request bodies, emails or invitation credentials.
+  logEvent("workspace.membership.changed", { action, workspaceID: workspace.workspaceID,
+    actorID: who.userID || null, targetID, role, revision: directory.revision })
 }
 
 async function invite(ctx: Context) {
@@ -110,10 +138,11 @@ async function invite(ctx: Context) {
     now: Date.now(),
   })
   if (plan.action !== "proceed") return failurePlan(plan)
+  if (!delegates(role, plan.role) || (!who.userID && plan.role !== "admin")) return denied()
   const token = generateOpaqueToken()
   const receipt = { workspaceID: workspace.workspaceID, invitationID: crypto.randomUUID(), expiresAt: Date.now() + team.invitationLifetimeMs }
-  directory.invitations.push({ ...receipt, role: plan.role, issuer: who.userID, email: plan.email, hash: hashOpaqueToken(token) })
-  await commit(ctx)
+  directory.invitations.push({ ...receipt, role: plan.role, issuer: who.userID, issuerCreated: who.created, email: plan.email, hash: hashOpaqueToken(token) })
+  await commit(ctx, "invite", receipt.invitationID, plan.role)
   return accessResponse({ ...receipt, token })
 }
 
@@ -121,8 +150,10 @@ async function cancel(ctx: Context) {
   const { authority: { directory, role }, body } = ctx
   const plan = backend.workspaceTeamCancel({ directory, role, body })
   if (plan.action !== "proceed") return failurePlan(plan)
+  const target = directory.invitations.find(item => item.invitationID === body.invitationID)
+  if (!target || !delegates(role, target.role)) return denied()
   ctx.authority.directory = plan.directory as Directory
-  await commit(ctx)
+  await commit(ctx, "cancel", target.invitationID, target.role)
   return accessResponse(view(ctx.authority))
 }
 
@@ -130,9 +161,13 @@ async function update(ctx: Context, remove: boolean) {
   const { authority: { directory, role }, body } = ctx
   const plan = backend.workspaceTeamUpdate({ directory, role, body, remove })
   if (plan.action !== "proceed" && plan.action !== "edit") return failurePlan(plan)
+  const target = directory.members.find(item => item.userID === body.userID)
+  if (!target || !delegates(role, target.role)) return denied()
   if (plan.action === "proceed") {
     ctx.authority.directory = plan.directory as Directory
+    await commit(ctx, "remove", target.userID, target.role)
   } else {
+    if (!delegates(role, plan.role)) return denied()
     const incarnation = crypto.randomUUID()
     const applied = backend.workspaceTeamUpdateApply({
       directory,
@@ -141,12 +176,12 @@ async function update(ctx: Context, remove: boolean) {
       incarnation,
     })
     ctx.authority.directory = applied.directory as Directory
+    await commit(ctx, "edit", target.userID, plan.role)
   }
-  await commit(ctx)
   return accessResponse(view(ctx.authority))
 }
 
-function validateInvitation(ctx: Context): Response | { index: number } {
+function validateInvitation(ctx: Context): Response | { index: number; target: Invitation } {
   const { authority: { who, workspace, directory }, body } = ctx
   const plan = backend.workspaceTeamInvitation({ who, workspace, directory, body })
   if (plan.action === "throw") return throwBoundary(plan.target, body)
@@ -154,7 +189,17 @@ function validateInvitation(ctx: Context): Response | { index: number } {
   const target = directory.invitations[plan.targetIndex]
   if (!target || !verifyOpaqueToken(plan.token, target.hash)) return denied()
   if (backend.workspaceTeamInactive({ invite: target, now: Date.now() }).inactive) return failure("expired")
-  return { index: plan.targetIndex }
+  return { index: plan.targetIndex, target }
+}
+
+// A pending token is delegated authority. Recheck its issuer even when the
+// directory has not changed (e.g. a verified account was disabled in D1).
+async function currentIssuer({ db, authority: { directory, workspace } }: Context, target: Invitation) {
+  if (target.issuer === "") return workspace.ownerID === null && target.role === "admin"
+  const issuer = await verifiedPerson(db, target.issuer)
+  if (!issuer || (target.issuerCreated !== undefined && issuer.created !== target.issuerCreated)) return false
+  const current = resolveAuthority(workspace, issuer, directory, issuer.userID)
+  return delegates(current?.role, target.role)
 }
 
 async function join(ctx: Context, preview: boolean) {
@@ -170,6 +215,8 @@ async function join(ctx: Context, preview: boolean) {
     preview,
   })
   if (plan.action !== "reply" && plan.action !== "hint") return failurePlan(plan)
+  const { target } = validated
+  if (!target.recipient && !await currentIssuer(ctx, target)) return denied()
   if (plan.action === "reply") return accessResponse(plan.body)
   const hintName = backend.workspaceTeamNames({ id: who.userID }).hintName
   const hintURL = backend.workspaceTeamAction({ action: "index" }).url
@@ -179,6 +226,7 @@ async function join(ctx: Context, preview: boolean) {
     method: "POST", body: JSON.stringify(plan.hintBody),
   })
   if (!hint.ok) return stale()
+  if (backend.workspaceTeamInactive({ invite: target, now: Date.now() }).inactive) return failure("expired")
   const incarnation = crypto.randomUUID()
   const accepted = backend.workspaceTeamJoinAccept({
     who,
@@ -187,7 +235,7 @@ async function join(ctx: Context, preview: boolean) {
     incarnation,
   })
   ctx.authority.directory = accepted.directory as Directory
-  await commit(ctx)
+  await commit(ctx, "accept", who.userID, target.role)
   return accessResponse(plan.body)
 }
 
@@ -205,6 +253,7 @@ async function manage(ctx: Context, action: string) {
   if (plan.action === "join") return join(ctx, plan.preview)
   if (plan.action === "reply") return accessResponse(plan.body)
   if (plan.action === "view") return accessResponse(view(authority))
+  if (!hasWorkspacePermission(authority.role, "members.manage")) return denied()
   if (plan.action === "invite") return invite(ctx)
   if (plan.action === "cancel") return cancel(ctx)
   if (plan.action === "update") return update(ctx, plan.remove)
@@ -265,5 +314,5 @@ async function serveDirectory(target: { db: TenancyDatabase; storage: DurableObj
     })
   }
   if (!auth) return failure("denied")
-  return manage({ storage, authority: auth, body, env }, action)
+  return manage({ db, storage, authority: auth, body, env }, action)
 }

@@ -73,7 +73,8 @@ pub struct MemoryActionOut {
     text: str
     user: Option<str>
     by: Option<str>
-    index: Option<f64>
+    index: Option<f64>,
+    expectedId: Option<str>
 }
 
 pub const USER_ERROR: str = "I don't know who you are in Slack, so I can't keep a personal note."
@@ -382,7 +383,7 @@ pub fn memory_render_value(input: MemoryRenderInput) -> str {
 
 /// Parse the memory route body into remember/forget actions.
 pub fn parse_memory_action_value(input: [u8]) -> MemoryActionOut {
-    let invalid = MemoryActionOut { valid: false, action: "", scope: "", text: "", user: .None, by: .None, index: .None }
+    let invalid = MemoryActionOut { valid: false, action: "", scope: "", text: "", user: .None, by: .None, index: .None, expectedId: .None }
     let root = std.json.Cursor.new(input)
     if (root.kind() ?? .Null) != .Object { return invalid }
     let scope = match cursor_string(root, "scope") {
@@ -397,8 +398,11 @@ pub fn parse_memory_action_value(input: [u8]) -> MemoryActionOut {
             .Some(v) => v,
             .None => { return invalid }
         }
-        return MemoryActionOut { valid: true, action: "remember", scope, text, user, by, index: .None }
+        return MemoryActionOut { valid: true, action: "remember", scope, text, user, by, index: .None, expectedId: .None }
     }
+    if (cursor_string(root, "action") ?? "") != "forget" { return invalid }
+    let expected = cursor_string(root, "expectedId") ?? ""
+    if expected.len() == 0 { return invalid }
     let index: Option<f64> = match cursor_field(root, "index") {
         .Some(v) => match cursor_safe_integer(v) {
             .Some(n) => if n > 0.0 { .Some(n) } else { .None },
@@ -409,7 +413,7 @@ pub fn parse_memory_action_value(input: [u8]) -> MemoryActionOut {
     match index {
         .Some(value) => {
             if value <= 0.0 { return invalid }
-            MemoryActionOut { valid: true, action: "forget", scope, text: "", user, by, index: .Some(value) }
+            MemoryActionOut { valid: true, action: "forget", scope, text: "", user, by, index: .Some(value), expectedId: .Some(expected) }
         },
         .None => invalid,
     }

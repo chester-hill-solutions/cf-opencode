@@ -7,7 +7,7 @@ export interface WorkspaceProjectSetupConfig { collectorID: string; approval: Wo
 export function workspaceProjectSetupConfig(env: Env): WorkspaceProjectSetupConfig | undefined {
   const { CHECK_COLLECTOR_TOKEN: token, CHECK_COLLECTOR_ID: collectorID, CHECK_PROJECT_SETUP_APPROVAL: value } = env
   if (!token || !collectorID || !value) return
-  const aliases = token === env.API_TOKEN || token === env.MCP_TOKEN
+  const aliases = token === env.OPERATOR_TOKEN
   if (!backend.workspaceSetupPolicy(token, aliases, collectorID, new TextEncoder().encode(value).byteLength)) return
   try {
     const approval = parseWorkspaceProjectSetupApproval(JSON.parse(value))

@@ -201,7 +201,7 @@ if (import.meta.main) {
     if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) throw new Error("Private operator secrets file required")
     const secret = object(JSON.parse(await readFile(path, "utf8"))), spec = object(JSON.parse(await readFile(resolve(flags.get("--config") ?? ""), "utf8")))
     const out = resolve(flags.get("--out") ?? ""); await mkdir(out, { mode: 0o700 })
-    const result = await qualifySlackWorkspaceCanary({ ...spec, apiToken: secret.API_TOKEN, signingSecret: secret.SLACK_SIGNING_SECRET,
+    const result = await qualifySlackWorkspaceCanary({ ...spec, apiToken: secret.OPERATOR_TOKEN, signingSecret: secret.SLACK_SIGNING_SECRET,
       evidence: async (name, value) => writeFile(resolve(out, name + ".json"), JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 }),
     } as QualificationOptions)
     console.log(JSON.stringify(result))

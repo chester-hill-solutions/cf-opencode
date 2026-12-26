@@ -48,7 +48,7 @@ After the current branch passes its checks, prepare the fixed DO with an authent
 ```sh
 BENCH_IDLE=1 \
 HARNESS_URL=https://<unique-staging-worker>.<account>.workers.dev \
-API_TOKEN=<fresh-staging-token> \
+OPERATOR_TOKEN=<fresh-staging-token> \
 bun run bench/measure.ts lifecycle-idle-qualification
 ```
 

@@ -5,7 +5,8 @@ import { chromium, type Browser, type Download, type Page, type Route } from "pl
 import { agentKeyPrefix, conversationKey } from "../src/tenancy"
 import { workspaceOfflineSetupEvidence } from "../src/workspace-offline-setup-report"
 import { workspacePatchFilename, workspacePatchHeader } from "../src/workspace-patch"
-import type { PublicationReceipt } from "../src/workspace-publication-contract"
+import { sourceCheckpointSHA256, WORKSPACE_SOURCE_CHECKPOINT, type SourceCheckpointStatus } from "../src/workspace-source-checkpoint"
+import type { DraftRejectionStatus, PublicationReceipt } from "../src/workspace-publication-contract"
 import { formatWorkspaceReviewSummary } from "../src/workspace-review-summary"
 import type { WorkspaceReview, WorkspaceReviewCheck } from "../src/workspace-review"
 import type { WorkspaceRepositoryBinding, WorkspaceRepositorySelection } from "../src/workspace-repository"
@@ -45,7 +46,8 @@ function receipt(requestID: string): PublicationReceipt {
 }
 
 function fixture() {
-  const publications: Array<Partial<PublicationAttempt>> = []
+  type PublicationInput = Partial<PublicationAttempt> & { resolveDraftRejection?: true }
+  const publications: PublicationInput[] = []
   const bindings: WorkspaceRepositorySelection[] = []
   const workRequests: string[] = []
   const chosen = new Map<string, WorkspaceRepositoryBinding>()
@@ -53,14 +55,21 @@ function fixture() {
   const status = {
     blocked: undefined as string | undefined,
     selection: selection as WorkspaceRevisionSelection | null,
-    pending: null as PublicationAttempt | null,
+    pending: null as (PublicationAttempt & { draftRejection?: DraftRejectionStatus }) | null,
     publication: null as PublicationReceipt | null,
   }
 
   function publish(route: Route) {
     if (route.request().method() === "GET") return route.fulfill({ json: status })
-    const input = route.request().postDataJSON() as PublicationAttempt
+    const input = route.request().postDataJSON() as PublicationAttempt & PublicationInput
     publications.push(input)
+    if (input.resolveDraftRejection === true) {
+      assert.equal(status.pending?.requestID, input.requestID)
+      assert.equal(status.pending?.draftRejection, 403)
+      status.pending = null
+      status.selection = { ...selection, remoteHead: selection.commit }
+      return route.fulfill({ json: { requestID: input.requestID, draftRejectionResolved: true } })
+    }
     if (losesCompletedReceipt) {
       status.publication = receipt(input.requestID)
       status.selection = { ...selection, remoteHead: selection.commit }
@@ -90,7 +99,8 @@ function fixture() {
   function authenticate(route: Route, path: string) {
     const request = route.request()
     assert.equal(request.headers().authorization, undefined)
-    if (path === "/api/session") return route.fulfill({ json: { user, session: { id: "review-fixture-session" }, csrfToken, binding: agent } })
+    if (path === "/api/session") return route.fulfill({ json: { user, session: { id: "review-fixture-session" }, csrfToken, binding: agent,
+      agents: [{ ...agent, name: "Fixture", role: "owner", personal: true, slack: false }] } })
     if (request.method() !== "GET") assert.equal(request.headers()["x-csrf-token"], csrfToken)
     if (path === "/api/usage") return route.fulfill({ json: { date: "2026-11-24", costUSD: 0, reservedUSD: 0, admittedUSD: 0, budgetUSD: 1 } })
     if (path === "/api/agent/preferences") return route.fulfill({ json: { workspaceRepo: "", workspaceBranch: "main" } })
@@ -143,6 +153,9 @@ async function readOnlyPublication(page: Page, set: Fixture) {
   set.status.publication = receipt(crypto.randomUUID())
   await openReview(page)
   await page.getByText(/Ask your operator about GitHub access/).waitFor()
+  const access = page.getByRole("link", { name: "Check GitHub access in Settings" })
+  assert.equal(await access.getAttribute("href"), "/settings/#github")
+  assert.equal(await access.getAttribute("target"), "_blank")
   await page.getByRole("link", { name: "Draft pull request #42" }).waitFor()
   const publish = button(page, "Publish draft pull request")
   const command = page.getByRole("textbox", { name: "Slack publish command" })
@@ -154,6 +167,7 @@ async function readOnlyPublication(page: Page, set: Fixture) {
   set.status.blocked = "FUTURE_RESTRICTION"
   await button(page, "Refresh review").click()
   await page.getByText(/Publishing is unavailable. Refresh Review/).waitFor()
+  assert(await access.isHidden())
   assert(await publish.isDisabled())
   assert(await command.isHidden())
 
@@ -265,6 +279,32 @@ async function staleAndRefRecreation(page: Page, set: Fixture) {
   await button(page, "Refresh review").click()
   await button(page, "Publish draft pull request").waitFor()
   assert.equal(set.publications.length, 0)
+}
+
+async function resolvesRejectedDraft(page: Page, set: Fixture) {
+  const requestID = crypto.randomUUID()
+  set.status.pending = { requestID, revision: selection, draftRejection: 403 }
+  set.status.selection = null
+
+  await openReview(page)
+  await page.getByText(/refused the draft pull request/).waitFor()
+  const end = button(page, "End failed publication attempt")
+  assert(await end.isEnabled())
+  assert(await button(page, "Retry publication").isHidden())
+  assert(await button(page, "Publish draft pull request").isHidden())
+  assert.equal(set.publications.length, 0)
+  if (process.env.WORK_REVIEW_SCREENSHOTS) await page.locator(".work-publication").screenshot({
+    path: resolve(process.env.WORK_REVIEW_SCREENSHOTS, "rejected-draft-" + page.viewportSize()?.width + ".png"),
+  })
+  await end.press("Enter")
+  await page.getByText(/The pushed branch remains on GitHub/).waitFor()
+  assert.deepEqual(set.publications, [{ requestID, resolveDraftRejection: true }])
+  assert(await button(page, "Publish draft pull request").isHidden())
+
+  await button(page, "Refresh review").click()
+  await button(page, "Publish draft pull request").waitFor()
+  assert.equal(set.publications.length, 1)
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
 }
 
 async function readDownload(page: Page, label: string, filename: string) {
@@ -473,6 +513,123 @@ const diffText = [
   "\\ No newline at end of file", "",
 ].join("\n")
 
+async function checkpointFixture(page: Page) {
+  const { base, commit, tree } = selection
+  const patch = workspacePatchHeader(combination.repository, { base, commit, tree }, Buffer.byteLength(diffText)) + diffText
+  const bytes = new TextEncoder().encode(patch)
+  const sha256 = await sourceCheckpointSHA256(bytes)
+  const recovery: SourceCheckpointStatus = {
+    workspaceCheckpointAt: null, checkpointPending: true, workspaceFailure: null, source: null, sourceFailure: null,
+    sourceRestoreFailure: null, sourceRestoreFailureRecord: null, activityAfterCapture: null,
+  }
+  const downloads: Download[] = []
+  let requests = 0
+  page.on("download", download => downloads.push(download))
+  await page.route(origin + "/api/**", route => {
+    const request = route.request(), url = new URL(request.url())
+    assert.equal(request.method(), "GET", "Inspecting recovery must not mutate the workspace.")
+    assert.equal(request.headers().authorization, undefined)
+    if (url.pathname === conversationPath + "/turns") return route.fulfill({
+      json: { ...emptyWork, sessionID: "ses_fixture", slackConnected: true, sourceRecovery: recovery },
+    })
+    if (url.pathname === conversationPath + "/workspace/review") return route.fulfill({ json: { ...review, head: null } })
+    if (url.pathname !== conversationPath + WORKSPACE_SOURCE_CHECKPOINT + "/patch") return route.fallback()
+    assert.deepEqual([...url.searchParams], [["sha256", sha256]])
+    // Equal length, different digest on the first request.
+    const body = ++requests === 1 ? patch.replace("1250", "1251") : patch
+    return route.fulfill({ contentType: "application/octet-stream", body })
+  })
+  function savedSource() {
+    recovery.source = { bindingID, base, commit, tree, sha256, bytes: bytes.byteLength, capturedAt: observedAt }
+    recovery.activityAfterCapture = true
+    recovery.sourceFailure = { phase: "source", reason: "timeout", at: observedAt + 60_000 }
+    recovery.workspaceFailure = { phase: "workspace", reason: "size_limit", at: observedAt + 120_000 }
+    recovery.sourceRestoreFailure = "conflict"
+    recovery.sourceRestoreFailureRecord = { schemaVersion: 1, reason: "conflict", at: observedAt + 180_000 }
+  }
+  return { recovery, savedSource, patch, downloads, requests: () => requests }
+}
+
+const recoveryPanel = (page: Page) => page.getByRole("region", { name: "Workspace recovery", exact: true })
+const sourceDownload = "Download checkpoint source"
+
+async function checkCheckpointPanel(page: Page, state: "missing" | "saved" | "cleared") {
+  const panel = recoveryPanel(page)
+  const grid = panel.locator("dl.inspection-grid")
+  const field = (name: string) => grid.getByText(name, { exact: true }).locator("..").locator("dd")
+  const source = field("Verified source checkpoint")
+  const full = field("Full workspace checkpoint")
+  await source.waitFor()
+  if (state !== "cleared") {
+    assert(await full.isVisible(), "A pending full workspace checkpoint must be separate from verified source.")
+    assert.equal(await full.locator('[data-tone="busy"]').innerText(), "Pending")
+  } else {
+    assert.equal(await full.count(), 0)
+    assert.equal(await grid.getByText("Pending", { exact: true }).count(), 0)
+  }
+  assert.equal(await panel.getByText(/Capturing checkpoint/).count(), 0)
+  if (state === "missing") {
+    assert.equal(await source.innerText(), "Unavailable")
+    assert.equal(await button(page, sourceDownload).count(), 0)
+  } else {
+    assert.equal(await source.locator("time").getAttribute("datetime"), new Date(observedAt).toISOString())
+    assert.equal(await field("Required base commit").locator("code").getAttribute("title"), selection.base)
+    assert.match(await field("Source coverage").innerText(), /Turn activity was recorded after this checkpoint/)
+    assert.match(await field("Latest source capture").innerText(), /Source capture timed out/)
+    assert.match(await field("Full checkpoint failure").innerText(), /Workspace capture exceeded the size limit/)
+    if (state === "saved") {
+      const labels = await grid.locator("dt").allInnerTexts()
+      assert(labels.indexOf("Full workspace checkpoint") > labels.indexOf("Full checkpoint failure"))
+    }
+    await panel.getByText("Source recovery blocked", { exact: true }).waitFor()
+    await panel.getByText(/The restored workspace conflicts with the source checkpoint/).waitFor()
+    assert(await button(page, sourceDownload).isEnabled())
+  }
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  if (process.env.WORK_REVIEW_SCREENSHOTS) await panel.screenshot({
+    path: resolve(process.env.WORK_REVIEW_SCREENSHOTS, `checkpoint-${state}-${page.viewportSize()?.width}.png`),
+  })
+}
+
+async function pendingCheckpoint(page: Page, set: Fixture) {
+  const source = await checkpointFixture(page)
+  set.status.selection = null
+  await openReview(page)
+  await page.getByRole("heading", { name: "Observed head unavailable" }).waitFor()
+  assert(await button(page, "Download patch").isHidden())
+  assert(await button(page, "Publish draft pull request").isHidden())
+  await checkCheckpointPanel(page, "missing")
+
+  const refresh = button(page, "Refresh status")
+  source.savedSource()
+  await refresh.press("Enter")
+  await button(page, sourceDownload).waitFor()
+  await checkCheckpointPanel(page, "saved")
+  await button(page, "Copy base commit " + selection.base.slice(0, 7)).click()
+  await button(page, "Base commit copied").waitFor()
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), selection.base)
+  assert.equal(source.requests(), 0)
+  assert.equal(source.downloads.length, 0)
+
+  await button(page, sourceDownload).click()
+  const mismatch = recoveryPanel(page).getByRole("alert")
+  await mismatch.waitFor()
+  assert.equal(await mismatch.innerText(), "Source checkpoint digest mismatch.")
+  assert.equal(source.requests(), 1)
+  assert.equal(source.downloads.length, 0)
+  assert.equal(await readDownload(page, sourceDownload, workspacePatchFilename(selection.commit)), source.patch)
+  await mismatch.waitFor({ state: "detached" })
+
+  source.recovery.checkpointPending = false
+  await refresh.press("Enter")
+  await recoveryPanel(page).getByText("Full workspace checkpoint", { exact: true }).waitFor({ state: "detached" })
+  assert(await refresh.evaluate(node => node === document.activeElement))
+  await checkCheckpointPanel(page, "cleared")
+  assert.equal(source.requests(), 2)
+  assert.equal(source.downloads.length, 1)
+  assert.equal(set.workRequests.length + set.publications.length + set.bindings.length, 0)
+}
+
 function diffFixture(page: Page) {
   const { base, commit, tree } = selection
   const revision = { base, commit, tree }
@@ -610,10 +767,13 @@ try {
   await scenario(browser, recoverPublication)
   await scenario(browser, readLostCompletion)
   await scenario(browser, staleAndRefRecreation)
+  await scenario(browser, resolvesRejectedDraft, 320)
+  await scenario(browser, resolvesRejectedDraft, 1240)
   await scenario(browser, downloadsExactReviewHandoff)
   await scenario(browser, downloadsExactReviewHandoff, 1240)
   await scenario(browser, cancelsObsoleteReviewDownloads)
   await scenario(browser, cancelsObsoleteReviewDownloads, 1240)
   for (const width of [1240, 375, 320]) await scenario(browser, previewDiff, width)
   await scenario(browser, unavailableDiff)
+  for (const width of [320, 1280]) await scenario(browser, pendingCheckpoint, width)
 } finally { await browser.close() }

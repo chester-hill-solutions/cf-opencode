@@ -1,5 +1,7 @@
 import { env, runInDurableObject } from "cloudflare:test"
 import { beforeAll, describe, expect, it } from "vitest"
+// Resolve the real MCP module during fixture loading so the first request measures the route.
+import "agents/mcp"
 import worker from "../src/index"
 import { inspect } from "../integrations/harness/connect"
 import type { Env } from "../src/env"
@@ -21,7 +23,7 @@ const order = { slot: "tests", goal: "Add tests", acceptanceCriteria: "All tests
 
 function runtime(grants: unknown[] = [grant], overrides: Partial<Env> = {}): Env {
   return {
-    TENANCY_MODE: "strict", WORKSPACE_PINNED_STARTS: "true", BRANCH_MCP_GRANTS: JSON.stringify(grants),
+    WORKSPACE_PINNED_STARTS: "true", BRANCH_MCP_GRANTS: JSON.stringify(grants),
     CONVERSATION: env.CONVERSATION, SETTINGS: env.SETTINGS, TENANCY: env.TENANCY, ...overrides,
   } as unknown as Env
 }
@@ -34,12 +36,21 @@ function rpc(bindings: Env, params?: unknown, bearer = token) {
   }), bindings, ctx)
 }
 
-async function call(name: string, args: unknown, bindings = runtime(), bearer = token) {
-  const response = await rpc(bindings, { name, arguments: args }, bearer)
+async function rpcResult(response: Response) {
   const raw = await response.text()
-  expect(response.status, raw).toBe(200)
-  const body = JSON.parse(raw.split("\n").find(line => line.startsWith("data: "))?.slice(6) ?? raw)
-  return body.result ?? body.error
+  expect(response.status).toBe(200)
+  let body
+  try {
+    body = JSON.parse(raw.split("\n").find(line => line.startsWith("data: "))?.slice(6) ?? raw)
+  } catch {
+    throw new Error("Invalid branch MCP response")
+  }
+  if (body?.error !== undefined || !body?.result) throw new Error("Expected a branch MCP result without a JSON-RPC error")
+  return body.result
+}
+
+async function call(name: string, args: unknown, bindings = runtime(), bearer = token) {
+  return rpcResult(await rpc(bindings, { name, arguments: args }, bearer))
 }
 
 describe("scoped branch delegation", () => {
@@ -60,9 +71,8 @@ describe("scoped branch delegation", () => {
     expect((await rpc(runtime([grant, inconsistent]))).status).toBe(401)
     expect((await rpc(runtime([{ ...grant, expectedBaseCommit: undefined }]))).status).toBe(503)
     expect((await rpc(runtime([{ ...grant, expiresAt: new Date(0).toISOString() }]))).status).toBe(401)
-    expect((await rpc(runtime([grant], { API_TOKEN: token }))).status).toBe(401)
-    expect((await rpc(runtime([grant], { MCP_TOKEN: token }))).status).toBe(401)
-    expect((await rpc(runtime([grant], { TENANCY_MODE: "legacy" }))).status).toBe(503)
+    expect((await rpc(runtime([grant], { OPERATOR_TOKEN: token }))).status).toBe(401)
+    expect((await rpc(runtime([grant], { TENANCY: undefined }))).status).toBe(503)
     expect((await rpc(runtime([{ ...grant, tenantID: "other" }]))).status).toBe(403)
     expect((await rpc(runtime([{ ...grant, baseBranch: "../bad" }]))).status).toBe(503)
   })
@@ -89,22 +99,53 @@ describe("scoped branch delegation", () => {
     }))
   })
 
-  it("lists only scoped tools and rejects slot, turn and repository overrides", async () => {
-    const response = await rpc(runtime())
-    const raw = await response.text()
-    expect(response.status, raw).toBe(200)
-    const tools = JSON.parse(raw.split("\n").find(line => line.startsWith("data: "))?.slice(6) ?? raw).result.tools
+  it("lists only scoped tools", async () => {
+    const bindings = runtime([{ ...grant, runID: crypto.randomUUID() }])
+    const { tools } = await rpcResult(await rpc(bindings))
     expect(tools.map((tool: { name: string }) => tool.name).sort()).toEqual([
       "branch_status", "cancel_branch", "list_branches", "read_branch", "start_branch",
     ])
-    const result = await call("list_branches", {})
+  })
+
+  it("lists the granted branches and pin without exposing credentials", async () => {
+    const active = { ...grant, runID: crypto.randomUUID() }
+    const result = await call("list_branches", {}, runtime([active]))
+    const serialized = JSON.stringify(result)
+    expect(serialized.includes(active.tokenSHA256)).toBe(false)
+    expect(serialized.includes(token)).toBe(false)
+    expect(result.structuredContent.runID).toBe(active.runID)
+    expect(result.structuredContent.repository).toBe(active.repository)
+    expect(result.structuredContent.baseBranch).toBe(active.baseBranch)
+    expect(result.structuredContent.expiresAt).toBe(active.expiresAt)
     expect(result.structuredContent.branches).toHaveLength(2)
-    expect(result.structuredContent.expectedBaseCommit).toBe(grant.expectedBaseCommit)
-    expect(JSON.stringify(result)).not.toContain(grant.tokenSHA256)
-    expect((await call("start_branch", { ...order, slot: "admin" })).isError).toBe(true)
-    expect((await call("start_branch", { ...order, repository: "https://github.com/example/other" })).structuredContent).toBeUndefined()
-    expect((await call("cancel_branch", { slot: "tests", turnID: "../other" })).structuredContent).toBeUndefined()
-    expect((await call("branch_status", { slot: "tests" })).structuredContent.status).toBe("unused")
+    expect(result.structuredContent.branches.map((branch: { slot: string }) => branch.slot).sort()).toEqual([...active.slots].sort())
+    expect(result.structuredContent.expectedBaseCommit).toBe(active.expectedBaseCommit)
+  })
+
+  it("rejects slot, repository and turn overrides without using the grant", async () => {
+    const bindings = runtime([{ ...grant, runID: crypto.randomUUID() }])
+    for (const { label, tool, args } of [
+      { label: "slot override", tool: "start_branch", args: { ...order, slot: "admin" } },
+      { label: "repository override", tool: "start_branch", args: { ...order, repository: "https://github.com/example/other" } },
+      { label: "turn override", tool: "cancel_branch", args: { slot: "tests", turnID: "../other" } },
+    ]) {
+      const denied = await call(tool, args, bindings)
+      expect(denied.isError, label).toBe(true)
+      expect(denied.structuredContent, label).toBeUndefined()
+    }
+    expect((await call("branch_status", { slot: "tests" }, bindings)).structuredContent.status).toBe("unused")
+  })
+
+  it("restricts new pinned starts after grant verification while keeping existing receipts available", async () => {
+    const active = [{ ...grant, runID: crypto.randomUUID() }]
+    const denied = runtime(active, { WORKSPACE_FEATURE_FLAGS: '{"other":{"pinnedStarts":true}}' })
+    expect((await call("start_branch", order, denied)).isError).toBe(true)
+    expect((await call("branch_status", { slot: "tests" }, denied)).structuredContent.status).toBe("unused")
+    const allowed = runtime(active, { WORKSPACE_FEATURE_FLAGS: '{"branches":{"pinnedStarts":true}}' })
+    const { structuredContent } = await call("start_branch", order, allowed)
+    const turnID = structuredContent.turn.id
+    expect((await call("branch_status", { slot: "tests" }, denied)).structuredContent.turn.id).toBe(turnID)
+    expect((await call("cancel_branch", { slot: "tests", turnID }, denied)).structuredContent.ok).toBe(true)
   })
 
   it("keeps unrelated follow-ups private and refuses to replace a pruned turn", async () => {
@@ -136,11 +177,11 @@ describe("scoped branch delegation", () => {
     const [one, retry, sibling] = await Promise.all([
       call("start_branch", order), call("start_branch", order), call("start_branch", { ...order, slot: "docs" }),
     ])
-    expect(one.structuredContent, JSON.stringify(one)).toMatchObject({ status: "claimed", turn: { state: "queued" } })
+    expect(one.structuredContent).toMatchObject({ status: "claimed", turn: { state: "queued" } })
     const { turn, workURL, workingBranch } = one.structuredContent
     expect(retry.structuredContent.turn.id).toBe(turn.id)
     expect(sibling.structuredContent.workingBranch).not.toBe(workingBranch)
-    expect(workURL).not.toContain(token)
+    expect(workURL.includes(token)).toBe(false)
     const key = new URL(workURL).searchParams.get("conversation") ?? ""
     expect(key).toMatch(/^tenant:branches:agent:builder:branch:/)
     const stub = env.CONVERSATION.getByName(key)

@@ -118,6 +118,15 @@ describe("native execution usage journal", () => {
     expect(fixture.batchReads()).toBe(1)
   })
 
+  it("returns only the request bound to the exact owning turn", async () => {
+    const fixture = memoryStorage()
+    const usage = new NativeExecutionUsage(fixture.storage)
+    const turn = owner("turn_usage_binding")
+    await usage.record(turn, "req_bound", { state: "pending" })
+    expect(await usage.getRequestBinding(turn.turnID)).toEqual({ owner: turn, requestID: "req_bound" })
+    expect(await usage.getRequestBinding("turn_without_binding")).toBeUndefined()
+  })
+
   it("rejects malformed samples, invalid times or hashes, and corrupt stored rows", async () => {
     const fixture = memoryStorage()
     const usage = new NativeExecutionUsage(fixture.storage)

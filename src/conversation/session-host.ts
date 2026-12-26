@@ -8,6 +8,8 @@ import { backend } from "../blood/backend"
 
 /** Selected by the host at construction. HTTP callers cannot switch the owner of a session. */
 export interface EmbeddedSessionHost {
+  /** Server-pinned identity for alarm wakes without a forwarded request. */
+  conversationKey?: string
   harness: {
     use: UseSession
     submit(text: string, options: { session: string; operationId: string }): Promise<{ session: string; operationId: string }>
@@ -15,6 +17,20 @@ export interface EmbeddedSessionHost {
   /** Verify the workspace revision persisted by the tools before returning success. */
   capture(state: ConversationState): Promise<boolean>
   nativeChecks?: EmbeddedNativeChecks
+  /** In-process only. Never install this through the container agent-tool bridge. */
+  installSlackHistory?: (plugin: import("./slack-retrieval").SlackHistoryPlugin) => void
+}
+
+export function sessionKey(ctx: DurableObjectState, embedded?: EmbeddedSessionHost) {
+  return ctx.id.name ?? embedded?.conversationKey
+}
+
+export const dispatchPromptID = (operationID: string) => backend.sessionHostNativeSubmit({ operationID }).messageId
+
+export function embeddedHistory(host: Pick<EmbeddedSessionHost, "installSlackHistory"> | undefined,
+  storage: DurableObjectStorage, env: import("../env").Env) {
+  if (!host?.installSlackHistory) return
+  return { storage, env, install: host.installSlackHistory.bind(host) }
 }
 
 export type UseSession = <T>(fn: (client: ReturnType<typeof makeClient>) => Promise<T>, recoverOnRejection?: boolean) => Promise<T>

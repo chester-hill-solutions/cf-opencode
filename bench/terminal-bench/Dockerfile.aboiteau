@@ -1,0 +1,14 @@
+FROM aboiteau:bench-886fa6d9
+
+# Benchmark-only layout: keep the Aboiteau runtime out of /app so the task's
+# /app tree can be bind-equivalent with the /workspace Stow workspace. The runner
+# creates /app -> /workspace inside the running container.
+RUN mkdir -p /opt \
+ && mv /app /opt/aboiteau \
+ && mkdir -p /app \
+ && sed -i 's#/app/runtime/opencode/server.ts#/opt/aboiteau/runtime/opencode/server.ts#g' /opt/aboiteau/control-server.ts \
+ && sed -i 's#/app/control-server.ts#/opt/aboiteau/control-server.ts#g' /opt/aboiteau/entrypoint.sh \
+ && chmod +x /opt/aboiteau/entrypoint.sh
+
+WORKDIR /opt/aboiteau
+CMD ["./entrypoint.sh"]

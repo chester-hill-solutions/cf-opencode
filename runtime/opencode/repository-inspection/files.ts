@@ -9,6 +9,15 @@ const maxResults = 80
 
 export type Inspection = { operation: RepositoryInspectionOperation; path?: string; query?: string; offset?: number }
 
+// Reading the native tool signal before asking opts into cooperative stop.
+// A late permission reply can still resolve after the execution was interrupted.
+export async function runApprovedTool<T>(signal: AbortSignal, ask: () => Promise<void>, execute: () => T): Promise<T> {
+  signal.throwIfAborted()
+  await ask()
+  signal.throwIfAborted()
+  return execute()
+}
+
 async function openMember(root: string, relative: string): Promise<FileHandle> {
   const path = join(root, relative)
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)

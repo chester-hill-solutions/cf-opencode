@@ -27,6 +27,7 @@ const outcomeLabel: Record<Receipt["outcome"], string> = {
   passed: "passed",
   failed: "failed",
   timeout: "timed out",
+  cancelled: "cancelled",
   oom: "ran out of memory",
   collector_error: "collector error",
   not_run: "did not run",

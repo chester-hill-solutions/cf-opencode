@@ -1,3 +1,4 @@
+import type { CheckRows } from "./workspace-check-ports"
 import type { ConversationStore } from "../state"
 import { WorkspaceCheckValidationError, type WorkspaceCheckIntent } from "../workspace-check"
 import {
@@ -11,7 +12,7 @@ const PREFIX = CONSTANTS.prefix
 const SCAN_LIMIT = CONSTANTS.scanLimit
 
 export class WorkspaceOfflineSetupReportStore {
-  constructor(private readonly storage: DurableObjectStorage, private readonly store: Pick<ConversationStore, "get">,
+  constructor(private readonly storage: CheckRows, private readonly store: Pick<ConversationStore, "get">,
     private readonly admission: <T>(task: () => Promise<T>) => Promise<T>, private readonly getIntent: (id: string) => Promise<WorkspaceCheckIntent | undefined>) {}
 
   async retain(report: WorkspaceOfflineSetupReport, expected: WorkspaceCheckIntent, reportedAt: number, setupConfigCurrent: () => boolean): Promise<WorkspaceOfflineSetupRecord> {

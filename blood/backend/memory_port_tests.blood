@@ -120,6 +120,8 @@ test "memory port: remember and forget request bodies" {
     assert mp_remember_out(r#"{"scope":null,"text":"x","user":" ","extra":1}"#) ==
         r#"{"action":"remember","scope":null,"text":"x","user":" ","by":" "}"#
 
+    assert mp_forget_out(r#"{"scope":"user","index":2,"user":"U1","expectedId":"m"}"#) ==
+        r#"{"action":"forget","scope":"user","index":2,"expectedId":"m","user":"U1"}"#
     assert mp_forget_out(r#"{"scope":"team","index":2}"#) ==
         r#"{"action":"forget","scope":"team","index":2}"#
     assert mp_forget_out(r#"{"scope":"user","index":1,"user":"U1"}"#) ==

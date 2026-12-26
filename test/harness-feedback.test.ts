@@ -190,7 +190,7 @@ describe("Harness feedback Worker flow", () => {
     expect(feedbackRuntimeEnvironment(config, "two")).toEqual({ HARNESS_FEEDBACK_ORIGIN: ORIGIN, HARNESS_FEEDBACK_REPORT_TOKEN: REPORT_TOKEN })
     expect(feedbackRuntimeEnvironment(config, "three")).toEqual({})
     expect(feedbackRuntimeEnvironment(config, "harness-feedback:1:2")).toEqual({ HARNESS_FEEDBACK_AGENT: "1" })
-    expect(feedbackRuntimeEnvironment({ ...config, API_TOKEN: REPORT_TOKEN }, "one")).toEqual({})
+    expect(feedbackRuntimeEnvironment({ ...config, OPERATOR_TOKEN: REPORT_TOKEN }, "one")).toEqual({})
   })
 
   it("reports feedback availability and names the supervisor or missing opt-in without exposing secrets", () => {

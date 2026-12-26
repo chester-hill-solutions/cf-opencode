@@ -225,6 +225,11 @@ exposure/egress matrix remain open.
   receipt contains no value or fingerprint of one.
 - The local vault file is `0600` in a `0700` directory, is written atomically,
   and refuses to parse as empty if it is corrupt.
+  Reader-first writes preserve v2 for new and legacy secrets and retain v3
+  on existing bound secrets. Stop all older writers before sharing the file.
+  A competing writer fails closed. If a crash leaves `secrets.json.lock`,
+  stop all local hosts and verify the recorded writer PID has exited before
+  removing that lock. Keep `secrets.json` and the original master key.
 - `run_with_secret` does not pass the host's credential environment; it builds
   `PATH`, `HOME`, `TMPDIR`, `LANG` and the requested secrets only.
 

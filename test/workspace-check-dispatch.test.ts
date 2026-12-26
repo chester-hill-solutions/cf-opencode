@@ -1,48 +1,39 @@
+import { completion, hash } from "./helpers/check-completion"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { createExecutionContext, env, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test"
 import worker from "../src/index"
 import type { Env } from "../src/env"
 import type { Conversation } from "../src/conversation"
 import { ConversationStore } from "../src/state"
-import { WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH, workspaceCheckObjectOID } from "../src/workspace-check-snapshot"
+import { WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH } from "../src/workspace-check-snapshot"
+import { checkedSource } from "./helpers/checked-source"
 import { parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckExecution, type WorkspaceCheckCollectorClaim } from "../src/workspace-check-dispatch"
-import { workspaceCheckRequestFrom, type WorkspaceCheckIntent, type WorkspaceCheckLocalReceipt } from "../src/workspace-check"
+import type { WorkspaceCheckIntent } from "../src/workspace-check"
 import type { WorkspaceReview } from "../src/workspace-review"
 import { WORKSPACE_OFFLINE_SETUP_ARGV } from "../src/workspace-offline-setup"
 import { parseWorkspacePatch } from "../src/workspace-patch"
-import type { ConversationWorkspaceCheckDispatcher } from "../src/conversation/workspace-check-dispatcher"
-import { workspaceCheckRequestID } from "../src/conversation/workspace-check-dispatcher"
+import { workspaceCheckRequestID, type ConversationWorkspaceCheckDispatcher } from "../src/conversation/workspace-check-dispatcher"
 import { OperatorNativeCheckGrantDenied } from "../src/conversation/native-check-grants"
 import type { WorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { signedSlackEvent } from "./helpers/slack-events"
+import { seedTenantBinding } from "./helpers/tenancy-fixtures"
+import { defaultConversationKey, defaultTenantAuth, issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
+import { DEFAULT_AGENT } from "../src/vault"
+import { conversationKey } from "../src/tenancy"
 import { runAlarmToRest } from "./helpers/alarms"
 import { ConversationSlackAdapter } from "../src/conversation/slack-adapter"
-
 const token = "test-collector-capability-distinct-0123456789"
 const collectorID = "22222222-2222-4222-8222-222222222222"
 const imageID = `sha256:${"1".repeat(64)}`
 const channel = "CARFINTEST"
 const config = { CHECK_COLLECTOR_TOKEN: token, CHECK_COLLECTOR_ID: collectorID, CHECK_RUNNER_IMAGE_ID: imageID, CHECK_RUNNER_PLATFORM: "linux/amd64", CHECK_RUNNER_TIMEOUT_MS: "1000", CHECK_SLACK_CHANNEL_ID: channel }
 const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" }
-const enc = new TextEncoder()
-const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes))
-async function hash(value: string): Promise<string> { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(value)))].map(byte => byte.toString(16).padStart(2, "0")).join("") }
 function api(path: string, method = "GET", body?: unknown, auth = headers, extra: Partial<Env> = {}) {
   return worker.fetch(new Request(`https://harness.test/api/check-collector/${path}`, { method, headers: auth,
     ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), { ...env, ...config, ...extra } as Env, { waitUntil() {} } as unknown as ExecutionContext)
 }
 function dispatcher(instance: Conversation): ConversationWorkspaceCheckDispatcher { return Reflect.get(instance, "checkDispatcher") }
-async function checkedSource(content: string) {
-  const blob = enc.encode(content), blobOID = await workspaceCheckObjectOID("blob", blob, "SHA-1")
-  const prefix = enc.encode("100644 file.txt\0"), tree = new Uint8Array(prefix.length + 20)
-  tree.set(prefix); tree.set(Uint8Array.from(blobOID.match(/../g)!, value => parseInt(value, 16)), prefix.length)
-  const treeOID = await workspaceCheckObjectOID("tree", tree, "SHA-1")
-  const commit = enc.encode(`tree ${treeOID}\nauthor Fixture <f@example.invalid> 1 +0000\ncommitter Fixture <f@example.invalid> 1 +0000\n\nfixture\n`)
-  const commitOID = await workspaceCheckObjectOID("commit", commit, "SHA-1")
-  return { schemaVersion: 1, mode: "committed_only", worktreeChanges: "unverified", commit: commitOID, tree: treeOID,
-    objects: [{ oid: commitOID, type: "commit", contentBase64: b64(commit) }, { oid: treeOID, type: "tree", contentBase64: b64(tree) }, { oid: blobOID, type: "blob", contentBase64: b64(blob) }] }
-}
 async function fixture(instance: Conversation, state: DurableObjectState, atBase = false) {
   Object.assign(Reflect.get(instance, "env"), config)
   const store = new ConversationStore(state.storage)
@@ -91,19 +82,6 @@ async function claim(key: string, claimRequestID = crypto.randomUUID()): Promise
   expect(result.status).toBe(200)
   return parseWorkspaceCheckCollectorClaim((await result.json() as { claim: unknown }).claim)
 }
-async function completion(claim: WorkspaceCheckCollectorClaim, cleanup = true, machineIdentitySHA256?: string) {
-  const empty = { sha256: await hash(""), bytes: 0, capturedBytes: 0, truncated: false }
-  const intent = claim.workspaceCheck, now = Date.now()
-  const receipt: WorkspaceCheckLocalReceipt = { schemaVersion: 1, mode: "committed_only", provenance: "local_operator",
-    request: workspaceCheckRequestFrom(intent), binding: intent.binding, treeOID: intent.source!.treeOID,
-    sourceSHA256: intent.source!.sourceSHA256, platform: "linux/amd64", startedAt: now, finishedAt: now,
-    outcome: cleanup ? "passed" : "cleanup_unknown", exitCode: 0, cleanupConfirmed: cleanup, freshness: { before: "matched", after: "matched" },
-    worktreeChanges: "unverified", baselineChecks: "not_run", testOrConfigChanges: "not_evaluated", logs: { stdout: empty, stderr: empty },
-    ...(machineIdentitySHA256 ? { machineExecution: { state: "measured" as const, startedAt: now, stoppedAt: now,
-      machineIdentitySHA256, receiptSHA256: await hash("verified QEMU result") } } : {}) }
-  return { collectorID: claim.collectorID, claimRequestID: claim.claimRequestID, attemptID: claim.attemptID, receipt, logs: { stdoutBase64: "", stderrBase64: "" } }
-}
-
 async function signedBaseRequest(thread: string, eventID: string, argv: string[]) {
   const user = "UBASEOPERATOR", replies: string[] = []
   const posted = vi.spyOn(ConversationSlackAdapter.prototype, "postChunked").mockImplementation(async (_channel, message) => {
@@ -122,11 +100,13 @@ async function signedBaseRequest(thread: string, eventID: string, argv: string[]
   } finally { posted.mockRestore() }
 }
 
-beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll()) })
-
+beforeEach(async () => {
+  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll())
+  await seedTenantBinding(env, { teamID: "T1", channelID: channel, agent: DEFAULT_AGENT })
+})
 describe("trusted workspace check dispatch", () => {
   it("records only pinned QEMU evidence on completion and replays it idempotently", async () => {
-    const key = "check-dispatch-native-usage"
+    const key = defaultConversationKey("check-dispatch-native-usage")
     const machineIdentitySHA256 = "e".repeat(64), argv = ["bun", "--no-env-file", "--no-install", "test"]
     let samples: unknown[] = []
     let claimValue: WorkspaceCheckCollectorClaim | undefined
@@ -160,10 +140,20 @@ describe("trusted workspace check dispatch", () => {
     expect(replay.status).toBe(200)
     expect(samples).toHaveLength(3)
     expect(samples[1]).toEqual(samples[2])
+    const { requestID } = claimValue.workspaceCheck
+    await runInDurableObject(env.CONVERSATION.getByName(key), async instance => {
+      const observation = await dispatcher(instance).observation(requestID)
+      expect(observation).toMatchObject({
+        request: { requestID },
+        outcome: "passed", cleanup: "confirmed", argv: "withheld", output: "redacted",
+      })
+      expect(JSON.stringify(observation)).not.toContain("bun")
+      expect(JSON.stringify(observation)).not.toContain("receiptSHA256")
+    })
   })
 
   it("accepts a legacy unpinned collector receipt without treating its timing as measured", async () => {
-    const key = "check-dispatch-legacy-unpinned-machine", argv = ["bun", "--no-env-file", "--no-install", "test"]
+    const key = defaultConversationKey("check-dispatch-legacy-unpinned-machine"), argv = ["bun", "--no-env-file", "--no-install", "test"]
     const samples: unknown[] = []
     let claimed: WorkspaceCheckCollectorClaim | undefined
     let body: Awaited<ReturnType<typeof completion>> | undefined
@@ -187,8 +177,8 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("rejects malformed operator grant revocation bodies before forwarding", async () => {
-    const url = "https://harness.test/api/conversations/check-revoke-parse/native-check/grant/revoke"
-    const response = await worker.fetch(new Request(url, { method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+    const url = `https://harness.test/api/conversations/${encodeURIComponent(defaultConversationKey("check-revoke-parse"))}/native-check/grant/revoke`
+    const response = await worker.fetch(new Request(url, { method: "POST", headers: { ...await defaultTenantAuth(env), "content-type": "application/json" },
       body: JSON.stringify({ turnID: `turn_${crypto.randomUUID()}`, extra: true }) }), env, { waitUntil() {} } as unknown as ExecutionContext)
     expect(response.status).toBe(400)
     const unauthenticated = await worker.fetch(new Request(url, { method: "POST", headers: { "content-type": "application/json" },
@@ -197,7 +187,7 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("skips a revoked queued grant so a later authorized job can be claimed", async () => {
-    const key = "check-dispatch-revoked-queue"
+    const key = defaultConversationKey("check-dispatch-revoked-queue")
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
       const f = await fixture(instance, state)
       const argv = ["bun", "--no-env-file", "--no-install", "test"]
@@ -234,7 +224,7 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("durably enqueues and replays an exported non-Slack request without widening its revision or grant", async () => {
-    const key = "check-dispatch-trusted-request"
+    const key = defaultConversationKey("check-dispatch-trusted-request")
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
       const f = await fixture(instance, state)
       const request = {
@@ -266,13 +256,20 @@ describe("trusted workspace check dispatch", () => {
       expect(saved.notification).toEqual({ status: "not_requested", attempts: 0, nextAttemptAt: expect.any(Number) })
       expect(f.schedules()).toBe(0)
       expect(f.messages).toEqual([])
+      for (const row of [first, saved]) {
+        const foreign = crypto.randomUUID()
+        await state.storage.put("workspaceCheckExecution:" + foreign, row)
+        await expect(f.service.get(foreign)).rejects.toThrow("CHECK_REQUEST_CONFLICT")
+        await expect(f.service.status()).rejects.toThrow("CHECK_REQUEST_CONFLICT")
+        await state.storage.delete("workspaceCheckExecution:" + foreign)
+      }
     })
   })
 
   it("reads an unbound workspace without registering it or starting jobs", async () => {
-    const key = "review-unbound"
+    const key = defaultConversationKey("review-unbound")
     const url = `https://harness.test/api/conversations/${key}/workspace/review`
-    const apiHeaders = { authorization: "Bearer test-token" }
+    const apiHeaders = await defaultTenantAuth(env)
     expect((await SELF.fetch(url, { headers })).status).toBe(401)
     expect((await SELF.fetch(url, { method: "POST", headers: apiHeaders })).status).toBe(405)
     const before = await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()
@@ -287,8 +284,8 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("retains the offline setup source export without counting it as review evidence", async () => {
-    const key = "review-offline-setup-export", stub = env.CONVERSATION.getByName(key)
-    const requestID = crypto.randomUUID(), apiHeaders = { authorization: "Bearer test-token" }
+    const key = defaultConversationKey("review-offline-setup-export"), stub = env.CONVERSATION.getByName(key)
+    const requestID = crypto.randomUUID(), apiHeaders = await defaultTenantAuth(env)
     const url = `https://harness.test/api/conversations/${key}/workspace`
     await runInDurableObject(stub, async (instance, state) => {
       const f = await fixture(instance, state, true)
@@ -311,14 +308,14 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("keeps authenticated check receipts tied to their tree as the live head changes or goes cold", async () => {
-    const key = "review-receipt"
+    const key = defaultConversationKey("review-receipt")
     await queue(key)
     const claimed = await claim(key)
     const intent = claimed.workspaceCheck
     const accepted = await api(`conversations/${key}/attempts/${claimed.attemptID}/complete`, "POST", await completion(claimed))
     expect(accepted.status).toBe(200)
-    const url = `https://harness.test/api/conversations/${key}/workspace/review`
-    const read = () => SELF.fetch(url, { headers: { authorization: "Bearer test-token" } })
+    const url = `https://harness.test/api/conversations/${encodeURIComponent(key)}/workspace/review`
+    const read = async () => SELF.fetch(url, { headers: await defaultTenantAuth(env) })
     const current = await read()
     expect(current.status).toBe(200)
     const evidence = await current.json() as WorkspaceReview
@@ -355,7 +352,7 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("exports the bound base on a diverged checkout and settles only the exact target across replay", async () => {
-    const thread = "1760000000.004000", eventID = "Ev-check-bound-base", key = `${channel}:${thread}`
+    const thread = "1760000000.004000", eventID = "Ev-check-bound-base", key = conversationKey(DEFAULT_AGENT, `${channel}:${thread}`)
     const stub = env.CONVERSATION.getByName(key), target = { channel, replyTs: thread }
     const argv = ["bun", "--no-env-file", "--no-install", "test"]
     const { graph, calls, messages } = await runInDurableObject(stub, async (instance, state) => {
@@ -383,7 +380,6 @@ describe("trusted workspace check dispatch", () => {
     expect((await api(`${route}/complete`, "POST", { ...body, receipt: { ...body.receipt, request: incorrect } })).status).toBe(409)
     expect((await api(`${route}/complete`, "POST", body)).status).toBe(200)
     expect((await api(`${route}/complete`, "POST", body)).status).toBe(200)
-
     await runInDurableObject(stub, async (instance) => {
       const service = dispatcher(instance)
       await service.notify()
@@ -394,14 +390,14 @@ describe("trusted workspace check dispatch", () => {
     const head = await claim(key)
     expect(head.workspaceCheck.commitOID).not.toBe(graph.commit)
     expect((await api(`conversations/${key}/attempts/${head.attemptID}/complete`, "POST", await completion(head))).status).toBe(200)
-    const review = await SELF.fetch(`https://harness.test/api/conversations/${key}/workspace/review`, { headers: { authorization: "Bearer test-token" } })
+    const review = await SELF.fetch(`https://harness.test/api/conversations/${key}/workspace/review`, { headers: { authorization: `Bearer ${await issueTestTenantKey(env, tenantKeyScope(DEFAULT_AGENT.tenantID, DEFAULT_AGENT.agentID), undefined, "workspace check review fixture")}` } })
     expect(await review.json()).toMatchObject({ head: { commit: head.workspaceCheck.commitOID }, baselineComparisons: [{
       baseRequestID: base.workspaceCheck.requestID, headRequestID: head.workspaceCheck.requestID,
     }] })
   })
 
   it("refuses bound-base export with no configured collector, public authority, or a stale observed binding", async () => {
-    const key = "dispatcher-base-refusals", stub = env.CONVERSATION.getByName(key)
+    const key = defaultConversationKey("dispatcher-base-refusals"), stub = env.CONVERSATION.getByName(key)
     const target = { channel }, argv = ["bun", "test"]
     const request = await runInDurableObject(stub, async (instance, state) => {
       const f = await fixture(instance, state, true)
@@ -417,8 +413,8 @@ describe("trusted workspace check dispatch", () => {
       return { requestID: crypto.randomUUID(), expectedBindingID: f.graph.workspaceRepository.bindingID, commitOID: f.graph.commit,
         argv, imageID, timeoutMs: 1000, target: "bound_base" }
     })
-    const refused = await SELF.fetch(`https://harness.test/api/conversations/${key}/workspace/checks`, {
-      method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" }, body: JSON.stringify(request),
+    const refused = await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(key)}/workspace/checks`, {
+      method: "POST", headers: { ...await defaultTenantAuth(env), "content-type": "application/json" }, body: JSON.stringify(request),
     })
     expect(refused.status).toBe(403)
     expect(await refused.json()).toMatchObject({ code: "WORKSPACE_CHECK_BASE_OPERATOR_REQUIRED" })
@@ -429,7 +425,7 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("continues exact-head checks when the current runtime does not support base checks", async () => {
-    const key = "dispatcher-base-older-runtime"
+    const key = defaultConversationKey("dispatcher-base-older-runtime")
     const argv = ["bun", "test"], target = { channel }
     const head = await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
       const f = await fixture(instance, state, true)
@@ -452,7 +448,7 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("pairs retained base and head runs and leaves cold and changed head evidence unpaired", async () => {
-    const key = "review-baseline-receipts", stub = env.CONVERSATION.getByName(key)
+    const key = defaultConversationKey("review-baseline-receipts"), stub = env.CONVERSATION.getByName(key)
     const argv = ["bun", "--no-env-file", "--no-install", "test"]
     const target = { channel, replyTs: "100.1" }
     let changeHead: ((content: string) => Promise<void>) | undefined
@@ -463,8 +459,8 @@ describe("trusted workspace check dispatch", () => {
     })
     const base = await claim(key)
     expect((await api(`conversations/${key}/attempts/${base.attemptID}/complete`, "POST", await completion(base))).status).toBe(200)
-    const url = `https://harness.test/api/conversations/${key}/workspace/review`
-    const read = async () => (await SELF.fetch(url, { headers: { authorization: "Bearer test-token" } })).json<WorkspaceReview>()
+    const url = `https://harness.test/api/conversations/${encodeURIComponent(key)}/workspace/review`
+    const read = async () => (await SELF.fetch(url, { headers: await defaultTenantAuth(env) })).json<WorkspaceReview>()
     expect(await read()).toMatchObject({ baselineComparisons: [], coverage: { baselineChecks: "recorded" },
       checks: [{ requestID: base.workspaceCheck.requestID, comparison: "matches" }] })
 
@@ -486,8 +482,8 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("downloads only the requested warm binding, commit and tree through the review endpoint", async () => {
-    const key = "review-patch", url = `https://harness.test/api/conversations/${key}/workspace/review/patch`
-    const auth = { authorization: "Bearer test-token" }
+    const key = defaultConversationKey("review-patch"), url = `https://harness.test/api/conversations/${encodeURIComponent(key)}/workspace/review/patch`
+    const auth = await defaultTenantAuth(env)
     const payload = Uint8Array.of(255, 128, 10)
     let requests = 0
     const selection = await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
@@ -531,8 +527,8 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("lists changed file paths only for the exact warm reviewed revision", async () => {
-    const key = "review-changed-files", url = `https://harness.test/api/conversations/${key}/workspace/review/changes`
-    const auth = { authorization: "Bearer test-token" }
+    const key = defaultConversationKey("review-changed-files"), url = `https://harness.test/api/conversations/${encodeURIComponent(key)}/workspace/review/changes`
+    const auth = await defaultTenantAuth(env)
     const files = [{ path: "tests/readiness.test.ts", status: "added", category: "test" }]
     let requests = 0
     let resultKind: "exact" | "wrong_revision" | "oversized" = "exact"
@@ -571,14 +567,14 @@ describe("trusted workspace check dispatch", () => {
 
   it("keeps ordinary API/Slack authority out of collector routes and rejects equal capabilities", async () => {
     expect((await api("pending", "GET", undefined, { authorization: "Bearer test-token", "content-type": "application/json" })).status).toBe(401)
-    expect((await api("pending", "GET", undefined, headers, { API_TOKEN: token })).status).toBe(503)
+    expect((await api("pending", "GET", undefined, headers, { OPERATOR_TOKEN: token })).status).toBe(503)
     const result = await api("pending")
     expect(result.status).toBe(200); expect(await result.json()).toEqual({ pending: [], owner: null, nextCursor: null })
     await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => expect((await state.storage.list()).size).toBe(0))
   })
 
   it("queues warm source once, freezes Slack target and exposes passive status", async () => {
-    const key = "dispatch-queue"
+    const key = defaultConversationKey("dispatch-queue")
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
       const f = await fixture(instance, state)
       const first = await f.service.queue(["bun", "test"], { channel, replyTs: "100.1" }, "same-event")
@@ -616,7 +612,7 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("publishes the notification wake through the actual Lifecycle durable job queue", async () => {
-    const key = "dispatch-real-schedule"
+    const key = defaultConversationKey("dispatch-real-schedule")
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {
       const f = await fixture(instance, state)
       Reflect.get(f.service, "options").schedule = f.realSchedule
@@ -644,7 +640,7 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("revalidates owned grants before new and replayed claims, but retains already claimed completion after revocation", async () => {
-    const key = "dispatch-owned-grant-revocation"
+    const key = defaultConversationKey("dispatch-owned-grant-revocation")
     await queue(key)
     const claimRequestID = crypto.randomUUID()
     let active = false
@@ -693,7 +689,7 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("rejects injected receipts/logs, encrypts accepted captured logs and makes completion retry exact", async () => {
-    const key = "dispatch-complete"; await queue(key)
+    const key = defaultConversationKey("dispatch-complete"); await queue(key)
     const claimed = await claim(key), body = await completion(claimed), path = `conversations/${key}/attempts/${claimed.attemptID}`
     expect((await api(path + "/source")).status).toBe(200)
     expect((await api(path + "/complete", "POST", { ...body, receipt: { ...body.receipt, sourceSHA256: "f".repeat(64) } })).status).toBe(409)
@@ -704,7 +700,7 @@ describe("trusted workspace check dispatch", () => {
     const execution = parseWorkspaceCheckExecution((await accepted.json() as { execution: unknown }).execution)
     expect(execution.receipt?.outcome).toBe("passed")
     expect(execution.target).toEqual({ channel, replyTs: "100.1" })
-    const publicStatus = await worker.fetch(new Request(`https://harness.test/api/conversations/${key}/workspace/checks/${execution.requestID}`, { headers: { authorization: "Bearer test-token" } }), env, { waitUntil() {} } as unknown as ExecutionContext)
+    const publicStatus = await worker.fetch(new Request(`https://harness.test/api/conversations/${encodeURIComponent(key)}/workspace/checks/${execution.requestID}`, { headers: await defaultTenantAuth(env) }), env, { waitUntil() {} } as unknown as ExecutionContext)
     expect(publicStatus.status).toBe(200)
     const publicBody = await publicStatus.json() as { workspaceCheck: { checksNotRun: boolean }; execution: { status: string } }
     expect(publicBody.workspaceCheck.checksNotRun).toBe(true)
@@ -718,7 +714,7 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("accepts the configured native arm64 collector and rejects an architecture mismatch for the same frozen image", async () => {
-    const key = "dispatch-platform-arm64"; await queue(key)
+    const key = defaultConversationKey("dispatch-platform-arm64"); await queue(key)
     await runInDurableObject(env.CONVERSATION.getByName(key), async instance => {
       Reflect.set(Reflect.get(instance, "env"), "CHECK_RUNNER_PLATFORM", "linux/arm64")
     })
@@ -729,7 +725,7 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("retains cleanup unknown, requires explicit separate-capability absence observation, never upgrades the result", async () => {
-    const key = "dispatch-unknown"; await queue(key)
+    const key = defaultConversationKey("dispatch-unknown"); await queue(key)
     const claimed = await claim(key), body = await completion(claimed, false), path = `conversations/${key}/attempts/${claimed.attemptID}`
     expect((await api(path + "/complete", "POST", body)).status).toBe(200)
     expect((await (await api("pending")).json() as { owner: unknown }).owner).not.toBeNull()
@@ -746,7 +742,7 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("recovers an R2 log put with a lost acknowledgement without changing source or issuing a second attempt", async () => {
-    const key = "dispatch-lost-log-ack"; await queue(key)
+    const key = defaultConversationKey("dispatch-lost-log-ack"); await queue(key)
     const claimed = await claim(key), body = await completion(claimed), path = `conversations/${key}/attempts/${claimed.attemptID}/complete`
     let puts = 0
     await runInDurableObject(env.CONVERSATION.getByName(key), async instance => {
@@ -771,7 +767,7 @@ describe("trusted workspace check dispatch", () => {
   })
 
   it("retries only Slack delivery after completion, preserving the persisted thread and execution count", async () => {
-    const key = "dispatch-notify"; await queue(key)
+    const key = defaultConversationKey("dispatch-notify"); await queue(key)
     const claimed = await claim(key), body = await completion(claimed)
     expect((await api(`conversations/${key}/attempts/${claimed.attemptID}/complete`, "POST", body)).status).toBe(200)
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, state) => {

@@ -1,4 +1,5 @@
 import { backend } from "../blood/backend"
+import { isFreshLifecycleMetadata } from "./job-state"
 import { logEvent } from "../log"
 import { withSpan } from "../telemetry"
 import type { ConversationRuntime } from "./runtime"
@@ -128,6 +129,7 @@ export class ConversationImages {
     if (!gate.eligible) return false
     const stored = await this.options.storage.list()
     for (const [key, value] of stored) {
+      if (isFreshLifecycleMetadata(key, value)) continue
       const action = backend.imagesFreshEntryDecision({ key, value })
       if (action.action === "reject") return false
       if (action.action === "continue") continue
@@ -184,6 +186,7 @@ export class ConversationImages {
   private async assertFreshEventedCanary(): Promise<void> {
     const keys = await this.options.storage.list()
     for (const [key, value] of keys) {
+      if (isFreshLifecycleMetadata(key, value)) continue
       const action = backend.imagesCanaryEntryDecision({ key, value })
       if (action.action === "throw") throw new Error(action.error)
       if (action.action === "continue") continue
@@ -221,8 +224,8 @@ export class ConversationImages {
         if (plan.bytes !== null) span.setAttribute("snapshot.bytes", plan.bytes)
         logEvent("snapshot.saved", { bytes: plan.bytes ?? undefined })
         await this.options.count("snapshot.saved")
-      } catch (error) {
-        span.recordException(error as Error)
+      } catch {
+        span.setAttribute("snapshot.failed", true)
         logEvent("snapshot.failed")
         void this.options.count("snapshot.failed")
       }

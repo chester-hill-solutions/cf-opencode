@@ -9,6 +9,14 @@ export const PROVIDER_PROXY_PATH = config.path
 export const PROVIDER_PROXY_ID = config.id
 export const PROVIDER_PROXY_TTL_MS = config.ttl
 
+function upstreamTarget(override: string | undefined): string | undefined {
+  if (override === undefined) return config.url
+  try {
+    const url = new URL(override)
+    return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash ? url.href : undefined
+  } catch { return undefined }
+}
+
 export interface ProviderProxyScope {
   version: 1
   conversationID: string
@@ -21,6 +29,10 @@ export interface ProviderProxyPorts {
   credential(): Promise<string | undefined>
   fetch(request: Request): Promise<Response>
   now?(): number
+  /** Portable override: fixed https upstream; Worker never sets this. */
+  upstream?: string
+  /** Portable override: real provider model sent upstream for the scoped alias. */
+  model?: string
 }
 
 export async function createProviderProxyGrant(
@@ -187,13 +199,19 @@ export async function authorizeProviderRequest(
   return payload
 }
 
-export async function proxyProviderRequest(
-  request: Request,
-  scope: ProviderProxyScope,
-  ports: ProviderProxyPorts,
-): Promise<Response> {
-  const payload = await authorizeProviderRequest(request, scope, ports)
-  if (payload instanceof Response) return payload
+function buildOutbound(request: Request, payload: Record<string, unknown>, credential: string, ports: ProviderProxyPorts): Request {
+  const target = upstreamTarget(ports.upstream)
+  if (!target) throw new Error("provider unavailable")
+  const headers = new Headers({
+    "content-type": config.json,
+    authorization: `Bearer ${credential}`,
+    accept: payload.stream === true ? config.events : config.json,
+  })
+  const body = ports.model ? JSON.stringify({ ...payload, model: ports.model }) : JSON.stringify(payload)
+  return new Request(target, { method: config.method, headers, body, redirect: config.redirect, signal: request.signal })
+}
+
+async function providerCredential(ports: ProviderProxyPorts) {
   let credential: string | undefined
   try {
     credential = await ports.credential()
@@ -201,22 +219,25 @@ export async function proxyProviderRequest(
     return jsonError(policy.guard(Guard.credential, 0))
   }
   const unavailable = policy.guard(Guard.credential, credential && /^[\x21-\x7e]+$/.test(credential) ? credential.length : 0)
-  if (unavailable) return jsonError(unavailable)
+  if (unavailable || !credential) return jsonError(unavailable)
+  return credential
+}
+
+export async function proxyProviderRequest(
+  request: Request,
+  scope: ProviderProxyScope,
+  ports: ProviderProxyPorts,
+): Promise<Response> {
+  const payload = await authorizeProviderRequest(request, scope, ports)
+  if (payload instanceof Response) return payload
+  const credential = await providerCredential(ports)
+  if (credential instanceof Response) return credential
+  const expired = scopeError(scope, ports.now?.() ?? Date.now())
+  if (expired) return jsonError(expired)
 
   let outbound: Request
   try {
-    const headers = new Headers({
-      "content-type": config.json,
-      authorization: `Bearer ${credential}`,
-      accept: payload.stream === true ? config.events : config.json,
-    })
-    outbound = new Request(config.url, {
-      method: config.method,
-      headers,
-      body: JSON.stringify(payload),
-      redirect: config.redirect,
-      signal: request.signal,
-    })
+    outbound = buildOutbound(request, payload, credential, ports)
   } catch {
     return jsonError(policy.guard(Guard.credential, 0))
   }

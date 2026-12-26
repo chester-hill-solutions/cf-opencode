@@ -1,6 +1,5 @@
 /**
- * Capability routes the agent's own tools call: publish a triage result, and
- * publish the workspace branch as a draft pull request.
+ * Capability routes for repository commits, triage and other scoped agent tools.
  *
  * Authentication is the container's control token, which the Worker generated
  * for this conversation and the OpenCode server already receives. The token
@@ -12,6 +11,8 @@
  * hashing, fetch/control-port I/O, bounded response reading and orchestration.
  */
 
+import { agentCredentialConsentPath } from "../agent-credential-consent"
+import { proposeTurnExtension, type ExtensionHost } from "./turn-extension-tool"
 import { agentToolToken } from "../agent-tool-token"
 import { backend } from "../blood/backend"
 import { bearerAuthorized } from "../control-auth"
@@ -24,6 +25,8 @@ import { logEvent } from "../log"
 import type { WorkspaceRepositoryBinding } from "../workspace-repository"
 
 const constants = backend.agentToolsConstants()
+const extensionPath = "/agent/turn-extension"
+export const AGENT_CREDENTIAL_CONSENT_PATH = agentCredentialConsentPath
 
 export const AGENT_TRIAGE_PATH = constants.triagePath as "/agent/triage"
 export const AGENT_PUBLISH_PATH = constants.publishPath as "/agent/publish"
@@ -34,14 +37,14 @@ export const AGENT_CREDENTIAL_USE_PATH = constants.credentialUsePath as "/agent/
 const GITHUB_API = constants.githubApi
 
 export function isAgentToolPath(path: string): boolean {
-  return backend.agentToolsPath(path)
+  return path === extensionPath || path === AGENT_CREDENTIAL_CONSENT_PATH || backend.agentToolsPath(path)
 }
 
 export interface AgentToolPorts {
+  extension?: ExtensionHost
   controlToken: string | undefined
   binding: () => Promise<WorkspaceRepositoryBinding | undefined>
-  token: () => Promise<string | undefined>
-  publish: (request: Request) => Promise<Response>
+  token: (repository: string) => Promise<string | undefined>
   /** Best-effort delivery to the team's code channel. */
   notify: (text: string) => Promise<boolean>
   /** The warm container's control port, reached only through the admission lock. */
@@ -49,6 +52,8 @@ export interface AgentToolPorts {
   control: () => { fetch: (input: string, init?: RequestInit) => Promise<Response> }
   /** Forward one credential-use request to the Settings broker. */
   credential?: (body: string) => Promise<Response>
+  /** Forward one fixed GitHub inspection consent action with the conversation's verified session. */
+  credentialConsent?: (body: string) => Promise<Response>
 }
 
 interface ReplyPlan {
@@ -76,23 +81,21 @@ function authorized(request: Request, ports: AgentToolPorts): boolean {
 export async function handleAgentTool(request: Request, path: string, ports: AgentToolPorts): Promise<Response> {
   const gate = backend.agentToolsDispatch({ method: request.method, path, authorized: authorized(request, ports) })
   if (gate.action === "respond") return agentToolReply(gate)
-  if (gate.route === "publish") return agentPublish(request, ports)
+  if (path === extensionPath) return extensionReply(request, ports)
+  if (gate.route === "publish") return reply({
+    code: "WORKSPACE_PUBLICATION_REVIEW_REQUIRED",
+    error: "Open Review in Work. An authorized reviewer must inspect and approve the exact revision before publishing a draft pull request.",
+  }, 409)
+  if (path === AGENT_CREDENTIAL_CONSENT_PATH) return credentialConsent(request, ports)
   if (gate.route === "code-chat") return postComment(request, ports)
   if (gate.route === "commit") return commitWorkspace(request, ports)
   if (gate.route === "credential-use") return credentialUse(request, ports)
   return publishTriage(request, ports)
 }
 
-/**
- * Publish on behalf of the agent. It is the agent's last act, so the operator's
- * idle guard would always refuse it; the branch, bound checkout and receipt
- * checks still apply, and the header is set here, never accepted from the model.
- */
-function agentPublish(request: Request, ports: AgentToolPorts): Promise<Response> {
-  const plan = backend.agentToolsPublishPlan({})
-  const forwarded = new Request(request, { headers: new Headers(request.headers) })
-  forwarded.headers.set(plan.headerName, plan.headerValue)
-  return ports.publish(forwarded)
+async function extensionReply(request: Request, ports: AgentToolPorts) {
+  const pending = ports.extension && await proposeTurnExtension(ports.extension, request, ports.controlToken).catch(() => false)
+  return pending ? reply({ status: "pending" }, 202) : reply({ error: "extension unavailable" }, 409)
 }
 
 async function commitWorkspace(request: Request, ports: AgentToolPorts): Promise<Response> {
@@ -120,6 +123,15 @@ async function credentialUse(request: Request, ports: AgentToolPorts): Promise<R
   const plan = backend.agentToolsCredentialPlan({ available: true, bodyBytes: new TextEncoder().encode(body).byteLength })
   if (plan.action === "respond") return agentToolReply(plan)
   return credential(body)
+}
+
+async function credentialConsent(request: Request, ports: AgentToolPorts): Promise<Response> {
+  if (!ports.credentialConsent) return reply({ error: "credential consent is unavailable" }, 503)
+  const body = await request.text()
+  if (new TextEncoder().encode(body).byteLength > 8 * 1024) {
+    return reply({ error: "request is too large" }, 413)
+  }
+  return ports.credentialConsent(body)
 }
 
 async function postComment(request: Request, ports: AgentToolPorts): Promise<Response> {
@@ -263,7 +275,7 @@ async function publishPreflight(input: TriageRequest, ports: AgentToolPorts): Pr
     requestRepository: input.repository,
   })
   if (bindingGate.action === "respond") return { ok: false, reply: bindingGate }
-  const token = await ports.token()
+  const token = await ports.token(input.repository)
   if (!token) return { ok: false, reply: backend.agentToolsPublishTokenMissing() }
   const tokenGate = backend.agentToolsPublishToken({ tokenPresent: true })
   if (tokenGate.action === "respond") return { ok: false, reply: tokenGate }

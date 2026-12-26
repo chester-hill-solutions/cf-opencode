@@ -1,4 +1,5 @@
 import type { ConversationState } from "./state"
+import { previewTurnDeadline, type TurnDeadlineContext, type TurnDeadlinePreview } from "./turn-deadline"
 import { backend } from "./blood/backend"
 
 export interface PersistedTurnTimeout {
@@ -17,6 +18,7 @@ export interface TurnObservation {
   timeoutObserved: boolean
   timeoutObservedAt: number | null
   settlement: "active" | "paused" | "settled" | "unknown"
+  deadlinePreview?: TurnDeadlinePreview
 }
 
 /**
@@ -27,6 +29,9 @@ export function projectTurnObservation(
   state: ConversationState,
   now: number,
   timeout?: PersistedTurnTimeout | null,
+  context?: TurnDeadlineContext,
 ): TurnObservation {
-  return backend.projectTurnObservation<TurnObservation>(state, now, timeout)
+  const observation = backend.projectTurnObservation<TurnObservation>(state, now, timeout)
+  const deadlinePreview = previewTurnDeadline(state, now, context)
+  return deadlinePreview ? { ...observation, deadlinePreview } : observation
 }

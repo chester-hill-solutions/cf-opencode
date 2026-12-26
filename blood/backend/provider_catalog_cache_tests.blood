@@ -69,10 +69,10 @@ priv fn pcc_slot_abi(text: str) -> str {
 }
 
 test "provider_catalog slot names both bounded slots and refuses malformed UTF-8" {
-    assert provider_catalog_slot_text("models") == "catalog:2.4.2:v1:models"
-    assert provider_catalog_slot_text("integrations") == "catalog:2.4.2:v1:integrations"
-    assert pcc_slot_abi("models") == "catalog:2.4.2:v1:models"
-    assert pcc_slot_abi("integrations") == "catalog:2.4.2:v1:integrations"
+    assert provider_catalog_slot_text("models") == "catalog:2.6.4:v1:models"
+    assert provider_catalog_slot_text("integrations") == "catalog:2.6.4:v1:integrations"
+    assert pcc_slot_abi("models") == "catalog:2.6.4:v1:models"
+    assert pcc_slot_abi("integrations") == "catalog:2.6.4:v1:integrations"
     let bad: Vec<u8> = [0xff, 0xfe]
     let out: [u8; 128] = [0; 128]
     assert catalog_slot_abi(bad, mut out) == -2
@@ -229,11 +229,11 @@ test "provider_catalog live returns payload without cache when owner is missing"
 
 test "provider_catalog live produces slot expiry bytes retention and payload cache" {
     let input = r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{"revision":1,"credentials":[]},"metadata":{"models":[]},"now":1000}"#
-    let expected = r#"{"cacheable":true,"key":"catalog:2.4.2:v1:models","expires":301000,"bytes":13,"storeMemory":true,"storeStorage":true,"payload":{"models":[],"cache":{"status":"live","asOf":1000}}}"#
+    let expected = r#"{"cacheable":true,"key":"catalog:2.6.4:v1:models","expires":301000,"bytes":13,"storeMemory":true,"storeStorage":true,"payload":{"models":[],"cache":{"status":"live","asOf":1000}}}"#
     assert pcc_live_text(input) == expected
     let integrations = pcc_parse(r#"{"command":{"operation":"integrations","owner":"scope"},"snapshot":{"revision":1,"credentials":[{"id":"cred_oauth","integrationID":"google","value":{"type":"oauth","expires":1500}},{"id":"cred_expired","integrationID":"old","value":{"type":"oauth","expires":900}},{"id":"cred_key","integrationID":"key","value":{"type":"key","key":"synthetic-secret"}}]},"metadata":{"data":[{"id":"google","name":"Google","methods":[]},{"id":"key","name":"Key","methods":[]},{"id":"old","name":"Old","methods":[]}]},"now":1000,"attachNow":2000}"#)
     let result = provider_catalog_live_cache_entry(integrations) ?? .Null
-    assert provider_catalog_string(result, "key") == .Some("catalog:2.4.2:v1:integrations")
+    assert provider_catalog_string(result, "key") == .Some("catalog:2.6.4:v1:integrations")
     assert provider_catalog_number(result, "expires") == .Some(1500.0)
     assert provider_catalog_number(result, "bytes") == .Some(133.0)
     assert provider_catalog_truthy(json_get(result, "storeMemory") ?? .Null)

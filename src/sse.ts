@@ -7,17 +7,22 @@ export interface SseMessage {
   id?: string
 }
 
-export function createSseParser(onMessage: (message: SseMessage) => void): (chunk: string) => void {
+export function createSseParser(onMessage: (message: SseMessage) => void) {
   let buffer = ""
-  return (chunk: string) => {
+  function parse(chunk: string) {
     const result = backend.sseParse(buffer, chunk)
     buffer = result.rest
     for (const message of result.messages) {
       const parsed: SseMessage = {}
       if (message.event !== null) parsed.event = message.event
-      if (message.data !== null) parsed.data = message.data
       if (message.id !== null) parsed.id = message.id
+      if (message.data !== null) parsed.data = message.data
       onMessage(parsed)
     }
   }
+  // Only a caller that knows the input is complete should opt in. A lost connection can truncate a frame.
+  function flush() {
+    if (buffer) parse(buffer.endsWith("\n") ? "\n" : "\n\n")
+  }
+  return Object.assign(parse, { flush })
 }

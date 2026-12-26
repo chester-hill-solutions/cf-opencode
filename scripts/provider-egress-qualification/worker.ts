@@ -1,4 +1,4 @@
-import { DurableObject } from "cloudflare:workers"
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers"
 import { bearerAuthorized, constantTimeEqual } from "../../src/control-auth"
 import { makeClient, portFetch, type ContainerPort } from "../../src/opencode"
 import { opencodeViaControl } from "../../src/opencode-proxy"
@@ -6,12 +6,14 @@ import {
   createProviderProxyGrant,
   PROVIDER_PROXY_HOST,
   PROVIDER_PROXY_ID,
+  proxyProviderRequest,
   type ProviderProxyScope,
 } from "../../src/provider-egress"
 import { providerProxyConfig } from "../../src/provider-proxy-config"
 import { successfulStartProof } from "./response-proof"
 import { sdkTerminalFailure } from "./sdk-failure"
-import { ProviderEgress } from "../../src/provider-egress-entrypoint"
+// The qualification fixture intentionally uses the synthetic deployment secret;
+// production reads the per-agent vault credential via src/provider-egress-entrypoint.ts.
 import { isSettled, latestAssistantReply, turnFailure, type MessageInfo } from "../../src/messages"
 import { QUALIFICATION_ARTIFACT } from "../native-storage-qualification/artifact"
 import { PROVIDER_EGRESS_PROBE } from "../../.wrangler/provider-egress-preflight/probe-source"
@@ -30,7 +32,7 @@ const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 const MAX_PROBE_BYTES = 8192
 
 interface QualificationEnv {
-  API_TOKEN?: string
+  OPERATOR_TOKEN?: string
   PROVIDER_PROXY_API_KEY?: string
   CONTAINER_INSTANCE_PROFILE?: string
   CONVERSATION: DurableObjectNamespace<ProviderEgressQualification>
@@ -117,7 +119,7 @@ export class ProviderEgressQualification extends DurableObject<QualificationEnv>
     if (await this.ctx.storage.get<boolean>(ATTEMPT_KEY)) return error(409, "preparation was already attempted; clean up and use a fresh fixture")
     const container = this.ctx.container
     const apiKey = this.env.PROVIDER_PROXY_API_KEY
-    if (!container || container.running || !this.env.API_TOKEN ||
+    if (!container || container.running || !this.env.OPERATOR_TOKEN ||
       !apiKey || !/^R1_7A_UPSTREAM_[A-Za-z0-9_-]{32,}$/.test(apiKey) ||
       this.env.CONTAINER_INSTANCE_PROFILE !== QUALIFICATION_ARTIFACT.profile ||
       container.images.evented !== QUALIFICATION_ARTIFACT.image || await this.ctx.storage.get("controlToken")) {
@@ -462,8 +464,22 @@ export class ProviderEgressQualification extends DurableObject<QualificationEnv>
   }
 }
 
+/** Synthetic fixture entrypoint; no vault or per-agent credential is bound. */
+class SyntheticProviderEgress extends WorkerEntrypoint<QualificationEnv, ProviderProxyScope> {
+  protected upstream(request: Request): Promise<Response> {
+    return fetch(request)
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    return proxyProviderRequest(request, this.ctx.props, {
+      credential: async () => this.env.PROVIDER_PROXY_API_KEY,
+      fetch: (outbound) => this.upstream(outbound),
+    })
+  }
+}
+
 /** Native WorkerEntrypoint response; it never calls an external provider. */
-export class QualificationProviderEgress extends ProviderEgress {
+export class QualificationProviderEgress extends SyntheticProviderEgress {
   protected override async upstream(request: Request): Promise<Response> {
     const secret = this.env.PROVIDER_PROXY_API_KEY
     if (!secret || !constantTimeEqual(request.headers.get("authorization") ?? "", `Bearer ${secret}`)) {
@@ -500,7 +516,7 @@ export class QualificationProviderEgress extends ProviderEgress {
 }
 
 /** Fixed outage implementation used only by the failure-path fixture. */
-export class QualificationProviderEgressFailure extends ProviderEgress {
+export class QualificationProviderEgressFailure extends SyntheticProviderEgress {
   protected override async upstream(_request: Request): Promise<Response> {
     throw new Error("synthetic upstream unavailable")
   }
@@ -510,7 +526,7 @@ const actions = ["prepare", "verify", "cleanup"] as const
 
 export default {
   async fetch(request: Request, env: QualificationEnv): Promise<Response> {
-    if (!env.API_TOKEN || !bearerAuthorized(request.headers.get("authorization"), env.API_TOKEN)) return error(401, "unauthorized")
+    if (!env.OPERATOR_TOKEN || !bearerAuthorized(request.headers.get("authorization"), env.OPERATOR_TOKEN)) return error(401, "unauthorized")
     const url = new URL(request.url)
     if (request.method !== "POST" || url.search || await request.text() !== "") return error(404, "not found")
     const action = actions.find((candidate) => url.pathname === `/${candidate}`)

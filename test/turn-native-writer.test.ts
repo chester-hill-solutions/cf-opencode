@@ -4,6 +4,7 @@ import { TurnNativeWriter, type EmbeddedNativeWriter, type NativeWriterJob, type
 import { OperatorNativeCheckGrantDenied } from "../src/conversation/native-check-grants"
 import { ConversationStore } from "../src/state"
 import { buildWorkspaceRevisionSnapshot } from "../src/workspace-revision-snapshot"
+import { nativeWriterEditsSHA256 } from "../src/native-writer-edits"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { StowNativeWriterHost } from "../src/conversation/stow-native-writer"
 import { NativeExecutionUsage } from "../src/conversation/native-execution-usage"
@@ -23,6 +24,7 @@ async function fixture(storage: DurableObjectStorage, hostOverride?: EmbeddedNat
     async start() { machine.attempts++; if (machine.loseEnqueue) throw new Error("lost enqueue reply") },
     async cancelUnissued() { machine.cancellations++; return false },
     async observe() { return seen },
+    async inspect() { throw new Error("No staged candidate") },
     async settle(job, decision) {
       if (decision === "publish") { machine.publish++; seen = { status: "published", revisionID: job.candidateRevision } }
       else { machine.discard++; seen = { status: "discarded" } }
@@ -186,6 +188,7 @@ it("meters a verified collector proof before settlement and recovers a lost mete
       ...reservation,
       fence: 1,
       edits: [{ path: "result.bin", data: [0, 255], executable: false }],
+      editsSHA256: nativeWriterEditsSHA256([{ path: "result.bin", data: Uint8Array.of(0, 255), executable: false }]),
       verifiedStopEvidence: { ...reservation, fence: 1, verified: true, vmStarted: true,
         qemuStopped: true, cleanupConfirmed: true, identitySHA256: "4".repeat(64) },
     }
@@ -241,6 +244,7 @@ it("persists an unverified collector outcome and lets only the exact later proof
     const job = (await host.input(started.requestID)).job
     const now = Date.now()
     const publication = { ...reservation, fence: 3, edits: [{ path: "result.bin", data: [0, 255], executable: false }],
+      editsSHA256: nativeWriterEditsSHA256([{ path: "result.bin", data: Uint8Array.of(0, 255), executable: false }]),
       verifiedStopEvidence: { ...reservation, fence: 3, verified: true, vmStarted: true,
         qemuStopped: true, cleanupConfirmed: true, identitySHA256: machineIdentityHash } }
     const proof = { status: "publish", facts: { identity, inputTree: job.treeOID, snapshotSHA256: job.snapshotSHA256,
@@ -424,6 +428,32 @@ it("cancels a privately prepared bundle only when the coordinator never issued i
     expect(await f.connect().reconcile(job.requestID)).toMatchObject({ nativeOutcome: "revoked" })
     expect(await host.claim(job.requestID, identity, collectorID, claimNonce)).toEqual({ claimed: false })
     expect(operations).toEqual(["workspace-try-native-writer", "workspace-cancel-unissued-native-writer"])
+  })
+})
+
+it("does not enqueue a writer cancelled during preparation", async () => {
+  await runInDurableObject(env.CONVERSATION.getByName("writer-deadline"), async (_, runtime) => {
+    const deadline = new AbortController()
+    const f = await fixture(runtime.storage, undefined, { async record() { deadline.abort() } })
+    expect(await f.connect().start(f.revision, f.call, deadline.signal)).toMatchObject({ status: "unknown" })
+    expect(f.machine.attempts).toBe(0)
+  })
+})
+
+it("stops a writer wait before publishing a stop observed after cancellation", async () => {
+  await runInDurableObject(env.CONVERSATION.getByName("writer-poll-deadline"), async (_, runtime) => {
+    const f = await fixture(runtime.storage)
+    const writer = f.connect()
+    const job = await writer.start(f.revision, f.call)
+    expect(await writer.claim(job.requestID, async () => {})).toBe(true)
+    const deadline = new AbortController()
+    f.host.observe = async () => {
+      deadline.abort()
+      return { status: "stopped", outcome: "passed" }
+    }
+    await expect(writer.wait(job.requestID, f.call.sessionID, f.call, deadline.signal)).rejects.toMatchObject({ name: "AbortError" })
+    expect(f.machine.publish).toBe(0)
+    expect(f.machine.attempts).toBe(1)
   })
 })
 

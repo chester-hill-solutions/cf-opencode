@@ -29,6 +29,7 @@ export interface DecisionResult {
   answers: Record<string, DecisionAnswer>
   model?: string
   inputTokens?: number
+  outputTokens?: number
 }
 
 export interface DecisionPort {
@@ -72,10 +73,19 @@ export function systemOneDecision(config: SystemOneConfig): DecisionPort {
   }
 }
 
+function object(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function finiteField(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined
+}
+
 /** Validate the envelope; an unrecognised answer is absent, never interpreted. */
 export function parseSystemOne(body: unknown): DecisionResult {
   const result = backend.parseSystemOne(body)
   if (!result.ok) throw new DecisionUnavailable(result.error)
+  const outputTokens = object(body) && object(body.usage) ? finiteField(body.usage.output_tokens) : undefined
   const answers: Record<string, DecisionAnswer> = {}
   for (const answer of result.answers) {
     if (answer.type === "noul") {
@@ -95,6 +105,7 @@ export function parseSystemOne(body: unknown): DecisionResult {
     answers,
     ...(result.model !== null ? { model: result.model } : {}),
     ...(result.inputTokens !== null ? { inputTokens: result.inputTokens } : {}),
+    ...(outputTokens === undefined ? {} : { outputTokens }),
   }
 }
 

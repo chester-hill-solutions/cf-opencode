@@ -5,18 +5,17 @@
  * and budget are the sum of those DOs. The pre-tenant global DO is never read
  * there: the default agent holds the backfilled copy of its counters, so adding
  * both would double count. The excluded DO is recorded as the residual instead.
- * Legacy mode keeps reading the global DO exactly as the single-tenant cron did.
  */
 
 import {
   enumerateAgents,
   selectAgents,
-  tenancyMode,
   type AgentRef,
   type AgentSelection,
   type TenancyDatabase,
 } from "./tenancy"
-import { agentSettingsName, conversationSettings, type SettingsEnv, type SettingsHandle } from "./vault"
+import { agentSettingsName, type SettingsEnv, type SettingsHandle } from "./vault"
+import { settingsDo } from "./worker-routes"
 import { backend } from "./blood/backend"
 
 const ALERT_AGGREGATION = backend.alertAggregationConstants()
@@ -28,7 +27,6 @@ export const ALERT_SOURCE_CONCURRENCY = ALERT_AGGREGATION.sourceConcurrency
 
 export interface AlertSourceEnv extends SettingsEnv {
   TENANCY?: TenancyDatabase
-  TENANCY_MODE?: string
 }
 
 export interface AlertAggregationDeps {
@@ -38,6 +36,8 @@ export interface AlertAggregationDeps {
   settings?: (agent: AgentRef) => SettingsHandle
   /** Agent reads in flight at once; defaults to {@link ALERT_SOURCE_CONCURRENCY}. */
   concurrency?: number
+  /** UTC day for metrics; spend and budgets still reflect today. */
+  date?: string
 }
 
 /** One Settings DO that could not be read; its values are absent, never zero. */
@@ -66,8 +66,7 @@ export interface AlertSources {
   rejectedAgents: number
   /**
    * DOs deliberately left out of the totals. Strict mode records the
-   * pre-tenant global DO here instead of adding its counters a second time;
-   * legacy mode reads it as the only source, so nothing is residual.
+   * pre-tenant global DO here instead of adding its counters a second time.
    */
   residual: string[]
 }
@@ -108,10 +107,20 @@ async function settingsJson<T>(handle: SettingsHandle, path: string): Promise<T>
   return await response.json() as T
 }
 
+function metricsPath(date: string | undefined): string {
+  return date === undefined ? "/metrics" : `/metrics?date=${encodeURIComponent(date)}`
+}
+
+export function metricsRecord(value: unknown): Record<string, number> {
+  const plan = backend.alertSourceValues({ metrics: { metrics: value }, usage: {}, settings: {} })
+  if (!plan.ok) throw new Error(plan.error)
+  return plan.metrics
+}
+
 /** One DO's alert inputs; any unreadable field fails the whole source. */
-async function readSource(handle: SettingsHandle): Promise<SourceValues> {
+async function readSource(handle: SettingsHandle, date?: string): Promise<SourceValues> {
   const [metrics, usage, settings] = await Promise.all([
-    settingsJson<{ metrics?: unknown }>(handle, "/metrics"),
+    settingsJson<{ metrics?: unknown }>(handle, metricsPath(date)),
     settingsJson<{ costUSD?: unknown }>(handle, "/usage/today"),
     settingsJson<{ dailyBudgetUSD?: unknown }>(handle, "/get"),
   ])
@@ -127,7 +136,7 @@ async function readSource(handle: SettingsHandle): Promise<SourceValues> {
 }
 
 /** Run `work` over `items` with at most `limit` in flight, preserving order. */
-async function mapLimited<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
+export async function mapLimited<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length)
   let next = 0
   const worker = async (): Promise<void> => {
@@ -138,44 +147,6 @@ async function mapLimited<T, R>(items: readonly T[], limit: number, work: (item:
   }
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
   return results
-}
-
-/** Pre-tenant source: the global DO, read exactly as the single-tenant cron did. */
-async function collectLegacy(env: AlertSourceEnv): Promise<AlertSources> {
-  const handle = conversationSettings(env, undefined)
-  const [metricsRes, usageRes, settingsRes] = await Promise.all([
-    handle.fetch("https://settings/metrics"),
-    handle.fetch("https://settings/usage/today"),
-    handle.fetch("https://settings/get"),
-  ])
-  // Same tolerance as checkAlerts before aggregation: an unreadable global
-  // response reads as zero rather than turning the whole cron into an error.
-  const [metricsBody, usageBody, settingsBody] = await Promise.all([
-    metricsRes.json<{ metrics?: Record<string, number> }>().catch(() => ({ metrics: {} })),
-    usageRes.json<{ costUSD?: number }>().catch(() => ({ costUSD: 0 })),
-    settingsRes.json<{ dailyBudgetUSD?: number }>().catch(() => ({ dailyBudgetUSD: 0 })),
-  ])
-  const plan = backend.alertSourceLegacySources({
-    metrics: metricsBody,
-    usage: usageBody,
-    settings: settingsBody,
-  })
-  if (!plan.ok) {
-    const target = plan.throwTarget
-    if (target === "metrics") return afterPayloadAccess(metricsBody.metrics)
-    if (target === "usage") return afterPayloadAccess(usageBody.costUSD)
-    if (target === "settings") return afterPayloadAccess(settingsBody.dailyBudgetUSD)
-    throw new Error(plan.error)
-  }
-  return {
-    metrics: plan.metrics,
-    spendUSD: plan.spendUSD,
-    budgetUSD: plan.budgetUSD,
-    sources: plan.sources,
-    failures: plan.failures,
-    rejectedAgents: plan.rejectedAgents,
-    residual: plan.residual,
-  }
 }
 
 /** Strict source set: every registered agent, never the global DO. */
@@ -190,7 +161,7 @@ async function collectAgents(env: AlertSourceEnv, deps: AlertAggregationDeps): P
   const reads = await mapLimited<AgentRef, AgentRead>(agents, concurrency, async (agent) => {
     const settings = agentSettingsName(agent)
     try {
-      return { agent, settings, values: await readSource(settingsFor(agent)) }
+      return { agent, settings, values: await readSource(settingsFor(agent), deps.date) }
     } catch (error) {
       return { agent, settings, error: errorText(error) }
     }
@@ -207,15 +178,26 @@ async function collectAgents(env: AlertSourceEnv, deps: AlertAggregationDeps): P
   }
 }
 
-/**
- * Read alert inputs from every source tenancy says to read. Strict mode fans
- * out to the agents' Settings DOs with bounded concurrency and fails when the
- * registry exceeds the cap; legacy mode reads the global DO.
- */
+/** Read the registered agents with bounded concurrency and a hard fan-out cap. */
 export async function collectAlertSources(
   env: AlertSourceEnv,
   deps: AlertAggregationDeps = {},
 ): Promise<AlertSources> {
-  const mode = tenancyMode(env)
-  return mode === "legacy" ? collectLegacy(env) : collectAgents(env, deps)
+  return collectAgents(env, deps)
+}
+
+/** GET /api/metrics: global in legacy mode, per-agent aggregate when TENANCY is bound. */
+export async function metricsApiRoute(env: AlertSourceEnv, url: URL): Promise<Response> {
+  if (!env.TENANCY) return settingsDo(env, `/metrics${url.search}`)
+  const date = url.searchParams.get("date") ?? new Date().toISOString().slice(0, 10)
+  try {
+    const sources = await collectAlertSources(env, { date })
+    return Response.json({ date, metrics: sources.metrics, sources: sources.sources.length,
+      rejectedAgents: sources.rejectedAgents, failures: sources.failures })
+  } catch (error) {
+    if (error instanceof AlertSourceLimitError) {
+      return Response.json({ error: "metrics fan-out limit exceeded", code: "metrics_source_limit" }, { status: 503 })
+    }
+    throw error
+  }
 }

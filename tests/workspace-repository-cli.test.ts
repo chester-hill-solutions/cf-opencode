@@ -83,6 +83,51 @@ test("HTTP loopback is supported and server authentication/errors remain generic
   expect(cancelled).toBe(true)
 })
 
+const conflict = {
+  exitCode: 2, stdout: "",
+  stderr: "Workspace binding conflicts with existing state or accepted work. Inspect the binding or use a new conversation.",
+}
+const discard = { code: "WORKSPACE_DISCARD_PENDING", error: "SECRET", detail: "untrusted server text" }
+
+test("only a discard-pending selection conflict gives fixed recovery guidance", async () => {
+  const fetcher = async () => Response.json(discard, { status: 409 })
+  for (const args of [select, [...select, "--json"]]) {
+    expect(await runWorkspaceRepository(args, { token: "fixture-token", fetcher })).toEqual({
+      exitCode: 2, stdout: "",
+      stderr: "Workspace discard is pending. Check its status and resume the original discard request before retrying repository selection in this conversation.",
+    })
+  }
+  expect(await runWorkspaceRepository(["get", ...target], { token: "fixture-token", fetcher })).toEqual(conflict)
+  expect(await runWorkspaceRepository(select, {
+    token: "fixture-token", fetcher: async () => Response.json(discard, { status: 500 }),
+  })).toEqual({ exitCode: 1, stdout: "", stderr: "Workspace repository request failed (HTTP 500)." })
+})
+
+test("unrecognized, malformed or oversized selection conflicts retain the generic exit and message", async () => {
+  for (const body of [
+    null, "{broken SECRET", JSON.stringify({ code: "WORKSPACE_DISCARD_PENDING_CHANGED" }),
+    JSON.stringify({ error: discard.code }), JSON.stringify({ code: "WORKSPACE_REPOSITORY_CONFLICT", detail: "SECRET" }),
+    JSON.stringify({ ...discard, detail: "x".repeat(17000) }),
+  ]) {
+    expect(await runWorkspaceRepository(select, {
+      token: "fixture-token", fetcher: async () => new Response(body, { status: 409 }),
+    })).toEqual(conflict)
+  }
+})
+
+test("a stalled selection conflict cancels the stream and ignores an incomplete response", async () => {
+  let cancelled = false
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode(JSON.stringify(discard))) },
+    cancel() { cancelled = true; return new Promise<void>(() => {}) },
+  })
+  const result = await runWorkspaceRepository(select, {
+    token: "fixture-token", timeoutMs: 10, fetcher: async () => new Response(stream, { status: 409 }),
+  })
+  expect(result).toEqual(conflict)
+  expect(cancelled).toBe(true)
+})
+
 test("invalid or mismatched server success metadata is never printed as a selected binding", async () => {
   for (const value of [null, {}, { workspaceRepository: null }, { workspaceRepository: { ...pending, repository: "https://github.com/owner/other" } }, { workspaceRepository: { ...pending, status: "bound", baseCommit: null } }, { workspaceRepository: { ...pending, bindingID: "invalid", secret: "SECRET" } }]) {
     const result = await runWorkspaceRepository([...select, "--json"], { token: "fixture-token", fetcher: async () => Response.json(value) })

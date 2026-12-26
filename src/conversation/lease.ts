@@ -8,8 +8,52 @@ import type {
   ConversationLeaseRecordJson,
   ConversationLeaseReleaseUncheckedJson,
 } from "../blood/api-conversation-lease"
-import type { ConversationLeaseRecord } from "./lease-state"
+import { LeaseQuotaRefusedError, type ConversationLeaseRecord } from "./lease-state"
+import { QUOTA_LIMITS, QUOTA_SCOPES, type QuotaRefusal } from "../tenancy-quota-contract"
+export { LeaseQuotaRefusedError } from "./lease-state"
 export type { ConversationLeaseRecord } from "./lease-state"
+
+const QUOTA_LIMIT_SET: readonly unknown[] = QUOTA_LIMITS
+const QUOTA_SCOPE_SET: readonly unknown[] = QUOTA_SCOPES
+
+function parseQuotaScope(quota: Record<string, unknown>): Pick<QuotaRefusal["quota"], "limit" | "scope"> | undefined {
+  if (!QUOTA_LIMIT_SET.includes(quota.limit)) return undefined
+  if (!QUOTA_SCOPE_SET.includes(quota.scope)) return undefined
+  return {
+    limit: quota.limit as QuotaRefusal["quota"]["limit"],
+    scope: quota.scope as QuotaRefusal["quota"]["scope"],
+  }
+}
+
+function parseQuotaExtras(quota: Record<string, unknown>): Partial<Pick<QuotaRefusal["quota"], "retryAt" | "metric">> {
+  const retryAt = typeof quota.retryAt === "string" ? { retryAt: quota.retryAt } : {}
+  const metric: { metric?: "bytes" | "objects" } = quota.metric === "bytes" || quota.metric === "objects"
+    ? { metric: quota.metric } : {}
+  return { ...retryAt, ...metric }
+}
+
+function parseQuotaDetail(value: unknown): QuotaRefusal["quota"] | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const quota = value as Record<string, unknown>
+  const identity = parseQuotaScope(quota)
+  const { used, max } = quota
+  if (!identity || typeof used !== "number" || !Number.isFinite(used) || typeof max !== "number" || !Number.isFinite(max)) return undefined
+  return { ...identity, used, max, ...parseQuotaExtras(quota) }
+}
+
+function parseQuotaRefusal(value: unknown): QuotaRefusal | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const body = value as Record<string, unknown>
+  if (body.code !== "quota_exceeded") return undefined
+  const quota = parseQuotaDetail(body.quota)
+  if (!quota) return undefined
+  return {
+    ok: false,
+    code: "quota_exceeded",
+    error: typeof body.error === "string" ? body.error : `quota exceeded: ${quota.limit}`,
+    quota,
+  }
+}
 
 export interface LeaseSettingsPort {
   fetch(input: Request | string | URL, init?: RequestInit): Promise<Response>
@@ -169,6 +213,16 @@ export class ConversationLease {
     const ok = response.ok
     const ack = ok ? await this.acknowledges(response) : false
     const outcome = backend.conversationLeaseAcquireOutcome({ pending, status: response.status, ok, ack })
+    if (outcome.action === "capacity") {
+      let parsed: unknown
+      try { parsed = await response.json() } catch { parsed = undefined }
+      const refusal = parseQuotaRefusal(parsed) ?? {
+        ok: false as const, code: "quota_exceeded" as const, error: "container capacity reached",
+        quota: { limit: "containers" as const, scope: "agent" as const, used: 0, max: 0 },
+      }
+      await this.applyEffects(outcome.effects, refusal)
+      return
+    }
     await this.applyEffects(outcome.effects)
   }
 
@@ -241,14 +295,14 @@ export class ConversationLease {
     return backend.conversationLeaseAcknowledges({ parsed, body: parsed ? body : null })
   }
 
-  private applyEffects(effects: readonly ConversationLeaseEffectJson[]): Promise<void> {
+  private applyEffects(effects: readonly ConversationLeaseEffectJson[], refusal?: QuotaRefusal): Promise<void> {
     return effects.reduce(
-      (previous, effect) => previous.then(() => this.applyEffect(effect)),
+      (previous, effect) => previous.then(() => this.applyEffect(effect, refusal)),
       Promise.resolve(),
     )
   }
 
-  private async applyEffect(effect: ConversationLeaseEffectJson): Promise<void> {
+  private async applyEffect(effect: ConversationLeaseEffectJson, refusal?: QuotaRefusal): Promise<void> {
     if (effect.kind === "persist") await this.persistEffect(effect)
     else if (effect.kind === "clear") {
       await this.options.storage.transaction(async (txn) => {
@@ -266,6 +320,7 @@ export class ConversationLease {
       else if (effect.event === "lease.failed") this.emitTelemetry("lease.failed", effect.result, effect.reasonCode)
       else this.emitTelemetry("lease.released", effect.result, effect.reasonCode)
     } else {
+      if (refusal) throw new LeaseQuotaRefusedError(refusal)
       throw new Error(effect.message)
     }
   }

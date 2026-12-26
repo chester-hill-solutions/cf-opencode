@@ -12,6 +12,7 @@ import { channelModel, type ProviderRecord } from "./types"
 export const brokerPath = "/internal/provider-broker"
 export const brokerModel = PROVIDER_PROXY_ID + "/" + channelModel
 export const jobPrefix = "provider-job:"
+type Admission = "check" | "consume" | "recheck"
 type Broker = { scope: ProviderProxyScope; token: string; revision: number }
 type Job = {
   record: ProviderRecord; grant: ProviderGrant; execution: string; broker?: Broker
@@ -86,18 +87,27 @@ async function allowed(env: Env, job: Job) {
  * independent counter cannot be overwritten by concurrent alarm snapshots. */
 export async function brokerAdmission(request: Request, ctx: DurableObjectState, env: Env) {
   const denied = () => new Response(null, { status: policy.denied })
-  const [{ key, consume }, job] = await Promise.all([
-    request.json<{ key: string; consume: boolean }>(), ctx.storage.get<Job>("provider-job"),
+  const [{ key, admission: phase, consume }, job] = await Promise.all([
+    request.json<{ key: string; admission?: Admission; consume?: boolean }>(), ctx.storage.get<Job>("provider-job"),
   ])
   if (!matchingJob(job, key, ctx.id.name) || !await allowed(env, job)) return denied()
   const [count, current, cancelled] = await Promise.all([
     ctx.storage.get<number>("broker-calls"), ctx.storage.get<Job>("provider-job"), ctx.storage.get("cancel"),
   ])
   const calls = count ?? 0
-  const [first, second] = policy.admission({ active: !!current && active(current, key), cancelled: !!cancelled, calls, consume: !!consume })
+  const [first, second] = policy.admission({
+    active: !!current && active(current, key), cancelled: !!cancelled,
+    calls, phase: admissionPhase(phase, consume),
+  })
   if (first === "increment") await ctx.storage.put("broker-calls", calls + 1)
   if ((second ?? first) !== "reply") return denied()
   return Response.json(job.broker, { headers: { "cache-control": "no-store" } })
+}
+
+// Older callers send only a boolean. An explicit phase always takes precedence.
+function admissionPhase(phase?: Admission, consume?: boolean) {
+  if (phase !== undefined || typeof consume !== "boolean") return phase
+  return consume ? "consume" : "check"
 }
 
 type Access = Broker & { agent: AgentRef }
@@ -111,11 +121,12 @@ function canAccess(env: AccessEnv): env is AccessEnv & Pick<Env, "SETTINGS"> {
   })
 }
 
-export async function brokerAccess(env: AccessEnv, key: string, consume = false): Promise<Access> {
+export async function brokerAccess(env: AccessEnv, key: string, admission: Admission = "check"): Promise<Access> {
   if (!canAccess(env)) throw unavailable()
   const { agent, id } = brokerIdentity(key)
+  // Older job objects read the consume flag. Never let a rolling update skip counting a request.
   const response = await env.SETTINGS.getByName(jobPrefix + id).fetch("https://settings" + brokerPath,
-    { method: "POST", body: JSON.stringify({ key, consume }) })
+    { method: "POST", body: JSON.stringify({ key, admission, consume: admission === "consume" }) })
   if (!response.ok) throw unavailable()
   const broker = await response.json<Broker>()
   if (!policy.check("proof", {

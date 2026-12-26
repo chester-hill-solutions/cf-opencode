@@ -1,3 +1,4 @@
+import type { Observation } from "./turn-execution"
 import { slackAccess } from "../slack-access"
 import { createKeyValueVaultStore } from "@chester-hill-solutions/vault/core"
 import { workspaceStatusToken } from "../agent-tool-token"
@@ -5,7 +6,7 @@ import { bearerAuthorized, sha256Hex } from "../control-auth"
 import type { Env } from "../env"
 import { logEvent } from "../log"
 import { parseConversationKey } from "../tenancy"
-import { observeTurnMessages, type MessageInfo, type TurnFailure } from "../messages"
+import { observeTurnMessages, type MessageInfo } from "../messages"
 import type { makeClient } from "../opencode"
 import type { ConversationState, ConversationStore } from "../state"
 import { accountVault, agentVaultWorkspace, workspaceID } from "../vault"
@@ -14,7 +15,7 @@ import { workspaceCredentialOwner, workspaceCredentialStub, type SavedWorkspaceS
 import { channelOwnsConversation } from "../workspace-access-ingress"
 import type { SlackAccessRequester } from "./requests"
 import { previousSlackWorkspace } from "./slack-workspace-context"
-import { randomWorkspaceAccessCapability, readWorkspaceStatus, resolveWorkspaceStatus, workspaceStatusConnections,
+import { randomWorkspaceAccessCapability, readWorkspaceStatus, resolveWorkspaceStatus, WORKSPACE_STATUS_AGENT_PATH, workspaceStatusConnections,
   workspaceStatusProviders, type WorkspaceStatusConnection } from "../workspace-access"
 import { backend } from "../blood/backend"
 
@@ -39,7 +40,6 @@ interface AccessRequest {
   deliveredByTool?: true
 }
 
-type Observation = { messages: MessageInfo[]; reply: string; settled: boolean; failure: TurnFailure | undefined }
 type AccessScope = Pick<AccessRequest, "requester" | "turnID" | "sessionID">
 type AccessTarget = Omit<AccessRequest, "expiresAt" | "resumeID">
 type ReadStatus = Extract<SavedWorkspaceStatus, { kind: "ok" }>
@@ -67,8 +67,8 @@ export class ConversationWorkspaceAccess {
 
   route(request: Request): Promise<Response> | undefined {
     const path = new URL(request.url).pathname
+    if (path === WORKSPACE_STATUS_AGENT_PATH) return this.tool(request)
     const route = backend.workspaceAccessRoute({ path })
-    if (route.kind === "tool") return this.tool(request)
     return route.kind === "intake" ? this.intake(request, path) : undefined
   }
 

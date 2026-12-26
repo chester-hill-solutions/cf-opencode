@@ -1,16 +1,20 @@
-import type { SettingsDefaults } from "./settings"
 import { backend } from "./blood/backend"
+import type { SettingsDefaults } from "./settings"
 import {
   handleSettingsReservationRequest,
+  parseStoredReservationHold,
   reservationRetirementKey,
   SETTINGS_USAGE_RETENTION_DAYS,
   isStoredUsageDate,
   legacyUsageReservationOwner,
+  validUsageLedgerEntry,
 } from "./settings-reservations"
 import { operatorCoverageKey, operatorOverlapWarningKey } from "./operator-reconciliation"
+import { settingsInventoryPages, SettingsInventoryUnavailable } from "./settings-inventory-pages"
 import type { SettingsReservationStorage, SettingsReservationTransaction, ReservationRetirement } from "./settings-reservations"
 
 const SNAPSHOT_LIST_LIMIT = 1000
+const RECONCILIATION_USAGE_LIMIT = 999
 
 export type UsageAmounts = { costUSD: number; input: number; output: number }
 export type UsageRow = UsageAmounts & {
@@ -31,6 +35,9 @@ export type UsageSource = UsageAmounts & {
   assistantMessageID?: string
   sourceKind?: "native" | "operator_observed"
   operatorReceiptID?: string
+  /** Hold amount observed when this source settled, for overshoot visibility. */
+  reservedUSD?: number
+  priceVersion?: string
 }
 export type OperatorCoverage = {
   receiptID: string
@@ -91,10 +98,16 @@ export type UsageHoldRecord = {
 }
 
 export class UsageLedgerInventoryUnavailable extends Error {
-  constructor() {
-    super("usage accounting inventory exceeds the supported list limit")
+  constructor(reason: "limit" | "incomplete" = "limit") {
+    super(reason === "limit" ? "usage accounting inventory exceeds the supported list limit"
+      : "usage accounting inventory could not be read completely")
     this.name = "UsageLedgerInventoryUnavailable"
   }
+}
+
+export function usageLedgerInventoryError(error: unknown): Response {
+  if (!(error instanceof UsageLedgerInventoryUnavailable)) throw error
+  return Response.json({ error: error.message, code: "USAGE_LEDGER_UNAVAILABLE" }, { status: 503 })
 }
 
 function boundedID(value: unknown): value is string {
@@ -144,24 +157,10 @@ export async function readUsageCutoverSnapshot(
   now = Date.now(),
 ): Promise<UsageCutoverSnapshot> {
   const cutoffDate = new Date(now - SETTINGS_USAGE_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10)
-  const allUsage = await boundedList<UsageRow>(transaction, "usage:")
-  const snapshot = backend.settingsUsageSnapshotRows<{
-    rows: UsageCutoverRow[]
-    blockers: UsageCutoverBlocker[]
-    legacyRows: UsageCutoverRow[]
-  }>({
-    conversationID,
-    cutoffDate,
-    rows: [...allUsage].map(([key, row]) => ({ key, row })),
+  const { entries, holds, receipt, retirement } = await snapshotUsage(transaction, conversationID, cutoffDate, reservationID)
+  const { rows, blockers, legacyRows } = backend.settingsUsageSnapshotRows<Pick<UsageCutoverSnapshot, "rows" | "blockers" | "legacyRows">>({
+    conversationID, cutoffDate, rows: entries,
   })
-  const { rows, blockers, legacyRows } = snapshot
-  const [holds, receipt, retirement] = await Promise.all([
-    cutoverHolds(transaction, allUsage, conversationID),
-    transaction.get<UsageCutoverReceipt>(usageCutoverReceiptKey(conversationID)),
-    reservationID
-      ? transaction.get<ReservationRetirement>(reservationRetirementKey(conversationID, reservationID))
-      : Promise.resolve(undefined),
-  ])
   const canonicalRows = rows.map(row => [
     row.date, canonicalSnapshotValue(row.costUSD), canonicalSnapshotValue(row.input), canonicalSnapshotValue(row.output),
     row.sourced === true, row.legacyOpening ?? null, row.cutoverID ?? null, row.updatedAt ?? null,
@@ -186,6 +185,69 @@ export async function readUsageCutoverSnapshot(
   }
 }
 
+async function snapshotRecord<T>(transaction: SettingsReservationTransaction, key: string): Promise<T | undefined> {
+  let value: T | undefined
+  try { value = await transaction.get<T>(key) }
+  catch { throw new UsageLedgerInventoryUnavailable("incomplete") }
+  if (value !== undefined && !record(value)) throw new UsageLedgerInventoryUnavailable("incomplete")
+  return value
+}
+
+type SnapshotUsage = { entries: Array<{ key: string; row: UsageRow }>; holds: UsageCutoverHold[] }
+
+async function snapshotUsage(
+  transaction: SettingsReservationTransaction,
+  conversationID: string,
+  cutoffDate: string,
+  reservationID?: string,
+) {
+  const snapshot: SnapshotUsage = { entries: [], holds: [] }
+  try {
+    for await (const page of settingsInventoryPages<UsageRow>(transaction, "usage:")) {
+      for (const [key, value] of page) {
+        collectSnapshotEntry(snapshot, { key, value, conversationID, cutoffDate })
+      }
+    }
+  } catch (error) {
+    if (error instanceof SettingsInventoryUnavailable) throw new UsageLedgerInventoryUnavailable("incomplete")
+    throw error
+  }
+  // Direct lookups share the transaction and consume no usage: inventory slots.
+  const [hold, receipt, retirement] = await Promise.all([
+    snapshotRecord<UsageHoldRecord>(transaction, `reservation:${conversationID}`),
+    snapshotRecord<UsageCutoverReceipt>(transaction, usageCutoverReceiptKey(conversationID)),
+    reservationID
+      ? snapshotRecord<ReservationRetirement>(transaction, reservationRetirementKey(conversationID, reservationID))
+      : Promise.resolve(undefined),
+  ])
+  if (hold) snapshot.holds.push(backend.settingsUsageNewHold<UsageCutoverHold>({ newHold: hold, conversationID }))
+  snapshot.holds.sort((a, b) => a.key.localeCompare(b.key))
+  return { ...snapshot, receipt, retirement }
+}
+
+function collectSnapshotEntry(snapshot: SnapshotUsage, input: {
+  key: string; value: UsageRow; conversationID: string; cutoffDate: string
+}) {
+  const { key, value, conversationID, cutoffDate } = input
+  const legacyOwner = legacyUsageReservationOwner(key)
+  const actual = usageActualKey(key)
+  if ((legacyOwner ?? actual?.conversationID) !== conversationID) return
+  if (!record(value)) throw new UsageLedgerInventoryUnavailable("incomplete")
+  if (legacyOwner !== undefined || value.reserved === true) {
+    requireSnapshotSpace(snapshot)
+    snapshot.holds.push(backend.settingsUsageLegacyHold<UsageCutoverHold>({
+      key, value, conversationID, actualReserved: legacyOwner === undefined, actualDate: actual?.date,
+    }))
+  } else if (actual && actual.date >= cutoffDate) {
+    requireSnapshotSpace(snapshot)
+    snapshot.entries.push({ key, row: value })
+  }
+}
+
+function requireSnapshotSpace({ entries, holds }: SnapshotUsage) {
+  if (entries.length + holds.length >= RECONCILIATION_USAGE_LIMIT) throw new UsageLedgerInventoryUnavailable()
+}
+
 async function boundedList<T>(transaction: SettingsReservationTransaction, prefix: string): Promise<Map<string, T>> {
   let entries: Map<string, T>
   try { entries = await transaction.list<T>({ prefix, limit: SNAPSHOT_LIST_LIMIT }) }
@@ -197,29 +259,6 @@ async function boundedList<T>(transaction: SettingsReservationTransaction, prefi
   return entries
 }
 
-async function cutoverHolds(
-  transaction: SettingsReservationTransaction,
-  allUsage: Map<string, UsageRow>,
-  conversationID: string,
-): Promise<UsageCutoverHold[]> {
-  const holds: UsageCutoverHold[] = []
-  const newHold = await transaction.get<UsageHoldRecord>(`reservation:${conversationID}`)
-  if (newHold) {
-    holds.push(backend.settingsUsageNewHold<UsageCutoverHold>({ newHold, conversationID }))
-  }
-  for (const [key, value] of allUsage) {
-    const legacyOwner = legacyUsageReservationOwner(key)
-    const actual = usageActualKey(key)
-    const actualReserved = legacyOwner === undefined && actual?.conversationID === conversationID && value?.reserved === true
-    if (legacyOwner !== conversationID && !actualReserved) continue
-    holds.push(backend.settingsUsageLegacyHold<UsageCutoverHold>({
-      key, value, conversationID, actualReserved, actualDate: actual?.date,
-    }))
-  }
-  holds.sort((a, b) => a.key.localeCompare(b.key))
-  return holds
-}
-
 /** Portable POST /usage and GET /usage/cutover routes used by both Settings hosts. */
 export async function handleSettingsUsageRequest(
   request: Request,
@@ -228,6 +267,7 @@ export async function handleSettingsUsageRequest(
   const url = new URL(request.url)
   if (url.pathname === "/usage" && request.method === "POST") return postUsage(request, storage)
   if (url.pathname === "/usage/cutover" && request.method === "GET") return getUsageCutover(url, storage)
+  if (url.pathname === "/usage/exposure" && request.method === "GET") return getUsageExposure(storage)
   return undefined
 }
 
@@ -323,10 +363,12 @@ type SourcedResult = { row: UsageAmounts } | { covered: true } | { conflict: str
 
 async function applySourcedUsage(transaction: SettingsReservationTransaction, input: SourcedInput): Promise<SourcedResult> {
   const keys = sourcedKeys(input)
-  const [previous, receipt] = await Promise.all([
+  const [previous, receipt, storedHold] = await Promise.all([
     transaction.get<UsageSource>(keys.sourceKey),
     transaction.get<UsageCutoverReceipt>(usageCutoverReceiptKey(input.conversationID)),
+    transaction.get(`reservation:${input.conversationID}`),
   ])
+  const reservation = holdEvidence(storedHold, input.sourceID)
   if (previous && previous.date !== input.date) return { conflict: "date" }
   const receiptResult = receiptOutcome(input, receipt)
   if (receiptResult) return receiptResult
@@ -338,7 +380,7 @@ async function applySourcedUsage(transaction: SettingsReservationTransaction, in
     operatorOverlap(transaction, input, messageID),
     transaction.get<UsageRow>(keys.aggregateKey),
   ])
-  const update = prepareSourcedUpdate({ input, keys, current, previous, receipt, coverage, messageID, overlapWarning })
+  const update = prepareSourcedUpdate({ input, keys, current, previous, receipt, coverage, messageID, overlapWarning, reservation })
   if ("conflict" in update) return update
   await persistSourcedUpdate(transaction, update)
   return { row: update.nextAggregate }
@@ -348,6 +390,13 @@ type SourcedKeys = { sourceKey: string; aggregateKey: string }
 type SourcedUpdate = {
   input: SourcedInput; keys: SourcedKeys; nextAggregate: UsageAmounts
   source: UsageSource; coverage?: OperatorCoverage; messageID: unknown; overlapWarning: boolean
+}
+type SourceReservation = { reservedUSD: number; priceVersion?: string }
+
+function holdEvidence(storedHold: unknown, sourceID: string): SourceReservation | undefined {
+  const hold = parseStoredReservationHold(storedHold)
+  if (!hold || hold.reservationID !== sourceID) return undefined
+  return { reservedUSD: hold.costUSD, ...(hold.pricing ? { priceVersion: hold.pricing.priceVersion } : {}) }
 }
 
 function sourcedKeys(input: SourcedInput): SourcedKeys {
@@ -383,15 +432,22 @@ async function operatorOverlap(
 function prepareSourcedUpdate(input: {
   input: SourcedInput; keys: SourcedKeys; current?: UsageRow; previous?: UsageSource
   receipt?: UsageCutoverReceipt; coverage?: OperatorCoverage; messageID: unknown; overlapWarning: boolean
+  reservation?: SourceReservation
 }): SourcedUpdate | { conflict: string } {
-  const { input: sourceInput, keys, current, previous, receipt, coverage, messageID, overlapWarning } = input
+  const { input: sourceInput, keys, current, previous, receipt, coverage, messageID, overlapWarning, reservation } = input
   const conflict = sourcedUpdateConflict(current, previous, coverage)
   if (conflict) return { conflict }
   const nextSource = highWaterUsage(previous, usageAfterCoverage(sourceInput.totals, coverage))
   const nextAggregate = aggregateUsage(current, nextSource, previous)
   if (!validTotals(nextAggregate)) return { conflict: "overflow" }
-  const source = makeUsageSource({ sourceInput, nextSource, coverage, messageID, receipt })
+  const evidence = reservation ?? previousEvidence(previous)
+  const source = makeUsageSource({ sourceInput, nextSource, coverage, messageID, receipt, evidence })
   return { input: sourceInput, keys, nextAggregate, source, coverage, messageID, overlapWarning }
+}
+
+function previousEvidence(previous: UsageSource | undefined): SourceReservation | undefined {
+  if (!previous || typeof previous.reservedUSD !== "number") return undefined
+  return { reservedUSD: previous.reservedUSD, ...(previous.priceVersion ? { priceVersion: previous.priceVersion } : {}) }
 }
 
 function sourcedUpdateConflict(
@@ -408,14 +464,16 @@ function sourcedUpdateConflict(
 
 function makeUsageSource(input: {
   sourceInput: SourcedInput; nextSource: UsageAmounts; coverage?: OperatorCoverage
-  messageID: unknown; receipt?: UsageCutoverReceipt
+  messageID: unknown; receipt?: UsageCutoverReceipt; evidence?: SourceReservation
 }): UsageSource {
-  const { sourceInput, nextSource, coverage, messageID, receipt } = input
+  const { sourceInput, nextSource, coverage, messageID, receipt, evidence } = input
   return {
     date: sourceInput.date, ...nextSource, sourceKind: "native",
     ...(typeof messageID === "string" ? { assistantMessageID: messageID } : {}),
     ...(coverage ? { operatorReceiptID: coverage.receiptID } : {}),
     ...(receipt ? { cutoverID: receipt.cutoverID, seq: sourceInput.body.seq as number } : {}),
+    ...(evidence ? { reservedUSD: evidence.reservedUSD } : {}),
+    ...(evidence?.priceVersion ? { priceVersion: evidence.priceVersion } : {}),
     updatedAt: Date.now(),
   }
 }
@@ -490,6 +548,109 @@ function sourcedUsageResponse(result: SourcedResult): Response {
   return Response.json({ ok: true, ...result.row })
 }
 
+type UsageExposureResult =
+  | { kind: "ok"; value: Record<string, unknown> }
+  | { kind: "unavailable"; error: string }
+
+function validExposureAmount(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+}
+
+interface HoldSummary {
+  reservedUSD: number
+  worstCaseReservedUSD: number
+  total: number
+  priced: number
+  legacy: number
+  versions: Set<string>
+}
+
+function addLegacyReserveRows(summary: HoldSummary, usage: Map<string, UsageRow>): boolean {
+  for (const [key, row] of usage) {
+    if (legacyUsageReservationOwner(key) === undefined) continue
+    if (!validUsageLedgerEntry(row) || !validExposureAmount(row.costUSD)) return false
+    const costUSD = row.costUSD
+    summary.total++
+    summary.legacy++
+    summary.reservedUSD += costUSD
+    summary.worstCaseReservedUSD += costUSD
+  }
+  return true
+}
+
+function summarizeHolds(holds: Map<string, unknown>, usage: Map<string, UsageRow>): HoldSummary | undefined {
+  const summary: HoldSummary = {
+    reservedUSD: 0, worstCaseReservedUSD: 0, total: 0, priced: 0, legacy: 0, versions: new Set(),
+  }
+  for (const raw of holds.values()) {
+    const hold = parseStoredReservationHold(raw)
+    if (!hold) return undefined
+    summary.total++
+    summary.reservedUSD += hold.costUSD
+    summary.worstCaseReservedUSD += hold.pricing?.worstCaseUSD ?? hold.costUSD
+    if (!hold.pricing) { summary.legacy++; continue }
+    summary.priced++
+    summary.versions.add(hold.pricing.priceVersion)
+  }
+  return addLegacyReserveRows(summary, usage) ? summary : undefined
+}
+
+function summarizeSources(
+  sources: Map<string, UsageSource>,
+  date: string,
+  versions: Set<string>,
+): { overshootUSD: number | null; overshootCount: number } | undefined {
+  let overshootUSD = 0
+  let overshootCount = 0
+  let evidenceCount = 0
+  for (const source of sources.values()) {
+    if (source.date !== date || source.reservedUSD === undefined) continue
+    if (!validExposureAmount(source.costUSD) || !validExposureAmount(source.reservedUSD)) return undefined
+    evidenceCount++
+    const over = Math.max(0, source.costUSD - source.reservedUSD)
+    if (over > 0) { overshootUSD += over; overshootCount++ }
+    if (source.priceVersion) versions.add(source.priceVersion)
+  }
+  return { overshootUSD: evidenceCount === 0 ? null : overshootUSD, overshootCount }
+}
+
+async function buildUsageExposure(transaction: SettingsReservationTransaction, date: string): Promise<UsageExposureResult> {
+  const [holds, usage] = await Promise.all([
+    boundedList<unknown>(transaction, "reservation:"),
+    boundedList<UsageRow>(transaction, "usage:"),
+  ])
+  const summary = summarizeHolds(holds, usage)
+  if (!summary) return { kind: "unavailable", error: "reservation hold or legacy usage is unreadable" }
+  const sources = await boundedList<UsageSource>(transaction, "usage-source:")
+  const overshoot = summarizeSources(sources, date, summary.versions)
+  if (!overshoot) return { kind: "unavailable", error: "usage source is unreadable" }
+  return {
+    kind: "ok",
+    value: {
+      date, reservedUSD: summary.reservedUSD, worstCaseReservedUSD: summary.worstCaseReservedUSD,
+      overshootUSD: overshoot.overshootUSD, overshootCount: overshoot.overshootCount,
+      holds: { total: summary.total, priced: summary.priced, legacy: summary.legacy },
+      priceVersions: [...summary.versions].sort().slice(0, 64),
+    },
+  }
+}
+
+async function getUsageExposure(storage: SettingsReservationStorage): Promise<Response> {
+  try {
+    const date = new Date().toISOString().slice(0, 10)
+    const result = await storage.transaction(transaction => buildUsageExposure(transaction, date))
+    if (result.kind === "unavailable") {
+      return Response.json({ ok: false, code: "exposure_unavailable", error: result.error }, { status: 503 })
+    }
+    return Response.json(result.value)
+  } catch (error) {
+    if (error instanceof UsageLedgerInventoryUnavailable) {
+      return Response.json({ ok: false, code: "exposure_unavailable", error: error.message }, { status: 503 })
+    }
+    throw error
+  }
+}
+
 async function getUsageCutover(url: URL, storage: SettingsReservationStorage): Promise<Response> {
   const conversationID = url.searchParams.get("conversationID")
   const reservationID = url.searchParams.get("reservationID")
@@ -501,10 +662,7 @@ async function getUsageCutover(url: URL, storage: SettingsReservationStorage): P
     const snapshot = await storage.transaction(transaction => readUsageCutoverSnapshot(transaction, conversationID, reservationID ?? undefined))
     return Response.json(snapshot)
   } catch (error) {
-    if (error instanceof UsageLedgerInventoryUnavailable) {
-      return Response.json({ error: error.message, code: "USAGE_LEDGER_UNAVAILABLE" }, { status: 503 })
-    }
-    throw error
+    return usageLedgerInventoryError(error)
   }
 }
 

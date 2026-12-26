@@ -10,7 +10,7 @@ interface Layout {
   signup: string
   verify: string
   limited: string[]
-  ratePrefix: string
+  ratePrefix: "auth:"
   redirects: string[]
   blocked: string[]
   claimPrefix: string

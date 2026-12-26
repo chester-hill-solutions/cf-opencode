@@ -700,4 +700,3 @@ pub fn wasm_legacy_account_state_key(mut out: [u8]) -> i32 {
 pub fn wasm_tenant_role_owner_rank() -> f64 {
     tenancy_tenant_role_owner_rank_abi()
 }
-

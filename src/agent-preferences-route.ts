@@ -3,6 +3,7 @@ import { parseInternetPolicy } from "./internet-policy"
 import type { AgentPreferences } from "./agent-preferences"
 import { changedPolicy, parseOwnerPolicy } from "./agent-policy"
 import { liveModelHeader, providerRevisionHeader } from "./agent-provider-route"
+import { parseTurnDeadlineOverrides, type TurnDeadlineOverride } from "./turn-deadline"
 import type { HarnessSettings } from "./settings"
 import { isTurnModel } from "./turn-model"
 import { settingsAgent } from "./vault"
@@ -24,7 +25,8 @@ function snapshot(current: HarnessSettings): AgentPreferences | undefined {
     if (!isTurnModel(model)) return undefined
     return { workspaceRepo, workspaceBranch, model, pollSeconds, streaming, dailyBudgetUSD, maxContainers,
       permissions: { allow, ask, deny }, version, policyBounds: current.policyBounds,
-      internet: current.internet, internetBounds: current.internetBounds }
+      internet: current.internet, internetBounds: current.internetBounds,
+      ...(current.turnDeadlineAgent !== undefined ? { turnDeadlineAgent: current.turnDeadlineAgent } : {}) }
   } catch {
     return undefined
   }
@@ -66,13 +68,40 @@ export async function agentPreferencesRoute(request: Request, name: string | und
   const { policyInput, ...changes } = patch
   const parsed = policyInput === undefined ? view : parseOwnerPolicy(policyInput, view.policyBounds)
   if ("error" in parsed) return reply({ status: 400, body: parsed })
+  const deadline = deadlineUpdate(body?.turnDeadlineAgent, current)
+  if (deadline instanceof Response) return deadline
   const policy = changedPolicy(parsed, view)
   const sameNetwork = JSON.stringify(view.internet) === JSON.stringify(changes.internet)
-  const finish = backend.preferencesFinish(view, changes, sameNetwork, Boolean(Object.keys(policy).length))
+  const finish = backend.preferencesFinish(view, changes, sameNetwork, deadline.changed || Boolean(Object.keys(policy).length))
   if (finish.action === "view") return Response.json(view, { headers })
   const { version } = finish
-  await save({ ...current, ...changes, ...policy, ownerPolicy: { ...current.ownerPolicy, ...policy }, version, updatedAt: Date.now() })
-  return Response.json({ ...view, ...changes, ...policy, version }, { headers })
+  const next = { ...current, ...changes, ...policy, ownerPolicy: { ...current.ownerPolicy, ...policy }, version, updatedAt: Date.now() }
+  const result = { ...view, ...changes, ...policy, version }
+  if (deadline.changed) {
+    applyDeadlineChange(next, deadline.value)
+    applyDeadlineChange(result, deadline.value)
+  }
+  await save(next)
+  return Response.json(result, { headers })
+}
+
+function applyDeadlineChange(next: Pick<AgentPreferences, "turnDeadlineAgent">, value: TurnDeadlineOverride | undefined) {
+  if (value === undefined) delete next.turnDeadlineAgent
+  else next.turnDeadlineAgent = value
+}
+
+function deadlineUpdate(value: unknown, current: HarnessSettings): { changed: boolean; value?: TurnDeadlineOverride } | Response {
+  const invalid = (error: string) => reply({ status: 400, body: { error, field: "turnDeadlineAgent" } })
+  if (value === undefined) return { changed: false }
+  if (value === null) return { changed: current.turnDeadlineAgent !== undefined }
+  if (!current.turnDeadline?.enabled) return invalid("Ask your operator to enable turn deadlines before setting an override.")
+  try {
+    const parsed = parseTurnDeadlineOverrides(value, current.turnDeadline)
+    return { changed: JSON.stringify(parsed) !== JSON.stringify(current.turnDeadlineAgent), value: parsed }
+  } catch (error) {
+    if (error instanceof RangeError) return invalid(error.message)
+    throw error
+  }
 }
 
 function jsonObject(body: Record<string, unknown> | null) {
@@ -82,7 +111,8 @@ function jsonObject(body: Record<string, unknown> | null) {
 function preferencesPatch(request: Request, current: HarnessSettings, view: AgentPreferences, body: Record<string, unknown> | null) {
   const record = jsonObject(body)
   const approved = record && approvedModel(request, current)
-  const selection = backend.preferencesSelection(record, view, approved)
+  const { turnDeadlineAgent: _deadline, ...fields } = record ?? {}
+  const selection = backend.preferencesSelection(record && fields, view, approved)
   if (selection.action === "reply") return reply(selection)
   if (!record) throw new Error("Missing preferences body")
   const defaults = repositoryDefaults(record)

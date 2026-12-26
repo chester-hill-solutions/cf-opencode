@@ -6,7 +6,7 @@ It sends no model prompt. The fixed authenticated API exposes only POST `/prepar
 `/verify` and `/cleanup`, with empty request bodies.
 
 Use a unique new Worker name/DO namespace, a newly created empty R2 bucket and
-fresh `API_TOKEN` and `VAULT_MASTER_KEY` secrets. Never reuse production bindings
+fresh `OPERATOR_TOKEN` and `VAULT_MASTER_KEY` secrets. Never reuse production bindings
 or credentials. The current candidate is Stow **0.4.0** with downstream
 **metadata-refusal.2** ([patch and scope](../../patches/stow/README.md)) and the explicit
 `custom-1cpu-2gib` profile (1 vCPU, 2048 MiB memory, 8192 MB disk), with a 300 s

@@ -1,14 +1,23 @@
 import { accepted, admittedPath, needsBody, advance, effect, wizard, wizardFailure, wizardRoute } from "./blood/wasm-worker-onboarding.js"
 import { onboarding as github } from "./blood/api-onboarding.js"
+import { conversationEffects, workerDestination, workerReadiness } from "./blood/api-worker-routes"
+import { backend } from "./blood/backend"
+import { routeConversation, routeFetch } from "./fetch-router"
+import { githubCallback } from "./agent-github"
 import { boundApiRequest } from "./request-body"
 import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
-import { providerChannel, providerIngressError } from "./provider-channel/routes"
+import { providerChannel, providerIngressError, providerPath } from "./provider-channel/routes"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
-import { preAuthProbes, conversationEffects, suffixLabel, workerAccess, workerDestination, workerReadiness } from "./blood/api-worker-routes"
-import { backend } from "./blood/backend"
+import { callerContextHeaders } from "./caller-context"
+import { credentialConsentSessionHeaders } from "./credential-consent-session"
+import { removeConversationIndexes } from "./recent-request-route"
+import { extensionOwner } from "./conversation/turn-deadline-extension"
+import { type BrowserQuestionAccess } from "./questions"
+import { API_APPROVAL_HEADERS } from "./conversation/approval-context"
 import { annotate, traceId } from "./telemetry"
 import { checkAlerts } from "./alert-scheduling"
+import { AlertSourceLimitError, metricsApiRoute } from "./alert-aggregation"
 import { applyPlan, previewKind, recover } from "./conversation/request-boundary"
 import { MODEL_CATALOG, recommendModel } from "./models"
 import { handleSlackIngress } from "./slack-ingress"
@@ -21,12 +30,10 @@ import { authRoute } from "./auth-routes"
 import { authConfigRoute } from "./auth-config"
 import { identityHealth } from "./identity-health"
 import { workRunTransferRoute } from "./work-run-transfer-route"
-import { homeTenantConstraint, browserSessionContext, selectBrowserAgent } from "./browser-agent-access"
-import { browserWorkBoundary, indexBrowserBranch } from "./browser-work-scope"
-import {
-  authenticateRequest,
-  withSessionCookies,
-} from "./auth-session"
+import { pinnedStartRefusal } from "./workspace-features"
+import { withApiAccess, type ApiAccess } from "./request-middleware"
+import { indexBrowserBranch } from "./browser-work-scope"
+import { WORKSPACE_BROWSER_CHECK_HEADER } from "./workspace-check-request"
 import { enforceRateLimit } from "./rate-limit"
 import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
 import { parseObjectJson } from "./http-json"
@@ -37,19 +44,25 @@ import {
 import { mcpRoute } from "./mcp"
 import { branchMcpRoute } from "./branch-mcp"
 import { onboardingRoute } from "./onboarding-github-token"
-import { webhookIngress } from "./automation-webhook-route"
+import { webhookIngress, webhookPrefix } from "./automation-webhook-route"
+import { AUTOMATION_RUN_LOOKUP_PATH } from "./workspace-automation"
 import { GITHUB_REVIEW_DELIVERY_PATH, handleGitHubReviewWebhook } from "./github-review-webhook"
 import { TICKET_INTAKE_ADMISSION_PATH } from "./ticket-intake"
-import { agentToolRoute } from "./agent-tool-route"
+import { agentToolRoute, isAgentToolRoute } from "./agent-tool-route"
 import { handleTicketWebhook } from "./ticket-intake-webhook"
 import { harnessFeedbackRoute } from "./harness-feedback-routes"
 import { workspaceConnectPage } from "./workspace-access-ingress"
 import { tenancyAdminRoute } from "./tenancy-admin"
+import { tenantKeysRoute } from "./api-key-routes"
+import { conversationListRoute, usageRoute } from "./api-key-http"
 import { accountStateKey } from "./tenancy"
+import { limitsApiRoute, operatorLeasesRoute } from "./quota-limits-route"
+import { reserveOnboardingSeed } from "./quota-seed"
 
 export { Conversation } from "./conversation"
 export { Settings } from "./settings-do"
 export { BrokerEgress } from "./provider-channel/broker-egress"
+export { GitEgress } from "./git-egress-entrypoint"
 export { ProviderEgress } from "./provider-egress-entrypoint"
 export { WorkspaceEgress } from "./workspace-egress-entrypoint"
 
@@ -59,40 +72,46 @@ export { WorkspaceEgress } from "./workspace-egress-entrypoint"
 /** Decode and validate path segments before forwarding them to the container. */
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(request.url)
-    const destination = workerDestination(url.pathname)
-    if (destination === "health") return new Response("ok")
-    if (destination === "collector") return handleCheckCollectorRequest(request, env, url.pathname)
-    if (destination === "feedback") return harnessFeedbackRoute(request, env, ctx)
-    if (destination === "tickets") return handleTicketWebhook(request, {
-      master: env.TICKET_INTAKE_WEBHOOK_KEY,
-      repository: env.TICKET_INTAKE_REPOSITORY,
-      forward: (intake) => conversationStub(env, ticketIntakeConversation(env)).fetch(`https://conversation${TICKET_INTAKE_ADMISSION_PATH}`, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(intake),
-      }),
+    return routeFetch(request, url => workerIngress(request, env, ctx, url), {
+      trace: ({ requestID }) => annotate({ "request.id": requestID }),
+      propagate: error => error instanceof AlertSourceLimitError,
     })
-    if (destination === "github") return handleGitHubReviewWebhook(request, {
-      master: env.GITHUB_REVIEW_WEBHOOK_KEY,
-      forward: (key, delivery) => conversationStub(env, key).fetch(`https://conversation${GITHUB_REVIEW_DELIVERY_PATH}`, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(delivery),
-      }),
-    })
-
-    // GitHub redirects the browser here without our bearer token; the OAuth
-    // state value is the credential, and it is single-use.
-    if (destination === "callback") {
-      return handleGithubCallback(request, env, url)
-    }
-
-    if (destination === "connect") return workspaceConnectPage(request, env, url)
-    if (destination === "slack") return handleSlackIngress(request, env, ctx, url)
-    const input = await boundApiRequest(request)
-    if (input instanceof Response) return providerIngressError(url, input)
-    return apiRoute(input, env, url, { ctx, destination })
   },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(checkAlerts(env))
   },
+}
+
+async function workerIngress(request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
+  const destination = workerDestination(url.pathname)
+  if (destination === "health") return new Response("ok")
+  if (destination === "collector") return handleCheckCollectorRequest(request, env, url.pathname)
+  if (destination === "feedback") return harnessFeedbackRoute(request, env, ctx)
+  if (destination === "tickets") return handleTicketWebhook(request, {
+    master: env.TICKET_INTAKE_WEBHOOK_KEY,
+    repository: env.TICKET_INTAKE_REPOSITORY,
+    forward: (intake) => conversationStub(env, ticketIntakeConversation(env)).fetch(`https://conversation${TICKET_INTAKE_ADMISSION_PATH}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(intake),
+    }),
+  })
+  if (destination === "github") return handleGitHubReviewWebhook(request, {
+    master: env.GITHUB_REVIEW_WEBHOOK_KEY,
+    forward: (key, delivery) => conversationStub(env, key).fetch(`https://conversation${GITHUB_REVIEW_DELIVERY_PATH}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(delivery),
+    }),
+  })
+
+  // GitHub redirects the browser here without our bearer token; the OAuth
+  // state value is the credential, and it is single-use.
+  if (destination === "callback") {
+    return handleGithubCallback(request, env, url)
+  }
+
+  if (destination === "connect") return workspaceConnectPage(request, env, url)
+  if (destination === "slack") return handleSlackIngress(request, env, ctx, url)
+  const input = await boundApiRequest(request)
+  if (input instanceof Response) return providerIngressError(url, input)
+  return apiRoute(input, env, url, ctx)
 }
 
 /** One configured conversation owns triage; an invalid override falls back rather than 500s. */
@@ -100,56 +119,55 @@ function ticketIntakeConversation(env: Env): string {
   return backend.workerRouteStep("ticketConversation", env.TICKET_INTAKE_CONVERSATION)
 }
 
+function workspaceOperationPath(url: URL, suffix: string[]): string {
+  const path = suffix.join("/")
+  if (path === "workspace/automation/run" && url.searchParams.get("lookup") === "1") return AUTOMATION_RUN_LOOKUP_PATH
+  return "/" + path + (suffix[1] === "review" ? url.search : "")
+}
+
 function isManualAdmission(parts: string[]): boolean {
   return backend.workerRouteStep("manualAdmission", "/" + parts.slice(3).join("/"), Number(parts[1] === "conversations"))
 }
 
-async function apiRoute(request: Request, env: Env, url: URL, { ctx, destination }: { ctx: ExecutionContext; destination: Parameters<typeof preAuthProbes>[0] }): Promise<Response> {
-  const handlers = {
-    provider: () => providerChannel(request, env, url),
-    agent: () => agentToolRoute(request, env),
-    automation: () => webhookIngress(request, env, url),
-    branches: () => branchMcpRoute(request, env, ctx),
-    config: () => authConfigRoute(request, env, url),
-    auth: () => authRoute(request, env),
-    transfer: () => workRunTransferRoute(request, env, url.pathname),
-    mcp: () => mcpRoute(request, env, ctx),
-    tenancy: () => tenancyAdminRoute(request, env, url),
-  }
-  const probes = preAuthProbes(destination, url)
-  async function next(index: number): Promise<Response> {
-    const probe = probes[index]
-    if (!probe) return authorizedApi(request, env, url, ctx)
-    // Only these two probes can decline asynchronously.
-    const response = probe === "mcp" || probe === "tenancy" ? await handlers[probe]() : handlers[probe]()
-    return response ?? next(index + 1)
-  }
-  return next(0)
+async function apiRoute(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
+  if (providerPath.test(url.pathname)) return providerChannel(request, env, url)
+  if (isAgentToolRoute(url.pathname)) return agentToolRoute(request, env)
+  if (url.pathname.startsWith(webhookPrefix)) return webhookIngress(request, env, url)
+  if (url.pathname === "/mcp/branches") return branchMcpRoute(request, env, ctx)
+  const account = accountRoute(request, env, url)
+  if (account) return account
+  const mcp = url.pathname === "/mcp" ? await mcpRoute(request, env, ctx) : undefined
+  if (mcp) return mcp
+  const keys = await tenantKeysRoute(request, env, url)
+  if (keys) return keys
+  const tenancy = await tenancyAdminRoute(request, env, url)
+  if (tenancy) return tenancy
+  return withApiAccess(request, env, url, access => handleApi(request, env, url, { ctx, ...access }))
 }
 
-async function authorizedApi(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
-  const auth = await authenticateRequest(request, env, { tenantID: homeTenantConstraint(url) })
-  if (!auth.ok) return auth.response
-  const { actor } = auth
-  const plan = workerAccess(request, url.pathname, actor.kind === "bearer" ? actor.token : actor.kind)
-  if (typeof plan === "object" && "status" in plan) return Response.json({ error: plan.error }, { status: plan.status })
-  const response = plan === "context" ? await browserSessionContext(env, actor)
-    : plan === "select" ? await selectBrowserAgent(request, env, actor)
-    : await browserWorkBoundary(request, env, url, actor) ?? await handleApi(request, env, url, { ctx, ...plan })
-  return withSessionCookies(response, actor)
+/** Public sign-in configuration, then endpoints that apply their own authorization. */
+function accountRoute(request: Request, env: Env, url: URL) {
+  return authConfigRoute(request, env, url) ?? authRoute(request, env) ??
+    githubCallback(request, env, url) ?? workRunTransferRoute(request, env, url.pathname)
 }
 
-function workspaceForwardHeaders(method: string, kind: string | undefined, githubCI: boolean): Record<string, string> {
-  return backend.workerRouteStep("workspaceHeaders", method, Number(kind === "review") + 2 * Number(githubCI))
+function isBrowserCheckForward(method: string, suffix: string[], browser: boolean): boolean {
+  return browser && method === "POST" && suffix.length === 2 && suffix[0] === "workspace" && suffix[1] === "checks"
 }
 
-async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, options: { record(): void; browser: boolean }): Promise<Response | undefined> {
-  const interaction = await conversationInteractionsRoute(request, suffix, conversation, options.record)
+function workspaceForwardHeaders(method: string, kind: string | undefined, githubCI: boolean, browserCheck = false): Record<string, string> {
+  const headers = backend.workerRouteStep("workspaceHeaders", method, Number(kind === "review") + 2 * Number(githubCI))
+  if (browserCheck) headers[WORKSPACE_BROWSER_CHECK_HEADER] = "1"
+  return headers
+}
+
+async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, options: { record(): void; extensionOwner(): Promise<string | undefined>; questions?: BrowserQuestionAccess; callerHeaders?: Record<string, string> }): Promise<Response | undefined> {
+  const interaction = await conversationInteractionsRoute(request, suffix, conversation, options)
   if (interaction) return interaction
   const plan = backend.workerRouteStep("scoped", "/" + suffix.join("/"), Number(request.method === "POST"))
   if (!plan) return undefined
   if (plan.action === "refuse") return new Response(plan.error, { status: plan.status, headers: { allow: plan.allow } })
-  if (plan.action === "replay") return messageRoute(request, conversation, undefined, { replayOnly: true, browser: options.browser })
+  if (plan.action === "replay") return undefined // routeConversation binds the caller.
   if (plan.action === "migrate") return conversation.fetch(plan.url, { method: plan.method })
   const parsed = await parseObjectJson(request)
   if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
@@ -165,21 +183,49 @@ async function permissionRoute(
   conversation: { fetch(input: string, init?: RequestInit): Promise<Response> },
   request: Request,
   rawID: string | undefined,
-  record: () => void,
+  options: { record: () => void; callerHeaders?: Record<string, string> },
 ): Promise<Response> {
   const requestID = safeDecode(rawID ?? "")
   const target = backend.workerRouteStep("permissionTarget", "", Number(Boolean(requestID)))
   if ("error" in target) return Response.json({ error: target.error }, { status: target.status })
   const parsed = await parseObjectJson(request)
   if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
+  if ("idempotencyKey" in parsed.value) {
+    return Response.json({ error: "idempotencyKey is not supported on the permissions route" }, { status: 400 })
+  }
   const body = backend.publicPermission(parsed.value)
   if ("error" in body) return Response.json({ error: body.error }, { status: 400 })
-  record()
+  options.record()
   const res = await conversation.fetch(target.url, {
     method: target.method,
+    headers: { ...API_APPROVAL_HEADERS, ...(options.callerHeaders ?? {}) },
     body: JSON.stringify({ requestID: requestID as string, ...body } satisfies PermissionRequest),
   })
   return new Response(res.body, { status: res.status, headers: res.headers })
+}
+
+async function limitManualAdmission(env: Env, request: Request, parts: string[], actor: ApiAccess["actor"]): Promise<Response | undefined> {
+  if (request.method !== "POST" || !isManualAdmission(parts)) return undefined
+  return enforceRateLimit(env.API_RATE_LIMIT, request, "messages", actor)
+}
+
+async function browserMessageRoute(input: {
+  request: Request
+  env: Env
+  actor: Parameters<typeof credentialConsentSessionHeaders>[2]
+  key: string
+  conversation: Parameters<typeof messageRoute>[1]
+  recordConversation: Parameters<typeof messageRoute>[2]
+  browser: boolean
+  creator: () => string | undefined
+}): Promise<Response> {
+  const consentHeaders = await credentialConsentSessionHeaders(input.env, input.request, input.actor, input.key)
+  return messageRoute(input.request, input.conversation, input.recordConversation, {
+    browser: input.browser,
+    creator: input.creator,
+    callerHeaders: callerContextHeaders(input.actor, "http"),
+    ...(consentHeaders ? { consentHeaders } : {}),
+  })
 }
 
 function apiResource(parts: string[], request: Request) {
@@ -194,68 +240,91 @@ function conversationTarget(parts: string[]) {
   return backend.workerRouteStep("conversationKey", key, Number(scoped)) ?? { key }
 }
 
+async function settingsRoute(request: Request, env: Env) {
+  const settings = legacySettings(env)
+  const target = backend.workerRouteStep("settingsTarget", request.method)
+  if ("error" in target) return Response.json({ error: target.error }, { status: target.status })
+  if (!target.method) return settings.fetch(target.url)
+  const parsed = await parseObjectJson(request)
+  if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
+  return settings.fetch(target.url, { method: target.method, body: JSON.stringify(parsed.value) })
+}
+
+function globalRoute(request: Request, env: Env, url: URL, { parts, actor }: { parts: string[]; actor: ApiAccess["actor"] }) {
+  if (parts[1] === "limits") return limitsApiRoute(request, env, url, actor)
+  const resource = apiResource(parts, request)
+  switch (resource?.action) {
+    case "health": return healthCheck(env)
+    case "usage": return usageRoute(env, url, actor)
+    case "fetch": return resourceRead(resource.path, env, url, actor)
+    case "check": return checkAlerts(env)
+    case "models": return Response.json({ models: MODEL_CATALOG, recommended: recommendModel().ref })
+    case "settings": return settingsRoute(request, env)
+    case "onboarding": return onboardingRoute({ request, env, url, parts, fallback: handleOnboarding })
+    default: return alertsRoute(settingsDo.bind(null, env), url, parts, request)
+  }
+}
+
+function resourceRead(path: string, env: Env, url: URL, actor: ApiAccess["actor"]) {
+  if (path === "/metrics") return metricsApiRoute(env, url)
+  if (path === "/leases") return operatorLeasesRoute(env)
+  if (path === "/conversations") return conversationListRoute(env, actor)
+  return undefined
+}
+
+interface ConversationRoute {
+  request: Request
+  env: Env
+  url: URL
+  key: string
+  suffix: string[]
+  route: string
+  conversation: ReturnType<typeof conversationStub>
+  recordConversation(): void
+  access: ApiAccess
+  effects: ReturnType<typeof conversationEffects>
+}
+
 async function handleApi(
   request: Request,
   env: Env,
   url: URL,
-  { ctx, githubCI, browser }: { ctx: ExecutionContext; githubCI: boolean; browser: boolean },
+  access: ApiAccess & { ctx: ExecutionContext },
 ): Promise<Response> {
+  const { ctx, questions, actor } = access
   const parts = url.pathname.split("/").filter(Boolean) // api, ...
 
   // Message creation is the cost-driving endpoint; keep it behind the
-  // per-client rate limit before any container work is scheduled.
-  if (request.method === "POST" && isManualAdmission(parts)) {
-    const limited = await enforceRateLimit(env.API_RATE_LIMIT, request, "messages")
-    if (limited) return limited
-  }
+  // per-principal rate limit before any container work is scheduled.
+  const limited = await limitManualAdmission(env, request, parts, actor)
+  if (limited) return limited
 
-  const resource = apiResource(parts, request)
-  if (resource?.action === "health") return healthCheck(env)
-  if (resource?.action === "usage") {
-    const [today, settings] = await Promise.all([
-      settingsDo(env, "/usage/today"),
-      settingsDo(env, "/get"),
-    ])
-    const usage = (await today.json()) as Record<string, unknown>
-    const current = (await settings.json()) as { dailyBudgetUSD?: number }
-    return Response.json({ ...usage, budgetUSD: current.dailyBudgetUSD ?? 0 })
-  }
-
-  if (resource?.action === "fetch") return settingsDo(env, resource.path + (resource.query ? url.search : ""))
-  if (resource?.action === "check") return checkAlerts(env)
-
-  const alerts = alertsRoute(settingsDo.bind(null, env), url, parts, request)
-  if (alerts) return alerts
-
-  if (resource?.action === "models") {
-    return Response.json({ models: MODEL_CATALOG, recommended: recommendModel().ref })
-  }
-
-  if (resource?.action === "settings") {
-    const settings = legacySettings(env)
-    const target = backend.workerRouteStep("settingsTarget", request.method)
-    if ("error" in target) return Response.json({ error: target.error }, { status: target.status })
-    if (!target.method) return settings.fetch(target.url)
-    const parsed = await parseObjectJson(request)
-    if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-    return settings.fetch(target.url, { method: target.method, body: JSON.stringify(parsed.value) })
-  }
-  if (resource?.action === "onboarding") return onboardingRoute({ request, env, url, parts, fallback: handleOnboarding })
+  const global = globalRoute(request, env, url, { parts, actor })
+  if (global) return global
 
   const target = conversationTarget(parts)
   if ("error" in target) return Response.json({ error: target.error }, { status: target.status })
   const { key } = target
   const suffix = parts.slice(3)
-  annotate({ "conversation.key": key, "http.route": `/api/conversations/{key}/${suffixLabel(suffix)}` })
+  annotate({ "http.route": "/api/conversations/{key}/{operation}" })
   const recordConversation = () =>
     ctx.waitUntil(settingsDo(env, "/conversations", { key }).catch(() => undefined))
 
   const effects = conversationEffects(suffix)
   if (effects.intake) return slackIntakeRoute(request, env, key)
   const conversation = conversationStub(env, key)
-  const scopedOperation = await routeScopedApiOperations(request, suffix, conversation, { record: recordConversation, browser })
+  const scopedOperation = await routeScopedApiOperations(request, suffix, conversation, {
+    record: recordConversation, questions, extensionOwner: () => extensionOwner(request, env, key),
+    callerHeaders: callerContextHeaders(actor, "http"),
+  })
   if (scopedOperation) return scopedOperation
   const route = "/" + suffix.join("/")
+  const input = { request, env, url, key, suffix, route, conversation, recordConversation, access, effects }
+  return workspaceRoute(input) ?? conversationRoute(input)
+}
+
+function workspaceRoute(input: ConversationRoute) {
+  const { request, url, conversation, route, effects } = input
   const methodCode = ["", "GET", "PUT", "POST"].indexOf(request.method)
   const proxy = backend.workerRouteStep("workspaceProxy", route, methodCode)
   if (proxy) {
@@ -264,59 +333,81 @@ async function handleApi(
       ...(proxy.body ? { headers: { "content-type": "application/json" }, body: request.body } : {}) })
   }
 
-  const { workspace } = effects
-  if (workspace) {
-    // The DO applies operation-specific schemas and tighter payload limits.
-    const response = await conversation.fetch(`https://conversation/${suffix.join("/")}${workspace.query ? url.search : ""}`, {
-      method: request.method, headers: workspaceForwardHeaders(request.method, suffix[1], githubCI), body: request.body,
-    })
-    if (workspace.recordOnSuccess && request.method === workspace.recordOnSuccess && response.ok) recordConversation()
-    return response
-  }
-
+  if (effects.workspace) return forwardWorkspace(input, effects.workspace.recordOnSuccess)
   const operation = backend.workerRouteStep("operatorRoute", route, methodCode)
-  if (operation) {
-    if (operation.action === "refuse") {
-      return Response.json({ error: operation.error }, {
-        status: operation.status, ...(operation.allow ? { headers: { allow: operation.allow } } : {}),
-      })
-    }
-    if (operation.action === "read") return conversation.fetch(operation.url)
-    if (operation.action === "preview") return previewKind(url, kind => conversation.fetch(`${operation.url}?kind=${kind}`))
-    const parsed = await parseObjectJson(request)
-    if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-    if (operation.action === "index") {
-      return indexBrowserBranch(env, key, browser, await conversation.fetch(operation.url, {
-        method: operation.method, headers: { "content-type": "application/json" }, body: JSON.stringify(parsed.value),
-      }))
-    }
-    const forward = async (body: unknown) => {
-      const response = await conversation.fetch(operation.url, {
-        method: operation.method,
-        ...(operation.json ? { headers: { "content-type": "application/json" } } : {}),
-        body: JSON.stringify(body),
-      })
-      if (operation.record && response.ok) recordConversation()
-      return new Response(response.body, { status: response.status, headers: response.headers })
-    }
-    if (operation.action === "recover") return recover(parsed.value, (action, expectedSnapshotID) => forward({ action, expectedSnapshotID }))
-    if (operation.action === "reconcile") return forward(parsed.value)
-    return applyPlan(operation.action, parsed.value, ({ expectedPlanID }) => forward({ expectedPlanID }))
+  if (operation) return operatorRoute(input, operation)
+  return undefined
+}
+
+async function forwardWorkspace(input: ConversationRoute, recordOnSuccess?: string) {
+  const { conversation, request, url, suffix, recordConversation, access: { githubCI, browser } } = input
+  // The DO applies operation-specific schemas and tighter payload limits.
+  const response = await conversation.fetch(`https://conversation${workspaceOperationPath(url, suffix)}`, {
+    method: request.method, headers: workspaceForwardHeaders(request.method, suffix[1], githubCI, isBrowserCheckForward(request.method, suffix, browser)), body: request.body,
+  })
+  if (recordOnSuccess && request.method === recordOnSuccess && response.ok) recordConversation()
+  return response
+}
+
+type OperatorRoute = NonNullable<ReturnType<typeof backend.workerRouteStep<"operatorRoute">>>
+
+async function operatorRoute(input: ConversationRoute, operation: OperatorRoute) {
+  const { request, url, conversation, key, env, access: { browser } } = input
+  if (operation.action === "refuse") {
+    return Response.json({ error: operation.error }, {
+      status: operation.status, ...(operation.allow ? { headers: { allow: operation.allow } } : {}),
+    })
   }
-
-  if (effects.message(request.method)) return messageRoute(request, conversation, recordConversation, { browser })
-  const events = effects.events(request.method)
-  if (events) {
-    recordConversation()
-    const headers = new Headers({ accept: events.accept })
-    const lastEventID = request.headers.get(events.cursor)
-    if (lastEventID !== null) headers.set(events.cursor, lastEventID)
-    return conversation.fetch(events.url, { headers })
+  if (operation.action === "read") return conversation.fetch(operation.url)
+  if (operation.action === "preview") return previewKind(url, kind => conversation.fetch(`${operation.url}?kind=${kind}`))
+  const parsed = await parseObjectJson(request)
+  if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
+  if (operation.action === "index") {
+    const refusal = pinnedStartRefusal(parsed.value, { env, key })
+    if (refusal) return refusal
+    return indexBrowserBranch(env, key, browser, await conversation.fetch(operation.url, {
+      method: operation.method, headers: { "content-type": "application/json" }, body: JSON.stringify(parsed.value),
+    }))
   }
+  return operatorWrite(input, operation, parsed.value)
+}
 
-  const turnRead = request.method === "GET" ? turnReadRoute(conversation, suffix, recordConversation) : undefined
-  if (turnRead) return turnRead
+function operatorWrite(
+  { conversation, recordConversation }: ConversationRoute,
+  operation: Extract<OperatorRoute, { record: boolean }>,
+  value: Record<string, unknown>,
+) {
+  const forward = async (body: unknown) => {
+    const response = await conversation.fetch(operation.url, {
+      method: operation.method,
+      ...(operation.json ? { headers: { "content-type": "application/json" } } : {}),
+      body: JSON.stringify(body),
+    })
+    if (operation.record && response.ok) recordConversation()
+    return new Response(response.body, { status: response.status, headers: response.headers })
+  }
+  if (operation.action === "recover") return recover(value, (action, expectedSnapshotID) => forward({ action, expectedSnapshotID }))
+  if (operation.action === "reconcile") return forward(value)
+  return applyPlan(operation.action, value, ({ expectedPlanID }) => forward({ expectedPlanID }))
+}
 
+function conversationRoute(input: ConversationRoute) {
+  const { request, env, key, suffix, conversation, recordConversation, access: { actor, browser, creatorFor } } = input
+  const routed = routeConversation(request, suffix, {
+    submit: () => browserMessageRoute({ request, env, actor, key, conversation, recordConversation, browser, creator: () => creatorFor?.(key) }),
+    replay: () => messageRoute(request, conversation, undefined, { replayOnly: true, browser, callerHeaders: callerContextHeaders(actor, "http") }),
+    events(headers) {
+      recordConversation()
+      return conversation.fetch("https://conversation/events", { headers })
+    },
+    turns: path => turnReadRoute(conversation, path, recordConversation),
+  })
+  if (routed) return routed
+
+  return inspectConversation(input) ?? changeConversation(input)
+}
+
+function inspectConversation({ request, route, conversation, recordConversation, url }: ConversationRoute) {
   if (request.method === "GET") {
     const read = backend.workerRouteStep("readRoute", route)
     if (read) {
@@ -331,16 +422,20 @@ async function handleApi(
       return conversation.fetch(write.url + (write.query ? url.search : ""), { method: write.method })
     }
   }
+  return undefined
+}
 
+async function changeConversation(input: ConversationRoute) {
+  const { request, env, key, suffix, conversation, recordConversation, effects, access: { actor } } = input
   const deletion = effects.deletion(request.method)
   if (deletion) {
     recordConversation()
     const res = await conversation.fetch(deletion.url, { method: deletion.method })
-    if (res.ok) await settingsDo(env, deletion.cleanup, { key }).catch(() => undefined)
+    if (res.ok) return removeConversationIndexes(env, key, res)
     return res
   }
 
-  if (effects.permission(request.method)) return permissionRoute(conversation, request, suffix[1], recordConversation)
+  if (effects.permission(request.method)) return permissionRoute(conversation, request, suffix[1], { record: recordConversation, callerHeaders: callerContextHeaders(actor, "http") })
 
   const { missing } = effects
   return Response.json({ error: missing.error }, { status: missing.status })
@@ -403,30 +498,37 @@ async function wizardProxy(request: Request, env: Env, parts: string[]) {
   return new Response(res.body, { status: res.status, headers })
 }
 
-async function wizardSnapshot(env: Env) {
+async function storeOnboardingSnapshot(env: Env, bytes: Uint8Array<ArrayBuffer>): Promise<{ snapshot: boolean; response?: Response }> {
+  const master = env.VAULT_MASTER_KEY
+  const key = master ? await deriveWorkspaceKey(master, workspaceID(env)) : undefined
+  const stored = key ? await encryptBytes(bytes, key) : bytes
+  const seedKey = accountStateKey(seedAgent(env, wizard.key))
+  const reservation = await reserveOnboardingSeed(env, seedKey, stored.byteLength)
+  if (reservation.response) return { snapshot: false, response: reservation.response }
+  try {
+    await env.CHECKPOINTS.put(seedKey, stored, {
+      httpMetadata: { contentType: "application/gzip" },
+      ...(master ? { customMetadata: { encrypted: "1", keyId: await archiveKeyId(master, workspaceID(env)) } } : {}),
+    })
+  } catch (error) { await reservation.revert?.(); throw error }
+  return { snapshot: true }
+}
+
+async function wizardSnapshot(env: Env): Promise<{ snapshot: boolean; response?: Response }> {
   if (advance(45, encryptionRequired(env)) === 48) {
     logEvent(wizard.skip, { reason: wizard.reason })
-    return false
+    return { snapshot: false }
   }
   try {
     const conversation = conversationStub(env, wizard.key)
     const res = await conversation.fetch(wizard.checkpoint)
-    if (advance(49, res.ok) === 51) return false
+    if (advance(49, res.ok) === 51) return { snapshot: false }
     const bytes = await res.arrayBuffer()
-    if (advance(50, bytes.byteLength > 0) === 51) return false
-    const master = env.VAULT_MASTER_KEY
-    const key = master ? await deriveWorkspaceKey(master, workspaceID(env)) : undefined
-    const stored = key
-      ? await encryptBytes(new Uint8Array(bytes), key)
-      : new Uint8Array(bytes)
-    await env.CHECKPOINTS.put(accountStateKey(seedAgent(env, wizard.key)), stored, {
-      httpMetadata: { contentType: "application/gzip" },
-      ...(master ? { customMetadata: { encrypted: "1", keyId: await archiveKeyId(master, workspaceID(env)) } } : {}),
-    })
-    return true
+    if (advance(50, bytes.byteLength > 0) === 51) return { snapshot: false }
+    return await storeOnboardingSnapshot(env, new Uint8Array(bytes))
   } catch {
     // A missing state only means the next conversation reconnects.
-    return false
+    return { snapshot: false }
   }
 }
 
@@ -440,7 +542,8 @@ async function finishWizard(env: Env) {
     const next = advance(step, body.connected === true)
     if (next !== 45) return wizardFailure(next)
   }
-  const snapshot = await wizardSnapshot(env)
+  const { snapshot, response } = await wizardSnapshot(env)
+  if (response) return response
   const now = Date.now()
   await settingsDo(env, wizard.update, {
     completedAt: now,
@@ -544,7 +647,7 @@ function vaultAvailable(env: Env) {
 /** Operator readiness check. Never start a container or return raw binding errors. */
 async function healthCheck(env: Env): Promise<Response> {
   const github = Boolean(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET)
-  const apiToken = Boolean(env.API_TOKEN)
+  const apiToken = Boolean(env.OPERATOR_TOKEN)
   // Keep both observations: bindings can change between the check and its detail.
   const vault = vaultAvailable(env)
   const vaultDetailAvailable = vaultAvailable(env)
@@ -562,9 +665,10 @@ async function healthCheck(env: Env): Promise<Response> {
   } catch {
     settings = false
   }
-  const { ok, checks, status, headers } = workerReadiness({
+  const { ok, checks: { apiToken: operatorToken, ...rest }, status, headers } = workerReadiness({
     apiToken, vault, vaultDetailAvailable, github, checkpoints, settings, settingsStatus, identity: await identityHealth(env),
   })
+  const checks = { operatorToken, ...rest }
   const trace = traceId()
   return Response.json({ ok, checks, ...(trace ? { traceId: trace } : {}) }, { status, headers })
 }

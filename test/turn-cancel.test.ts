@@ -4,6 +4,7 @@ import { ConversationStore, type ConversationState } from "../src/state"
 import { cancelTurn } from "../src/conversation/turn-replies"
 import { newTurn, publicTurn } from "../src/turns"
 import { ConversationDeliveryControls, type ConversationDeliveryControlsOptions } from "../src/conversation/delivery-controls"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 /**
  * R1-4b cancellation targets exactly one turn. A cancel must never clear a
@@ -23,6 +24,7 @@ function delivery(runtime: DurableObjectState, turns: ConversationStore, overrid
     steer: async () => {},
     interrupt: async () => {},
     schedule: async () => {},
+    cancelAdmission: async () => {},
     event: async () => {},
     ...overrides,
   })
@@ -65,6 +67,25 @@ describe("turn cancellation", () => {
     expect(result.state?.queue?.map((entry) => entry.id)).toEqual(["q2"])
     expect(result.state?.turns?.[0]?.state).toBe("cancelled")
     expect(result.scheduled).toBe("q2")
+  })
+
+  it("cancels the admission wake when the last queued turn is removed", async () => {
+    const stub = env.CONVERSATION.getByName("cancel:last-queued")
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      const turns = store(runtime)
+      const turn = newTurn({ delivery: "queue", digest: "d", state: "queued" })
+      await turns.beginTurn({ ...turn, queueID: "q-last" })
+      await runtime.storage.put("state", {
+        ...(await runtime.storage.get<ConversationState>("state")),
+        phase: "queued",
+        queue: [{ id: "q-last", enqueuedAt: 1, source: "http", text: "last", turnID: turn.id, attempts: 0 }],
+      })
+      let cancelled = false
+      const controls = delivery(runtime, turns, { cancelAdmission: async () => { cancelled = true } })
+      const response = await cancelTurn(controls, turn.id)
+      return { status: response.status, cancelled, queue: (await turns.get()).queue }
+    })
+    expect(result).toEqual({ status: 202, cancelled: true, queue: [] })
   })
 
   it("stops the active turn and preserves the waiting queue", async () => {
@@ -222,7 +243,8 @@ describe("turn cancellation", () => {
   })
 
   it("serves the public cancel route without starting a turn", async () => {
-    const stub = env.CONVERSATION.getByName("cancel:route")
+    const key = defaultConversationKey("cancel:route")
+    const stub = env.CONVERSATION.getByName(key)
     const turn = await runInDurableObject(stub, async (_instance, runtime) => {
       const turns = store(runtime)
       const record = newTurn({ delivery: "queue", digest: "d", state: "queued" })
@@ -234,9 +256,9 @@ describe("turn cancellation", () => {
       })
       return record.id
     })
-    const response = await SELF.fetch(`https://harness.test/api/conversations/cancel:route/turns/${turn}/cancel`, {
+    const response = await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(key)}/turns/${turn}/cancel`, {
       method: "POST",
-      headers: { authorization: "Bearer test-token" },
+      headers: await defaultTenantAuth(env),
     })
     expect(response.status).toBe(202)
     expect(await response.json()).toMatchObject({ ok: true, cancellation: { queuedCleared: true, settled: true } })

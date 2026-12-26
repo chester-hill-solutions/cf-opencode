@@ -2,8 +2,10 @@
  * Browser sessions, tenant bindings and the CSRF gate.
  *
  * One request is authorized exactly one way:
- * - a bearer token (CLI, MCP, admin) is checked against API_TOKEN/MCP_TOKEN
- *   and never touches cookies;
+ * - the operator bearer (provisioning, health, global/operator routes) is
+ *   checked against OPERATOR_TOKEN and never touches cookies;
+ * - a tenant API bearer is resolved as a hashed, revocable D1 key
+ *   (ska_v1_<kid>_<secret>) on every request, with no positive auth cache;
  * - otherwise the Better Auth session cookie is read, its idle/absolute
  *   window is enforced, and the session must still be bound to the tenant the
  *   request addresses (the binding lives in that tenant's default-agent
@@ -28,6 +30,8 @@ import {
 import { Buffer } from "node:buffer"
 import { timingSafeEqual } from "node:crypto"
 import { authSession as policy, type AuthFailure } from "./blood/api-auth-session"
+import { asApiKeysDatabase, authenticateApiKey, parseApiKeyToken, type ApiKeyPrincipal, type ApiKeyRecord } from "./api-keys"
+import { hmacSha256Hex } from "./control-auth"
 import type { Env } from "./env"
 import { parseObjectJson } from "./http-json"
 import { parseConversationKey, validTenantID, type AgentRef, type TenancyDatabase } from "./tenancy"
@@ -78,7 +82,7 @@ function bindingInput(sessionID: string, value: Record<string, unknown>, existin
 
 function deny(reason: AuthFailure): Response {
   const { status, error, allow } = policy.errors[reason]
-  return Response.json({ error }, { status, headers: allow ? { allow } : undefined })
+  return Response.json({ error }, { status, headers: { "cache-control": "private, no-store", ...(allow ? { allow } : {}) } })
 }
 
 async function putBinding(storage: DurableObjectStorage, key: string, request: Request, sessionID: string): Promise<Response> {
@@ -354,21 +358,9 @@ export function sessionWindowIssue(
 
 // ── CSRF ──────────────────────────────────────────────────────────
 
-async function hmacHex(secret: string, message: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  )
-  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message))
-  return Buffer.from(signature).toString("hex")
-}
-
 /** Session-derived CSRF token: HMAC-SHA256(secret, "csrf:" + session id). */
 export function sessionCSRFToken(secret: string, sessionID: string, scope = "initial"): Promise<string> {
-  return hmacHex(secret, scope === "initial" ? `csrf:${sessionID}` : "csrf-agent:" + JSON.stringify([sessionID, scope]))
+  return hmacSha256Hex(secret, scope === "initial" ? `csrf:${sessionID}` : "csrf-agent:" + JSON.stringify([sessionID, scope]))
 }
 
 /** CSRF token for a configured environment; throws without a secret. */
@@ -383,10 +375,17 @@ export function sessionCSRFTokenFor(
 
 // ── Request authorization ─────────────────────────────────────────
 
-export type ApiAuthEnv = AuthEnv & Pick<Env, "API_TOKEN" | "MCP_TOKEN">
+export type ApiAuthEnv = AuthEnv & Pick<Env, "OPERATOR_TOKEN">
 
 export type AuthActor =
-  | { kind: "bearer"; token: "api" | "mcp" }
+  | { kind: "operator" }
+  | {
+      kind: "apiKey"
+      apiKey: ApiKeyRecord
+      principal: ApiKeyPrincipal
+      /** The presented bearer, retained only for live SSE revalidation. Never logged. */
+      token: string
+    }
   | {
       kind: "session"
       sessionID: string
@@ -407,20 +406,56 @@ function equalSecret(a: string, b: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right)
 }
 
-function credential(header: string, token: string | undefined): 0 | 1 | 2 {
-  if (!token) return 0
-  return equalSecret(header, `Bearer ${token}`) ? 2 : 1
+const authError = (status: number, error: string, code?: string): Response =>
+  Response.json({ error, ...(code ? { code } : {}) }, { status, headers: { "cache-control": "private, no-store" } })
+
+const API_KEY_FAILURE_CODE = "invalid_api_key"
+
+/**
+ * Resolve one bearer credential. The operator token is returned as an operator
+ * actor (route policy then decides whether the route accepts it); a well-formed
+ * tenant key is resolved against live D1 state. Missing/unavailable D1 fails
+ * closed with 503 and never falls back to any global credential.
+ */
+export async function bearerOutcome(
+  authorization: string,
+  env: Pick<Env, "OPERATOR_TOKEN" | "TENANCY">,
+): Promise<AuthOutcome> {
+  const token = /^Bearer (.+)$/.exec(authorization)?.[1]
+  if (!token) return { ok: false, response: authError(401, "unauthorized") }
+  if (env.OPERATOR_TOKEN && equalSecret(authorization, `Bearer ${env.OPERATOR_TOKEN}`)) {
+    return { ok: true, actor: { kind: "operator" } }
+  }
+  if (!parseApiKeyToken(token)) {
+    return { ok: false, response: authError(401, "invalid API key", API_KEY_FAILURE_CODE) }
+  }
+  if (!env.TENANCY) {
+    return { ok: false, response: authError(503, "tenant API keys are unavailable", "api_keys_unavailable") }
+  }
+  try {
+    const result = await authenticateApiKey(asApiKeysDatabase(env.TENANCY), token)
+    if (!result.ok) {
+      return { ok: false, response: authError(401, "invalid API key", result.reason) }
+    }
+    return { ok: true, actor: { kind: "apiKey", apiKey: result.key, principal: result.principal, token } }
+  } catch {
+    return { ok: false, response: authError(503, "tenant API keys are unavailable", "api_keys_unavailable") }
+  }
 }
 
-function bearerOutcome(authorization: string, env: Pick<Env, "API_TOKEN" | "MCP_TOKEN">): AuthOutcome {
-  // Match the config probe before either comparison; a configured API
-  // token short-circuits the MCP lookup until the API comparison fails.
-  const configured = Boolean(env.API_TOKEN || env.MCP_TOKEN)
-  const api = configured && env.API_TOKEN ? credential(authorization, env.API_TOKEN) : 0
-  let plan = policy.bearer(api, configured ? -1 : 0)
-  if (plan === "checkMcp") plan = policy.bearer(api, env.MCP_TOKEN ? credential(authorization, env.MCP_TOKEN) : 0)
-  if (plan === "api" || plan === "mcp") return { ok: true, actor: { kind: "bearer", token: plan } }
-  return { ok: false, response: deny(plan === "checkMcp" ? "unauthorized" : plan) }
+/** Authenticate only the bearer token for a tenant API-key route (used by /mcp). */
+export async function authenticateApiKeyBearer(
+  request: Request,
+  env: Pick<Env, "OPERATOR_TOKEN" | "TENANCY">,
+): Promise<AuthOutcome> {
+  const authorization = request.headers.get("authorization")
+  if (!authorization) return { ok: false, response: authError(401, "unauthorized") }
+  const outcome = await bearerOutcome(authorization, env)
+  if (!outcome.ok) return outcome
+  if (outcome.actor.kind !== "apiKey") {
+    return { ok: false, response: Response.json({ error: "operator token is not allowed on tenant routes", code: "operator_token_not_allowed" }, { status: 403, headers: { "cache-control": "private, no-store" } }) }
+  }
+  return outcome
 }
 
 async function csrfFailure(request: Request, env: ApiAuthEnv, sessionID: string): Promise<Response | undefined> {
@@ -462,7 +497,7 @@ async function authenticateSession(
   try {
     read = await readBrowserSession(env, request)
   } catch (error) {
-    if (!(error instanceof AuthConfigError)) throw error
+    if (!(error instanceof AuthConfigError)) return { ok: false, response: authError(503, "session store is unavailable") }
     configError = true
   }
   const issue = read ? policy.window(Date.now(), read.session, SESSION_ABSOLUTE_MS, SESSION_IDLE_MS) : 0

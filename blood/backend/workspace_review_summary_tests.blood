@@ -179,7 +179,7 @@ test "workspace review summary excludes non-matching checks and bounds rows" {
     for i in 0..10 {
         checks.push(wrs_check_plain(format_number(i.to_f64())))
     }
-    let joined = "[" 
+    let joined = "["
     for i in 0..checks.len() {
         if i > 0 { joined.push(",") }
         joined.push(checks[i].clone())

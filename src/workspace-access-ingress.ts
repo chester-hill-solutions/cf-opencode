@@ -4,7 +4,7 @@ import type { Env } from "./env"
 import { readBoundedResponseBytes } from "./http-json"
 import { logEvent } from "./log"
 import { slackAccess } from "./slack-access"
-import { resolveChannelAgent, tenancyMode } from "./tenancy"
+import { resolveChannelAgent } from "./tenancy"
 import { conversationStub } from "./worker-routes"
 import { privateSlackReply } from "./workspace-access-slack"
 import { backend } from "./blood/backend"
@@ -19,23 +19,22 @@ export function isWorkspaceAccessAction(payload?: SlackInteractionPayload): bool
 /**
  * Whether the channel currently routes to the agent that owns `key`.
  *
- * Strict tenancy denies an unbound channel even for a legacy key: two
- * `undefined`s are not proof of ownership. The explicit legacy mode keeps the
- * pre-tenancy projection, and a namespaced key never matches an unbound channel.
+ * Only a resolved channel binding proves ownership.
  */
 export async function channelOwnsConversation(
-  env: Pick<Env, "TENANCY" | "TENANCY_MODE">,
+  env: Pick<Env, "TENANCY">,
   team: string | undefined,
   channel: string | undefined,
   key: string | undefined,
 ): Promise<boolean> {
   const resolution = await resolveChannelAgent(env, team, channel)
+  if (resolution.state !== "resolved") return false
   return backend.workspaceAccessIngressChannelOwns({
     key: key ?? null,
     resolutionState: resolution.state,
-    resolutionAgent: resolution.state === "resolved" ? resolution.agent : null,
-    tenancyPresent: false,
-    tenancyMode: resolution.state === "unbound" ? tenancyMode(env) : null,
+    resolutionAgent: resolution.agent,
+    tenancyPresent: Boolean(env.TENANCY),
+    tenancyMode: null,
   })
 }
 

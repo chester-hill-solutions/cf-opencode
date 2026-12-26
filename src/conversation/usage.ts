@@ -1,9 +1,13 @@
+import { errorMessage } from "./error-message"
+import { DurableLogUnreplayable, DurableLogValidator, durableExecutionTerminal, type DurableLogEvent, type DurableLogSummary } from "../durable-event-contract"
 import { backend } from "../blood/backend"
 import { isBrokerTurn } from "../provider-channel/broker-key"
 import { ConversationStore, type ConversationState } from "../state"
 import { durableUsageEvent } from "../usage"
 import { toMillis, turnMessages, type MessageInfo } from "../messages"
 import type { RecoveryHold, RecoveryRetirement } from "../recovery"
+
+export { DurableLogUnreplayable }
 
 type UnknownRecord = Record<string, unknown>
 type OpenCodeClient = {
@@ -56,6 +60,8 @@ function executionTerminal(
   type: unknown,
   reason: unknown,
 ): Pick<NonNullable<ConversationState["usageExecution"]>, "terminalOutcome"> | undefined {
+  // A non-user interruption closes the execution without proving a user stop.
+  if (type === "session.execution.interrupted") return durableExecutionTerminal(type, reason)
   return backend.usageExecutionTerminal<Pick<NonNullable<ConversationState["usageExecution"]>, "terminalOutcome">>({
     type: type === undefined ? null : type,
     reason: reason === undefined ? null : reason,
@@ -72,23 +78,32 @@ type UsageReplayPlan = {
   execution: NonNullable<ConversationState["usageExecution"]>
 }
 
-/**
- * The stored durable log cannot satisfy the acknowledged cursor (missing or
- * invalid sync marker, foreign or out-of-order rows). Replaying the same
- * session returns the same broken log, so the caller may replace the session.
- * Transport, settings, report and storage failures are deliberately not
- * wrapped: they are transient or unknown and must surface instead of
- * discarding a healthy session.
- */
-export class DurableLogUnreplayable extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = "DurableLogUnreplayable"
-  }
-}
-
 function unreplayable(message: string): never {
   throw new DurableLogUnreplayable(message)
+}
+
+function observeExecution(execution: UsageReplayPlan["execution"], event: DurableLogEvent) {
+  const { type, seq, raw, data } = event
+  if (type === "session.execution.started") execution.startedSeq = seq
+  const terminal = executionTerminal(type, data.reason)
+  if (terminal) Object.assign(execution, terminal, { terminalSeq: seq })
+  if (type !== "session.step.ended" && type !== "session.step.failed") return
+  const assistantMessageID = data.assistantMessageID
+  if (typeof assistantMessageID !== "string" || !assistantMessageID) unreplayable("durable step has no assistant message id")
+  Object.assign(execution, { latestStepSeq: seq, latestStepAt: toMillis(Number(raw.created)) })
+  return { sessionID: execution.sessionID, assistantMessageID, seq }
+}
+
+function withinWindow(usage: NonNullable<ReturnType<typeof durableUsageEvent>>, terminalMessageID?: string) {
+  const today = new Date().toISOString().slice(0, 10)
+  const usageDate = Date.parse(`${usage.date}T00:00:00.000Z`)
+  const todayStart = Date.parse(`${today}T00:00:00.000Z`)
+  if (usageDate > todayStart) throw new Error("durable usage event is in the future")
+  const expired = usageDate < todayStart - 30 * 24 * 60 * 60 * 1000
+  if (expired && terminalMessageID !== undefined && usage.assistantMessageID === terminalMessageID) {
+    throw new Error("terminal assistant usage is outside the accounting window")
+  }
+  return !expired
 }
 
 /** Serializes all durable log reads/reports/cursor updates for one conversation. */
@@ -225,109 +240,67 @@ export class ConversationUsage {
     const state = await this.options.store.get()
     const ledger = await this.ledger()
     const receipt = ledger.receipt
+    const cutoverID = receipt?.cutoverID
     const plan = backend.usageReplayPlan<UsageReplayPlan>({ state, receipt: receipt ?? null, sessionID })
-    const previousCursor = plan.previousCursor
-    const receiptThroughSeq = plan.receiptThroughSeq
-    const reconstructing = plan.reconstructing
-    const replayAfter = plan.replayAfter
-    const requiredWatermark = plan.requiredWatermark
-    const execution: NonNullable<ConversationState["usageExecution"]> = plan.execution
+    const { previousCursor, receiptThroughSeq, reconstructing, replayAfter, requiredWatermark, execution } = plan
     let latestStepUsage: ConversationState["usageTerminal"]
-    let synced = false
-    let logWatermark = replayAfter
     // Retain the runtime borrow through iterator consumption and final proof.
     // Invalid ledger evidence must not trigger transport recycling.
     const replay = async (client: OpenCodeClient): Promise<void> => {
+      const validator = new DurableLogValidator(sessionID, {
+        afterSeq: replayAfter,
+        requiredWatermark,
+        startedSeq: execution.startedSeq,
+        terminalSeq: execution.terminalSeq,
+      })
       const log = await client.experimental.session.log({ sessionID, after: replayAfter, follow: false })
-      let latestSeq = replayAfter
       for await (const item of log) {
-        if (!item || typeof item !== "object") unreplayable("durable session log is unreadable")
-        if ((item as { type?: string }).type === "log.synced") {
-          const marker = item as { aggregateID?: string; seq?: number }
-          if (synced || marker.aggregateID !== sessionID ||
-            (marker.seq === undefined
-              ? latestSeq > 0 || requiredWatermark > 0
-              : typeof marker.seq !== "number" || !Number.isSafeInteger(marker.seq) ||
-                marker.seq < latestSeq || marker.seq < requiredWatermark)) {
-            unreplayable("durable session log sync marker is invalid")
-          }
-          if (marker.seq !== undefined) logWatermark = marker.seq
-          synced = true
-          continue
-        }
-        if (synced) unreplayable("durable session log has rows after log.synced")
-        const raw = item as Record<string, unknown>
-        const durable = raw.durable as Record<string, unknown> | undefined
-        const data = raw.data as Record<string, unknown> | undefined
-        const seq = durable?.seq
-        if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) {
-          unreplayable("durable event sequence is unreadable")
-        }
-        if (durable?.aggregateID !== sessionID ||
-          (data?.sessionID !== undefined && data.sessionID !== sessionID)) {
-          unreplayable("durable event session does not match")
-        }
-        if ((raw.type === "session.execution.started" || raw.type === "session.execution.succeeded" ||
-          raw.type === "session.execution.failed" || raw.type === "session.execution.interrupted") &&
-          (typeof raw.id !== "string" || raw.id.length === 0 || data?.sessionID !== sessionID)) {
-          unreplayable("durable execution fence is unreadable")
-        }
-        if (seq <= latestSeq) unreplayable("durable event sequence is out of order")
-
-        const usage = durableUsageEvent(raw, sessionID)
-        if (raw.type === "session.execution.started") execution.startedSeq = seq
-        const terminal = executionTerminal(raw.type, data?.reason)
-        if (terminal) Object.assign(execution, terminal, { terminalSeq: seq })
-        const isStep = raw.type === "session.step.ended" || raw.type === "session.step.failed"
-        if (isStep) {
-          const assistantMessageID = data?.assistantMessageID
-          if (typeof assistantMessageID !== "string" || !assistantMessageID) unreplayable("durable step has no assistant message id")
-          Object.assign(execution, { latestStepSeq: seq, latestStepAt: toMillis(Number(raw.created)) })
-          latestStepUsage = usage ? { sessionID, assistantMessageID, seq } : undefined
-        }
-        if (usage) {
-          const today = new Date().toISOString().slice(0, 10)
-          const usageDate = Date.parse(`${usage.date}T00:00:00.000Z`)
-          const todayStart = Date.parse(`${today}T00:00:00.000Z`)
-          if (usageDate > todayStart) throw new Error("durable usage event is in the future")
-          const expired = usageDate < todayStart - 30 * 24 * 60 * 60 * 1000
-          if (expired && terminalMessageID !== undefined && usage.assistantMessageID === terminalMessageID) {
-            throw new Error("terminal assistant usage is outside the accounting window")
-          }
-          if (!expired) await this.report(usage, receipt?.cutoverID)
-        }
+        const event = validator.push(item)
+        if (!event) continue
+        const { seq } = event
+        const usage = durableUsageEvent(event.raw, sessionID)
+        const step = observeExecution(execution, event)
+        if (step) latestStepUsage = usage ? step : undefined
+        if (usage && withinWindow(usage, terminalMessageID)) await this.report(usage, cutoverID)
         if (!reconstructing) {
           await this.options.store.patch({
             usageCursor: { sessionID, seq: Math.max(previousCursor, seq, receiptThroughSeq) },
             usageExecution: execution,
-            ...(isStep ? { usageTerminal: latestStepUsage } : {}),
+            ...(step ? { usageTerminal: latestStepUsage } : {}),
             usageError: undefined,
           })
         }
-        latestSeq = seq
       }
-      if (!synced) unreplayable("durable session log ended without log.synced")
-      if (logWatermark < requiredWatermark) unreplayable("durable log watermark fell behind the acknowledged cursor")
-      const currentState = await this.options.store.get()
-      const cursorDecision = backend.usageCursorDecision<{ cursor: number; patch: boolean }>({
-        logWatermark, latestSeq, previousCursor, receiptThroughSeq, reconstructing, currentState, sessionID,
-      })
-      if (cursorDecision.patch) {
-        await this.options.store.patch({
-          usageCursor: { sessionID, seq: cursorDecision.cursor },
-          usageExecution: execution,
-          ...(reconstructing ? { usageTerminal: latestStepUsage } : {}),
-          usageError: undefined,
-        })
-      }
-      if (!terminalMessageID) return
-      const latest = await this.options.store.get()
-      if (!backend.usageTerminalProof({ latest, sessionID, terminalMessageID })) {
-        throw new Error("terminal assistant usage is not acknowledged in the durable log")
-      }
+      await this.commitCursor(plan, validator.finish(), latestStepUsage)
+      if (terminalMessageID) await this.proveTerminal(sessionID, terminalMessageID)
     }
     if (ownedClient) await replay(ownedClient)
     else await this.options.withClient(replay, false)
+  }
+
+  private async commitCursor(plan: UsageReplayPlan, summary: DurableLogSummary, latestStepUsage: ConversationState["usageTerminal"]) {
+    const { execution, previousCursor, receiptThroughSeq, reconstructing } = plan
+    const { sessionID } = execution
+    const { watermark: logWatermark, latestSeq } = summary
+    const currentState = await this.options.store.get()
+    const cursorDecision = backend.usageCursorDecision<{ cursor: number; patch: boolean }>({
+      logWatermark, latestSeq, previousCursor, receiptThroughSeq, reconstructing, currentState, sessionID,
+    })
+    if (cursorDecision.patch) {
+      await this.options.store.patch({
+        usageCursor: { sessionID, seq: cursorDecision.cursor },
+        usageExecution: execution,
+        ...(reconstructing ? { usageTerminal: latestStepUsage } : {}),
+        usageError: undefined,
+      })
+    }
+  }
+
+  private async proveTerminal(sessionID: string, terminalMessageID: string) {
+    const latest = await this.options.store.get()
+    if (!backend.usageTerminalProof({ latest, sessionID, terminalMessageID })) {
+      throw new Error("terminal assistant usage is not acknowledged in the durable log")
+    }
   }
 
   private async report(usage: NonNullable<ReturnType<typeof durableUsageEvent>>, cutoverID?: string): Promise<void> {
@@ -343,14 +316,5 @@ export class ConversationUsage {
       const reason = typeof detail?.error === "string" ? ` (${detail.error.slice(0, 160)})` : ""
       throw new Error(`usage report was rejected: ${response.status}${reason}`)
     }
-  }
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  try {
-    return JSON.stringify(error)
-  } catch {
-    return String(error)
   }
 }

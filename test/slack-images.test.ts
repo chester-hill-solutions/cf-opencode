@@ -5,6 +5,8 @@ import type { ConversationState } from "../src/state"
 import worker from "../src/index"
 import type { Env } from "../src/env"
 import { captureSlackIntake, signedSlackEvent } from "./helpers/slack-events"
+import { fakeTenancy } from "./helpers/tenancy-fixtures"
+import { conversationKey } from "../src/tenancy"
 
 type ApiCall = { method: string; path: string; body?: unknown }
 
@@ -147,14 +149,14 @@ async function sendImage(stub: ReturnType<typeof env.CONVERSATION.getByName>, op
 describe("Slack image routing", () => {
   beforeEach(async () => {
     vi.unstubAllGlobals()
-    await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, runtime) => runtime.storage.deleteAll())
+    await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => runtime.storage.deleteAll())
   })
 
   async function setDefaultModel(model: string) {
-    const response = await env.SETTINGS.getByName("global").fetch("https://settings/put", {
+    const response = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ...(await (await env.SETTINGS.getByName("global").fetch("https://settings/get")).json() as object), model }),
+      body: JSON.stringify({ ...(await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/get")).json() as object), model }),
     })
     expect(response.ok).toBe(true)
   }
@@ -329,8 +331,10 @@ describe("Slack image routing", () => {
   it("forwards signed Slack file_share events with files intact", async () => {
     const received: Array<{ key: string; path: string; body: Record<string, unknown> }> = []
     const pending: Promise<unknown>[] = []
+    const agent = { tenantID: "tenant-a", agentID: "agent-a" }
     const testEnv = {
       SLACK_SIGNING_SECRET: "test-secret",
+      TENANCY: fakeTenancy({ tenant_id: agent.tenantID, agent_id: agent.agentID }),
       SETTINGS: captureSlackIntake(received),
     } as unknown as Env
     const context = {
@@ -338,7 +342,7 @@ describe("Slack image routing", () => {
       passThroughOnException: () => {},
     } as unknown as ExecutionContext
     const event = {
-      type: "message", subtype: "file_share", channel: "D_ROUTE", channel_type: "im", ts: "route.1",
+      type: "message", subtype: "file_share", channel: "D_ROUTE", channel_type: "im", ts: "route.1", user: "U_ROUTE",
       files: [{ id: "F_ROUTE", mimetype: "image/png", size: png.length, url_private_download: "https://files.slack.com/f/route" }],
     }
     const response = await worker.fetch(await signedSlackEvent(event, { origin: "https://test", teamID: "T_ROUTE", eventID: "route-file" }), testEnv, context)
@@ -347,7 +351,7 @@ describe("Slack image routing", () => {
     expect(received).toHaveLength(1)
     expect(received[0]).toMatchObject({
       key: "slack-intake:D_ROUTE:dm", path: "/slack/intake",
-      body: { key: "D_ROUTE:dm", dispatch: {
+      body: { key: conversationKey(agent, "D_ROUTE:dm"), dispatch: {
         eventID: "route-file",
         event: { subtype: "file_share", files: [{ id: "F_ROUTE", url_private_download: "https://files.slack.com/f/route" }] },
       } },

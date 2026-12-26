@@ -147,8 +147,8 @@ function installRuntime(instance: Conversation, options: Options = {}) {
 }
 
 async function clearSettings(): Promise<void> {
-  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll())
-  await env.SETTINGS.getByName("global").fetch("https://settings/put", {
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll())
+  await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0 }),
@@ -159,7 +159,7 @@ async function setup(key: string, options: Options = {}) {
   const stub = env.CONVERSATION.getByName(key)
   const runtime = await runInDurableObject(stub, async (instance, state) => {
     await state.storage.deleteAll()
-    const settingsResponse = await env.SETTINGS.getByName("global").fetch("https://settings/get")
+    const settingsResponse = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/get")
     const settings = await settingsResponse.json() as { version: number }
     await state.storage.put("state", {
       sessionID: SESSION,
@@ -299,6 +299,20 @@ describe("operator-controlled evented runtime upgrade", () => {
     expect(runtime.calls.some((entry) => entry.includes("/api/session") && entry.endsWith("/prompt"))).toBe(false)
   })
 
+  it("refuses a stale expectedPlanID before checkpointing an unchanged target", async () => {
+    const key = "C1:runtime-upgrade-stale-plan"
+    const { runtime } = await setup(key)
+    const preview = await (await call(key, "GET")).json() as { planID: string }
+    const expectedPlanID = (preview.planID.startsWith("0") ? "1" : "0") + preview.planID.slice(1)
+    const response = await call(key, "POST", { expectedPlanID })
+    expect(response.status).toBe(409)
+    expect(await response.json()).toMatchObject({ error: "runtime upgrade plan changed; review a fresh preview" })
+    expect(runtime.calls.some((entry) => entry.includes("/checkpoint"))).toBe(false)
+    expect(runtime.destroys).toBe(0)
+    expect(runtime.starts).toBe(0)
+    expect((await storedState(key)).pending).toBeUndefined()
+  })
+
   it("does not destroy the old runtime when the configured target drifts after preview", async () => {
     const key = "C1:runtime-upgrade-target-drift"
     const { runtime } = await setup(key)
@@ -314,7 +328,7 @@ describe("operator-controlled evented runtime upgrade", () => {
     const key = "C1:runtime-upgrade-permission-race"
     await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, storage) => {
       await storage.storage.deleteAll()
-      const settingsResponse = await env.SETTINGS.getByName("global").fetch("https://settings/get")
+      const settingsResponse = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/get")
       const settings = await settingsResponse.json() as { version: number }
       await storage.storage.put("state", {
         sessionID: SESSION, phase: "idle", settingsVersion: settings.version,

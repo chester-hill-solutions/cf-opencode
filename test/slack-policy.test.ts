@@ -158,3 +158,37 @@ it("keeps workspace access independent of channel changes and rejects canceled a
   expect(await options()).toEqual([])
   expect((await join(active)).status).toBe(403)
 })
+
+describe("live invitation authority", () => {
+  const issue = (issuer: string) => teamRoute(new Request(origin + "/api/workspace/invitations", {
+    method: "POST", body: JSON.stringify({ role: "member", email: "two@example.test", expectedRevision: "initial" }),
+  }), fixture, issuer, { ...agent, tenantID: issuer })
+  const send = (path: string, body: object) => teamRoute(new Request(origin + "/api/workspace/" + path, {
+    method: "POST", body: JSON.stringify(body),
+  }), fixture, "u2", agent)
+
+  it.each(["disabled", "replaced"])("denies a pending invite from a %s issuer", async issuer => {
+    await db.prepare('INSERT INTO "user"(id,name,email,email_verified) VALUES (?1,?1,?2,1)').bind(issuer, issuer + "@example.test").run()
+    await db.prepare("INSERT INTO tenants VALUES (?1,NULL,?1,77,?1)").bind(issuer).run()
+    const response = await issue(issuer)
+    expect(response.status).toBe(200)
+    const { workspaceID, invitationID, token } = await response.json<{ workspaceID: string; invitationID: string; token: string }>()
+    const invite = { workspaceID, invitationID, token }
+    expect((await send("invitations/preview", invite)).status).toBe(200)
+    if (issuer === "disabled") await db.prepare('UPDATE "user" SET email_verified=0 WHERE id=?1').bind(issuer).run()
+    else await db.prepare('UPDATE "user" SET created_at=created_at+1 WHERE id=?1').bind(issuer).run()
+    expect((await send("invitations/preview", invite)).status).toBe(403)
+    expect((await send("accept", invite)).status).toBe(403)
+    expect(await teamOptions({ SETTINGS: fixture.SETTINGS, TENANCY: db }, "u2")).toEqual([])
+  })
+
+  it("checks admin-only operator bootstrap inside the ownerless directory", async () => {
+    await db.prepare("INSERT INTO tenants VALUES ('bootstrap',NULL,'Bootstrap',42,NULL)").run()
+    const directory = env.SETTINGS.getByName("workspace-directory:bootstrap")
+    const response = await directory.fetch("https://settings/agent-access/team/invite", {
+      method: "POST", body: JSON.stringify({ userID: null,
+        body: { role: "member", email: "two@example.test", expectedRevision: "initial" } }),
+    })
+    expect(response.status).toBe(403)
+  })
+})

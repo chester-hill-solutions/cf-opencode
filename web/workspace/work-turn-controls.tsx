@@ -1,7 +1,7 @@
 import { useRef, useState } from "react"
 import { Button } from "@aboiteau/ui"
 import type { ConversationTurnList } from "../../src/conversation/turn-list"
-import { isTerminalTurn } from "../../src/turns"
+import { isTerminalTurn } from "../../src/turn-policy"
 import { ApiError } from "../shared/api"
 import { cancelWork, errorMessage, type ListedTurn } from "./work-data"
 
@@ -28,8 +28,18 @@ function canResume(turn: ListedTurn, work: ConversationTurnList) {
   return !work.slackConnected && turn.cancellation.observedStop && turn.cancellation.settled
 }
 
+function unresolvedAccountingNotice(turn: ListedTurn) {
+  if (turn.accounting?.state !== "unknown" || !isTerminalTurn(turn.state)) return
+  const { requested, observedStop, settled } = turn.cancellation
+  if (!requested) return "Final usage unavailable."
+  const notice = settled ? "Reservation closed. Cost unknown." : "Settlement pending."
+  return notice + (observedStop ? " Stop confirmed." : " Interruption unconfirmed.")
+}
+
 function durableNotice(turn: ListedTurn) {
   const { requested, observedStop, settled } = turn.cancellation
+  const unknown = unresolvedAccountingNotice(turn)
+  if (unknown) return unknown
   if (observedStop) return settled ? "Stop confirmed." : "Stop confirmed. Settlement pending."
   if (!requested) return ""
   if (settled && turn.state === "cancelled" && !turn.startedAt) return "Removed from queue."

@@ -11,9 +11,11 @@ import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
 import { agentSettingsName, GITHUB_TOKEN_KEY, workspaceID } from "../src/vault"
 import { conversationKey } from "../src/tenancy"
 import { mockWorkspacePublication } from "./helpers/workspace-publication"
+import { putGithubCodeCredential } from "./helpers/github-code-credential"
 import { SOURCE_RESTORE_FAILURE_LABEL, sourceCheckpointSHA256, sourceRestoreFailureDetail, WORKSPACE_SOURCE_RESTORE,
   type SourceRestoreFailure, type SourceRestoreFailureRecord } from "../src/workspace-source-checkpoint"
 import { workspacePatchHeader } from "../src/workspace-patch"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
 const API = { authorization: "Bearer test-token", "content-type": "application/json" }
 const PATH = "/workspace/repository"
@@ -118,7 +120,7 @@ function installRuntime(instance: Conversation, options: { configureStatus?: num
 }
 
 async function settings(value: Record<string, unknown>) {
-  const response = await env.SETTINGS.getByName("global").fetch("https://settings/put", { method: "POST", body: JSON.stringify(value) })
+  const response = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", { method: "POST", body: JSON.stringify(value) })
   expect(response.status).toBe(200)
 }
 
@@ -143,15 +145,16 @@ async function seedBoundArchives(instance: Conversation, state: DurableObjectSta
 }
 
 beforeEach(async () => {
-  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll())
+  API.authorization = (await defaultTenantAuth(env)).authorization
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll())
   await settings({ workspaceRepo: "https://github.com/example/default", workspaceBranch: "default-base", streaming: false, dailyBudgetUSD: 0, maxContainers: 10 })
 })
 
 describe("opt-in workspace repository API", () => {
   it("authenticates, validates methods/keys and keeps GET/PUT intent-only without registry/startup/accounting", async () => {
-    const key = "repository-public"
+    const key = defaultConversationKey("repository-public")
     const url = `https://harness.test/api/conversations/${key}${PATH}`
-    const before = await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()
+    const before = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/conversations")).json()
     expect((await SELF.fetch(url)).status).toBe(401)
     expect((await SELF.fetch("https://harness.test/api/conversations/bad%2Fkey/workspace/repository", { headers: API })).status).toBe(400)
     const method = await SELF.fetch(url, { method: "POST", headers: API })
@@ -167,7 +170,7 @@ describe("opt-in workspace repository API", () => {
     const retry = await SELF.fetch(url, { method: "PUT", headers: API, body: JSON.stringify(selection) })
     expect(retry.status).toBe(200)
     expect(await retry.json()).toEqual(selected)
-    expect(await (await env.SETTINGS.getByName("global").fetch("https://settings/conversations")).json()).toEqual(before)
+    expect(await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/conversations")).json()).toEqual(before)
     await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
       expect([...await state.storage.list()].map(([name]) => name)).toEqual(["state"])
       expect(await state.storage.getAlarm()).toBeNull()
@@ -211,6 +214,25 @@ describe("opt-in workspace repository API", () => {
     })
   })
 
+  it("accepts only the exact Agents root schema marker before repository selection", async () => {
+    const key = "cf_agents:schema_versions"
+    const cases: [Record<string, unknown>, number][] = [
+      [{ [key]: { "": 1 } }, 201],
+      [{ [key]: { "": 2 } }, 409],
+      [{ [key]: { "": "1" } }, 409],
+      [{ [key]: { "": 1, other: 1 } }, 409],
+      [{ [key + ":other"]: { "": 1 } }, 409],
+      [{ [key]: { "": 1 }, snapshot: "history" }, 409],
+    ]
+    for (const [metadata, status] of cases) {
+      await runInDurableObject(env.CONVERSATION.getByName(crypto.randomUUID()), async (instance, state) => {
+        await state.storage.put(metadata)
+        expect((await put(instance)).status).toBe(status)
+        if (key in metadata) expect(await state.storage.get(key)).toEqual(metadata[key])
+      })
+    }
+  })
+
   it("refuses legacy work, checkpoints, runtime history and running native execution before binding", async () => {
     const cases: Array<{ state?: Partial<ConversationState>; key?: string; running?: boolean }> = [
       { state: { sessionID: "ses_legacy" } }, { state: { phase: "admitting", admissionID: "claim" } },
@@ -221,8 +243,37 @@ describe("opt-in workspace repository API", () => {
       if (item.state) await new ConversationStore(state.storage).patch(item.state)
       if (item.key) await state.storage.put(item.key, "prior-runtime-history")
       if (item.running) Object.defineProperty(internal(instance).ctx, "container", { configurable: true, value: { running: true } })
-      expect((await put(instance)).status).toBe(409)
+      const response = await put(instance)
+      expect(response.status).toBe(409)
+      expect(await response.json()).toMatchObject({ code: "WORKSPACE_REPOSITORY_CONFLICT" })
       expect((await new ConversationStore(state.storage).get()).workspaceRepository).toBeUndefined()
+    })
+  })
+
+  it("never recommends resuming an unverified discard or legacy cleanup", async () => {
+    const profileID = crypto.randomUUID(), requestID = crypto.randomUUID()
+    const profile = { schemaVersion: 1, profileID, revision: 2, retention: "disposable", name: null, status: "active" }
+    const record = { schemaVersion: 1, requestID, expectedProfileID: profileID, expectedRevision: 2, status: "pending", createdAt: 1, completedAt: null }
+    const pointer = "workspaceLifecycle:pendingDiscard", key = "workspaceLifecycle:discard:" + requestID
+    const cases: Record<string, unknown>[] = [
+      { [pointer]: "invalid" },
+      { [pointer]: requestID },
+      { [key]: record },
+      { [pointer]: requestID, [key]: { ...record, requestID: crypto.randomUUID() } },
+      { [pointer]: requestID, [key]: { ...record, expectedRevision: 1 } },
+      { [pointer]: requestID, [key]: { ...record, expectedProfileID: crypto.randomUUID() } },
+      { [pointer]: requestID, [key]: { ...record, status: "complete", completedAt: 2 } },
+      { "workspaceLifecycle:legacyCleanup": { schemaVersion: 1, operation: "reset", profileID, revision: 2 } },
+    ]
+    for (const [index, metadata] of cases.entries()) await runInDurableObject(env.CONVERSATION.getByName("repository-cleanup-" + index), async (instance, state) => {
+      await state.storage.put({ "workspaceLifecycle:profile": profile, ...metadata })
+      const response = await put(instance)
+      expect(response.status).toBe(409)
+      expect(response.headers.get("cache-control")).toBe("no-store")
+      expect(await response.json()).toEqual({
+        code: "WORKSPACE_REPOSITORY_CONFLICT", error: "workspace is already bound or has accepted work; use a new conversation",
+      })
+      expect((await internal(instance).store.get()).workspaceRepository).toBeUndefined()
     })
   })
 
@@ -386,7 +437,7 @@ describe("opt-in workspace repository API", () => {
     const agent = { tenantID: "review", agentID: "mine" }
     const save = async (name: string) => {
       const response = await env.SETTINGS.getByName(name).fetch("https://settings/secrets/put", {
-        method: "POST", body: JSON.stringify({ key: GITHUB_TOKEN_KEY, value: "synthetic-publish-fixture" }),
+        method: "POST", body: JSON.stringify({ key: GITHUB_TOKEN_KEY, value: "synthetic_publish_fixture" }),
       })
       expect(response.status).toBe(200)
     }
@@ -405,7 +456,7 @@ describe("opt-in workspace repository API", () => {
       }))
       expect(denied.status).toBe(409)
       expect(await denied.json()).toMatchObject({ code: "GITHUB_CREDENTIAL_UNAVAILABLE" })
-      await save(agentSettingsName(agent))
+      await putGithubCodeCredential(env, agent, selection.repository, "synthetic_publish_fixture")
       expect(await status()).toEqual({ selection: null, pending: null, publication: null })
       expect(runtime.calls).toEqual([])
     })
@@ -416,10 +467,7 @@ describe("opt-in workspace repository API", () => {
     { label: "wrong base", receipt: "wrong-base" as const, expectedStatus: 503 },
   ])("handles a $label restored binding for publication without starting a model turn or hold", async ({ label, receipt: restoreReceipt, expectedStatus }) => {
     const token = `gho_${"a".repeat(36)}`
-    const saved = await env.SETTINGS.getByName("global").fetch("https://settings/secrets/put", {
-      method: "POST", body: JSON.stringify({ key: GITHUB_TOKEN_KEY, value: token }),
-    })
-    expect(saved.status).toBe(200)
+    await putGithubCodeCredential(env, { tenantID: "default", agentID: "default" }, selection.repository, token)
     await runInDurableObject(env.CONVERSATION.getByName(`repository-cold-publish-${expectedStatus}`), async (instance, state) => {
       const { parts, receipt, store } = await seedBoundArchives(instance, state)
       const revision = { bindingID: receipt.bindingID, base: receipt.baseCommit, commit: "b".repeat(40), tree: "c".repeat(40), remoteHead: null }

@@ -15,7 +15,7 @@ test("the loopback import host fences its checkout, rejects foreign scope and re
   let restarted: ReturnType<typeof serveWorkspaceImport> | undefined
   function launch() {
     const launcher = process.env.ABOITEAU_IMPORT_HOST_ARTIFACT ?? "scripts/serve-workspace-import.ts"
-    return Bun.spawn([process.execPath, "--no-install", launcher, root, "0"], {
+    return Bun.spawn([process.execPath, "--no-install", launcher, root, "0"], { env: { ...process.env, ABOITEAU_GIT_CREDENTIAL: "fixture-operator-token" },
       cwd: join(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe", stdin: "ignore",
     })
   }
@@ -41,6 +41,7 @@ test("the loopback import host fences its checkout, rejects foreign scope and re
 
     child.kill("SIGKILL")
     await child.exited
+    process.env.ABOITEAU_GIT_CREDENTIAL = "fixture-operator-token"
     restarted = serveWorkspaceImport(root, 0)
     expect((await fetch(new URL("/anything", restarted.url))).status).toBe(404)
     await restarted.stop()
@@ -87,7 +88,7 @@ test("the packaged installer races safely, preserves its peer on retry and rejec
     await Promise.all([
       writeFile(selection, JSON.stringify({ workspaceRepository: binding }), { mode: 0o600 }),
       writeFile(ready, JSON.stringify(settings), { mode: 0o600 }),
-      writeFile(git, "test_only_fixture_git_credential", { mode: 0o600 }),
+      writeFile(git, "gpx_" + "a".repeat(64), { mode: 0o600 }),
     ])
     const installs = await Promise.all([init(), init()])
     expect(installs.map(run => run.code)).toEqual([0, 0])
@@ -95,10 +96,11 @@ test("the packaged installer races safely, preserves its peer on retry and rejec
     const initialPeer = await readFile(join(root, "peer-token"), "utf8")
     expect(initialPeer.trim()).toMatch(/^[a-zA-Z0-9_-]{43}$/)
     expect((await stat(root)).mode & 0o777).toBe(0o700)
-    for (const name of ["stow-ready.json", "scope.json", "peer-token", "github-token"]) {
+    for (const name of ["stow-ready.json", "scope.json", "peer-token"]) {
       expect((await stat(join(root, name))).mode & 0o777).toBe(0o600)
     }
     expect(JSON.parse(await readFile(join(root, "scope.json"), "utf8"))).toEqual(scope)
+    process.env.ABOITEAU_GIT_CREDENTIAL = "fixture-operator-token"
     const host = serveWorkspaceImport(root, 0)
     try {
       expect((await init("different-bucket")).code).toBeGreaterThan(0)

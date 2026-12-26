@@ -2,6 +2,7 @@ import { readBoundedJsonResponse } from "./http-json"
 import { readGitHubReviewDiff, readGitHubReviewSnapshot, type GithubFetch } from "./github-review-source"
 import { revalidateGitHubReview, type GitHubReviewEvent, type GitHubReviewMatch, type GitHubReviewRule } from "./github-review-trigger"
 import { createProviderProxyGrant, PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH, proxyProviderRequest, type ProviderProxyPorts } from "./provider-egress"
+import { gitHubReviewInputTokenLimit, gitHubReviewOutputTokenLimit } from "./conversation/github-review-accounting"
 import { backend } from "./blood/backend"
 import type { GitHubReviewReportUsageJson } from "./blood/api-github-review-report"
 
@@ -123,6 +124,10 @@ async function dispatchReport(intent: GitHubReviewReportIntent, source: GitHubRe
 
 function parseReport(value: unknown, source: GitHubReviewReportSource): GitHubReviewReportOutcome {
   const parsed = backend.githubReviewReportParse({ value })
+  if (parsed.usage && (parsed.usage.prompt_tokens > gitHubReviewInputTokenLimit ||
+      parsed.usage.completion_tokens > gitHubReviewOutputTokenLimit)) {
+    return { kind: "unreported", source, reason: "invalid_reply", usage: null }
+  }
   if (parsed.kind === "reported") {
     return { kind: "reported", source, usage: parsed.usage, report: parsed.report }
   }
@@ -144,6 +149,10 @@ export async function runGitHubReviewReport(intent: GitHubReviewReportIntent, po
   const stale = await recheckGitHubReviewSource(intent, prepared.source, ports.github)
   if (stale) return blocked(stale)
 
+  const encoder = new TextEncoder()
+  const bytes = encoder.encode(CONSTANTS.systemInstructions).length + encoder.encode(intent.task).length +
+    encoder.encode(prepared.content).length
+  if (bytes > gitHubReviewInputTokenLimit - 1024) return blocked("invalid_brief")
   const admitted = await ports.beforeInference(prepared.source).catch(() => undefined)
   const gate = backend.githubReviewReportAdmissionGate({
     present: admitted !== undefined,

@@ -3,15 +3,15 @@ import { backend } from "../blood/backend"
 import type { WorkspaceFileResultPlanJson } from "../blood/api-workspace-file-tools"
 import { readBoundedJsonResponse } from "../http-json"
 import { WORKSPACE_TOOL_LIMITS } from "../workspace-file-limits"
-import { openCodeToolIdentity, type ScopedTool, type ScopedToolPlugin } from "./native-check-tools"
+import { openCodeToolIdentity, toolSignal, type ScopedTool, type ScopedToolPlugin } from "./native-check-tools"
 
-const toolNames = backend.workspaceFileToolNames()
 export const workspaceToolNames = Object.freeze({
-  head: toolNames.head,
-  read: toolNames.read,
-  edit: toolNames.edit,
-  editResult: toolNames.editResult,
-}) as Readonly<{ head: "workspace_head"; read: "workspace_read_file"; edit: "workspace_edit_files"; editResult: "workspace_edit_result" }>
+  head: "workspace_head",
+  read: "workspace_read_file",
+  edit: "workspace_edit_files",
+  editResult: "workspace_edit_result",
+  discard: "workspace_discard_edit",
+})
 
 export { WORKSPACE_TOOL_LIMITS } from "../workspace-file-limits"
 
@@ -33,6 +33,8 @@ export interface WorkspaceToolsPluginOptions {
   ledger: WorkspaceToolLedger
   /** Resolves to the persisted dispatched reservation/operation identifier. */
   operationID: (call: ToolIdentity) => Promise<string>
+  /** Embedded hosts check prompt ownership and read live dispatch state from the discard transaction when supplied. */
+  editTurnID?: (call: ToolIdentity, operationID: string, tx?: Pick<LedgerTransaction, "get">) => Promise<string>
 }
 
 type ToolIdentity = { sessionID: string; messageID: string; callID: string }
@@ -60,11 +62,14 @@ type Intent = {
   inputDigest: string
   candidateID: string
   expectedRevision: string
+  turnID?: string
+  discarded?: true
   result?: EditResult
 }
 type EditResult =
   | { status: "committed"; revisionID: string; parentRevision: string }
   | { status: "conflict"; candidateRevision: string; parentRevision: string; headRevision: string }
+  | { status: "discarded"; candidateRevision: string; parentRevision: string; headRevision: string }
   | { status: "queued"; candidateRevision: string; parentRevision: string; headRevision: string }
   | { status: "unknown"; candidateRevision: string; parentRevision: string; headRevision: string }
 
@@ -91,10 +96,12 @@ function checkedOperationID(activeID: unknown): string {
   return bounded.value
 }
 
-async function postWorkspace(workspace: WorkspaceStub, operation: string, payload: unknown): Promise<unknown> {
+async function postWorkspace(workspace: WorkspaceStub, operation: string, payload: unknown, context?: unknown): Promise<unknown> {
+  const active = toolSignal(context)
+  const timeout = AbortSignal.timeout(15_000)
   const response = await workspace.fetch(new Request(`https://workspace/${operation}`, {
     method: "POST",
-    signal: AbortSignal.timeout(15_000),
+    signal: active ? AbortSignal.any([active, timeout]) : timeout,
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
   }))
@@ -124,27 +131,37 @@ async function claimIntent(ledger: WorkspaceToolLedger, key: string, proposed: I
   })
 }
 
-async function saveResult(ledger: WorkspaceToolLedger, key: string, intent: Intent, result: unknown): Promise<void> {
-  await ledger.transaction(async transaction => {
-    const current = await transaction.get<unknown>(key)
-    const plan = backend.workspaceFileSavePlan({ current, intent, result })
-    if (!plan.ok) throw new Error(plan.error)
-    await transaction.put(key, plan.value)
+function savedResult(intent: Intent): WorkspaceFileResultPlanJson | undefined {
+  const stored = backend.workspaceFileValidateResult({ value: intent.result, intent })
+  if (!stored.valid || !stored.terminal) return undefined
+  if (intent.discarded && intent.result?.status === "conflict") {
+    const result = { ...stored.result as EditResult, status: "discarded" }
+    return { ...stored, result, text: JSON.stringify(result) }
+  }
+  return stored
+}
+
+async function saveResult(ledger: WorkspaceToolLedger, key: string, intent: Intent, result: WorkspaceFileResultPlanJson): Promise<WorkspaceFileResultPlanJson> {
+  return ledger.transaction(async transaction => {
+    const current = await transaction.get<Intent>(key)
+    const plan = backend.workspaceFileSavePlan({ current, intent, result: result.result })
+    if (!plan.ok || !current) throw new Error(plan.error)
+    const saved = savedResult(current)
+    if (saved) return saved
+    if (result.terminal) await transaction.put(key, plan.value)
+    return result
   })
 }
 
-async function resultIntent(options: WorkspaceToolsPluginOptions, key: string, intent: Intent): Promise<WorkspaceFileResultPlanJson> {
-  const stored = backend.workspaceFileValidateResult({ value: intent.result, intent })
-  if (stored.valid && stored.terminal) return stored
-  const recovered = await inspectIntent(options.workspace, intent)
-  if (recovered.terminal) await saveResult(options.ledger, key, intent, recovered.result)
-  return recovered
+async function resultIntent(options: WorkspaceToolsPluginOptions, key: string, intent: Intent, context: unknown): Promise<WorkspaceFileResultPlanJson> {
+  toolSignal(context)
+  return savedResult(intent) ?? saveResult(options.ledger, key, intent, await inspectIntent(options.workspace, intent, context))
 }
 
-async function inspectIntent(workspace: WorkspaceStub, intent: Intent): Promise<WorkspaceFileResultPlanJson> {
+async function inspectIntent(workspace: WorkspaceStub, intent: Intent, context: unknown): Promise<WorkspaceFileResultPlanJson> {
   try {
     const request = backend.workspaceFileInspectPlan({ intent })
-    const value = await postWorkspace(workspace, request.operation, request.payload)
+    const value = await postWorkspace(workspace, request.operation, request.payload, context)
     return backend.workspaceFileInspectResult({ value, intent })
   } catch {
     return backend.workspaceFileUnknownResult({ intent })
@@ -169,7 +186,8 @@ async function resolveEdit(
     messageID: identity.messageID,
     callID: identity.callID,
   })
-  const key = `workspace-tool:v1:${await sha256(encoder.encode(material))}`
+  const [digest, turnID] = await Promise.all([sha256(encoder.encode(material)), options.editTurnID?.(identity, operationID)])
+  const key = `workspace-tool:v1:${digest}`
   const proposed = backend.workspaceFileProposedIntent({
     operationID,
     sessionID: identity.sessionID,
@@ -179,32 +197,52 @@ async function resolveEdit(
     candidateID: crypto.randomUUID(),
     expectedRevision: input.expectedRevision,
   }) as Intent
+  if (turnID) proposed.turnID = turnID
+  toolSignal(context)
   const claimed = await claimIntent(options.ledger, key, proposed)
-  if (!claimed.created) return resultIntent(options, key, claimed.intent)
+  if (!claimed.created) return resultIntent(options, key, claimed.intent, context)
+  // A refused post-claim edit leaves its original intent for inspection only.
+  if (options.editTurnID && await options.editTurnID(identity, operationID) !== turnID) {
+    throw new Error("Workspace edit turn changed")
+  }
   try {
     const request = backend.workspaceFileEditRequest({
       expectedRevision: input.expectedRevision,
       edits: input.edits,
       candidate: claimed.intent.candidateID,
     })
-    const value = await postWorkspace(options.workspace, request.operation, request.payload)
+    const value = await postWorkspace(options.workspace, request.operation, request.payload, context)
     const result = backend.workspaceFileEditResponse({ value, intent: claimed.intent })
-    if (result.terminal) await saveResult(options.ledger, key, claimed.intent, result.result)
-    return result
+    return await saveResult(options.ledger, key, claimed.intent, result)
   } catch {
-    const result = await inspectIntent(options.workspace, claimed.intent)
-    if (result.terminal) await saveResult(options.ledger, key, claimed.intent, result.result)
-    return result
+    toolSignal(context)
+    return resultIntent(options, key, claimed.intent, context)
   }
 }
 
-async function observeEdit(options: WorkspaceToolsPluginOptions, raw: unknown, context: unknown): Promise<WorkspaceFileResultPlanJson> {
+async function discardConflict(options: WorkspaceToolsPluginOptions, tx: LedgerTransaction, intent: Intent,
+  { call, turnID, key, context }: { call: ToolIdentity; turnID?: string; key: string; context: unknown }) {
+  if (!savedResult(intent) || intent.result?.status !== "conflict") throw new Error("Inspect a confirmed conflict before discarding")
+  if (options.editTurnID) {
+    const active = await options.editTurnID(call, intent.operationID, tx)
+    if (!active || active !== turnID || active !== intent.turnID) throw new Error("Workspace edit turn changed")
+  } else if (intent.turnID || await options.operationID(call) !== intent.operationID) {
+    throw new Error("Workspace edit operation changed")
+  }
+  const discarded: Intent = { ...intent, discarded: true }
+  toolSignal(context)
+  await tx.put(key, discarded)
+  return discarded
+}
+
+async function editReceipt(options: WorkspaceToolsPluginOptions, raw: unknown, context: unknown, discard = false) {
   const parsed = backend.workspaceFileObserveInput(raw)
   if (!parsed.ok) checkTypeError(parsed.error)
   const candidate = parsed.value
   const call = openCodeToolIdentity(context)
   const { sessionID } = call
   const operationID = checkedOperationID(await options.operationID(call))
+  const turnID = discard ? await options.editTurnID?.(call, operationID) : undefined
   const receipt = await options.ledger.transaction(async tx => {
     const handleKey = backend.workspaceFileEditHandleKey({ operationID, sessionID, candidateID: candidate })
     const key = await tx.get<string>(handleKey)
@@ -213,10 +251,13 @@ async function observeEdit(options: WorkspaceToolsPluginOptions, raw: unknown, c
     const receiptKey = key as string
     const intent = await tx.get<Intent>(receiptKey)
     const intentGate = backend.workspaceFileReceiptIntent({ intent, operationID, sessionID, candidate })
-    if (!intentGate.ok) checkError(intentGate.error)
-    return { key: receiptKey, intent: intent as Intent }
+    if (!intentGate.ok || !intent) checkError(intentGate.error)
+    if (discard && !intent.discarded) {
+      return { key: receiptKey, intent: await discardConflict(options, tx, intent, { call, turnID, key: receiptKey, context }) }
+    }
+    return { key: receiptKey, intent }
   })
-  return resultIntent(options, receipt.key, receipt.intent)
+  return resultIntent(options, receipt.key, receipt.intent, context)
 }
 
 function executeHead(options: WorkspaceToolsPluginOptions): ScopedTool["execute"] {
@@ -224,7 +265,7 @@ function executeHead(options: WorkspaceToolsPluginOptions): ScopedTool["execute"
     const input = backend.workspaceFileHeadInput(raw)
     if (!input.ok) checkTypeError(input.error)
     checkedOperationID(await options.operationID(openCodeToolIdentity(context)))
-    const result = await postWorkspace(options.workspace, input.operation, input.payload)
+    const result = await postWorkspace(options.workspace, input.operation, input.payload, context)
     const response = backend.workspaceFileHeadResult({ result })
     if (!response.ok) checkError(response.error)
     return { content: response.content }
@@ -236,7 +277,7 @@ function executeRead(options: WorkspaceToolsPluginOptions, readPaths: readonly s
     const input = backend.workspaceFileReadInput(raw, readPaths)
     if (!input.ok) checkTypeError(input.error)
     checkedOperationID(await options.operationID(openCodeToolIdentity(context)))
-    const result = await postWorkspace(options.workspace, input.operation, input.payload)
+    const result = await postWorkspace(options.workspace, input.operation, input.payload, context)
     const response = backend.workspaceFileReadResult({
       input: { revisionID: input.revisionID, path: input.path },
       result,
@@ -249,9 +290,9 @@ function executeRead(options: WorkspaceToolsPluginOptions, readPaths: readonly s
   }
 }
 
-function executeEditResult(options: WorkspaceToolsPluginOptions): ScopedTool["execute"] {
+function executeEditResult(options: WorkspaceToolsPluginOptions, discard = false): ScopedTool["execute"] {
   return async (raw, context) => {
-    const result = await observeEdit(options, raw, context)
+    const result = await editReceipt(options, raw, context, discard)
     return { content: result.text }
   }
 }
@@ -273,7 +314,20 @@ function executeEdit(options: WorkspaceToolsPluginOptions, writePaths: readonly 
   }
 }
 
-/** Bind CodeMode file tools to one server-selected workspace and durable intent ledger. */
+function readFileTool(options: WorkspaceToolsPluginOptions, readPaths: readonly string[]): ScopedTool {
+  return {
+    name: workspaceToolNames.read,
+    description: "Read one granted text file at a named immutable workspace revision.",
+    options: { codemode: true },
+    input: {
+      type: "object",
+      properties: { revisionID: { type: "string" }, path: { type: "string", enum: readPaths } },
+      required: ["revisionID", "path"], additionalProperties: false,
+    },
+    execute: executeRead(options, readPaths),
+  }
+}
+
 function optionProperty(value: unknown, key: string): unknown {
   return value === null || value === undefined ? undefined : Reflect.get(Object(value), key)
 }
@@ -295,20 +349,35 @@ export function createWorkspaceToolsPlugin(options: WorkspaceToolsPluginOptions)
   const writePaths: readonly string[] = Object.freeze(writeGrant.paths)
   const plugin: ScopedToolPlugin = { id: "aboiteau.hybrid-workspace-tools", async setup(ctx) {
     await ctx.tool.transform(tools => {
-      const registration = backend.workspaceFileRegistrationPlan({ readPaths, writePaths })
-      for (const descriptor of registration.tools) {
-        const execute = descriptor.kind === "head" ? executeHead(options)
-          : descriptor.kind === "read" ? executeRead(options, readPaths)
-          : descriptor.kind === "editResult" ? executeEditResult(options)
-          : executeEdit(options, writePaths)
-        tools.add({
-          name: descriptor.name,
-          description: descriptor.description,
-          options: descriptor.options,
-          input: descriptor.input,
-          execute,
-        })
+      // Keep the public registrations explicit for the portable workflow inventory.
+      const { "tools": descriptors } = backend.workspaceFileRegistrationPlan({ readPaths, writePaths })
+      const descriptor = (kind: "head" | "editResult" | "edit") => {
+        const found = descriptors.find(item => item.kind === kind)
+        if (!found || found.name !== workspaceToolNames[kind]) throw new Error("Workspace tool manifest mismatch")
+        return found
       }
+      const head = descriptor("head")
+      tools.add({
+        name: workspaceToolNames.head, description: head.description, options: head.options,
+        input: head.input, execute: executeHead(options),
+      })
+      if (readPaths.length) tools.add(readFileTool(options, readPaths))
+      if (!writePaths.length) return
+      const receipt = descriptor("editResult")
+      tools.add({
+        name: workspaceToolNames.editResult, description: receipt.description, options: receipt.options,
+        input: receipt.input, execute: executeEditResult(options),
+      })
+      tools.add({
+        name: workspaceToolNames.discard,
+        description: "Explicitly discard this operation's confirmed conflicting edit. Keeps immutable history; never changes the head or cancels queued work.",
+        options: receipt.options, input: receipt.input, execute: executeEditResult(options, true),
+      })
+      const edit = descriptor("edit")
+      tools.add({
+        name: workspaceToolNames.edit, description: edit.description, options: edit.options,
+        input: edit.input, execute: executeEdit(options, writePaths),
+      })
     })
   } }
   return plugin

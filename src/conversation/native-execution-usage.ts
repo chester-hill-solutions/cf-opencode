@@ -1,5 +1,5 @@
 import { backend } from "../blood/backend"
-import type { WorkspaceCheckTurnOwner } from "./workspace-checks"
+import type { WorkspaceCheckTurnOwner } from "./workspace-check-source"
 import type { ConversationTransactionStorage } from "./mutation"
 import type { NativeExecutionSample, NativeExecutionSummary } from "../native-execution"
 export type { NativeExecutionSample } from "../native-execution"
@@ -37,6 +37,11 @@ type ChargeResult =
   | { ok: false; error: string }
 
 const PREFIX = "nativeExecutionUsage:v1:"
+
+export function sameOwner(left: WorkspaceCheckTurnOwner, right: WorkspaceCheckTurnOwner): boolean {
+  return left.turnID === right.turnID && left.sessionID === right.sessionID &&
+    left.operationID === right.operationID && left.revisionID === right.revisionID
+}
 
 function invalid(result: { ok: false; error: string }): never {
   throw new Error(`Invalid native execution usage: ${result.error}`)
@@ -117,6 +122,21 @@ export class NativeExecutionUsage {
     const result = backend.nativeExecutionRead<ReadResult>({ turnID, value })
     if (!result.ok) invalid(result)
     return result.summary ?? undefined
+  }
+
+  /** Validate both durable rows with the same Blood checks as record, without writing. */
+  async getRequestBinding(turnIDInput: string): Promise<{ owner: WorkspaceCheckTurnOwner; requestID: string } | undefined> {
+    const turnID = identity(turnIDInput, "turn ID")
+    const value = await this.storage.get<StoredUsage>(turnKey(turnID))
+    if (value === undefined) return undefined
+    const read = backend.nativeExecutionRead<ReadResult>({ turnID, value })
+    if (!read.ok) invalid(read)
+    const { owner, requestID, sample } = value
+    const binding = await this.storage.get<unknown>(requestKey(requestID))
+    if (binding === undefined) invalid({ ok: false, error: "request binding is malformed" })
+    const checked = backend.nativeExecutionMerge<MergeResult>({ owner, requestID, sample, existing: value, binding })
+    if (!checked.ok) invalid(checked)
+    return { owner: checked.row.owner, requestID: checked.row.requestID }
   }
 
   async getMany(turnIDInputs: string[]): Promise<Map<string, NativeExecutionSummary>> {

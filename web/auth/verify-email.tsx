@@ -4,13 +4,15 @@
  * Neutral copy: the page never says whether an address exists. The one-time
  * token is read from the query, dropped from the address bar, and spent once.
  */
-import { useEffect, useReducer, useState } from "react"
+import { useEffect, useReducer } from "react"
 import { Alert, AlertDescription, AlertTitle, Button, LinkButton, Status } from "@aboiteau/ui"
+import { useLinkToken } from "./use-link-token"
+import { AuthForm } from "../shared/token-form"
 import { verifyEmail } from "../shared/session"
 
 export type EmailActionState =
   | { phase: "pending" }
-  | { phase: "done"; message: string }
+  | { phase: "done" | "existing" | "sign-in"; message: string }
   | { phase: "error"; message: string }
 
 const initialVerifyState: EmailActionState = { phase: "pending" }
@@ -33,19 +35,36 @@ export async function runVerifyEmail(
   if (!token.trim()) {
     notify({
       phase: "error",
-      message: "This verification link is missing its token. Sign in to request a new one.",
+      message: "This link is incomplete. Request a new link.",
     })
     return
   }
   try {
-    await verifyEmail(token.trim())
-    notify({ phase: "done", message: "Your email address is verified and you’re signed in." })
+    const result = await verifyEmail(token.trim())
+    if (result === "existing") {
+      notify({ phase: "existing", message: "Your current account is unchanged. To verify another address, open the link in a private window or sign out and reopen the email." })
+    } else if (result === "sign-in") {
+      notify({ phase: "sign-in", message: "Your email is verified. Sign in with your password to continue." })
+    } else {
+      notify({ phase: "done", message: "Your email address is verified and you’re signed in." })
+    }
   } catch (error) {
     notify({
       phase: "error",
-      message: messageOf(error, "This verification link is invalid or has expired. Sign in to request a new one."),
+      message: messageOf(error, "Couldn’t check this link. Sign in or request another link."),
     })
   }
+}
+
+function VerificationStatus({ state }: { state: EmailActionState }) {
+  if (state.phase === "pending") return <Status tone="busy">Checking your verification link…</Status>
+  const failed = state.phase === "error"
+  return (
+    <Alert variant={failed ? "destructive" : "default"} role={failed ? "alert" : undefined}>
+      <AlertTitle>{failed ? "This link didn’t work" : state.phase === "existing" ? "You’re already signed in" : "Email verified"}</AlertTitle>
+      <AlertDescription>{state.message}</AlertDescription>
+    </Alert>
+  )
 }
 
 export function VerifyEmailView({
@@ -65,24 +84,15 @@ export function VerifyEmailView({
           </div>
         </div>
         <div role="status" aria-live="polite" className="auth-status">
-          {state.phase === "pending" && <Status tone="busy">Checking your verification link…</Status>}
-          {state.phase === "done" && (
-            <Alert>
-              <AlertTitle>Email verified</AlertTitle>
-              <AlertDescription>{state.message}</AlertDescription>
-            </Alert>
-          )}
-          {state.phase === "error" && (
-            <Alert variant="destructive" role="alert">
-              <AlertTitle>This link didn’t work</AlertTitle>
-              <AlertDescription>{state.message}</AlertDescription>
-            </Alert>
-          )}
+          <VerificationStatus state={state} />
         </div>
         <div className="setup-actions">
           {state.phase === "done" && <LinkButton href="/onboarding/">Continue to Aboiteau</LinkButton>}
+          {state.phase === "existing" && <LinkButton href="/workspace/">Return to your account</LinkButton>}
+          {state.phase === "sign-in" && <LinkButton href="/workspace/">Sign in</LinkButton>}
           {state.phase === "error" && (
             <>
+              <LinkButton href="/verify-email/">Get a new verification link</LinkButton>
               {onRetry && (
                 <Button variant="outline" onPress={onRetry}>
                   Try again
@@ -105,16 +115,20 @@ export function VerifyEmailView({
 /** Connected page: reads the token once and removes it from the address bar. */
 export function VerifyEmailPage() {
   const [state, dispatch] = useReducer(reduceVerify, initialVerifyState)
-  const [token] = useState(() => new URLSearchParams(window.location.search).get("token") ?? "")
+  const token = useLinkToken()
   /**
-   * @effect Verify the link token once and drop it from the address bar.
+   * @effect Verify the link token once when present.
    * @effect-deps token
-   * @effect-side-effects One verification request (and a session refresh) plus history.replaceState.
+   * @effect-side-effects Confirm session state before and after verifying a link.
    * @effect-why-not-loader The token only exists in the browser URL.
    */
   useEffect(() => {
-    window.history.replaceState(null, "", window.location.pathname)
-    void runVerifyEmail(token, dispatch)
+    if (token) void runVerifyEmail(token, dispatch)
   }, [token])
+  if (!token) return (
+    <main id="main" className="auth-page">
+      <div className="auth-card"><AuthForm mode="request-verification" redirectTo="/workspace/" /></div>
+    </main>
+  )
   return <VerifyEmailView state={state} onRetry={() => void runVerifyEmail(token, dispatch)} />
 }

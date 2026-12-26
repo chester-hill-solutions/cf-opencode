@@ -1,14 +1,27 @@
 import { backend } from "../blood/backend"
-import type { ConversationStore, WorkspaceRepositorySelectionResult } from "../state"
+import { isBenignSlackControlTombstones, type ConversationStore, type WorkspaceRepositorySelectionResult } from "../state"
+import { pinnedStartRefusal, type FeatureRollout } from "../workspace-features"
 import type { HarnessSettings } from "../settings"
 import type { WorkspaceRepositorySelection } from "../workspace-repository"
+import { LEGACY_ALARM_MIGRATION_KEY, isFreshLifecycleMetadata, isFreshLegacyAlarmMigration } from "./job-state"
+import {
+  parseWorkspaceDiscardRecord,
+  parseWorkspaceProfile,
+  WORKSPACE_DISCARD_ALIAS_PREFIX,
+  WORKSPACE_DISCARD_PREFIX,
+  WORKSPACE_LEGACY_CLEANUP_KEY,
+  WORKSPACE_PENDING_DISCARD_KEY,
+  WORKSPACE_PROFILE_KEY,
+} from "../workspace-profile"
+import { isEmbeddedSessionOwnerMetadata } from "./session-owner"
+import { isRetainedPublicationMetadata } from "./workspace-publish"
 
 type RepositoryDefaults = Pick<HarnessSettings, "workspaceRepo" | "workspaceBranch">
 type RepositoryStore = Pick<ConversationStore, "get" | "selectWorkspaceRepository">
-interface RepositoryStorage { list(): Promise<Map<string, unknown>> }
+interface RepositoryStorage { list(options?: { prefix?: string }): Promise<Map<string, unknown>> }
 
 export interface WorkspaceRepositoryRouteOptions {
-  pinnedStarts?: boolean
+  rollout?: FeatureRollout
   store: RepositoryStore
   storage: RepositoryStorage
   settings(): Promise<RepositoryDefaults>
@@ -31,19 +44,42 @@ function replyPlan(plan: ReplyPlan): Response {
   return Response.json(JSON.parse(plan.body), { status: plan.status, headers })
 }
 
-async function hasUnrelatedStorage(options: WorkspaceRepositoryRouteOptions): Promise<boolean> {
-  const stored = await options.storage.list()
-  const entries = [...stored.entries()].map(([key, value]) => ({
-    key,
-    value: value === undefined ? null : value,
-  }))
-  const needsSnapshot = backend.workspaceRepositoryStorageNeedsSnapshot({ entries }).needed
-  const snapshot = needsSnapshot ? await options.store.get() : undefined
-  return backend.workspaceRepositoryHasUnrelatedStorage({
-    entries,
-    snapshotPresent: snapshot !== undefined,
-    snapshot: snapshot === undefined ? null : snapshot,
-  }).unrelated
+function reply(body: unknown, status = 200): Response {
+  return Response.json(body, { status, headers: { "cache-control": "no-store" } })
+}
+
+function hasPendingDiscard(stored: ReadonlyMap<string, unknown>): boolean {
+  const id = stored.get(WORKSPACE_PENDING_DISCARD_KEY)
+  if (typeof id !== "string" || stored.has(WORKSPACE_LEGACY_CLEANUP_KEY) || stored.has(WORKSPACE_DISCARD_ALIAS_PREFIX + id)) return false
+  try {
+    const record = parseWorkspaceDiscardRecord(stored.get(WORKSPACE_DISCARD_PREFIX + id))
+    const profile = parseWorkspaceProfile(stored.get(WORKSPACE_PROFILE_KEY))
+    return record.requestID === id && record.status === "pending" &&
+      profile.status === "active" && profile.retention === "disposable" &&
+      profile.profileID === record.expectedProfileID && profile.revision === record.expectedRevision
+  } catch {
+    return false
+  }
+}
+
+async function hasUnrelatedStorage(options: WorkspaceRepositoryRouteOptions, stored: ReadonlyMap<string, unknown>): Promise<boolean> {
+  const hasTombstone = [...stored.keys()].some(isTombstoneKey)
+  const snapshot = hasTombstone ? await options.store.get() : undefined
+  for (const [key, value] of stored) {
+    if (isAllowedStorageMetadata(key, value)) continue
+    if (!isTombstoneKey(key) || !snapshot || !isBenignSlackControlTombstones(value, snapshot)) return true
+  }
+  return false
+}
+
+function isTombstoneKey(key: string): boolean {
+  return backend.workspaceRepositoryTombstoneKey({ key })
+}
+
+function isAllowedStorageMetadata(key: string, value: unknown): boolean {
+  return key === "state" || isFreshLifecycleMetadata(key, value) || isEmbeddedSessionOwnerMetadata(key, value) || isRetainedPublicationMetadata(key, value) ||
+    (key === "conversationJobEpoch" && Number.isSafeInteger(value) && (value as number) > 0) ||
+    (key === LEGACY_ALARM_MIGRATION_KEY && isFreshLegacyAlarmMigration(value))
 }
 
 function resultReply(result: WorkspaceRepositorySelectionResult, fresh: boolean): Response {
@@ -60,9 +96,16 @@ async function selectFreshRepository(
   selection: WorkspaceRepositorySelection,
 ): Promise<Response> {
   return options.exclusive(async () => {
-    const busy = Boolean(await options.runtimeBusy())
-    let unrelated = false
-    if (!busy) unrelated = await hasUnrelatedStorage(options)
+    const busy = await options.runtimeBusy()
+    const stored = await options.storage.list(busy ? { prefix: "workspaceLifecycle:" } : undefined)
+    // Discard records its intent before stopping the runtime or clearing other storage.
+    if (hasPendingDiscard(stored)) {
+      return reply({
+        code: "WORKSPACE_DISCARD_PENDING",
+        error: "Workspace discard is pending. Check its status and resume the original discard request before retrying repository selection in this conversation.",
+      }, 409)
+    }
+    const unrelated = !busy && await hasUnrelatedStorage(options, stored)
     const gate = backend.workspaceRepositoryFreshGate({ busy, unrelated })
     if (gate.action !== "proceed") return replyPlan(gate)
     const result = await options.store.selectWorkspaceRepository(selection, crypto.randomUUID())
@@ -76,16 +119,19 @@ async function putWorkspaceRepository(request: Request, options: WorkspaceReposi
     return replyPlan(backend.workspaceRepositoryPutPreflight({
       jsonOk: false,
       body: null,
-      pinnedStarts: Boolean(options.pinnedStarts),
+      pinnedStarts: false,
     }))
   }
   const body = input === undefined ? null : input
+  // Validate the body first. The tenant rollout below owns pinned-start admission.
   const preflight = backend.workspaceRepositoryPutPreflight({
     jsonOk: true,
     body,
-    pinnedStarts: Boolean(options.pinnedStarts),
+    pinnedStarts: true,
   })
   if (preflight.action !== "proceed") return replyPlan(preflight)
+  const refusal = pinnedStartRefusal(body as object, options.rollout)
+  if (refusal) return refusal
 
   return options.withLock(async () => {
     let defaults: unknown = null

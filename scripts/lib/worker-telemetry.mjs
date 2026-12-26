@@ -36,16 +36,17 @@ function literals(node) {
 
 function signals(file, text) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
-  const found = new Set();
+  const found = new Map();
   const variables = new Map();
   function visit(node) {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) variables.set(node.name.text, node.initializer);
     if (ts.isCallExpression(node)) {
       const method = node.expression.getText(source);
       const first = node.arguments[0];
-      found.add(method);
+      const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+      found.set(method, line);
       const input = first && ts.isIdentifier(first) ? variables.get(first.text) : first;
-      for (const value of literals(input)) found.add(method + ':' + value);
+      for (const value of literals(input)) found.set(method + ':' + value, line);
     }
     ts.forEachChild(node, visit);
   }
@@ -53,7 +54,7 @@ function signals(file, text) {
   return found;
 }
 
-export function checkWorkerTelemetry(read = file => readFileSync(file, 'utf8')) {
+function workerContracts() {
   const required = new Map([
     ['src/telemetry.ts', ['tracing.enterSpan']],
     ['src/conversation/telemetry.ts', ['logEvent']],
@@ -68,6 +69,19 @@ export function checkWorkerTelemetry(read = file => readFileSync(file, 'utf8')) 
     requireCalls(file, method, names.split(' '));
     required.get(file).push('emitConversationTelemetry');
   }
+  return required;
+}
+
+// The incremental reviewer checks the same contract against two committed blobs.
+export function requiredWorkerSignals(file, text) {
+  const calls = workerContracts().get(file);
+  if (!calls) return [];
+  const found = signals(file, text);
+  return calls.map(call => ({ call, line: found.get(call) }));
+}
+
+export function checkWorkerTelemetry(read = file => readFileSync(file, 'utf8')) {
+  const required = workerContracts();
   const missing = [];
   for (const [file, calls] of required) {
     const found = signals(file, read(file));

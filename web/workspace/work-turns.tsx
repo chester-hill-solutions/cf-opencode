@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react"
-import { Status } from "@aboiteau/ui"
+import { LinkButton, Status } from "@aboiteau/ui"
+import { workTurnPath } from "../../src/work-turn-link"
+import { Prompt } from "../chat/message"
 import { ApiError } from "../shared/api"
 import { dateTime, errorMessage, readTurn, type ListedTurn } from "./work-data"
 import { admissionFailureGuidance } from "../../src/work-progress"
@@ -17,10 +19,48 @@ const turnLabels: Record<ListedTurn["state"], string> = {
   unknown: "Outcome unknown",
 }
 
+const failureLabels: Record<NonNullable<ListedTurn["failureReason"]>, string> = {
+  execution_failed: "The run ended with an error.",
+  turn_timed_out: "The run timed out.",
+  operator_abandoned: "An operator closed this turn.",
+  session_missing: "The runtime lost this session.",
+  quota_stopped: "A quota limit stopped this run.",
+}
+
+export function turnNotice({ state, admissionFailure, failureReason, cancellation }: ListedTurn) {
+  if (admissionFailure) return { notice: admissionFailureGuidance[admissionFailure] }
+  if (state === "failed" && !cancellation.observedStop && typeof failureReason === "string" && Object.hasOwn(failureLabels, failureReason))
+    return { notice: failureLabels[failureReason], failureReason }
+  return {}
+}
+
+function useReplyDisclosure(selection?: WorkTurnSelection) {
+  const [disclosure, setDisclosure] = useState<{ request?: number; open: boolean }>()
+  const open = disclosure && disclosure.request === selection?.request ? disclosure.open : Boolean(selection?.openReply)
+  return { open, toggle: (value: boolean) => setDisclosure({ request: selection?.request, open: value }) }
+}
+
+function TurnHelp({ failure, guidance }: { failure: ListedTurn["admissionFailure"]; guidance?: string }) {
+  if (!guidance) return null
+  if (failure !== "model_unavailable") return <p className="connection-note" role="status">{guidance}</p>
+  return (
+    <div className="work-actions my-3">
+      <LinkButton href="/settings/#model-runtime" target="_blank" rel="noopener noreferrer" size="sm">
+        Change model ↗
+      </LinkButton>
+      <p className="max-w-prose text-sm" role="status">
+        {guidance} Save the model in the new tab, then return here. Work creates the key for each new request.
+      </p>
+    </div>
+  )
+}
+
 function WorkTurn({ turn, context, selection }: { turn: ListedTurn; context: TurnControlContext; selection?: WorkTurnSelection }) {
-  const [open, setOpen] = useState(selection?.openReply ?? false)
+  const { open, toggle } = useReplyDisclosure(selection)
+  const link = workTurnPath(context.conversation, turn.id)
   const row = useRef<HTMLLIElement>(null)
   const focusRequest = selection?.request
+  const { notice, failureReason } = turnNotice(turn)
 
   /**
    * @effect Bring the selected run's existing Work turn into view.
@@ -36,18 +76,24 @@ function WorkTurn({ turn, context, selection }: { turn: ListedTurn; context: Tur
         <Status>{turnLabels[turn.state]}</Status>
         <time dateTime={turn.acceptedAt}>{dateTime(turn.acceptedAt)}</time>
         {turn.queuePosition !== null && <span>Queue position {turn.queuePosition}</span>}
-        {turn.accounting.state === "held" && <span>Usage hold active</span>}
+        {link && <a href={link} target="_blank" rel="noopener noreferrer">Open in new tab</a>}
       </div>
-      <div className="conversation-key">{turn.id}</div>
-      {turn.admissionFailure && <p className="connection-note" role="status">{admissionFailureGuidance[turn.admissionFailure]}</p>}
+      <TurnHelp guidance={notice} failure={turn.admissionFailure} />
       <WorkTurnControls turn={turn} context={context} />
       {turn.state !== "queued" && (
-        <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+        <details open={open} onToggle={(event) => toggle(event.currentTarget.open)}>
           <summary>Read reply</summary>
-          {open && <WorkTurnReply source={{ token: context.token, conversation: context.conversation, turnID: turn.id }}
-            live={["accepted", "dispatched", "running"].includes(turn.state)} />}
+          {open && <>
+            <Prompt conversation={context.conversation} id={turn.id} token={context.token} author="Request" />
+            <WorkTurnReply source={{ token: context.token, conversation: context.conversation, turnID: turn.id }}
+              state={turn.state} failureReason={failureReason} />
+          </>}
         </details>
       )}
+      <details className="turn-info">
+        <summary>Turn details{turn.accounting.state === "held" && " · Usage hold active"}</summary>
+        <div className="conversation-key">{turn.id}</div>
+      </details>
     </li>
   )
 }
@@ -88,13 +134,38 @@ function useRetainedTurn(context: TurnControlContext, selection: WorkTurnSelecti
   return { retained, loading: Boolean(turnID && !listed && !retained) }
 }
 
+function deadlineDuration(ms: number) {
+  if (ms > 0 && ms < 1_000) return "under 1s"
+  const seconds = Math.max(0, Math.round(ms / 1000))
+  const minutes = Math.floor(seconds / 60)
+  return minutes ? minutes + "m " + (seconds % 60) + "s" : seconds + "s"
+}
+
+/** Read-only preview shared with Slack; it never steers, stops or settles a turn. */
+function DeadlinePreview({ preview }: { preview: NonNullable<TurnControlContext["work"]["deadline"]> }) {
+  const paused = preview.remainingMs > 0 ? Math.max(0, preview.wallElapsedMs - preview.activeElapsedMs) : 0
+  const status = preview.stopReason
+    ? "stop deadline due (" + (preview.stopReason === "wall" ? "wall clock" : "active time") + " limit)"
+    : preview.due === "stop" ? "stop deadline due"
+    : preview.due === "steer" ? "steering threshold due"
+    : preview.due === "warn" ? "warning threshold due" : "within configured deadlines"
+  return (
+    <p className="connection-note" role="status">
+      Deadline preview (read-only; execution is not automatically stopped): {status}; active {deadlineDuration(preview.remainingActiveMs)} remaining,
+      wall {deadlineDuration(preview.remainingWallMs)} remaining{paused > 0 ? ", " + deadlineDuration(paused) + " paused" : ""}.
+    </p>
+  )
+}
+
 export function WorkTurns({ selection, ...context }: TurnControlContext & { selection: WorkTurnSelection | null }) {
   const { retained, loading } = useRetainedTurn(context, selection)
   const recent = context.work.turns
   const extra = retained?.turn
-  const turns = extra && !recent.some((turn) => turn.id === extra.id) ? [extra, ...recent] : recent
+  const selected = recent.find(turn => turn.id === selection?.turnID) ?? extra
+  const turns = selected ? [selected, ...recent.filter(turn => turn.id !== selected.id)] : recent
   return (
     <>
+      {context.work.deadline && <DeadlinePreview preview={context.work.deadline} />}
       {loading && <p role="status">Reading the selected turn…</p>}
       {retained?.error && <p role="alert" className="field-error">{retained.error}</p>}
       {turns.length ? <ul className="work-turns">

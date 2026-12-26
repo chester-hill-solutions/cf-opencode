@@ -1,4 +1,6 @@
 import assert from "node:assert/strict"
+import { isDeepStrictEqual } from "node:util"
+import { WRITER_UUID } from "./workspace.mjs"
 import { createHash } from "node:crypto"
 import { encryptBytes, decryptBytes } from "../../../src/archive-crypto.ts"
 
@@ -31,17 +33,53 @@ export async function coldRestore(source, destination) {
   }
 }
 
+// Synthetic only: held comes from the second operator, current from the rehearsal
+// coordinator. Neither is decoded from the archive. Equal cuts are required:
+// a later generation or unrecognized bound is not permission to roll forward.
+export async function restoreFrozenWorkspace(destination, archive, held, current, interrupted = false) {
+  const generation = current?.generation
+  const checkpoint = held?.checkpoint
+  if (held?.authenticated !== true || !Number.isSafeInteger(generation) || generation < 1 ||
+    held.writerStoppedGeneration !== generation ||
+    typeof current.tenantID !== "string" || !WRITER_UUID.test(current.tenantID) ||
+    typeof current.workspaceID !== "string" || !WRITER_UUID.test(current.workspaceID) ||
+    checkpoint?.workspaceID !== current.workspaceID ||
+    !Number.isSafeInteger(current.deletionBound) || current.deletionBound < 0 ||
+    !Number.isSafeInteger(current.receiptBound) || current.receiptBound < 0 ||
+    !isDeepStrictEqual(held.cut, current) || !isDeepStrictEqual(archive?.cut, current) ||
+    !isDeepStrictEqual(archive.checkpoint, checkpoint)) {
+    return { status: "inspection_only" }
+  }
+  // Only the held pin can authorize bytes. Both paths use restoreWorkspaceObjects.
+  return destination(interrupted ? "workspace-restore-interrupted" : "workspace-restore", {
+    snapshot: archive.snapshot, checkpoint,
+  })
+}
+
 /** Archive a named workspace revision while its live head advances, then verify cross-host restore. */
 export async function coldRestoreWorkspace(source, destination, interruptedDestination) {
   const advanced = await source("workspace-backup-advance")
-  const snapshot = advanced.snapshot
+  // This synthetic runner owns the namespace; bare Stow has no tenant identity.
+  const workspaceID = crypto.randomUUID()
+  // The concurrent editor has returned. Mock independent custody and stop
+  // evidence for this cut; Stow supplies neither fencing nor these bounds.
+  const current = { tenantID: crypto.randomUUID(), workspaceID, generation: 2, deletionBound: 1, receiptBound: 3 }
+  const held = {
+    authenticated: true, cut: { ...current }, writerStoppedGeneration: current.generation,
+    checkpoint: await source("workspace-checkpoint", { workspaceID }),
+  }
+  const checkpoint = await source("workspace-checkpoint", { workspaceID })
+  assert.equal(checkpoint.workspaceID, workspaceID)
+  const expectedRevisionID = checkpoint.revisionID
+  assert.equal(expectedRevisionID, advanced.advancedHead)
+  const snapshot = await source("workspace-export", { workspaceID, revisionID: expectedRevisionID })
   assert.notEqual(advanced.selectedRevision, advanced.advancedHead)
   assert.equal(advanced.sourceWritesDuringBackup, 3, "source writes should belong only to the concurrent editor")
-  const headObject = snapshot.objects.find(object => object.key === "workspace/head")
+  const headObject = advanced.snapshot.objects.find(object => object.key === "workspace/head")
   assert.ok(headObject)
   assert.equal(JSON.parse(new TextDecoder().decode(decodeBase64(headObject.data))).revisionID, advanced.selectedRevision)
 
-  const bytes = new TextEncoder().encode(JSON.stringify(snapshot))
+  const bytes = new TextEncoder().encode(JSON.stringify({ cut: current, checkpoint, snapshot }))
   const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"])
   const archive = await encryptBytes(bytes, key)
   const damaged = archive.slice()
@@ -50,26 +88,28 @@ export async function coldRestoreWorkspace(source, destination, interruptedDesti
   await assert.rejects(async () => {
     const plaintext = await decryptBytes(damaged, key)
     corruptDestinationCalls++
-    await destination("workspace-restore", { snapshot: JSON.parse(new TextDecoder().decode(plaintext)) })
+    await restoreFrozenWorkspace(destination, JSON.parse(new TextDecoder().decode(plaintext)), held, current)
   }, /authentication/)
   assert.equal(corruptDestinationCalls, 0, "corrupt authenticated backup reached the restore adapter")
 
   const recovered = JSON.parse(new TextDecoder().decode(await decryptBytes(archive, key)))
-  const interrupted = await interruptedDestination("workspace-restore-interrupted", { snapshot: recovered })
+  const interrupted = await restoreFrozenWorkspace(interruptedDestination, recovered, held, current, true)
   assert.equal(interrupted.status, "interrupted")
+  assert.equal(interrupted.attemptedPuts, 2)
   assert.equal(interrupted.headPublished, false, "interrupted restore exposed a head before verification")
 
-  const restored = await destination("workspace-restore", { snapshot: recovered })
-  const roundTrip = await destination("workspace-export", { revisionID: advanced.selectedRevision })
+  const restored = await restoreFrozenWorkspace(destination, recovered, held, current)
+  const roundTrip = await destination("workspace-export", { workspaceID, revisionID: expectedRevisionID })
   assert.deepEqual(roundTrip, snapshot, "restored object set differs from the named immutable revision")
   const head = await destination("workspace-head", {})
-  assert.deepEqual(head, { revisionID: advanced.selectedRevision })
-  const revision = await destination("workspace-read", { revisionID: advanced.selectedRevision })
+  assert.deepEqual(head, { revisionID: expectedRevisionID })
+  const revision = await destination("workspace-read", { revisionID: expectedRevisionID })
   assert.notEqual(revision.parentRevision, null, "backup omitted the reachable parent revision")
   assert.ok(revision.files.some(file => file.path === "README.md" && new TextDecoder().decode(Uint8Array.from(file.data)) === "selected\n"))
-  assert.ok(!revision.files.some(file => file.path === "during-backup.txt"), "later live-head edit leaked into the archive")
+  assert.ok(revision.files.some(file => file.path === "during-backup.txt"), "latest committed edit missing")
   return {
     selectedRevision: advanced.selectedRevision,
+    restoredRevision: expectedRevisionID,
     advancedHead: advanced.advancedHead,
     sourceWritesDuringBackup: advanced.sourceWritesDuringBackup,
     restored,

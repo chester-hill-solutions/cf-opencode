@@ -1,9 +1,9 @@
 import { backend } from "../blood/backend"
 import { parseWorkspaceDiscardRecord, parseWorkspaceDiscardAlias, parseWorkspaceProfile, WORKSPACE_DISCARD_ALIAS_PREFIX, WORKSPACE_DISCARD_PREFIX, WORKSPACE_PROFILE_KEY,
+  WORKSPACE_PENDING_DISCARD_KEY as PENDING, WORKSPACE_LEGACY_CLEANUP_KEY as LEGACY,
   type WorkspaceDiscardRecord, type WorkspaceDiscardAliasRecord, type WorkspaceProfile } from "../workspace-profile"
 import { readWorkspaceCheckBytes } from "./workspace-checks"
 
-const { pendingKey: PENDING, legacyKey: LEGACY } = backend.workspaceLifecycleConstants()
 interface LegacyCleanup { schemaVersion: 1; operation: "reset" | "delete"; profileID: string; revision: number }
 interface DiscardRequest { requestID: string; expectedProfileID: string; expectedRevision: number }
 interface Options {
@@ -245,31 +245,32 @@ export class ConversationWorkspaceLifecycle {
       return reply({ error: envelope.error, code: envelope.code }, envelope.status)
     })
   }
+  private async readDiscard(url: URL) {
+    const queryID = url.searchParams.get("requestID")
+    let pendingPresent = false
+    let pendingValue: unknown = null
+    if (queryID === null) {
+      const pending = await this.options.storage.get<string>(PENDING)
+      pendingPresent = pending !== undefined
+      pendingValue = pending ?? null
+    }
+    const plan = backend.workspaceLifecycleDiscardGetPlan({
+      queryPresent: queryID !== null,
+      queryID: queryID ?? "",
+      pendingPresent,
+      pendingValue,
+    })
+    raise(plan)
+    const selected = plan.hasSelection ? await this.discard(plan.selection) ?? null : null
+    return reply({ discard: selected })
+  }
   async fetch(request: Request): Promise<Response> {
     try {
       const url = new URL(request.url)
       const route = backend.workspaceLifecycleRoute(url.pathname, request.method)
       if (route.kind === "profile_get") return reply({ workspace: await this.profile() })
       if (route.kind === "profile_put") return await this.update(JSON.parse(new TextDecoder().decode(await readWorkspaceCheckBytes(request.body, 4096))))
-      if (route.kind === "discard_get") {
-        const queryID = url.searchParams.get("requestID")
-        let pendingPresent = false
-        let pendingValue: unknown = null
-        if (queryID === null) {
-          const pending = await this.options.storage.get<string>(PENDING)
-          pendingPresent = pending !== undefined
-          pendingValue = pending ?? null
-        }
-        const plan = backend.workspaceLifecycleDiscardGetPlan({
-          queryPresent: queryID !== null,
-          queryID: queryID ?? "",
-          pendingPresent,
-          pendingValue,
-        })
-        raise(plan)
-        const selected = plan.hasSelection ? await this.discard(plan.selection) ?? null : null
-        return reply({ discard: selected })
-      }
+      if (route.kind === "discard_get") return await this.readDiscard(url)
       if (route.kind === "discard_post") return await this.applyDiscard(JSON.parse(new TextDecoder().decode(await readWorkspaceCheckBytes(request.body, 4096))))
       if (route.kind === "method_not_allowed") return new Response(route.message, { status: route.status, headers: { allow: route.allow } })
       return reply({ error: route.jsonError }, route.status)

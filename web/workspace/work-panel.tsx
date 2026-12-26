@@ -9,7 +9,7 @@ import { CHECKPOINT_PHASE_LABEL, CHECKPOINT_REASON_LABEL, SOURCE_RECOVERY_TERM, 
 import { dateTime, errorMessage, readCheckpointPatch, readWork } from "./work-data"
 import { savePatch } from "./save-patch"
 import { WorkComposer } from "./work-composer"
-import { WorkQuestions } from "./work-questions"
+import { questionTurn, WorkQuestions } from "./work-questions"
 import { WorkReview } from "./work-review"
 import { WorkTurns, type WorkTurnSelection } from "./work-turns"
 import { WorkAutomation } from "./work-automation"
@@ -35,6 +35,7 @@ export function useWork(token: string, conversation: string, enabled = true) {
   const [snapshot, setSnapshot] = useState<{ work: ConversationTurnList; revision: number } | null>(null)
   const [error, setError] = useState("")
   const [revision, setRevision] = useState(0)
+  const [denied, setDenied] = useState(false)
   const latestRevision = useRef(0)
   const polling = useRef(false)
 
@@ -52,12 +53,14 @@ export function useWork(token: string, conversation: string, enabled = true) {
       try {
         const result = await readWork(token, conversation, controller.signal)
         if (controller.signal.aborted) return
+        setDenied(false)
         setSnapshot({ work: result, revision })
         setError("")
         polling.current = hasPendingWork(result)
       } catch (cause) {
         if (controller.signal.aborted) return
         if (cause instanceof ApiError && [401, 403, 409].includes(cause.status)) {
+          setDenied(true)
           setSnapshot(null)
           polling.current = false
         }
@@ -78,26 +81,34 @@ export function useWork(token: string, conversation: string, enabled = true) {
     return nextRevision
   }, [])
 
-  return { snapshot, error, refresh }
+  return { snapshot, error, refresh, denied }
+}
+
+function phaseTitle(phase: ConversationTurnList["phase"]) {
+  return phase === "idle" ? "Ready for a request" : phaseLabels[phase]
 }
 
 function ProgressSummary({ work }: { work: ConversationTurnList }) {
   const attention = work.attention ?? (work.settlementBlocked ? "settlement" : undefined)
+  const progress = work.lastProgress && workProgressLabel[work.lastProgress.kind]
+  const state = work.lastProgress?.kind
+  const headline = attention ? workAttentionLabel[attention] : progress
   return (
-    <div className="work-summary-status" role="status">
-      <Status>{phaseLabels[work.phase]}</Status>
-      {work.lastProgress && <p>Last progress · {workProgressLabel[work.lastProgress.kind]}</p>}
-      {attention && <p className={attention === "settlement" ? "field-error" : "connection-note"}>{workAttentionLabel[attention]}</p>}
+    <div className="work-summary-status conversation-progress" role="status"
+      data-state={attention ?? state}>
+      <strong>{headline ?? phaseTitle(work.phase)}</strong>
+      {attention && progress && <span>Last progress · {progress}</span>}
     </div>
   )
 }
 
-function WorkSummary({ work }: { work: ConversationTurnList }) {
+function WorkSummary({ work }: { work: ConversationTurnList | undefined }) {
+  if (!work) return null
   const progress = work.lastProgress
   return (
     <>
-      <ProgressSummary work={work} />
       <dl className="inspection-grid">
+        <div><dt>Runtime phase</dt><dd>{phaseLabels[work.phase]}</dd></div>
         {progress && progress.observedAt !== null && <div>
           <dt>Last progress recorded</dt>
           <dd><time dateTime={new Date(progress.observedAt).toISOString()}>{dateTime(progress.observedAt)}</time></dd>
@@ -110,9 +121,6 @@ function WorkSummary({ work }: { work: ConversationTurnList }) {
           <dd>{work.checkpointAt === null ? "Not recorded" : dateTime(work.checkpointAt)}</dd>
         </div>
       </dl>
-      {work.pendingApprovals > 0 && work.slackConnected && (
-        <p className="connection-note">Review pending approvals in the connected Slack conversation.</p>
-      )}
     </>
   )
 }
@@ -192,7 +200,7 @@ function RestoreFailure({ failure, download }: { failure: SourceRestoreFailureRe
   )
 }
 
-function WorkSourceRecovery({ recovery, token, conversation }: RecoverySource & { recovery?: ConversationTurnList["sourceRecovery"] }) {
+export function WorkSourceRecovery({ recovery, token, conversation }: RecoverySource & { recovery?: ConversationTurnList["sourceRecovery"] }) {
   if (!recovery) return null
   const { source, sourceFailure, sourceRestoreFailureRecord, workspaceFailure, activityAfterCapture, checkpointPending } = recovery
   if (![source, sourceFailure, sourceRestoreFailureRecord, workspaceFailure, activityAfterCapture, checkpointPending].some(Boolean)) return null
@@ -207,7 +215,6 @@ function WorkSourceRecovery({ recovery, token, conversation }: RecoverySource & 
           <dt>Verified source checkpoint</dt>
           <dd>
             {source ? <time dateTime={new Date(source.capturedAt).toISOString()}>{dateTime(source.capturedAt)}</time>
-              : checkpointPending ? <Status tone="busy">Capturing checkpoint…</Status>
               : "Unavailable"}
           </dd>
         </div>
@@ -215,6 +222,7 @@ function WorkSourceRecovery({ recovery, token, conversation }: RecoverySource & 
         {activityAfterCapture && <div><dt>Source coverage</dt><dd>Turn activity was recorded after this checkpoint.</dd></div>}
         {sourceFailure && <div><dt>Latest source capture</dt><dd>{checkpointFailureText(sourceFailure)}</dd></div>}
         {workspaceFailure && <div><dt>Full checkpoint failure</dt><dd>{checkpointFailureText(workspaceFailure)}</dd></div>}
+        {checkpointPending && <div><dt>Full workspace checkpoint</dt><dd><Status tone="busy">Pending</Status></dd></div>}
       </dl>
       <RestoreFailure failure={sourceRestoreFailureRecord} download={download} />
     </section>
@@ -235,28 +243,23 @@ interface WorkPanelProps {
   onClose(): void
 }
 
-function questionSession(work: ConversationTurnList): string | undefined {
-  if (work.slackConnected) return undefined
-  if (work.phase === "running" || work.phase === "settling") return work.sessionID ?? undefined
-  return undefined
-}
-
 interface WorkAttentionProps {
+  stale: boolean
   work: ConversationTurnList
   token: string
   conversation: string
   refresh(): void
 }
 
-function WorkAttention({ work, token, conversation, refresh }: WorkAttentionProps) {
+function WorkAttention({ work, token, conversation, refresh, stale }: WorkAttentionProps) {
   const [notice, setNotice] = useState("")
-  const session = questionSession(work)
+  const turn = questionTurn(work)
   return (
     <>
       {notice && <p className="connection-note work-answer-notice" role="status">{notice}</p>}
-      {session && (
-        <WorkQuestions key={`${session}:${work.activeTurnID ?? ""}`} token={token} conversation={conversation}
-          turnID={work.activeTurnID} onNotice={setNotice} onRefresh={refresh} />
+      {turn && (
+        <WorkQuestions key={turn.key} token={token} conversation={conversation}
+          turnID={turn.id} onNotice={setNotice} onRefresh={refresh} stale={stale} />
       )}
     </>
   )
@@ -275,9 +278,15 @@ function FreshWorkRepository({ work, submission, ...source }: Omit<Parameters<ty
   return <WorkRepositoryBinding {...source} selectionAllowed={selectionAllowed} />
 }
 
-function WorkAttentionSection({ work, ...source }: Omit<WorkAttentionProps, "work"> & { work: ConversationTurnList | undefined }) {
-  if (!work) return null
-  return <WorkAttention work={work} {...source} />
+function WorkAttentionSection({ work, error, ...source }: Omit<WorkAttentionProps, "work"> & { work?: ConversationTurnList; error: string }) {
+  return <>
+    {error && <p role="alert" className="field-error">Status unavailable. {error}</p>}
+    {work && <ProgressSummary work={work} />}
+    {work && work.pendingApprovals > 0 && work.slackConnected && (
+      <p className="connection-note">Review pending approvals in the connected Slack conversation.</p>
+    )}
+    {work && <WorkAttention work={work} {...source} />}
+  </>
 }
 
 function RecentTurns({ snapshot, error, token, conversation, refresh, prompt, selection, submission }: {
@@ -291,6 +300,9 @@ function RecentTurns({ snapshot, error, token, conversation, refresh, prompt, se
   submission: WorkSubmission | undefined
 }) {
   if (!snapshot) return error ? null : <p>Reading turns…</p>
+  if (!snapshot.work.turns.length && !selection && submission && submission.kind !== "receipt") {
+    return <p className="connection-note">No recent turns are visible. This does not rule out an active request.</p>
+  }
   return (
     <WorkTurns work={snapshot.work} readRevision={snapshot.revision} token={token} conversation={conversation}
       onRefresh={refresh} onResume={() => prompt.current?.focus()} selection={selectedWorkTurn(selection, submission)} />
@@ -320,27 +332,20 @@ function WorkspaceTools({ locked, token, conversation, recoveryScope, work, canS
       <WorkReview token={token} conversation={conversation} scope={recoveryScope} slackConnected={slackConnected}
         turns={work?.turns} selectedTurnID={selectedTurnID} />
       {canSend && <WorkGitHubReviewPreview token={token} conversation={conversation} />}
-      {canSend && <WorkAutomation token={token} conversation={conversation} onSaved={onSaved}
+      {canSend && <WorkAutomation token={token} conversation={conversation} recoveryScope={recoveryScope} onSaved={onSaved}
         onWorkChanged={onWorkChanged} onViewTurn={onViewTurn} />}
     </section>
   )
 }
 
-function WorkDiagnostics({ work, error }: { work: ConversationTurnList | undefined; error: string }) {
-  if (!work && !error) return null
-  return (
-    <section aria-labelledby="workspace-diagnostics-heading">
-      <h3 id="workspace-diagnostics-heading">Diagnostics</h3>
-      {error && <p role="alert" className="field-error">Status unavailable. {error}</p>}
-      {work && <WorkSummary work={work} />}
-    </section>
-  )
+function canCompose(work: ConversationTurnList | undefined, fresh: boolean, denied: boolean) {
+  return !denied && (work ? !work.slackConnected : fresh)
 }
 
 export function WorkPanel({
   branch, token, conversation, fresh, focusPrompt, initialTurnID, recoveryScope, submission, onSubmissions, onAccepted, onClose,
 }: WorkPanelProps) {
-  const { snapshot, error, refresh } = useWork(token, conversation)
+  const { snapshot, error, refresh, denied } = useWork(token, conversation)
   const work = snapshot?.work
   const heading = useRef<HTMLHeadingElement>(null)
   const prompt = useRef<HTMLTextAreaElement>(null)
@@ -351,7 +356,7 @@ export function WorkPanel({
   const repositoryBinding = setup.state.phase === "ready" ? setup.state.binding : undefined
 
   function viewTurn(turnID: string) {
-    setSelection(current => ({ turnID, request: (current?.request ?? 0) + 1 }))
+    setSelection(current => ({ turnID, openReply: true, request: (current?.request ?? 0) + 1 }))
   }
 
   /**
@@ -363,7 +368,7 @@ export function WorkPanel({
   useEffect(() => { (focusPrompt ? prompt.current : heading.current)?.focus() }, [focusPrompt])
 
   const slackConnected = Boolean(work?.slackConnected)
-  const canSend = work ? !work.slackConnected : fresh
+  const canSend = canCompose(work, fresh, denied)
   return (
     <section className="settings-section inspection-panel" aria-labelledby="inspection-heading">
       <div className="work-actions work-panel-heading">
@@ -371,16 +376,19 @@ export function WorkPanel({
         <Button variant="outline" onPress={refresh}>Refresh status</Button>
         <Button variant="ghost" onPress={onClose}>Close conversation</Button>
       </div>
-      <p className="conversation-key">{conversation}</p>
 
       {/* Anything waiting on the user comes before anything they can start. */}
-      <WorkAttentionSection work={work} token={token} conversation={conversation} refresh={refresh} />
+      <WorkAttentionSection work={work} stale={Boolean(error)} error={error} token={token} conversation={conversation} refresh={refresh} />
+
+      {/* Keep the selected reply above the follow-up form. */}
+      <h3 id="work-recent-turns" tabIndex={-1}>Recent turns</h3>
+      <RecentTurns snapshot={snapshot} error={error} token={token} conversation={conversation} refresh={refresh}
+        prompt={prompt} selection={selection} submission={submission} />
 
       <FreshWorkRepository work={work} submission={submission} setup={setup} />
-      <WorkReadiness token={token} conversation={conversation} binding={repositoryBinding} />
 
       {/* The request the user is most likely here to send. */}
-      {canSend && <WorkComposer token={token} conversation={conversation} scope={recoveryScope}
+      {canSend && <WorkComposer onActivity={refresh} token={token} conversation={conversation} scope={recoveryScope}
         submission={submission} onSubmissions={onSubmissions} promptRef={prompt} bindingSaving={bindingSaving} onAccepted={turnID => {
         onAccepted(conversation)
         refresh()
@@ -388,18 +396,17 @@ export function WorkPanel({
       }} />}
       {slackConnected && <p className="connection-note">Send follow-up requests in the connected Slack conversation.</p>}
 
-      {/* What just happened, newest first. */}
-      <h3>Recent turns</h3>
-      <RecentTurns snapshot={snapshot} error={error} token={token} conversation={conversation} refresh={refresh}
-        prompt={prompt} selection={selection} submission={submission} />
-
       {/* Everything that acts on the durable workspace rather than a single turn. */}
+      <details className="workspace-review">
+        <summary>Workspace inspection and diagnostics</summary>
+        <p className="conversation-key">{conversation}</p>
+        <WorkSummary work={work} />
+        <WorkReadiness token={token} conversation={conversation} binding={repositoryBinding} />
+      </details>
       <WorkspaceTools locked={bindingSaving || repositoryBinding?.status === "pending"} token={token} conversation={conversation} recoveryScope={recoveryScope} work={work}
         canSend={canSend} selectedTurnID={selectedWorkTurn(selection, submission)?.turnID} slackConnected={slackConnected}
         onSaved={() => onAccepted(conversation)} onWorkChanged={refresh} onViewTurn={viewTurn} />
 
-      {/* Read-only state and failures come last. */}
-      <WorkDiagnostics work={work} error={error} />
     </section>
   )
 }

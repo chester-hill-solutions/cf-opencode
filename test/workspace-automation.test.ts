@@ -4,10 +4,13 @@ import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/account
 import { usageLogResponse } from "./helpers/usage-log"
 import { driveConversationJobs, makeConversationJobsDue } from "./helpers/conversation-jobs"
 import type { ConversationAdmissions } from "../src/conversation/admissions"
+import { LEGACY_ALARM_MIGRATION_KEY } from "../src/conversation/job-state"
+import { defaultConversationKey, defaultTenantAuth, issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 
 const origin = "https://harness.test"
 const headers = { authorization: "Bearer test-token", "content-type": "application/json" }
 const runID = "11111111-1111-4111-8111-111111111111"
+const lookupPath = "automation/run?lookup=1"
 
 function futureAnchor() {
   const date = new Date()
@@ -33,7 +36,7 @@ async function profile(key: string) {
 }
 
 async function save(key: string, scope: { profileID: string; revision: number }, input: Partial<{
-  cron: string | null; scheduleEnabled: boolean; expectedRuleID: string;
+  cron: string | null; scheduleEnabled: boolean; expectedRuleID: string | null;
   expectedRevision: number | null; expectedBindingID: string | null; task: string; localTime: string; timeZone: string; enabled: boolean;
 }>) {
   return api(key, "automation", { method: "PUT", body: {
@@ -85,7 +88,8 @@ function fakeContainer() {
 }
 
 async function clearSettings() {
-  const settings = env.SETTINGS.getByName("global")
+  headers.authorization = (await defaultTenantAuth(env)).authorization
+  const settings = env.SETTINGS.getByName("tenant:default:agent:default")
   await runInDurableObject(settings, async (_instance, state) => state.storage.deleteAll())
   await settings.fetch("https://settings/put", {
     method: "POST", headers: { "content-type": "application/json" },
@@ -97,7 +101,7 @@ beforeEach(clearSettings)
 
 describe("workspace automation Worker API", () => {
   it("previews a named-zone occurrence without saving a rule or arming an alarm", async () => {
-    const key = "automation:preview"
+    const key = defaultConversationKey("automation:preview")
     const now = Date.UTC(2026, 0, 15, 13)
     const clock = vi.spyOn(Date, "now").mockReturnValue(now)
     try {
@@ -114,7 +118,7 @@ describe("workspace automation Worker API", () => {
   })
 
   it("requires the owner bearer, saves with scope and revision fences, and keeps manual run replay idempotent while paused", async () => {
-    const key = "automation:owner-api"
+    const key = defaultConversationKey("automation:owner-api")
     expect((await api(key, "automation", { auth: { "content-type": "application/json" } })).status).toBe(401)
 
     const current = await profile(key)
@@ -172,13 +176,121 @@ describe("workspace automation Worker API", () => {
     expect(expired.runs[0]?.turnHistoryPath).toBeUndefined()
   })
 
+  it("checks an exact manual run through the authorized public path without starting it", async () => {
+    const key = defaultConversationKey("automation:manual-lookup")
+    const saved = await save(key, await profile(key), {})
+    const { rule } = await saved.json<{ rule: { ruleID: string; revision: number } }>()
+    const fence = { expectedRuleID: rule.ruleID, expectedRevision: rule.revision }
+    const lookup = { method: "POST", body: { ...fence, lookupRequestID: runID } }
+    const readOnly = await defaultTenantAuth(env, ["conversations:read"])
+    const foreign = await issueTestTenantKey(env, tenantKeyScope("automation-foreign", "fixture-agent"))
+
+    expect((await api(key, lookupPath, { ...lookup, auth: { "content-type": "application/json" } })).status).toBe(401)
+    expect((await api(key, lookupPath, { ...lookup, auth: readOnly })).status).toBe(403)
+    expect((await api(key, lookupPath, { ...lookup, auth: { authorization: `Bearer ${foreign}` } })).status).toBe(403)
+
+    const before = await (await api(key, "automation")).json()
+    const notConfirmed = await api(key, lookupPath, lookup)
+    expect(notConfirmed.status).toBe(404)
+    expect(await notConfirmed.json()).toMatchObject({ code: "AUTOMATION_RUN_UNCONFIRMED" })
+    expect(await (await api(key, "automation")).json()).toEqual(before)
+
+    const original = { method: "POST", body: { ...fence, requestID: runID } }
+    const first = await api(key, "automation/run", original)
+    expect(first.status).toBe(200)
+    const admitted = await first.json()
+    const found = await api(key, lookupPath, lookup)
+    expect(found.status).toBe(200)
+    expect(await found.json()).toEqual(admitted)
+    expect(await (await api(key, "automation/run", original)).json()).toEqual(admitted)
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, state) => {
+      expect((await state.storage.get<{ queue?: unknown[] }>("state"))?.queue).toHaveLength(1)
+    })
+  })
+
+  it("does not initialize or restore automation wakes when a lookup reaches a cold object", async () => {
+    const key = defaultConversationKey("automation:cold-manual-lookup")
+    const saved = await save(key, await profile(key), { enabled: true })
+    const { rule } = await saved.json<{ rule: { ruleID: string; revision: number } }>()
+    const stub = env.CONVERSATION.getByName(key)
+    const before = await runInDurableObject(stub, async (_instance, { storage }) => {
+      const jobs = storage.sql.exec<{ id: string }>("SELECT id FROM cf_agents_jobs WHERE id = 'automation:run'").toArray()
+      expect(jobs).toEqual([{ id: "automation:run" }])
+      storage.sql.exec("DELETE FROM cf_agents_jobs WHERE id IN ('automation:run', 'reply:deliver')")
+      await storage.deleteAlarm()
+      await storage.delete(LEGACY_ALARM_MIGRATION_KEY)
+      return storage.sql.exec<{ id: string }>("SELECT id FROM cf_agents_jobs ORDER BY id").toArray()
+    })
+    await expect(runInDurableObject(stub, (_instance, state) => state.abort())).rejects.toThrow(/called abort/i)
+
+    const body = { lookupRequestID: runID, expectedRuleID: rule.ruleID, expectedRevision: rule.revision }
+    const oversized = await api(key, lookupPath, { method: "POST", body: { ...body, padding: "x".repeat(1024) } })
+    expect(oversized.status).toBe(400)
+    const lookup = await api(key, lookupPath, { method: "POST", body })
+    expect(lookup.status).toBe(404)
+    expect(await lookup.json()).toMatchObject({ code: "AUTOMATION_RUN_UNCONFIRMED" })
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, { storage }) => {
+      expect(storage.sql.exec<{ id: string }>("SELECT id FROM cf_agents_jobs ORDER BY id").toArray()).toEqual(before)
+      expect(await storage.getAlarm()).toBeNull()
+      expect(await storage.get(LEGACY_ALARM_MIGRATION_KEY)).toBeUndefined()
+    })
+  })
+
+  it("projects the stopped turn without changing its admitted automation receipt after restart", async () => {
+    const key = defaultConversationKey("automation:stop-after-admission")
+    const stub = env.CONVERSATION.getByName(key)
+    expect((await save(key, await profile(key), {})).status).toBe(200)
+    const started = await api(key, "automation/run", { method: "POST", body: { requestID: runID } })
+    expect(started.status).toBe(200)
+    const accepted = await started.json<{ run: { runID: string; turnID: string } }>()
+    const { run: { turnID } } = accepted
+
+    const stopped = await SELF.fetch(origin + "/api/conversations/" + encodeURIComponent(key) + "/turns/" + turnID + "/cancel", {
+      method: "POST", headers, body: "{}",
+    })
+    expect(stopped.status).toBe(202)
+    expect(await stopped.json()).toMatchObject({ ok: true, cancellation: { queuedCleared: true, settled: true } })
+    await expect(runInDurableObject(stub, (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+
+    const history = await (await api(key, "automation")).json()
+    expect(history).toMatchObject({ runs: [{ ...accepted.run, status: "queued", executionState: "cancelled",
+      turnHistoryPath: "/workspace/?conversation=" + encodeURIComponent(key) + "&turn=" + turnID }] })
+    const duplicate = await api(key, "automation/run", { method: "POST", body: { requestID: runID } })
+    expect(await duplicate.json()).toEqual(accepted)
+    expect(await (await api(key, "automation")).json()).toEqual(history)
+  })
+
   it("blocks an occurrence after scope changes and retires the rule on workspace discard", async () => {
-    const key = "automation:discard-scope"
+    const key = defaultConversationKey("automation:discard-scope")
     const fixedNow = futureAnchor().at
     const clock = vi.spyOn(Date, "now").mockReturnValue(fixedNow)
     try {
       const current = await profile(key)
-      const created = await save(key, current, { enabled: true, localTime: "12:01" })
+      const first = await save(key, current, {})
+      const { rule: original } = await first.json<{ rule: { ruleID: string; revision: number } }>()
+      const stub = env.CONVERSATION.getByName(key)
+      await runInDurableObject(stub, async instance => {
+        const admissions = Reflect.get(instance, "admissions") as ConversationAdmissions
+        vi.spyOn(admissions, "enqueueOwned").mockResolvedValueOnce({ kind: "queue_full", depth: 5, limit: 5 })
+      })
+      const blocked = await api(key, "automation/run", { method: "POST", body: { requestID: runID } })
+      expect(await blocked.json()).toMatchObject({ run: { status: "blocked", reason: "queue_full" } })
+      const removed = await api(key, "automation", { method: "DELETE", body: {
+        expectedRuleID: original.ruleID, expectedRevision: original.revision,
+      } })
+      expect(removed.status).toBe(200)
+      await runInDurableObject(stub, async (_instance, { storage }) => {
+        expect(await storage.get("automationManualOutcome:" + runID)).toMatchObject({ retired: true })
+        expect(await storage.get("removedAutomationRule")).toBe(true)
+        // Cross the 128-entry cleanup batch boundary without generating extra Work turns.
+        const extra = Array.from({ length: 128 }, () => {
+          const requestID = crypto.randomUUID()
+          return ["automationManualOutcome:" + requestID, { schemaVersion: 1, requestID, retired: true }] as const
+        })
+        await storage.put(Object.fromEntries(extra))
+        expect((await storage.list({ prefix: "automationManualOutcome:" })).size).toBe(129)
+      })
+      const created = await save(key, current, { enabled: true, localTime: "12:01", expectedRuleID: null })
       const rule = (await created.json() as { rule: { ruleID: string; revision: number } }).rule
       const changed = await api(key, "profile", { method: "PUT", body: {
         expectedProfileID: current.profileID, expectedRevision: current.revision, retention: "disposable", name: null,
@@ -201,6 +313,14 @@ describe("workspace automation Worker API", () => {
         expectedProfileID: disposable.profileID, expectedRevision: disposable.revision,
       } })
       expect(discarded.status).toBe(200)
+      await runInDurableObject(stub, async (_instance, { storage }) => {
+        expect((await storage.list({ prefix: "automationManualOutcome:" })).size).toBe(0)
+        expect(await storage.get("removedAutomationRule")).toBeUndefined()
+      })
+      const fresh = await api(key, "repository", { method: "PUT", body: {
+        repository: "https://github.com/example/selected", baseBranch: "main", workingBranch: "task/example",
+      } })
+      expect(fresh.status).toBe(201)
       expect(await (await api(key, "automation")).json()).toMatchObject({ rule: null, scope: expect.objectContaining({ profileID: expect.any(String) }), runs: [] })
     } finally {
       clock.mockRestore()
@@ -210,7 +330,7 @@ describe("workspace automation Worker API", () => {
 
 describe("workspace automation durable admission", () => {
   it("retries an occurrence after a cold restart before the receipt transaction commits", async () => {
-    const key = "automation:restart-before-commit"
+    const key = defaultConversationKey("automation:restart-before-commit")
     const fixedNow = futureAnchor().at
     const clock = vi.spyOn(Date, "now").mockReturnValue(fixedNow)
     try {
@@ -248,7 +368,7 @@ describe("workspace automation durable admission", () => {
   })
 
   it("consumes one due date across a cold object restart, then uses ordinary admission for one prompt and hold", async () => {
-    const key = "automation:daily-replay"
+    const key = defaultConversationKey("automation:daily-replay")
     const anchor = futureAnchor()
     const fixedNow = anchor.at
     const clock = vi.spyOn(Date, "now").mockReturnValue(fixedNow)
@@ -297,7 +417,7 @@ describe("workspace automation durable admission", () => {
         expect(work.turns).toHaveLength(1)
         expect(work.turns[0]?.id).toBe(saved.runs[0]?.turnID)
       })
-      const usage = await (await env.SETTINGS.getByName("global").fetch("https://settings/usage/today")).json() as { reservedUSD?: number }
+      const usage = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/usage/today")).json() as { reservedUSD?: number }
       expect(fake.counters.prompts).toBe(1)
       expect(fake.counters.bodies[0]).toMatchObject({ metadata: { aboiteau: { v: 1, source: "automation", branch: false, timeoutMinutes: 30 } } })
       expect(usage.reservedUSD).toBe(0.1)
@@ -307,7 +427,7 @@ describe("workspace automation durable admission", () => {
   })
 
   it("records budget denial on the scheduled receipt without prompting", async () => {
-    const key = "automation:budget-denied"
+    const key = defaultConversationKey("automation:budget-denied")
     const fixedNow = futureAnchor().at
     const clock = vi.spyOn(Date, "now").mockReturnValue(fixedNow)
     const fake = fakeContainer()
@@ -320,7 +440,7 @@ describe("workspace automation durable admission", () => {
         instance.transport = fake.transport
         await driveConversationJobs(instance, runtime.storage, ["automation:run"])
       })
-      const budget = await env.SETTINGS.getByName("global").fetch("https://settings/put", {
+      const budget = await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0.01 }),
       })
@@ -337,7 +457,7 @@ describe("workspace automation durable admission", () => {
         expect(receipt.runs[0]).toMatchObject({ status: "blocked", reason: "budget_denied" })
         expect((await runtime.storage.get<{ queue?: unknown[] }>("state"))?.queue ?? []).toEqual([])
       })
-      const usage = await (await env.SETTINGS.getByName("global").fetch("https://settings/usage/today")).json() as { reservedUSD?: number }
+      const usage = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/usage/today")).json() as { reservedUSD?: number }
       expect(fake.counters.prompts).toBe(0)
       expect(usage.reservedUSD ?? 0).toBe(0)
     } finally {
@@ -348,7 +468,7 @@ describe("workspace automation durable admission", () => {
 
 describe("cron scheduling on the existing conversation alarm", () => {
   it("previews three local runs, migrates daily only when requested, and fences legacy rewrites", async () => {
-    const key = "automation:cron-preview"
+    const key = defaultConversationKey("automation:cron-preview")
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.UTC(2030, 0, 4, 13))
     try {
       const current = await profile(key)
@@ -376,7 +496,7 @@ describe("cron scheduling on the existing conversation alarm", () => {
   })
 
   it("admits each minute once through duplicate wakes and persistent queue storage", async () => {
-    const key = "automation:cron-wakes"
+    const key = defaultConversationKey("automation:cron-wakes")
     const anchor = futureAnchor()
     const clock = vi.spyOn(Date, "now").mockReturnValue(anchor.at + 1)
     try {

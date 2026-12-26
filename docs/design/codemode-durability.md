@@ -4,28 +4,32 @@
 > PORT-5b.2 owns bounded first-release recovery; R0-24 owns later interpreter
 > resume. This note records those boundaries and the historical experiment.
 
-**Current source status, reconciled 2026-12-01.** The runtime lockfile pins
-OpenCode server/core/CodeMode 2.4.2 and Psychoscript 0.3.0; the candidate image
-pins Bun 1.4.5. Installed `agents@0.34.1` contains `OpenCodeHarness`, while the
-application root still lacks its optional `@opencode/sdk` peer. Qualify an
-explicitly aligned SDK/plugin/runtime set before claiming an operating off-VM
-harness. The standalone 0.2.1 interpreter experiment below remains historical;
-it does not establish current server or 0.3.0 snapshot compatibility.
+**Current source status, reconciled 2026-12-18 (#463 P0 upgrade).** The runtime
+lockfile pins OpenCode server/core/CodeMode 2.6.4 and Psychoscript 0.20.0; the
+candidate image pins Bun 1.4.5. Installed `agents@0.34.1` contains
+`OpenCodeHarness`, while the application root still lacks its optional
+`@opencode/sdk` peer. Qualify an explicitly aligned SDK/plugin/runtime set
+before claiming an operating off-VM harness. The standalone 0.2.1 interpreter
+experiment below remains historical; it does not establish current server or
+0.20.0 snapshot compatibility.
 [Container lockfile](../../runtime/opencode/bun.lock) ·
 [Container base](../../Dockerfile) ·
-[Current CodeMode source](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/codemode/src/codemode/tool-runtime.ts) ·
-[Hybrid source review](../evidence/hybrid-execution-source-review-2026-12-01.md).
+[Current CodeMode source](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/codemode/src/codemode/tool-runtime.ts) ·
+[Hybrid source review](../evidence/hybrid-execution-source-review-2026-12-01.md) ·
+[Upgrade evidence](../evidence/463-opencode-264-upgrade-2026-12-18.md).
 
-**Server boundary.** The 2.4.2 CodeMode library exposes program/suspend/resume,
-stable host-call keys and durable tool handles. Its normal OpenCode tool path
-still invokes `runtime.execute()`; the inspected path does not persist/resume
-the program snapshot. Session restart notices and model-loop continuation do
-not establish interpreter restoration. R0-24 therefore still needs a supported
+**Server boundary.** The 2.6.4 CodeMode library exposes program/suspend/resume,
+stable host-call keys and durable tool phases. The installed core also contains
+persisted CodeMode REPL session storage/restore and durable tool-start event
+hooks; this is source presence, not a qualified resume path for Aboiteau.
+Session restart notices, model-loop continuation and a stored REPL blob do not
+by themselves establish matching-build interpreter restoration, permission
+reattachment or accounting continuity. R0-24 therefore still needs a supported
 server integration proof before claiming full resume, but that proof does not
 block bounded first-release recovery. Reuse OpenCode's path first; Cloudflare's separately
 implemented Code Mode is not an automatic substitute or another journal to nest.
-[Pinned tool execution](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/core/src/codemode/tool.ts) ·
-[SDK workerd host](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/sdk/src/workerd.ts).
+[Pinned tool execution](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/core/src/codemode/tool.ts) ·
+[SDK workerd host](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/sdk/src/workerd.ts).
 
 **Delivery target.** The [master plan's hybrid handoffs](../roadmap.md#hybrid-execution)
 keep the model/tool loop outside the task VM, Stow independently durable and

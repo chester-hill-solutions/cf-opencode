@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { buildOpencodeEnv, buildStowEnv } from "../control-server"
+import { buildOpencodeEnv, buildStowEnv, cloneArgs } from "../control-server"
+import { gitCloneEnvironment } from "../src/git-clone-env"
 import { ACCOUNTING_POLICY_CONTENT } from "../src/accounting-policy"
 import type { WorkspaceReadiness } from "../stow-workspace"
 
@@ -24,7 +25,7 @@ describe("buildOpencodeEnv", () => {
         HOME: "/home/agent",
         LANG: "en_US.UTF-8",
         CONTROL_TOKEN: "control-secret",
-        API_TOKEN: "api-secret",
+        OPERATOR_TOKEN: "operator-secret",
         OPENAI_API_KEY: "synthetic-upstream-marker",
         ANTHROPIC_API_KEY: "synthetic-upstream-marker",
         GITHUB_TOKEN: "synthetic-upstream-marker",
@@ -47,7 +48,7 @@ describe("buildOpencodeEnv", () => {
     })
     expect(env.OPENCODE_CONFIG_CONTENT).not.toContain('"background":true')
     expect(env.CONTROL_TOKEN).toBeUndefined()
-    expect(env.API_TOKEN).toBeUndefined()
+    expect(env.OPERATOR_TOKEN).toBeUndefined()
     expect(JSON.stringify(env)).not.toContain("synthetic-upstream-marker")
     expect(env.SLACK_BOT_TOKEN).toBeUndefined()
     expect(env.S3_ENDPOINT).toBe(readiness.endpoint)
@@ -68,6 +69,19 @@ describe("buildOpencodeEnv", () => {
     expect(env.ABOITEAU_CONVERSATION).toBe("ticket-intake")
     expect(env.ABOITEAU_TOOL_TOKEN).toBe(agentToolToken("control-secret"))
     expect(env.CONTROL_TOKEN).toBeUndefined()
+  })
+
+  test("only an active opted-in scoped conversation receives the consent tool", async () => {
+    const { agentToolEnvironment } = await import("../src/agent-tool-config")
+    const key = "tenant:test:agent:default:review"
+    const config = { AGENT_TOOLS_ORIGIN: "https://aboiteau.example", AGENT_TOOLS_CONVERSATIONS: key }
+    const runtime = (flag?: string, conversation = key) => buildOpencodeEnv(
+      agentToolEnvironment({ ...config, VAULT_GITHUB_CONSENT: flag }, conversation, "control-secret"), "pw", readiness)
+    expect(runtime().ABOITEAU_GITHUB_CONSENT).toBeUndefined()
+    expect(runtime("paused").ABOITEAU_GITHUB_CONSENT).toBeUndefined()
+    expect(runtime("true").ABOITEAU_GITHUB_CONSENT).toBeUndefined()
+    expect(runtime("1", key + "-other").ABOITEAU_GITHUB_CONSENT).toBeUndefined()
+    expect(runtime("1").ABOITEAU_GITHUB_CONSENT).toBe("1")
   })
 
   test("omits the tool identity when any part is missing", () => {
@@ -96,6 +110,15 @@ describe("buildOpencodeEnv", () => {
     expect(env.HARNESS_FEEDBACK_WEBHOOK_SECRET).toBeUndefined()
   })
 
+  test("forwards the synthetic G1-C fixture flag only in its exact staging mode", () => {
+    const enabled = buildOpencodeEnv({ G1_SYNTHETIC_PROVIDER: "g1c-v1" }, "pw", readiness)
+    expect(enabled.G1_SYNTHETIC_PROVIDER).toBe("g1c-v1")
+    const off = buildOpencodeEnv({ G1_SYNTHETIC_PROVIDER: "off" }, "pw", readiness)
+    expect(off.G1_SYNTHETIC_PROVIDER).toBeUndefined()
+    const unset = buildOpencodeEnv({}, "pw", readiness)
+    expect(unset.G1_SYNTHETIC_PROVIDER).toBeUndefined()
+  })
+
   test("omits stale browser attachment paths when disabled", () => {
     const env = buildOpencodeEnv({ CRAB_BROWSER_MCP: "/browser", CRAB_BROWSER_TOKEN_FILE: "/token" }, "pw", readiness)
     expect(Object.keys(env).filter(name => name.startsWith("CRAB_BROWSER_"))).toEqual([])
@@ -121,13 +144,32 @@ describe("buildOpencodeEnv", () => {
     expect(() => buildOpencodeEnv({}, "pw", undefined)).toThrow("validated native workspace readiness is required")
   })
 
+  test("keeps private clone credentials out of process arguments", () => {
+    const token = "ghp_synthetic_clone_credential"
+    const args = cloneArgs("https://github.com/owner/private", "main")
+    expect(args).toEqual([
+      "clone", "--depth", "1", "--branch", "main", "https://github.com/owner/private",
+    ])
+    expect(args.join(" ")).not.toContain(token)
+    expect(args.join(" ")).not.toContain("extraheader")
+    expect(args.join(" ")).not.toContain("AUTHORIZATION")
+
+    const grant = "gpx_" + "a".repeat(64)
+    const env = gitCloneEnvironment("https://github.com/owner/private", grant)
+    expect(env.GIT_CONFIG_COUNT).toBe("2")
+    expect(env.GIT_CONFIG_KEY_0).toBe("url.http://git.aboiteau/.insteadOf")
+    const encoded = env.GIT_CONFIG_VALUE_1?.slice("AUTHORIZATION: basic ".length) ?? ""
+    expect(Buffer.from(encoded, "base64").toString()).toBe(`x-access-token:${grant}`)
+    expect(JSON.stringify(env)).not.toContain(token)
+  })
+
   test("gives native Stow only its curated runtime environment", () => {
     const env = buildStowEnv({
       PATH: "/bin",
       HOME: "/state",
       CONTROL_TOKEN: "control-secret",
       OPENCODE_PASSWORD: "opencode-secret",
-      API_TOKEN: "provider-secret",
+      OPERATOR_TOKEN: "provider-secret",
       HARNESS_FEEDBACK_ORIGIN: "https://feedback.example.test",
       HARNESS_FEEDBACK_REPORT_TOKEN: "report-only",
       AWS_SECRET_ACCESS_KEY: "aws-secret",
@@ -138,7 +180,7 @@ describe("buildOpencodeEnv", () => {
     expect(env.LANG).toBe("en_CA.UTF-8")
     expect(env.CONTROL_TOKEN).toBeUndefined()
     expect(env.OPENCODE_PASSWORD).toBeUndefined()
-    expect(env.API_TOKEN).toBeUndefined()
+    expect(env.OPERATOR_TOKEN).toBeUndefined()
     expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined()
     expect(Object.keys(env).sort()).toEqual([
       "HOME", "PATH", "WORKSPACE", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "LANG",

@@ -1,4 +1,5 @@
 import { sha256Hex } from "../control-auth"
+import { installGitEgress } from "../git-egress-startup"
 import { PROVIDER_PROXY_HOST } from "../provider-egress"
 import { BROWSER_CONTAINER_ENV } from "../browser-mcp"
 import { internetPolicy, type InternetPolicy } from "../internet-policy"
@@ -75,7 +76,7 @@ async function installBroker(ctx: Pick<DurableObjectState, "exports">, container
     (handler as (input: { props: { key: string } }) => Fetcher)({ props: { key } }))
   return {
     ...options,
-    env: { [gate.envKey]: token as string },
+    env: { ...(options.env ?? {}), [gate.envKey]: token as string },
     enableInternet: gate.enableInternet,
     labels: { ...options.labels, [gate.brokerLabel]: await sha256Hex(key) },
   }
@@ -126,6 +127,11 @@ export async function workspaceStartupOptions(ctx: Pick<DurableObjectState, "exp
   workspace: Workspace, options: ContainerStartupOptions): Promise<ContainerStartupOptions> {
   const keyPlan = backend.conversationInternetKeyPlan({ key: workspace.key })
   if (!keyPlan.workspace) return options
+  // The container gets a short-lived scoped git grant, never the agent token.
+  const gitProxyToken = workspace.key
+    ? await installGitEgress(ctx, container, workspace.key, "fetch").catch(() => undefined)
+    : undefined
+  if (gitProxyToken) options = { ...options, env: { ...(options.env ?? {}), GIT_PROXY_TOKEN: gitProxyToken } }
   const policies = internetPolicy(await workspace.settings())
   const keyTruthy = Boolean(workspace.key)
   let broker = false

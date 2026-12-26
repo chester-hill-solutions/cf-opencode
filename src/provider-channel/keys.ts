@@ -1,7 +1,7 @@
 import { backend } from "../blood/backend"
 import type { ProviderKeyPlan } from "../blood/api-provider-keys"
 import { ownerIdentity } from "../workspace-owner-identity"
-import { AgentProviderStore } from "../agent-provider-store"
+import { AgentProviderStore, providerRevision } from "../agent-provider-store"
 import type { AuthActor } from "../auth-session"
 import { hashOpaqueToken } from "@chester-hill-solutions/auth"
 import { Buffer } from "node:buffer"
@@ -31,8 +31,13 @@ export type ProviderProof = { agent: AgentRef; hash: string }
 export type ProviderGrant = ProviderProof & ProviderTarget & { id: string; createdAt: number }
 
 export async function openAIKey(env: Env, agent: AgentRef, revision?: number) {
+  return (await modelCredential(env, agent, revision))?.key
+}
+
+export async function modelCredential(env: Env, agent: AgentRef, revision?: number) {
   const snapshot = await new AgentProviderStore(env.SETTINGS.getByName(agentSettingsName(agent)), agent, env.VAULT_MASTER_KEY).load()
-  return backend.providerOpenAIKey(snapshot, revision)
+  const key = backend.providerOpenAIKey(snapshot, revision)
+  return key ? { key, revision: snapshot.revision } : undefined
 }
 
 function aliases(owner: string) {
@@ -120,8 +125,10 @@ export function brokerEnabled(env: Pick<Env, "PROVIDER_CHANNEL_MODES">) {
   return backend.providerKeyModes(channelSetting(env)).brokered
 }
 
+type PrivateChecks = { onceOn?: number; credentialRevision?: number }
+
 async function authorize(request: Request, ctx: DurableObjectState, ring: Ring, env: Env) {
-  const { hash, admission } = await request.json<{ hash: string; admission?: string }>()
+  const { hash, admission, onceOn, credentialRevision } = await request.json<PrivateChecks & { hash: string; admission?: string }>()
   const candidate = new TextEncoder().encode(hash)
   const key = ring.keys.find(item => {
     const stored = Buffer.from(item.hash)
@@ -131,17 +138,30 @@ async function authorize(request: Request, ctx: DurableObjectState, ring: Ring, 
   const access = backend.providerKeyPlan({ stage: "access", setting: channelSetting(env),
     mode: key.mode, brokered: Boolean(key.brokered), available: Boolean(admission) })
   if (access.action === "reject") return refusal(access)
+  if (credentialRevision !== undefined && await providerRevision(ctx.storage) !== credentialRevision) return unauthorized()
   if (access.action === "meter" && admission) {
-    const plan = backend.providerKeyPlan({ stage: "meter", now: Date.now(), window: key.window,
-      matched: key.admissions.includes(admission), count: key.admissions.length, limit: key.dailyRequests })
-    if (plan.action === "reject") return refusal(plan)
-    if (plan.action === "reset") { key.window = plan.window; key.admissions = [] }
-    if (plan.action !== "grant") {
-      key.admissions.push(admission)
-      await ctx.storage.put(storageKey, ring)
-    }
+    const denial = await admit(ctx, ring, key, { admission, onceOn })
+    if (denial) return denial
   }
   return json({ id: key.id, mode: key.mode, alias: key.alias, createdAt: key.createdAt })
+}
+
+async function admit(ctx: DurableObjectState, ring: Ring, key: Key, { admission, onceOn }: { admission: string; onceOn: number | undefined }) {
+  const now = Date.now()
+  const plan = backend.providerKeyPlan({ stage: "meter", now, window: key.window,
+    matched: key.admissions.includes(admission), count: key.admissions.length, limit: key.dailyRequests })
+  if (plan.action === "reset") { key.window = plan.window; key.admissions = [] }
+  // Private, non-replayable attempts are scoped to the same UTC day as the cap.
+  // Once that window advances an old request cannot be accepted as fresh work.
+  if (onceOn !== undefined && (onceOn !== Math.floor(now / 86_400_000) || key.window !== onceOn || key.admissions.includes(admission))) {
+    return providerError(409, "attempt_unavailable", "Expired or previously attempted. No response is stored.")
+  }
+  if (plan.action === "reject") return refusal(plan)
+  if (plan.action !== "grant") {
+    key.admissions.push(admission)
+    await ctx.storage.put(storageKey, ring)
+  }
+  return undefined
 }
 
 export async function manageProviderKeys(request: Request, env: Env, actor: Extract<AuthActor, { kind: "session" }>, { agent, scope }: { agent: AgentRef; scope: string }) {
@@ -162,10 +182,11 @@ export async function manageProviderKeys(request: Request, env: Env, actor: Extr
   })
 }
 
-export async function checkGrant(env: Env, { agent, hash }: ProviderProof, admission?: string): Promise<ProviderGrant | Response> {
+export async function checkGrant(env: Env, { agent, hash }: ProviderProof, admission?: string, checks?: PrivateChecks): Promise<ProviderGrant | Response> {
   const response = await env.SETTINGS.getByName(agentSettingsName(agent)).fetch(base + "check", {
-    method: "POST", body: JSON.stringify({ hash, admission }),
+    method: "POST", body: JSON.stringify({ hash, admission, ...checks }),
   })
+  if (checks?.onceOn !== undefined && response.status === 409) return response
   const plan = backend.providerKeyPlan({ stage: "grant", valid: response.ok, status: response.status })
   if (plan.action !== "grant") return plan.action === "forward" ? response : refusal(plan)
   return { agent, hash, ...await response.json<Pick<ProviderGrant, "id" | "mode" | "alias" | "createdAt">>() }

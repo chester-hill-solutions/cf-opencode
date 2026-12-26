@@ -1,5 +1,9 @@
 /**
- * Store a GitHub credential from an operator-supplied token.
+ * Store a legacy pre-tenant GitHub credential from an operator-supplied token.
+ *
+ * This writes the global Settings DO only. Strict-tenancy agent Work
+ * credentials are connected separately through Settings (agent GitHub
+ * code/publish connection) and never fall back to this record.
  *
  * The OAuth app is the normal path, but a token minted by `gh auth token` is
  * already scoped to the operator's account and avoids a browser round trip on
@@ -8,6 +12,7 @@
  * never logged or returned.
  */
 import { onboarding as policy, refusal, Step } from "./blood/api-onboarding"
+import { githubAccountLogin } from "@chester-hill-solutions/credential-catalog"
 import { GITHUB_LOGIN_KEY, GITHUB_TOKEN_KEY, legacySettings } from "./vault"
 
 /** Only the Settings Durable Object is needed; no Worker-wide coupling. */
@@ -20,18 +25,6 @@ async function requestToken(request: Request): Promise<string | Response> {
   const body = await request.json().catch(() => undefined) as { token?: unknown } | undefined
   const token = typeof body?.token === "string" ? body.token.trim() : ""
   return refusal(Step.token, /^\w*$/.test(token), token.length) ?? token
-}
-
-/** The token's account login, or undefined when GitHub refuses it. */
-async function verifiedLogin(token: string, fetcher: typeof fetch): Promise<string | undefined> {
-  const response = await fetcher(policy.url, {
-    headers: { authorization: `Bearer ${token}`, accept: policy.accept, "user-agent": policy.agent },
-    signal: AbortSignal.timeout(policy.timeout),
-    redirect: policy.redirect,
-  })
-  const user = await response.json().catch(() => undefined) as { login?: unknown } | undefined
-  await response.body?.cancel().catch(() => {})
-  return response.ok && user && typeof user.login === "string" ? user.login : undefined
 }
 
 async function storeCredential(env: CredentialSettings, token: string, login: string): Promise<Response> {
@@ -51,8 +44,8 @@ export async function githubTokenRoute(request: Request, env: CredentialSettings
   if (failure) return failure
   const token = await requestToken(request)
   if (token instanceof Response) return token
-  const login = await verifiedLogin(token, fetcher)
-  return refusal(Step.verified, login !== undefined) ?? storeCredential(env, token, login ?? "")
+  const account = await githubAccountLogin(token, { fetch: fetcher })
+  return refusal(Step.verified, account.ok) ?? storeCredential(env, token, account.ok ? account.login : "")
 }
 
 export interface OnboardingRouteInput<E extends CredentialSettings> {

@@ -12,7 +12,9 @@ const valid: ProviderQualificationResult = {
   sameUIDProcHasUpstreamSecret: false,
   sameUIDProcScanCompleted: true,
   sameUIDEnvironmentsRead: 1,
+  sameUIDCmdlinesRead: 1,
   ownEnvironmentRead: true,
+  ownCmdlineExcluded: true,
   repoBunTestCanReadUpstreamSecret: false,
   repoBunTestCompleted: true,
   httpJson: true,
@@ -42,6 +44,7 @@ describe("provider qualification result", () => {
       stateScanCompleted: false,
       stateFilesRead: 0,
       sameUIDEnvironmentsRead: 0,
+      sameUIDCmdlinesRead: 0,
       sseChunks: 0,
     })).toBe(true)
   })

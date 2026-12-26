@@ -1,5 +1,13 @@
 import { backend } from "./blood/backend"
 import type { ConversationState } from "./state"
+import { hasVerifiedStop, transitionedTurn, turnByID } from "./turns"
+
+export interface AdmissionRecovery {
+  active(): boolean
+  pumping(): boolean
+  pendingUpgrade(): Promise<boolean>
+  pendingMaintenance?(): Promise<boolean>
+}
 
 export type RecoveryAction = "retry" | "cancel_before_dispatch" | "force_stop" | "abandon"
 
@@ -95,6 +103,77 @@ export function classifyRecovery(input: {
   return backend.classifyRecovery({ ...input, now: Date.now() }) as RecoveryClassification
 }
 
+/** Recovery must not move to a different dispatch in a reused session. */
+export function recoveryOwner(state: ConversationState): string {
+  const turn = state.turnID ? turnByID(state, state.turnID) : undefined
+  return JSON.stringify([
+    state.turnID, state.runStartedAt, state.sessionID, state.budgetReservation, state.phase,
+    turn?.state, turn?.acceptedAt, turn?.startedAt, turn?.sessionID, turn?.reservationID, turn?.cancellation,
+  ])
+}
+
+/** Drop the pending prompts and delivery records a dead turn can never consume. */
+export function orphanFreeState(state: ConversationState): Pick<ConversationState, "pending" | "permissionNotifications"> {
+  return backend.recoveryOrphanFreeState<Pick<ConversationState, "pending" | "permissionNotifications">>({
+    state: {
+      sessionID: state.sessionID,
+      pending: state.pending,
+      permissionNotifications: state.permissionNotifications,
+    },
+  })
+}
+
+/** A shared session or timestamp cannot link a historical turn to this hold. */
+export function consistentOwner(state: ConversationState): boolean {
+  if (state.turnID === undefined || !state.budgetReservation?.dispatched) return true
+  const turn = turnByID(state, state.turnID)
+  return !!turn && (turn.state === "running" || turn.state === "dispatched") &&
+    turn.sessionID === state.sessionID && turn.reservationID === state.budgetReservation.reservationID &&
+    typeof turn.startedAt === "number" && turn.startedAt > 0
+}
+
+/** Orphan prompt cleanup and ID-less dispatches do not authorize a turn transition. */
+export function abandonTransition(state: ConversationState, expectedOwner: string) {
+  if (!consistentOwner(state) || recoveryOwner(state) !== expectedOwner) return { result: false }
+  const turn = state.budgetReservation?.dispatched && state.turnID ? turnByID(state, state.turnID) : undefined
+  const stopped = hasVerifiedStop(turn)
+  const moved = turn && transitionedTurn(state, turn.id, {
+    state: stopped ? "cancelled" : "failed",
+    finishedAt: Date.now(),
+    failureReason: "operator_abandoned",
+    cancellation: { ...turn.cancellation, requested: true, observedStop: stopped, settled: true },
+  })
+  const next: ConversationState = {
+    ...(moved?.next ?? state),
+    phase: "idle",
+    budgetReservation: undefined,
+    runStartedAt: undefined,
+    settlementError: undefined,
+    settlementProgress: undefined,
+    closedTurn: undefined,
+    turnRetry: undefined,
+    turnID: undefined,
+    ...orphanFreeState(state),
+  }
+  return { next, result: true }
+}
+
+function localSnapshot(state: ConversationState) {
+  return {
+    owner: recoveryOwner(state),
+    phase: state.phase ?? "idle",
+    sessionID: state.sessionID ?? null,
+    reservation: state.budgetReservation ?? null,
+    queue: recoveryQueueSummary(state),
+    usageCursor: state.usageCursor ?? null,
+    usageTerminal: state.usageTerminal ?? null,
+    usageExecution: state.usageExecution ?? null,
+    usageError: state.usageError ?? null,
+    settlementError: state.settlementError ?? null,
+    lastTurnError: state.lastTurnError ?? null,
+  }
+}
+
 /** Hash the exact local/authority/live evidence used for a recovery decision. */
 export async function recoverySnapshotID(input: {
   conversationID: string
@@ -103,5 +182,21 @@ export async function recoverySnapshotID(input: {
   live: RecoveryLiveState
   scheduler?: RecoverySchedulerEvidence
 }): Promise<string> {
-  return backend.recoverySnapshotId({ ...input, now: Date.now() })
+  const state = input.state
+  const snapshot = {
+    conversationID: input.conversationID,
+    local: localSnapshot(state),
+    authority: input.authority ? {
+      conversationID: input.authority.conversationID,
+      snapshotID: input.authority.snapshotID,
+      holds: input.authority.holds,
+      legacyRows: input.authority.legacyRows,
+      blockers: input.authority.blockers,
+      retirement: input.authority.retirement ?? null,
+    } : null,
+    live: input.live,
+    ...(input.scheduler !== undefined ? { scheduler: input.scheduler } : {}),
+  }
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(snapshot)))
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")
 }

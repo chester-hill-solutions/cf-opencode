@@ -16,19 +16,31 @@ const KERNEL = "/Applications/Docker.app/Contents/Resources/linuxkit/kernel"
 const SOURCE_MANIFEST_PATHS = [
   "bench/hybrid/standalone/portable-opencode-plugin.ts",
   "bench/hybrid/standalone/portable-opencode-verify.mjs",
+  "bench/hybrid/standalone/portable-joined-accounting.ts",
+  "bench/hybrid/standalone/portable-joined-hooks.mjs",
   "runtime/opencode/server.ts",
   "runtime/opencode/options.ts",
   "runtime/opencode/package.json",
   "runtime/opencode/bun.lock",
+  "scripts/portability/packages.ts",
+  "scripts/portability/matrix.json",
+  "scripts/portability/runtime-guard.ts",
   "src/conversation/workspace-file-tools.ts",
   "src/conversation/native-check-tools.ts",
   "src/workspace-file-limits.ts",
   "src/workspace-revision-snapshot.ts",
+  "src/native-writer-edits.ts",
   "src/http-json.ts",
   "src/workspace-peer.ts",
   "scripts/managed-workspace-routes.ts",
   "scripts/managed-stow.ts",
+  "scripts/standalone-ledger-migration.ts",
+  "scripts/standalone-ledger-owner.ts",
+  "scripts/standalone-ledger-schema.ts",
+  "scripts/standalone-state-lock.ts",
   "scripts/standalone-workspace-ledger.ts",
+  "scripts/standalone-workspace-lifecycle.ts",
+  "scripts/standalone-workspace-ownership.ts",
   "scripts/importer-scope.ts",
   "blood/backend/aboiteau_backend.wasm", "stow-workspace.ts",
   "workspace-repository-import-stow.ts",
@@ -40,10 +52,12 @@ const SOURCE_MANIFEST_PATHS = [
 ]
 const SOURCE_DIRS = ["src", "runtime/stow"]
 const SOURCE_FILES = [
-  "scripts/managed-workspace-routes.ts", "scripts/managed-stow.ts", "scripts/standalone-workspace-ledger.ts", "scripts/importer-scope.ts",
+  "scripts/managed-workspace-routes.ts", "scripts/managed-stow.ts", "scripts/standalone-ledger-migration.ts", "scripts/standalone-ledger-owner.ts", "scripts/standalone-ledger-schema.ts", "scripts/standalone-state-lock.ts", "scripts/standalone-workspace-ledger.ts", "scripts/standalone-workspace-lifecycle.ts", "scripts/standalone-workspace-ownership.ts", "scripts/importer-scope.ts",
+  "scripts/portability/packages.ts", "scripts/portability/matrix.json", "scripts/portability/runtime-guard.ts",
   "runtime/opencode/server.ts", "runtime/opencode/options.ts", "runtime/opencode/package.json", "runtime/opencode/bun.lock",
   "blood/backend/aboiteau_backend.wasm", "stow-workspace.ts", "workspace-repository-import-stow.ts",
   "bench/hybrid/standalone/portable-opencode-plugin.ts", "bench/hybrid/standalone/portable-opencode-verify.mjs",
+  "bench/hybrid/standalone/portable-joined-accounting.ts", "bench/hybrid/standalone/portable-joined-hooks.mjs",
 ]
 const MACHINE_MEMORY = "2048M"
 const VM_TIMEOUT_MS = 600_000

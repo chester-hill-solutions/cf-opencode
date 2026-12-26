@@ -1,16 +1,18 @@
 import { useReducer, useRef, useState } from "react"
 import { Button, Field, FieldLabel, Input, NativeSelect } from "@aboiteau/ui"
+import { canDelegate, hasWorkspacePermission } from "../../src/workspace-permissions"
 import type { WorkspaceTeam } from "../../src/workspace-team"
-import { sameBinding, scopeKey } from "../shared/agent-scope"
+import { activeAgent, scopeKey } from "../shared/agent-scope"
+import { roleLabel } from "../shared/workspace-picker"
 import { ApiError } from "../shared/api"
 import { useSession } from "../shared/session"
 import { ConfirmChange, Directory, expiry } from "./team-directory"
-import { changeTeam, issueInvitation, readTeam, teamFailure, type Invite, type TeamChange } from "./team-api"
+import { InvitationAccess, YourAccess } from "./team-access"
+import { changeTeam, issueInvitation, readTeam, teamFailure, type Invite, type TeamChange, type TeamScope } from "./team-api"
 import { invitationLink } from "./workspace-invite"
 
 type Props = { disabled: boolean; onDirtyChange(value: boolean): void }
-type Scope = { workspaceID: string; viewer: string }
-type Link = { url: string; email: string; expiresAt: number }
+type Link = Invite & { url: string; workspaceName: string; expiresAt: number }
 type Panel =
   | { kind: "closed" | "loading" }
   | { kind: "failed"; message: string }
@@ -41,7 +43,7 @@ function CopyLink({ link, close }: { link: Link; close(): void }) {
   }
   return (
     <div className="team-invitation">
-      <p role="status"><strong>Invitation created, not emailed.</strong> Share this link privately with {link.email}.</p>
+      <p role="status"><strong>Invitation created, not emailed.</strong> Share this link privately with {link.email} for {roleLabel[link.role]} access to {link.workspaceName}.</p>
       <Field>
         <FieldLabel htmlFor="team-invite-link">Invitation link</FieldLabel>
         <Input id="team-invite-link" readOnly ref={input} value={link.url} autoComplete="off" spellCheck={false}
@@ -59,13 +61,24 @@ function CopyLink({ link, close }: { link: Link; close(): void }) {
   )
 }
 
+async function createInvitation(team: WorkspaceTeam, invite: Invite): Promise<Panel> {
+  const result = await issueInvitation(team, invite)
+  const link = {
+    role: invite.role, workspaceName: team.workspaceName, email: invite.email.trim(),
+    url: invitationLink(result, window.location.origin), expiresAt: result.expiresAt,
+  }
+  return { kind: "invited", link }
+}
+
 const initial: Invite = { email: "", role: "member" }
+const invitationStarted = (draft: Invite) => !!draft.email || draft.role !== initial.role
 
 function InviteForm({ team, disabled, onDirtyChange, send }: Props & { team: WorkspaceTeam; send(invite: Invite): void }) {
   const [draft, setDraft] = useState(initial)
+  const admin = canDelegate(team.role, "admin")
   function edit(next: Invite) {
     setDraft(next)
-    onDirtyChange(!!next.email || next.role !== initial.role)
+    onDirtyChange(invitationStarted(next))
   }
   return (
     <form className="team-invitation" onSubmit={event => {
@@ -73,7 +86,7 @@ function InviteForm({ team, disabled, onDirtyChange, send }: Props & { team: Wor
       if (draft.email.trim() && !disabled) send(draft)
     }}>
       <h3>Invite someone to {team.workspaceName}</h3>
-      <p>Invite trusted collaborators only. Members can use Work, view history and usage, and run code that can access runtime credentials on every agent in this workspace. Admins can also change agent settings, manage Slack access and invite or remove members.</p>
+      <p>Invite only people you trust. Code they run can access runtime credentials.</p>
       <div className="team-invite-fields">
         <Field>
           <FieldLabel htmlFor="team-email">Invitee email</FieldLabel>
@@ -82,23 +95,28 @@ function InviteForm({ team, disabled, onDirtyChange, send }: Props & { team: Wor
         </Field>
         <Field>
           <FieldLabel htmlFor="team-role">Invitation role</FieldLabel>
-          <NativeSelect id="team-role" disabled={disabled || team.role !== "owner"} value={draft.role}
+          <NativeSelect id="team-role" disabled={disabled || !admin} value={draft.role} aria-describedby="team-role-access"
             onChange={event => edit({ ...draft, role: event.target.value === "admin" ? "admin" : "member" })}>
             <option value="member">Member</option>
-            {team.role === "owner" && <option value="admin">Admin</option>}
+            {admin && <option value="admin">Administrator</option>}
           </NativeSelect>
         </Field>
       </div>
-      <p className="team-note">Only the owner can manage admins. You’ll get a private link to share. No email will be sent.</p>
+      <div id="team-role-access" aria-live="polite">
+        <InvitationAccess role={draft.role} />
+        {!admin && <p className="team-note">Only an owner can invite administrators.</p>}
+      </div>
+      <p className="team-note">You’ll get a private link to share. No email will be sent.</p>
       <div className="team-actions">
         <Button type="submit" size="sm" isDisabled={disabled || !draft.email.trim()}>Create invitation</Button>
         <Button type="button" size="sm" variant="ghost" isDisabled={disabled} onPress={() => edit(initial)}>Clear invitation</Button>
       </div>
+      {invitationStarted(draft) && <p className="team-note">Create or clear this invitation before changing other people’s access.</p>}
     </form>
   )
 }
 
-function People({ disabled, onDirtyChange, workspaceID, viewer }: Props & Scope) {
+function People({ disabled, onDirtyChange, scope }: Props & { scope: TeamScope }) {
   const [panel, dispatch] = useReducer(reducePanel, { kind: "closed" })
   const [change, setChange] = useState<TeamChange>()
   const [inviting, setInviting] = useState(false)
@@ -137,7 +155,7 @@ function People({ disabled, onDirtyChange, workspaceID, viewer }: Props & Scope)
     }
   }
 
-  const load = () => void request(async () => ({ kind: "ready", team: await readTeam(workspaceID) }))
+  const load = () => void request(async () => ({ kind: "ready", team: await readTeam(scope) }))
   function closeInvitation() {
     reset()
     if (disabled) dispatch({ type: "close" })
@@ -148,7 +166,7 @@ function People({ disabled, onDirtyChange, workspaceID, viewer }: Props & Scope)
   const { team } = panel
   const locked = disabled || !!writing
   const inviteLocked = locked || !!change
-  const directoryLocked = inviteLocked || inviting
+  const directoryLocked = locked || inviting
   return (
     <>
       {panel.message && <p role="status">{panel.message}</p>}
@@ -158,16 +176,13 @@ function People({ disabled, onDirtyChange, workspaceID, viewer }: Props & Scope)
         setInviteIssue("")
         onDirtyChange(dirty)
       }}
-        send={invite => void request(async () => {
-          const result = await issueInvitation(team, invite)
-          return { kind: "invited", link: { email: invite.email.trim(), url: invitationLink(result, window.location.origin), expiresAt: result.expiresAt } }
-        }, "sending")} />
+        send={invite => void request(() => createInvitation(team, invite), "sending")} />
       {inviteIssue && <p role="alert">{inviteIssue}</p>}
-      {change && <ConfirmChange change={change} disabled={locked} cancel={reset}
+      {change && <ConfirmChange team={team} change={change} disabled={locked} cancel={reset}
         save={() => void request(async () => ({
-          kind: "ready", team: await changeTeam(team, change), message: "Workspace access updated.",
+          kind: "ready", team: await changeTeam(team, change, scope), message: "Workspace access updated.",
         }), "updating")} />}
-      <Directory team={team} viewer={viewer} disabled={directoryLocked} confirm={selected => {
+      <Directory team={team} viewer={scope.viewer} disabled={directoryLocked} confirm={selected => {
         setChange(selected)
         onDirtyChange(true)
       }} />
@@ -194,15 +209,15 @@ function PeopleGate({ panel, disabled, load }: { panel: Panel; disabled: boolean
 export function WorkspaceTeamPanel(props: Props) {
   const state = useSession()
   if (state.status !== "signed-in") return null
-  const agent = state.session.agents?.find(item => sameBinding(state.session, item))
+  const agent = activeAgent(state.session)
   if (!agent) return null
-  if (agent.role !== "owner" && agent.role !== "admin") {
-    return <p>Ask a workspace owner or admin to manage people and invitations.</p>
-  }
+  const { role } = agent
   return (
     <div className="team-panel">
-      <p><strong>{agent.workspaceName || agent.tenantID}</strong> · {agent.role === "owner" ? "Owner" : "Admin"}</p>
-      <People key={scopeKey(state.session) + agent.role} workspaceID={agent.tenantID} viewer={state.session.user.id} {...props} />
+      <YourAccess agent={agent} />
+      {role && hasWorkspacePermission(role, "members.manage") && (
+        <People key={scopeKey(state.session)} scope={{ workspaceID: agent.tenantID, role, viewer: state.session.user.id }} {...props} />
+      )}
     </div>
   )
 }

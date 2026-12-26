@@ -1394,4 +1394,3 @@ pub fn wasm_control_plane_permission_scoped(input: [u8]) -> bool {
 
 @export("control_plane_ok_response")
 pub fn wasm_control_plane_ok_response(input: [u8], mut out: [u8]) -> i32 { control_plane_ok_response_abi(input, mut out) }
-

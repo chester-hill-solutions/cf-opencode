@@ -1,13 +1,14 @@
 import { backend } from "../blood/backend"
-import type { MemoryEntry, MemoryScope } from "../memory"
+import type { MemoryEntry, MemoryScope, MemorySelection } from "../memory"
 import { SOUL } from "../soul"
+import type { SlackEventRequest } from "./requests"
 
 /**
  * The harness side of memory: one stored copy in the Settings DO, read by every
  * conversation and written by the commands. It answers cold — no runtime, no
  * model — because knowing what the team said must never depend on a container.
  *
- * URL/query encoding, context projection, ordered remember/forget request
+ * URL/query encoding, context projection, ordered remember request
  * bodies, write-outcome precedence and soul/team/user prompt assembly run in
  * blood/backend/memory_port.blood. Network fetches, response JSON parsing/catch
  * and unavailable-error throwing stay here.
@@ -27,7 +28,18 @@ export type MemoryWrite =
 export interface MemoryServices {
   context(user?: string): Promise<MemoryContext>
   remember(scope: MemoryScope, text: string, user?: string): Promise<MemoryWrite>
-  forget(scope: MemoryScope, index: number, user?: string): Promise<MemoryWrite>
+  forget(selection: MemorySelection, user?: string): Promise<MemoryWrite>
+}
+
+/** An author in a channel is not a private audience. Check the reply destination too. */
+export function personalMemoryUser(event: SlackEventRequest["event"], destination: string): string | undefined {
+  return event.channel_type === "im" && event.type === "message" && event.channel === destination &&
+    destination.startsWith("D") && event.user ? event.user : undefined
+}
+
+export async function scopedMemoryContext(memory: MemoryServices, user: string | undefined): Promise<MemoryContext> {
+  const context = await memory.context(user)
+  return user ? context : { team: context.team, user: [] }
 }
 
 interface Stub {
@@ -45,23 +57,16 @@ export function memoryServices(settings: () => Stub): MemoryServices {
       return backend.memoryPortContextResult<MemoryEntry[], MemoryEntry[]>({ payload: body })
     },
     remember(scope, text, user) {
-      return write(settings, "remember", { scope, text, user })
+      return write(settings, backend.memoryPortRememberBody({ scope, text, user }))
     },
-    forget(scope, index, user) {
-      return write(settings, "forget", { scope, index, user })
+    forget({ scope, index, expectedId }, user) {
+      return write(settings, backend.memoryPortForgetBody({ scope, index, expectedId, user }))
     },
   }
 }
 
-async function write(
-  settings: () => Stub,
-  kind: "remember" | "forget",
-  input: { scope: unknown; text?: unknown; index?: unknown; user?: unknown },
-): Promise<MemoryWrite> {
+async function write(settings: () => Stub, body: string): Promise<MemoryWrite> {
   const stub = settings()
-  const body = kind === "remember"
-    ? backend.memoryPortRememberBody({ scope: input.scope, text: input.text, user: input.user })
-    : backend.memoryPortForgetBody({ scope: input.scope, index: input.index, user: input.user })
   const response = await stub.fetch(MEMORY_PORT.url, {
     method: MEMORY_PORT.method,
     headers: { "content-type": MEMORY_PORT.contentType },

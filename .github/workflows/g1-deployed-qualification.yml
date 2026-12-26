@@ -1,0 +1,175 @@
+name: G1 Deployed Qualification
+
+# MANUAL, OPT-IN, DISPOSABLE STAGING ONLY. Authored but NOT dispatched.
+# Provisions a fresh run-scoped disposable staging target (D1, empty R2,
+# Worker/container) from the candidate's pinned images, seeds staging-only
+# Worker config/secrets, runs the offline-testable G1 harness core against it,
+# and on every path tears down the exact G1_STAGING_* resources through the
+# existing cleanup module and verifies absence. Production credentials,
+# resources and URLs are refused by the scripts before any mutation.
+#
+# Required protected-environment setup (g1-staging-qualification):
+#   vars: G1_RUN_ID, G1_STAGING_URL, G1_STAGING_ACCOUNT_ID,
+#         G1_STAGING_WORKER_NAME, G1_STAGING_CONTAINER_NAME,
+#         G1_STAGING_D1_NAME, G1_STAGING_R2_BUCKET, G1_APPROVED_COMMIT,
+#         G1_APPROVAL_BILLING=approved, G1_APPROVAL_SECURITY=approved,
+#         G1_APPROVAL_REF, G1_APPROVAL_SHARED_ACCOUNT (approved only if
+#         intentionally sharing the account), G1_MAX_CONTAINERS,
+#         G1_MAX_CONTAINER_MINUTES, optionally G1_WORKER_VARS_JSON
+#   secrets: G1_STAGING_API_TOKEN (staging-scoped Workers/Containers/D1/R2),
+#            G1_OPERATOR_TOKEN, G1_VAULT_MASTER_KEY, G1_BETTER_AUTH_SECRET
+# No D1 ID is supplied: the staging deploy creates the D1 and exports its ID.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type run-disposable-g1-qualification to approve one disposable staging run
+        required: true
+        type: string
+      teardown_only:
+        description: Skip provisioning/deploy and only run guarded staging teardown
+        required: false
+        type: boolean
+        default: false
+      suite_filter:
+        description: Optional comma-separated suite labels (core, r1-9-extended, r1-8-extended, r1-3-mutations, r1-7, g1-c)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g1-deployed-qualification
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: inputs.confirm == 'run-disposable-g1-qualification'
+    runs-on: ubuntu-latest
+    environment: g1-staging-qualification
+    timeout-minutes: 60
+    env:
+      G1_RUN_ID: ${{ vars.G1_RUN_ID }}
+      G1_STAGING_URL: ${{ vars.G1_STAGING_URL }}
+      G1_STAGING_WORKER_NAME: ${{ vars.G1_STAGING_WORKER_NAME }}
+      G1_STAGING_CONTAINER_NAME: ${{ vars.G1_STAGING_CONTAINER_NAME }}
+      G1_STAGING_ACCOUNT_ID: ${{ vars.G1_STAGING_ACCOUNT_ID }}
+      G1_STAGING_D1_NAME: ${{ vars.G1_STAGING_D1_NAME }}
+      G1_STAGING_R2_BUCKET: ${{ vars.G1_STAGING_R2_BUCKET }}
+      G1_APPROVAL_CONFIRM: ${{ inputs.confirm }}
+      G1_APPROVAL_BILLING: ${{ vars.G1_APPROVAL_BILLING }}
+      G1_APPROVAL_SECURITY: ${{ vars.G1_APPROVAL_SECURITY }}
+      G1_APPROVAL_REF: ${{ vars.G1_APPROVAL_REF }}
+      G1_APPROVAL_SHARED_ACCOUNT: ${{ vars.G1_APPROVAL_SHARED_ACCOUNT }}
+      G1_MAX_CONTAINERS: ${{ vars.G1_MAX_CONTAINERS }}
+      G1_MAX_CONTAINER_MINUTES: ${{ vars.G1_MAX_CONTAINER_MINUTES }}
+      G1_PROVIDER_SPEND_CAP_USD: "0"
+      G1_TENANCY_MODE: strict
+      G1_IMAGE_PROFILE: custom-1cpu-2gib
+      G1_CANDIDATE_COMMIT: ${{ github.sha }}
+      G1_EXPECTED_COMMIT: ${{ vars.G1_APPROVED_COMMIT }}
+      G1_WORKER_VARS_JSON: ${{ vars.G1_WORKER_VARS_JSON }}
+      G1_SUITE_FILTER: ${{ inputs.suite_filter }}
+      G1_LEASE_RENEW_MAX_WAIT_MS: ${{ vars.G1_LEASE_RENEW_MAX_WAIT_MS }}
+      G1_WORKER_SECRET_NAMES: OPERATOR_TOKEN,VAULT_MASTER_KEY,BETTER_AUTH_SECRET
+      G1_OPERATOR_TOKEN: ${{ secrets.G1_OPERATOR_TOKEN }}
+      G1_VAULT_MASTER_KEY: ${{ secrets.G1_VAULT_MASTER_KEY }}
+      G1_BETTER_AUTH_SECRET: ${{ secrets.G1_BETTER_AUTH_SECRET }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.G1_STAGING_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.G1_STAGING_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install cf
+        run: |
+          bun install --global cf@1.1.0
+          cf --version
+
+      - name: Install harness dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install local cf config runtime
+        run: bun add --no-save cf@1.1.0
+
+      - name: Preflight production guard and offline core tests
+        if: ${{ !inputs.teardown_only }}
+        run: |
+          set -euo pipefail
+          bun scripts/g1-qualification/preflight.ts --repo-only
+          bun test scripts/g1-qualification/*.test.ts
+          bun scripts/g1-qualification/staging-deploy.ts --dry-run
+
+      - name: Provision and deploy disposable staging
+        if: ${{ !inputs.teardown_only }}
+        run: bun scripts/g1-qualification/staging-deploy.ts --deploy
+
+      - name: Deploy disposable R1-7 egress fixture
+        if: ${{ !inputs.teardown_only && (inputs.suite_filter == '' || contains(inputs.suite_filter, 'r1-7')) }}
+        run: |
+          set -euo pipefail
+          OUT=$(bun scripts/g1-qualification/egress-fixture-deploy.ts --deploy)
+          echo "$OUT"
+          FIXTURE_URL=$(printf '%s' "$OUT" | node -e 'const fs=require("node:fs"); const d=JSON.parse(fs.readFileSync(0,"utf8")); if (!d.ok || typeof d.fixtureURL !== "string" || !d.fixtureURL) process.exit(1); process.stdout.write(d.fixtureURL)')
+          echo "G1_EGRESS_FIXTURE_URL=$FIXTURE_URL" >> "$GITHUB_ENV"
+
+      - name: Verify deployed staging preflight
+        if: ${{ !inputs.teardown_only }}
+        run: bun scripts/g1-qualification/preflight.ts
+
+      - name: Run deployed G1 qualification suites
+        if: ${{ !inputs.teardown_only }}
+        env:
+          G1_RECEIPT_DIR: ${{ runner.temp }}/g1-receipts
+        run: bun scripts/g1-qualification/run.ts
+
+      - name: Cleanup disposable R1-7 egress fixture
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun scripts/g1-qualification/preflight.ts --repo-only >/dev/null
+          bun scripts/g1-qualification/egress-fixture-deploy.ts --teardown
+
+      - name: Cleanup disposable staging resources
+        if: ${{ always() }}
+        shell: bash
+        env:
+          G1_RECEIPT_DIR: ${{ runner.temp }}/g1-receipts
+        run: |
+          set -euo pipefail
+          # Re-run the repo production guard before any deletion. staging-deploy
+          # --teardown re-checks production guards, invokes the existing cleanup
+          # module, verifies absence, and removes generated config/secrets.
+          bun scripts/g1-qualification/preflight.ts --repo-only >/dev/null
+          TEARDOWN_FILE="$RUNNER_TEMP/g1-teardown.json"
+          set +e
+          bun scripts/g1-qualification/staging-deploy.ts --teardown > "$TEARDOWN_FILE"
+          TEARDOWN_CODE=$?
+          set -e
+          if [ -d "$G1_RECEIPT_DIR" ] && [ -f "$TEARDOWN_FILE" ]; then
+            bun scripts/g1-qualification/finalize-receipts.ts "$G1_RECEIPT_DIR" "$TEARDOWN_FILE" || true
+          fi
+          rm -rf ".wrangler/g1-staging/$G1_RUN_ID"
+          exit "$TEARDOWN_CODE"
+
+      - name: Upload allowlisted redacted receipts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: g1-deployed-receipts
+          path: |
+            ${{ runner.temp }}/g1-receipts/g1-*.json
+            ${{ runner.temp }}/g1-receipts/g1-*.md
+          if-no-files-found: ignore
+          retention-days: 7

@@ -2,7 +2,7 @@
  * Browser session client.
  *
  * The session cookie is the only credential the web surface holds: every
- * request sends it ("credentials: include") and writes carry the
+ * signed-in request sends it ("credentials: include") and writes carry the
  * session-derived CSRF header. No token is ever put in browser storage, the
  * URL or the DOM.
  *
@@ -38,6 +38,7 @@ export class SessionError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly verificationRequired = false,
   ) {
     super(message)
     this.name = "SessionError"
@@ -52,6 +53,7 @@ type AuthContext =
   | "verify"
   | "reset"
   | "request-reset"
+  | "request-verification"
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"])
 const NETWORK_MESSAGE = "Couldn’t reach Aboiteau. Check your connection and try again."
@@ -110,7 +112,8 @@ export async function readSession(signal?: AbortSignal) {
 const FIXED_MESSAGES: Partial<Record<AuthContext, string>> = {
   session: "Your session is unavailable. Sign in again.",
   "sign-out": "Signing out failed. Check your connection and try again.",
-  verify: "This verification link is invalid or has expired. Sign in to request a new one.",
+  verify: "This verification link is invalid or has expired. Sign in or request another link.",
+  "request-verification": "Could not request a verification link. Check the address and try again.",
   reset: "This reset link is invalid or has expired. Request a new one.",
 }
 
@@ -140,6 +143,7 @@ async function authError(response: Response, context: AuthContext): Promise<Sess
   return new SessionError(
     response.status,
     contextMessage(context, response.status, code) ?? "Something went wrong. Try again.",
+    context === "sign-in" && response.status === 403 && code === "EMAIL_NOT_VERIFIED",
   )
 }
 
@@ -195,27 +199,24 @@ function authHeaders(body: unknown, method: string): Headers {
   return headers
 }
 
-/** A 2xx, or the redirect a verification link answers with. */
-function allowedResponse(response: Response, context: AuthContext): boolean {
-  if (response.ok) return true
-  if (context !== "verify") return false
-  return response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)
-}
-
 async function authRequest(
   path: string,
   context: AuthContext,
   options: { method?: string; body?: unknown; redirect?: "follow" | "error" | "manual" } = {},
 ): Promise<Response> {
   const method = options.method ?? (options.body === undefined ? "GET" : "POST")
+  // Resend uses Better Auth's anonymous, non-enumerating response even when
+  // another account is signed in in a different tab.
+  const anonymous = context === "request-verification"
   const headers = authHeaders(options.body, method)
+  if (anonymous) headers.delete("x-csrf-token")
   let response: Response
   try {
     response = await fetch(path, {
       method,
       headers,
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      credentials: "include",
+      credentials: anonymous ? "omit" : "include",
       cache: "no-store",
       signal: AbortSignal.timeout(60_000),
       ...(options.redirect ? { redirect: options.redirect } : {}),
@@ -223,7 +224,7 @@ async function authRequest(
   } catch {
     throw new SessionError(0, NETWORK_MESSAGE)
   }
-  if (!allowedResponse(response, context)) throw await authError(response, context)
+  if (!response.ok) throw await authError(response, context)
   return response
 }
 
@@ -231,9 +232,11 @@ async function authRequest(
 
 /** Sign up. The server answers the same pending state for a new and a known address. */
 export async function signUp(input: { email: string; password: string; name?: string }): Promise<void> {
-  const name = input.name?.trim()
+  // Better Auth requires a string. The tenant service already supplies the
+  // display fallback for accounts that did not provide a name.
+  const name = input.name?.trim() ?? ""
   await authRequest("/api/auth/sign-up/email", "sign-up", {
-    body: { email: input.email.trim(), password: input.password, ...(name ? { name } : {}) },
+    body: { email: input.email.trim(), password: input.password, name },
   })
 }
 
@@ -279,29 +282,29 @@ export async function resetPassword(token: string, newPassword: string): Promise
   notifyTabs()
 }
 
-/**
- * Verify a link token. The endpoint answers with a redirect (or JSON), and a
- * successful verification also signs the browser in, so the shared session is
- * refreshed afterwards.
- */
-export async function verifyEmail(token: string): Promise<void> {
+/** Only an explicit request sends another email. The response never identifies the account. */
+export async function requestVerification(email: string): Promise<void> {
+  const result = await authRequest("/api/auth/send-verification-email", "request-verification", {
+    body: { email: email.trim() }, redirect: "error",
+  })
+  if (record(await result.json().catch(() => null)).status !== true) {
+    throw new SessionError(result.status, "Couldn’t confirm the request. Check your inbox before trying again.")
+  }
+}
+
+/** A pre-existing session must not be mistaken for a verification or replaced by a different account. */
+export async function verifyEmail(token: string): Promise<"existing" | "signed-in" | "sign-in"> {
+  if (await readSession(AbortSignal.timeout(10_000))) return "existing"
   const path = "/api/auth/verify-email?token=" + encodeURIComponent(token)
-  const response = await authRequest(path, "verify", { redirect: "manual" })
-  const location = response.headers.get("location") ?? ""
-  if (location) {
-    let failed = false
-    try {
-      failed = new URL(location, "https://placeholder.invalid").searchParams.has("error")
-    } catch {
-      failed = false
-    }
-    if (failed) throw new SessionError(response.status, "This verification link is invalid or has expired. Sign in to request a new one.")
+  const response = await authRequest(path, "verify", { redirect: "error" })
+  if (record(await response.json().catch(() => null)).status !== true) {
+    throw new SessionError(response.status, "Couldn’t confirm this verification link. Try signing in.")
   }
-  // A successful verification signs the browser in; no session means the link
-  // did not verify, even when the redirect hid the reason.
-  if (!(await refreshSession(true))) {
-    throw new SessionError(400, "This verification link is invalid or has expired. Sign in to request a new one.")
-  }
+  // A link for an already verified address can succeed without creating a
+  // session. Do not encourage replay of a token the server already consumed.
+  if (!(await refreshSession(true))) return "sign-in"
+  notifyTabs()
+  return "signed-in"
 }
 
 // ── Shared session store ────────────────────────────────────────

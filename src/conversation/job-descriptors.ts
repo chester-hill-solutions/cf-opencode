@@ -1,5 +1,5 @@
 /** Portable conversation job vocabulary and dispatch metadata. Tables and decisions run in blood/backend/job_descriptors.blood. */
-import { backend } from "../blood/backend"
+import { jobDescriptors as backend } from "../blood/api-job-descriptors"
 
 type JobFunctionByKind = {
   "turn:observe": "turnObserve"
@@ -35,6 +35,8 @@ export interface ConversationJobPayload {
   dueAt?: number
   /** Optional reason for telemetry and narrowly scoped recovery. */
   reason?: string
+  /** Bounded count of unresolved receipt observations for one dispatched hold. */
+  unknownRetries?: number
 }
 
 interface ConversationJobIntent {
@@ -43,20 +45,20 @@ interface ConversationJobIntent {
   payload: unknown
 }
 
-type JobDescriptor = {
-  [K in ConversationJobKind]: { readonly id: K; readonly fn: JobFunctionByKind[K] }
-}[ConversationJobKind]
+type JobDescriptor<K extends ConversationJobKind = ConversationJobKind> = {
+  [P in K]: { readonly id: P; readonly fn: JobFunctionByKind[P] }
+}[K]
 
 // Preserve the original shared descriptor identity and ordinary object lookup.
 const descriptors: Record<PropertyKey, JobDescriptor> = {}
-export function conversationJobDescriptor(kind: ConversationJobKind): JobDescriptor {
+export function conversationJobDescriptor<K extends ConversationJobKind>(kind: K): JobDescriptor<K> {
   // A computed property performs ToPropertyKey once, including for untyped callers.
   const key = typeof kind === "string" ? kind : Reflect.ownKeys({ [kind]: true })[0] as PropertyKey
   const cached = descriptors[key]
-  if (cached !== undefined || typeof key !== "string") return cached as JobDescriptor
+  if (cached !== undefined || typeof key !== "string") return cached as JobDescriptor<K>
   const descriptor = backend.jobDescriptor(key) as JobDescriptor
   if (descriptor) descriptors[key] = descriptor
-  return descriptor
+  return descriptor as JobDescriptor<K>
 }
 
 /** Unknown handlers stay unclaimed so adapters can safely ignore stale SDK jobs. */
@@ -88,6 +90,15 @@ export function parseConversationJobPayload(value: unknown): ConversationJobPayl
   assign(payload, "automationRevision", result.automationRevision)
   assign(payload, "dueAt", result.dueAt)
   assign(payload, "reason", result.reason)
+  return withUnknownRetries(payload, value)
+}
+
+/** The dispatch plan normalizes the original fields; retain the bounded retry counter too. */
+export function withUnknownRetries(payload: ConversationJobPayload, value: unknown): ConversationJobPayload {
+  if (value && typeof value === "object" && !Array.isArray(value) && "unknownRetries" in value) {
+    const retries = value.unknownRetries
+    if (typeof retries === "number" && Number.isSafeInteger(retries) && retries >= 0) payload.unknownRetries = retries
+  }
   return payload
 }
 

@@ -1,13 +1,16 @@
 import { backend } from "../blood/backend"
 import type { ConversationWorkspaceChecks, WorkspaceCheckTurnOwner } from "./workspace-checks"
 import { readWorkspaceCheckBytes } from "./workspace-checks"
-import type { ConversationCheckpoints } from "./checkpoints"
+import type { CheckPersistence } from "./workspace-check-ports"
 import type { SlackTarget } from "../state"
 import { OperatorNativeCheckGrantDenied } from "./native-check-grants"
 import { archiveMetadata } from "../archive-metadata"
 import { encryptBytes } from "../archive-crypto"
-import type { NativeExecutionSample, NativeExecutionUsage } from "./native-execution-usage"
-import { parseWorkspaceCheckArgv, parseWorkspaceCheckRequest, workspaceCheckRequestFrom, WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckLocalReceipt, type WorkspaceCheckRequest } from "../workspace-check"
+import { sameOwner, type NativeExecutionSample, type NativeExecutionUsage } from "./native-execution-usage"
+import { parseWorkspaceCheckArgv, parseWorkspaceCheckRequest, workspaceCheckObservation, workspaceCheckUnknownObservation, workspaceCheckRequestFrom, WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckLocalReceipt, type WorkspaceCheckObservation, type WorkspaceCheckRequest } from "../workspace-check"
+import type { BrowserWorkspaceCheckRequest } from "../workspace-check-request"
+import { CheckError } from "./workspace-check-source"
+import { WorkspaceRepositoryValidationError } from "../workspace-repository"
 import {
   parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckCollectorClaimRequest,
   parseWorkspaceCheckCollectorCompletion, parseWorkspaceCheckExecution, WorkspaceCheckDispatchError,
@@ -21,7 +24,7 @@ function replyPlan(plan: { status: number; cacheControl: string; body: string })
   return Response.json(JSON.parse(plan.body) as unknown, { status: plan.status, headers: { "cache-control": plan.cacheControl } })
 }
 function requireGate(gate: { ok: boolean; code: string; status: number }): void {
-  if (!gate.ok) throw new DispatchError(gate.code, gate.status)
+  if (!gate.ok) throw new WorkspaceCheckDispatcherError(gate.code, gate.status)
 }
 function validateCompletionLog(receipt: WorkspaceCheckLocalReceipt, name: "stdout" | "stderr", captured: Uint8Array) {
   const lengthGate = backend.workspaceCheckDispatcherLogLengthGate({ receipt, name, capturedBytes: captured.length })
@@ -32,22 +35,22 @@ function earlier(current: number | undefined, next: number): number {
   return current === undefined ? next : Math.min(current, next)
 }
 function routeEarlyResponse(route: { kind: string; code: string; status: number; body: string; allow: string }): Response | undefined {
-  if (route.kind === "not_found") throw new DispatchError(route.code, route.status)
+  if (route.kind === "not_found") throw new WorkspaceCheckDispatcherError(route.code, route.status)
   if (route.kind === "method") return new Response(route.body, { status: route.status, headers: { allow: route.allow } })
   return undefined
 }
 function collectorErrorPlan(error: unknown) {
-  const kind = error instanceof DispatchError ? "dispatch" : error instanceof WorkspaceCheckDispatchError || error instanceof WorkspaceCheckValidationError || error instanceof SyntaxError ? "client" : "unavailable"
-  return backend.workspaceCheckDispatcherCollectorError({ kind, code: error instanceof DispatchError ? error.code : "", status: error instanceof DispatchError ? error.status : 0 })
+  const kind = error instanceof WorkspaceCheckDispatcherError ? "dispatch" : error instanceof WorkspaceCheckDispatchError || error instanceof WorkspaceCheckValidationError || error instanceof SyntaxError ? "client" : "unavailable"
+  return backend.workspaceCheckDispatcherCollectorError({ kind, code: error instanceof WorkspaceCheckDispatcherError ? error.code : "", status: error instanceof WorkspaceCheckDispatcherError ? error.status : 0 })
 }
-class DispatchError extends Error { constructor(readonly code: string, readonly status = 409) { super(code) } }
+export class WorkspaceCheckDispatcherError extends Error { constructor(readonly code: string, readonly status = 409) { super(code) } }
 async function digest(value: string | Uint8Array): Promise<string> {
   return [...new Uint8Array(await crypto.subtle.digest("SHA-256", typeof value === "string" ? encoder.encode(value) : new Uint8Array(value)))].map(byte => byte.toString(16).padStart(2, "0")).join("")
 }
 function bytes(value: string): Uint8Array { return Uint8Array.from(atob(value), char => char.charCodeAt(0)) }
 async function bounded<T>(operation: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
-  try { return await Promise.race([operation, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new DispatchError("CHECK_STORAGE_TIMEOUT", 503)), 30_000) })]) }
+  try { return await Promise.race([operation, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new WorkspaceCheckDispatcherError("CHECK_STORAGE_TIMEOUT", 503)), 30_000) })]) }
   finally { if (timer) clearTimeout(timer) }
 }
 export async function workspaceCheckRequestID(key: string, eventID: string): Promise<string> {
@@ -55,15 +58,15 @@ export async function workspaceCheckRequestID(key: string, eventID: string): Pro
   return backend.workspaceCheckDispatcherRequestId({ hash })
 }
 interface Options {
-  storage: DurableObjectStorage
+  storage: CheckPersistence["storage"]
   id: string
   key(): string
   checks: ConversationWorkspaceChecks
   turnCommand?(owner: WorkspaceCheckTurnOwner, requestID: string, binding: WorkspaceCheckIntent["binding"]): Promise<string[]>
-  bucket: R2Bucket
-  checkpoints: Pick<ConversationCheckpoints, "cryptoKey" | "decryptBody" | "keyId">
+  bucket: CheckPersistence["bucket"]
+  checkpoints: CheckPersistence["checkpoints"]
   admission<T>(operation: () => Promise<T>): Promise<T>
-  config(): { collectorID: string; imageID: string; timeoutMs: number; platform: "linux/amd64" | "linux/arm64"; machineIdentitySHA256?: string }
+  config(): NativeCollectorConfig
   offlineSetupPin?(): { imageID: string; platform: "linux/amd64" | "linux/arm64" } | undefined
   offlineSetupReport?(request: Request): Promise<Response>
   projectSetup?: { create(request: Request): Promise<Response>; report(request: Request): Promise<Response>; approvalSHA256(): string | undefined }
@@ -92,20 +95,45 @@ export class ConversationWorkspaceCheckDispatcher {
     return this.options.projectSetup?.report(request) ?? Promise.resolve(replyPlan(backend.workspaceCheckDispatcherRouteNotFoundReply()))
   }
   projectSetupApprovalSHA256(): string | undefined { return this.options.projectSetup?.approvalSHA256() }
+  private parseStoredExecution(key: string, value: unknown): WorkspaceCheckExecution {
+    const row = parseWorkspaceCheckExecution(value)
+    if (key !== this.key(row.requestID)) throw new WorkspaceCheckDispatcherError("CHECK_REQUEST_CONFLICT")
+    return row
+  }
   private async rows(): Promise<WorkspaceCheckExecution[]> {
-    return [...(await this.options.storage.list({ prefix: PREFIX, limit: 11 })).values()].map(parseWorkspaceCheckExecution)
+    return [...(await this.options.storage.list({ prefix: PREFIX, limit: 11 })).entries()].map(([key, value]) => this.parseStoredExecution(key, value))
   }
   async get(id: string): Promise<WorkspaceCheckExecution | undefined> {
-    const value = await this.options.storage.get(this.key(id))
-    return value === undefined ? undefined : parseWorkspaceCheckExecution(value)
+    const key = this.key(id), value = await this.options.storage.get(key)
+    return value === undefined ? undefined : this.parseStoredExecution(key, value)
+  }
+  async turnObservation(turnID: string, usage?: NativeExecutionUsage) {
+    const binding = await usage?.getRequestBinding(turnID)
+    if (!binding) return undefined
+    const owner = await this.options.checks.turnOwner(binding.requestID)
+    if (!owner || !sameOwner(owner, binding.owner)) return undefined
+    return this.observation(binding.requestID)
+  }
+  /** Read only validated executions. Reconciliation proves cleanup, never an exit. */
+  async observation(requestID: string): Promise<WorkspaceCheckObservation | undefined> {
+    const row = await this.get(requestID)
+    if (!row) return undefined
+    if (row.receipt) return workspaceCheckObservation(row.receipt)
+    if (row.status !== "claimed" || row.cleanupReconciledAt === null) return undefined
+    const intent = await this.options.checks.get(requestID)
+    if (intent?.requestID !== requestID || intent.status !== "exported") return undefined
+    return workspaceCheckUnknownObservation(intent)
   }
   async hasUnresolved(): Promise<boolean> {
     return backend.workspaceCheckDispatcherHasUnresolved({ rows: await this.rows() })
   }
 
   /** The stored execution is authoritative across evictions. A local wake avoids polling while this host is alive. */
-  async waitForCompletion(requestID: string) {
+  async waitForCompletion(requestID: string, signal?: AbortSignal) {
+    signal?.throwIfAborted()
     const listener = new AbortController()
+    const stop = () => listener.abort()
+    signal?.addEventListener("abort", stop, { once: true })
     const ready = new Promise<void>(resolve => {
       this.completions.addEventListener(requestID, () => resolve(), { once: true, signal: listener.signal })
       listener.signal.addEventListener("abort", () => resolve(), { once: true })
@@ -114,28 +142,35 @@ export class ConversationWorkspaceCheckDispatcher {
     try {
       const current = await this.get(requestID)
       if (!backend.workspaceCheckDispatcherCompletedStatus({ present: current !== undefined, row: current ?? null })) await ready
+      signal?.throwIfAborted()
     } finally {
       clearTimeout(timer)
+      signal?.removeEventListener("abort", stop)
       listener.abort()
     }
   }
 
   /** Queue an already exported request supplied by a trusted host integration. */
-  async enqueueExported(requestValue: WorkspaceCheckRequest, target: SlackTarget | null = null): Promise<WorkspaceCheckExecution> {
+  async enqueueExported(requestValue: WorkspaceCheckRequest, target: SlackTarget | null = null, signal?: AbortSignal): Promise<WorkspaceCheckExecution> {
+    signal?.throwIfAborted()
     const request = parseWorkspaceCheckRequest(requestValue)
-    return this.enqueueVerifiedExported(request, target)
+    return this.enqueueVerifiedExported(request, target, signal)
   }
 
-  private async enqueueVerifiedExported(request: WorkspaceCheckRequest, target: SlackTarget | null): Promise<WorkspaceCheckExecution> {
+  private async enqueueVerifiedExported(request: WorkspaceCheckRequest, target: SlackTarget | null, signal?: AbortSignal): Promise<WorkspaceCheckExecution> {
     return this.options.admission(async () => {
+      signal?.throwIfAborted()
       const intent = await this.options.checks.get(request.requestID)
+      signal?.throwIfAborted()
       const config = this.options.config()
       const gate = backend.workspaceCheckDispatcherExportedGate({ intent: intent ?? null, request, config: { imageID: config.imageID, timeoutMs: config.timeoutMs } })
       requireGate(gate)
       const activeIntent = intent as WorkspaceCheckIntent
       await this.authorizeTurn(activeIntent)
+      signal?.throwIfAborted()
       // Register discovery before the row becomes claimable by the external runner.
       await this.options.register()
+      signal?.throwIfAborted()
       const prior = await this.get(request.requestID)
       if (prior) {
         await this.recordUsage(activeIntent, { state: "pending" })
@@ -149,6 +184,7 @@ export class ConversationWorkspaceCheckDispatcher {
         machinePlatform: config.machineIdentitySHA256 ? config.platform : null })
       // The admission lock keeps collectors from claiming the row until both are durable.
       await this.recordUsage(activeIntent, { state: "pending" })
+      signal?.throwIfAborted()
       await this.options.storage.put(this.key(request.requestID), row)
       return row
     })
@@ -183,7 +219,7 @@ export class ConversationWorkspaceCheckDispatcher {
   private async claimQueuedIntent(id: string): Promise<WorkspaceCheckIntent | undefined> {
     try { return await this.claimIntent(id) }
     catch (error) {
-      if (!(error instanceof DispatchError) || !backend.workspaceCheckDispatcherClaimRecoverable({ code: error.code })) throw error
+      if (!(error instanceof WorkspaceCheckDispatcherError) || !backend.workspaceCheckDispatcherClaimRecoverable({ code: error.code })) throw error
       await this.recordQueuedNotStarted(await this.get(id))
       await this.options.storage.delete(this.key(id))
       return undefined
@@ -202,9 +238,61 @@ export class ConversationWorkspaceCheckDispatcher {
     return backend.workspaceCheckDispatcherQueueReply({ requestID: execution.requestID, status: execution.status, checkTarget: checkTarget ?? null })
   }
 
-  private async ensureQueueSource(input: Omit<WorkspaceCheckRequest, "expectedBindingID" | "commitOID">): Promise<WorkspaceCheckIntent> {
+  private matchesBrowserRequest(prior: WorkspaceCheckIntent, input: BrowserWorkspaceCheckRequest, argv: string[]): boolean {
+    return prior.target === undefined && prior.binding.bindingID === input.bindingID && prior.commitOID === input.commit &&
+      JSON.stringify(prior.argv) === JSON.stringify(argv) && (prior.source === null || prior.source.treeOID === input.tree)
+  }
+
+  private async pinnedBrowserRevision(input: BrowserWorkspaceCheckRequest) {
+    const revision = await this.currentRevision()
+    if (revision.binding.bindingID !== input.bindingID || revision.commit !== input.commit || revision.tree !== input.tree) {
+      throw new WorkspaceCheckDispatcherError("WORKSPACE_CHECK_REVISION_STALE", 409)
+    }
+    return { binding: revision.binding, commit: revision.commit }
+  }
+
+  /** Browser checks add only argv and an idempotency key to the shared queue path. */
+  async queueBrowserCheck(input: BrowserWorkspaceCheckRequest): Promise<{ intent: WorkspaceCheckIntent; execution: WorkspaceCheckExecution; replayed: boolean }> {
+    const argv = parseWorkspaceCheckArgv(input.argv)
+    const requestID = await workspaceCheckRequestID(this.options.key(), `browser:${input.idempotencyKey}`)
+    const prior = await this.options.checks.get(requestID)
+    if (prior && !this.matchesBrowserRequest(prior, input, argv)) {
+      throw new WorkspaceCheckDispatcherError("CHECK_REQUEST_CONFLICT")
+    }
+    if (prior) {
+      const existing = await this.get(requestID)
+      if (existing) {
+        requireGate(backend.workspaceCheckDispatcherVerifyPriorExecution({ prior: existing, intent: prior, request: workspaceCheckRequestFrom(prior), target: null }))
+        return { intent: prior, execution: existing, replayed: true }
+      }
+    }
+    const config = this.collectorConfig()
+    const selected = prior ? undefined : await this.pinnedBrowserRevision(input)
+    try {
+      const intent = await this.ensureQueueSource({ requestID, argv, imageID: config.imageID, timeoutMs: config.timeoutMs }, selected)
+      const execution = await this.enqueueVerifiedExported(workspaceCheckRequestFrom(intent), null)
+      return { intent, execution, replayed: Boolean(prior) }
+    } catch (error) {
+      if (error instanceof CheckError) throw new WorkspaceCheckDispatcherError(error.code, error.status)
+      throw error
+    }
+  }
+
+  private collectorConfig() {
+    try { return this.options.config() } catch { throw new WorkspaceCheckDispatcherError("CHECK_COLLECTOR_UNAVAILABLE", 503) }
+  }
+
+  private async currentRevision(): Promise<{ binding: WorkspaceCheckIntent["binding"]; commit: string; tree: string }> {
+    try { return await this.options.checks.currentHead() } catch (error) {
+      if (error instanceof CheckError) throw new WorkspaceCheckDispatcherError(error.code, error.status)
+      if (error instanceof WorkspaceRepositoryValidationError) throw new WorkspaceCheckDispatcherError("WORKSPACE_CHECK_REQUIRES_BOUND_REPOSITORY", 409)
+      throw error
+    }
+  }
+
+  private async ensureQueueSource(input: Omit<WorkspaceCheckRequest, "expectedBindingID" | "commitOID">, selectedInput?: { binding: WorkspaceCheckIntent["binding"]; commit: string }): Promise<WorkspaceCheckIntent> {
     const prior = await this.options.checks.get(input.requestID)
-    const selected = prior ? { binding: prior.binding, commit: prior.commitOID } : await this.options.checks.currentHead(input.target)
+    const selected = prior ? { binding: prior.binding, commit: prior.commitOID } : selectedInput ?? await this.options.checks.currentHead(input.target)
     const request = { ...input, expectedBindingID: selected.binding.bindingID, commitOID: selected.commit }
     const sourcePlan = backend.workspaceCheckDispatcherQueueSourcePlan({ priorPresent: prior !== undefined, prior: prior ?? null, request })
     requireGate(sourcePlan.gate)
@@ -436,3 +524,5 @@ export class ConversationWorkspaceCheckDispatcher {
 
   async clear(): Promise<void> { for (const key of (await this.options.storage.list({ prefix: PREFIX })).keys()) await this.options.storage.delete(key) }
 }
+
+export type NativeCollectorConfig = { collectorID: string; imageID: string; timeoutMs: number; platform: "linux/amd64" | "linux/arm64"; machineIdentitySHA256?: string }

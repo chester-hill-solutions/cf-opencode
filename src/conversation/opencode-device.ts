@@ -3,6 +3,7 @@ import { readBoundedJsonResponse } from "../http-json"
 import { refreshMargin, type AgentProviderStore, type ProviderSnapshot } from "../agent-provider-store"
 import { backend } from "../blood/backend"
 
+// Matches @opencode/core 2.6.4, plugin/provider/opencode.
 // Device grant policy lives in blood/backend/opencode_device.blood. The native
 // SDK resolves credentials only inside a running server; rotating there would
 // strand the next cold restore and race sibling workspaces.

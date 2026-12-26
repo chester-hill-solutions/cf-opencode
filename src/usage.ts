@@ -1,7 +1,4 @@
-/**
- * Validation and conversion for OpenCode's durable usage events. Every
- * decision runs in blood/backend/usage.blood.
- */
+import { validateDurableEvent } from "./durable-event-contract"
 import { backend } from "./blood/backend"
 
 /** A billable provider event arrived without a price. The amount is unknown, not zero. */
@@ -23,8 +20,18 @@ export interface DurableUsageReport {
   assistantMessageID?: string
 }
 
+const USAGE_EVENT_TYPES = new Set([
+  "session.step.ended",
+  "session.step.failed",
+  "session.usage.recorded",
+])
+
 /** Returns undefined for durable events that do not carry billable usage. */
 export function durableUsageEvent(raw: unknown, expectedSessionID: string): DurableUsageReport | undefined {
+  if (!raw || typeof raw !== "object") throw new Error("durable usage event is unreadable")
+  const event = raw as Record<string, unknown>
+  if (typeof event.type !== "string" || !USAGE_EVENT_TYPES.has(event.type)) return undefined
+  validateDurableEvent(event, expectedSessionID)
   const result = backend.durableUsageEvent(raw, expectedSessionID)
   if (result.outcome === "none") return undefined
   if (result.outcome === "error") throw new Error(result.error)

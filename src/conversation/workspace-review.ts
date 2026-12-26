@@ -1,7 +1,7 @@
 import type { ConversationStore } from "../state"
 import type { ConversationState } from "../conversation-state"
 import { type WorkspaceRepositoryBinding, type WorkspaceRepositoryReceipt, WorkspaceRepositoryValidationError } from "../workspace-repository"
-import type { WorkspaceCheckIntent } from "../workspace-check"
+import { WorkspaceCheckValidationError, type WorkspaceCheckIntent } from "../workspace-check"
 import { workspaceOfflineSetupReview } from "../workspace-offline-setup-report"
 import { workspaceProjectSetupReview } from "../workspace-project-setup-report"
 import type { WorkspaceCheckExecution } from "../workspace-check-dispatch"
@@ -9,17 +9,22 @@ import { WORKSPACE_REVIEW_RESTORE_PATH, type SlackWorkspaceReview, type Workspac
 import { formatWorkspaceReviewSummary, type WorkspaceReviewSummaryOrder } from "../workspace-review-summary"
 import { turnByID } from "../turns"
 import { readWorkspaceCheckBytes, WorkspacePatchExportError, type ConversationWorkspaceChecks } from "./workspace-checks"
-import type { ConversationWorkspaceCheckDispatcher } from "./workspace-check-dispatcher"
+import { parseBrowserWorkspaceCheckRequest, WORKSPACE_BROWSER_CHECK_HEADER, WORKSPACE_CHECK_REQUEST_PATH } from "../workspace-check-request"
+import { evidenceCapabilityState } from "./workspace-publish-evidence"
+import type { ReviewEvidenceCapability } from "../workspace-review-evidence"
+import { CheckError } from "./workspace-check-source"
+import { WorkspaceCheckDispatcherError, type ConversationWorkspaceCheckDispatcher } from "./workspace-check-dispatcher"
 import { workspacePatchHeader } from "../workspace-patch"
 import { WORKSPACE_REVIEW_CHANGES_PATH } from "../workspace-review-changes"
 import { readWorkspacePublicationReview, type PublicationStorage } from "./workspace-publish"
 import { compareRetainedChecks, comparisonProfile, type RetainedReviewCheck } from "./workspace-review-comparison"
-import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER } from "../workspace-github-ci"
+import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER, WORKSPACE_GITHUB_CI_PATH } from "../workspace-github-ci"
 import { matchesReviewHead, selectedReviewBinding, workspaceReviewSelection } from "./workspace-review-selection"
 import { backend } from "../blood/backend"
 
 export { WORKSPACE_REVIEW_RESTORE_PATH }
 
+const reviewPath = "/workspace/review"
 const noStore = { "cache-control": "no-store" }
 
 export function isWorkspaceCheckPath(path: string): boolean {
@@ -146,6 +151,11 @@ async function selectedSummaryOrder(store: ConversationStore, turnID?: string): 
   return plan.order as WorkspaceReviewSummaryOrder
 }
 
+function sameReviewSource(head: Awaited<ReturnType<ConversationWorkspaceChecks["reviewSourceHead"]>>,
+  revision: ReturnType<typeof workspaceReviewSelection>["revision"], revisionID?: string): head is WorkspaceReviewHead {
+  return matchesReviewHead(head, revision) && head.revisionID === revisionID
+}
+
 function summaryStale(): Response {
   return errorResponse(backend.workspaceReviewSummaryError({ reason: "stale" }))
 }
@@ -169,13 +179,13 @@ async function reviewSummaryRequest(request: Request, store: ConversationStore, 
     const { revision, turnID } = selection
     const binding = selectedReviewBinding((await store.get()).workspaceRepository, selection)
     if (!binding) return summaryStale()
-    const review = await readReview(binding, checks, dispatcher)
+    const { review, revisionID } = await readSourceReview(binding, checks, dispatcher)
     if (!matchesReviewHead(review.head, revision)) return summaryStale()
     const [order, githubCI] = await Promise.all([selectedSummaryOrder(store, turnID), readGitHubCI(request, checks, binding, review.head)])
     if (order === undefined) return summaryTurnUnavailable()
 
-    const head = await checks.reviewHead(binding)
-    if (!matchesReviewHead(head, revision)) return summaryStale()
+    const head = await checks.reviewSourceHead(binding)
+    if (!sameReviewSource(head, revision, revisionID)) return summaryStale()
     const current = await store.get()
     if (!rawMatches(current, binding)) return summaryStale()
     if (order && !turnByID(current, order.turnID)) return summaryTurnUnavailable()
@@ -215,7 +225,7 @@ function hasReviewCheckpoint(state: ConversationState): boolean {
   })
 }
 
-type PublicReviewChecks = Pick<ConversationWorkspaceChecks, "reviewHead" | "list" | "warm" | "listOfflineSetupReports" | "projectSetupReports" | "githubCI">
+type PublicReviewChecks = Pick<ConversationWorkspaceChecks, "reviewSourceHead" | "turnOwner" | "list" | "warm" | "listOfflineSetupReports" | "projectSetupReports" | "githubCI">
 type PublicReviewDispatcher = Pick<ConversationWorkspaceCheckDispatcher, "get" | "offlineSetupPin" | "projectSetupApprovalSHA256">
 type SetupReviewContext = { review: WorkspaceReview; identity: string; checks: PublicReviewChecks; dispatcher: PublicReviewDispatcher }
 
@@ -266,14 +276,45 @@ function publicRestoreAvailability(review: WorkspaceReview, state: ConversationS
   return availability.set ? availability.value as "available" | "no_checkpoint" : undefined
 }
 
+async function readSourceReview(binding: WorkspaceRepositoryBinding | null, checks: PublicReviewChecks, dispatcher: PublicReviewDispatcher) {
+  // Keep the Stow identity inside the projection. Neither Review nor the
+  // downloadable summary exposes an owner record or a private revision ID.
+  let revisionID: string | undefined
+  const review = await readReview(binding, {
+    async reviewHead(bound) {
+      const selected = await checks.reviewSourceHead(bound)
+      if (!selected) return null
+      revisionID = selected.revisionID
+      const { commit, tree, observedAt } = selected
+      return { commit, tree, observedAt }
+    },
+    list: () => checks.list(),
+    async compareOwner(requestID) {
+      const owner = await checks.turnOwner(requestID)
+      if (!owner && !revisionID) return "matches"
+      if (!owner || !revisionID) return "unknown"
+      return owner.revisionID === revisionID ? "matches" : "different"
+    },
+  }, dispatcher)
+  return { review, revisionID }
+}
+
+async function recheckEmbeddedSource(checks: PublicReviewChecks, binding: WorkspaceRepositoryReceipt,
+  head: WorkspaceReviewHead | null, revisionID?: string) {
+  if (!revisionID || !head) return
+  const current = await checks.reviewSourceHead(binding)
+  if (!sameReviewSource(current, { base: binding.baseCommit, ...head }, revisionID)) throw new Error("Review source changed")
+}
+
 async function readPublicReview(state: ConversationState, checks: PublicReviewChecks, dispatcher: PublicReviewDispatcher, request: Request) {
   const binding = reviewBinding(state)
-  const review = await readReview(binding, checks, dispatcher)
+  const { review, revisionID } = await readSourceReview(binding, checks, dispatcher)
   if (binding?.status === "bound") {
     const context = { review, identity: bindingIdentity(binding), checks, dispatcher }
     const [githubCI] = await Promise.all([readGitHubCI(request, checks, binding as WorkspaceRepositoryReceipt, review.head),
       attachSetupReports(context), attachProjectSetupReports(context)])
     if (githubCI) review.githubCI = githubCI
+    await recheckEmbeddedSource(checks, binding as WorkspaceRepositoryReceipt, review.head, revisionID)
   }
   const restore = publicRestoreAvailability(review, state, checks)
   if (restore !== undefined) review.restore = restore
@@ -360,9 +401,11 @@ function filterIntents<T extends { binding: WorkspaceRepositoryReceipt }>(intent
   return selected
 }
 
-async function readReview(
+export async function readReview(
   binding: WorkspaceRepositoryBinding | null,
-  checks: Pick<ConversationWorkspaceChecks, "reviewHead" | "list">,
+  checks: Pick<ConversationWorkspaceChecks, "reviewHead" | "list"> & {
+    compareOwner?(requestID: string): Promise<WorkspaceReviewCheck["comparison"]>
+  },
   dispatcher: Pick<ConversationWorkspaceCheckDispatcher, "get">,
 ): Promise<WorkspaceReview> {
   const review: WorkspaceReview = {
@@ -381,7 +424,9 @@ async function readReview(
   const matching = filterIntents(intents, identity)
   const rows = await Promise.all(matching.map(async (intent): Promise<RetainedReviewCheck> => {
     const execution = await dispatcher.get(intent.requestID)
-    return { check: reviewCheck(intent, head, execution), profile: comparisonProfile(execution) }
+    const check = reviewCheck(intent, head, execution)
+    if (check.comparison === "matches" && checks.compareOwner) check.comparison = await checks.compareOwner(intent.requestID)
+    return { check, profile: comparisonProfile(execution) }
   }))
   const { baselineChecks, baselineComparisons } = compareRetainedChecks(rows, binding.baseCommit, head)
   return { ...review, head, checks: rows.map(({ check }) => check), baselineComparisons,
@@ -389,11 +434,16 @@ async function readReview(
 }
 
 /** Share Work's head and check projection while reading only retained publication receipts. */
+export interface SlackWorkspaceReviewPorts {
+  storage: Pick<PublicationStorage, "get">
+  evidenceCapability?: (repository: string) => Promise<ReviewEvidenceCapability | undefined>
+}
+
 async function readSlackWorkspaceReview(
   store: Pick<ConversationStore, "get">,
   checks: Pick<ConversationWorkspaceChecks, "reviewHead" | "list">,
   dispatcher: Pick<ConversationWorkspaceCheckDispatcher, "get">,
-  storage: Pick<PublicationStorage, "get">,
+  ports: SlackWorkspaceReviewPorts,
 ): Promise<SlackWorkspaceReview> {
   const state = await store.get()
   const plan = backend.workspaceReviewSlackPlan(stateBindingInput(state))
@@ -402,9 +452,10 @@ async function readSlackWorkspaceReview(
   const publicationBinding = plan.publication && binding?.status === "bound" && binding.baseCommit !== null
     ? { ...binding, status: "bound" as const, baseCommit: binding.baseCommit }
     : null
+  const capability = publicationBinding ? await evidenceCapabilityState(ports, publicationBinding.repository) : { known: false }
   const [review, publication] = await Promise.all([
     readReview(binding, checks, dispatcher),
-    publicationBinding ? readWorkspacePublicationReview(storage, publicationBinding) : null,
+    publicationBinding ? readWorkspacePublicationReview(ports.storage, publicationBinding, capability) : null,
   ])
   if (!bindingMatches(await store.get(), binding)) throw new Error(backend.workspaceReviewSlackError())
   return { review, publication }
@@ -414,11 +465,11 @@ export function slackWorkspaceReviewCommands(
   store: Pick<ConversationStore, "get">,
   checks: () => Pick<ConversationWorkspaceChecks, "reviewHead" | "list">,
   dispatcher: () => Pick<ConversationWorkspaceCheckDispatcher, "get" | "status">,
-  storage: Pick<PublicationStorage, "get">,
+  ports: SlackWorkspaceReviewPorts,
 ) {
   return {
     checks: () => dispatcher().status(),
-    review: () => readSlackWorkspaceReview(store, checks(), dispatcher(), storage),
+    review: () => readSlackWorkspaceReview(store, checks(), dispatcher(), ports),
   }
 }
 
@@ -437,15 +488,69 @@ export function workspaceReviewChecks(
   }
 }
 
+const browserCheckMessages: Record<string, string> = {
+  CHECK_COLLECTOR_UNAVAILABLE: "The trusted check collector is unavailable. Ask your operator to configure the collector, or review retained checks.",
+  WORKSPACE_CHECK_RUNTIME_NOT_WARM: "The workspace is cold. Restore it in Work Review, then request the check again.",
+  WORKSPACE_CHECK_WORKSPACE_BUSY: "The workspace is busy with current work or recovery. Wait for it to finish, then request the check again.",
+  WORKSPACE_CHECK_REVISION_STALE: "The reviewed commit or tree is no longer the observed head. Refresh Review and request a check for the current revision.",
+  CHECK_REQUEST_CONFLICT: "This request key was already used for a different revision or command. Start a new check request.",
+  WORKSPACE_CHECK_REQUEST_CONFLICT: "This request key was already used for a different revision or command. Start a new check request.",
+  WORKSPACE_CHECK_REQUIRES_BOUND_REPOSITORY: "This workspace has no bound repository to check.",
+  WORKSPACE_CHECK_BINDING_CONFLICT: "The repository binding changed. Refresh Review and request the check again.",
+  WORKSPACE_CHECK_HEAD_UNAVAILABLE: "The current commit and tree could not be verified. Restore the workspace or refresh Review, then try again.",
+  WORKSPACE_CHECK_SOURCE_UNAVAILABLE: "The committed snapshot could not be exported. Keep the workspace running and try again.",
+  WORKSPACE_CHECK_EXPORT_REFUSED: "The committed snapshot could not be exported. Keep the workspace running and try again.",
+  WORKSPACE_CHECK_EXPORT_UNAVAILABLE: "The workspace could not export the checked snapshot. Try again when it is running.",
+  WORKSPACE_CHECK_SOURCE_CONFLICT: "The workspace moved while exporting the committed snapshot. Refresh Review and try again.",
+  WORKSPACE_CHECK_INTENT_LIMIT: "This workspace has reached the retained check request limit.",
+  WORKSPACE_CHECK_STATE_UNAVAILABLE: "Check storage is temporarily unavailable. Try again.",
+  WORKSPACE_CHECK_ENCRYPTION_REQUIRED: "Check storage is not configured. Ask your operator to inspect the workspace.",
+}
+
+function browserCheckFailure(error: unknown): Response {
+  const known = error instanceof WorkspaceCheckDispatcherError || error instanceof CheckError
+  const code = known ? error.code : "WORKSPACE_CHECK_REQUEST_UNAVAILABLE"
+  const status = known ? error.status : 503
+  const errorMessage = browserCheckMessages[code] ?? "The check request could not be completed. Inspect the workspace and try again."
+  return Response.json({ code, error: errorMessage }, { status, headers: noStore })
+}
+
+async function browserWorkspaceCheckRequest(request: Request, dispatcher: ConversationWorkspaceCheckDispatcher): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response("method not allowed", { status: 405, headers: { ...noStore, allow: "POST" } })
+  }
+  let input: ReturnType<typeof parseBrowserWorkspaceCheckRequest>
+  try {
+    if (!request.body) throw new WorkspaceCheckValidationError()
+    const bytes = await readWorkspaceCheckBytes(request.body, 16 * 1024, 5000)
+    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes))
+    input = parseBrowserWorkspaceCheckRequest(value)
+  } catch {
+    return Response.json({
+      code: "INVALID_WORKSPACE_CHECK_REQUEST",
+      error: "Send only the reviewed binding, commit, tree, bounded argv and request key. Collector settings and targets are server-owned.",
+    }, { status: 400, headers: noStore })
+  }
+  try {
+    const result = await dispatcher.queueBrowserCheck(input)
+    return Response.json({ workspaceCheck: result.intent, execution: result.execution, replayed: result.replayed },
+      { status: result.replayed ? 200 : 201, headers: noStore })
+  } catch (error) { return browserCheckFailure(error) }
+}
+
+function isBrowserCheckRoute(request: Request, pathname: string): boolean {
+  return pathname === WORKSPACE_CHECK_REQUEST_PATH && request.method === "POST" && request.headers.get(WORKSPACE_BROWSER_CHECK_HEADER) === "1"
+}
+
 /** Public check and review routes. Collector authority remains on its own route. */
 export async function workspaceCheckRequest(
   request: Request, store: ConversationStore, checks: ConversationWorkspaceChecks, dispatcher: ConversationWorkspaceCheckDispatcher,
 ): Promise<Response> {
   const { pathname } = new URL(request.url)
-  const route = backend.workspaceReviewCheckRoute({ pathname })
-  if (route.kind === "github_ci") return checks.githubCI.refresh(request)
-  if (route.kind === "restore") return methodResponse(backend.workspaceReviewMethodPlan({ allow: "POST" }))
-  if (route.kind === "review") return reviewRequest(request, store, checks, dispatcher)
+  if (isBrowserCheckRoute(request, pathname)) return browserWorkspaceCheckRequest(request, dispatcher)
+  if (pathname === WORKSPACE_GITHUB_CI_PATH) return checks.githubCI.refresh(request)
+  if (pathname === WORKSPACE_REVIEW_RESTORE_PATH) return methodResponse(backend.workspaceReviewMethodPlan({ allow: "POST" }))
+  if (pathname === reviewPath || pathname.startsWith(`${reviewPath}/`)) return reviewRequest(request, store, checks, dispatcher)
   const response = await checks.fetch(request)
   const statusPlan = backend.workspaceReviewChecksStatus({ pathname, method: request.method, responseOk: response.ok })
   if (!statusPlan.enrich) return response

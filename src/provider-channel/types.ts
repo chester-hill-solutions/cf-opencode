@@ -1,6 +1,6 @@
 import { channelRoutes } from "../blood/api-channel-routes.js"
 
-export const channelModel = "gpt-6-luna"
+export { channelModel } from "./channel-model.js"
 export type ProviderKind = "chat" | "responses"
 export type ProviderTarget = { mode: "agent" | "model"; alias: string }
 export type ProviderInput = {
@@ -33,3 +33,5 @@ export function providerError(status: number, code: string, message: string) {
   const type = channelRoutes.errorType(status)
   return Response.json({ error: { type, code, message, param: null } }, { status, headers: { "cache-control": "no-store" } })
 }
+export type Charge = { input: number; output: number; costUSD: number }
+export type ModelHold = { date: string; reservationID: string; conversationID: string }

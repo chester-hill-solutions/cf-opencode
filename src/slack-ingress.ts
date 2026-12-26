@@ -8,7 +8,8 @@ import { admitSlackActor } from "./slack-actor"
 import { handleSlackCanaryRoute } from "./slack-canary"
 import { handleSlackInteraction } from "./slack-interactivity"
 import { acknowledgeSlackReceipt } from "./slack-receipt"
-import { conversationKey, resolveChannelAgent, tenancyMode } from "./tenancy"
+import { conversationKey, resolveChannelAgent } from "./tenancy"
+import { SLACK_APPROVAL_HEADERS } from "./conversation/approval-context"
 import { conversationStub, settingsDo } from "./worker-routes"
 import { SLACK_INTAKE_PATH, slackIntakeStub } from "./slack-intake"
 import { handleWorkspaceAccessAction, isWorkspaceAccessAction } from "./workspace-access-ingress"
@@ -119,22 +120,15 @@ export function wantsReply(event: Event, env: Env): boolean {
   return action === "reply"
 }
 
-let loggedLegacyMode = false
-
+/**
+ * A channel binding selects the agent, which namespaces the conversation (and so
+ * its state, checkpoints and account seed). An unbound, invalid or unavailable
+ * lookup fails closed and never falls back to a legacy key.
+ */
 async function resolveConversationKey(env: Env, teamId: string | undefined, channel: string, legacyKey: string): Promise<string> {
   const resolution = await resolveChannelAgent(env, teamId, channel)
-  const next = plan("tenancy", {
-    state: resolution.state, logged: loggedLegacyMode,
-    mode: resolution.state === "unbound" ? tenancyMode(env) : undefined,
-  })
+  const next = plan("tenancy", { state: resolution.state, mode: "strict" })
   if (next.action === "namespace" && resolution.state === "resolved") return conversationKey(resolution.agent, legacyKey)
-  if (next.action === "legacy") {
-    if (next.log) {
-      if (resolution.state === "legacy") loggedLegacyMode = true
-      logEvent(next.log, { channel })
-    }
-    return legacyKey
-  }
   if (next.action === "fail") {
     logEvent(next.log, { channel })
     if (resolution.state === "unavailable" && resolution.cause instanceof Error) throw resolution.cause
@@ -210,7 +204,7 @@ function handleInteraction(body: string, env: Env, ctx: ExecutionContext): Respo
   ctx.waitUntil(handleSlackInteraction(payload, {
     env,
     dispatch: (key, path, value) => conversationStub(env, key).fetch(`https://conversation${path}`, {
-      method: "POST", body: JSON.stringify(value),
+      method: "POST", body: JSON.stringify(value), headers: SLACK_APPROVAL_HEADERS,
     }),
   }))
   return ok()

@@ -1,4 +1,13 @@
+import { registerBoundStops } from "./helpers/repository-stop"
+import { registerPortabilityTest } from "./helpers/objective-portability"
+import { registerDispatchRecovery } from "./helpers/dispatch-recovery"
+import { registerRecentRequests } from "./helpers/my-recent-requests"
+import { registerObjectiveTests } from "./helpers/objective-record"
 import { applyMigration } from "./helpers/tenancy-schema"
+import { applyQuotaMigrations, seedTestTenantQuota } from "./helpers/quota-schema"
+import { BROWSER_QUESTIONS_HEADER } from "../src/questions"
+import { registerGithubTests } from "./helpers/agent-github"
+import { registerMiddlewareTests } from "./helpers/request-middleware"
 import { exerciseTeam } from "./helpers/workspace-team"
 import { exerciseSwitch } from "./helpers/agent-switch"
 import { beforeAll, describe, expect, it } from "vitest"
@@ -10,12 +19,7 @@ import { readSetCookiesFromHeaders } from "@chester-hill-solutions/auth/cookies"
 import tenancyMigration from "../migrations/0001_tenancy.sql?raw"
 // @ts-expect-error SQL text asset applied by the test harness
 import authMigration from "../migrations/0002_auth_identity.sql?raw"
-import {
-  SESSION_ABSOLUTE_SECONDS,
-  SESSION_COOKIE_NAME,
-  SESSION_IDLE_SECONDS,
-  createAuth,
-} from "../src/auth"
+import { SESSION_ABSOLUTE_SECONDS, SESSION_COOKIE_NAME, SESSION_IDLE_SECONDS, createAuth } from "../src/auth"
 import {
   authenticateRequest,
   ensureSessionBinding,
@@ -30,6 +34,7 @@ import {
 import { authRoute } from "../src/auth-routes"
 import { AGENT_PREFERENCES_PATH, PINNED_STARTS_HEADER, type AgentPreferences } from "../src/agent-preferences"
 import worker from "../src/index"
+import { issueTestTenantKey } from "./helpers/tenant-api-key"
 import type { Env } from "../src/env"
 import { agentKeyPrefix, conversationKey } from "../src/tenancy"
 import { agentSettingsName } from "../src/vault"
@@ -69,6 +74,7 @@ beforeAll(async () => {
     .prepare("INSERT INTO channel_bindings (slack_team_id, channel_id, agent_id, created_at) VALUES ('T0LEGACY', 'C-LEGACY', 'legacy-agent', 102)")
     .run()
   await applyMigration(d1(), authMigration)
+  await applyQuotaMigrations(d1())
 })
 
 interface SignedIn {
@@ -96,18 +102,10 @@ async function signUp(email: string): Promise<SignedIn> {
   // tests sessions, binding and CSRF, so the address is marked verified
   // directly; the verification flow has its own file (auth-signup.test.ts).
   await d1().prepare('UPDATE "user" SET email_verified = 1 WHERE id = ?1').bind(created.response.user.id).run()
-  const result = (await auth.api.signInEmail({
-    body: { email, password: PASSWORD },
-    returnHeaders: true,
-  })) as unknown as { headers: Headers; response: { user: { id: string } } }
-  const cookie = cookieHeader(result.headers)
-  const session = await auth.api.getSession({ headers: new Headers({ cookie }) })
-  if (!session?.session.id) throw new Error("sign-up produced no session")
-  return { email, userID: result.response.user.id, sessionID: session.session.id, cookie, headers: result.headers }
+  return signIn(email, auth)
 }
 
-async function signIn(email: string): Promise<SignedIn> {
-  const auth = createAuth(authEnv())
+async function signIn(email: string, auth = createAuth(authEnv())): Promise<SignedIn> {
   const result = (await auth.api.signInEmail({
     body: { email, password: PASSWORD },
     returnHeaders: true,
@@ -137,6 +135,7 @@ async function provisionTenant(
     .prepare("INSERT INTO agents (id, tenant_id, name, created_at) VALUES (?1, ?2, ?3, ?4)")
     .bind(agentID, tenantID, `Agent ${n}`, now)
     .run()
+  await seedTestTenantQuota(d1(), tenantID, now)
   return { tenantID, agentID, slackTeamID: team }
 }
 
@@ -149,10 +148,8 @@ async function boundSession(): Promise<SignedIn & { tenantID: string; agentID: s
 }
 
 function request(cookie: string, init: { method?: string; path?: string; headers?: Record<string, string> } = {}): Request {
-  return new Request(`${ORIGIN}${init.path ?? "/api/models"}`, {
-    method: init.method ?? "GET",
-    headers: { cookie, ...init.headers },
-  })
+  const { path = "/api/models", method = "GET", headers } = init
+  return new Request(ORIGIN + path, { method, headers: { cookie, ...headers } })
 }
 
 async function branchClient() {
@@ -169,6 +166,12 @@ async function branchClient() {
   return { key, owner, path, call, write, selection, list }
 }
 
+registerMiddlewareTests(authEnv, boundSession)
+registerGithubTests(authEnv, boundSession, signIn)
+registerObjectiveTests(authEnv, boundSession, signIn)
+registerDispatchRecovery(authEnv, boundSession, signIn)
+registerRecentRequests(authEnv, boundSession, signIn)
+registerPortabilityTest(authEnv, boundSession, signIn)
 describe("prepared browser branches", () => {
   it("lists only acknowledged bindings for this verified agent and preserves identity across sessions and retries", async () => {
     const a = await branchClient()
@@ -197,14 +200,13 @@ describe("prepared browser branches", () => {
       branch: { bindingID: receipt.workspaceRepository.bindingID, workingBranch: a.selection.workingBranch } }
     expect(await (await a.call("", reread)).json()).toEqual({ conversations: [row] })
     expect(await b.list()).toEqual({ conversations: [] })
-    const global = env.SETTINGS.getByName("global")
+    const global = env.SETTINGS.getByName("tenant:default:agent:default")
     await global.fetch("https://settings/conversations", { method: "POST", body: JSON.stringify({ key: a.key }) })
     expect(await a.list()).toEqual({ conversations: [row] })
     expect(await (await global.fetch("https://settings/conversations")).json()).toEqual({
       conversations: [{ key: a.key, lastSeenAt: expect.any(Number) }],
     })
   })
-
   it("surfaces a failed index and repairs it on the same PUT without another selection or prompt", async () => {
     const a = await branchClient()
     const route = a.path(a.key)
@@ -265,7 +267,6 @@ describe("verified agent providers", () => {
     expect((await put({ ...preferences, model: "novel/v2/model#high", expectedVersion: 2, pollSeconds: 7 })).status).toBe(200)
     expect((await read()).pollSeconds).toBe(7)
   })
-
   it("isolates credential writes, handles failed and stale replacements and restores from encrypted storage", async () => {
     const { provider, runtime, account, settings, headers, configure } = await preferencesClient()
     const other = await preferencesClient()
@@ -299,7 +300,6 @@ describe("verified agent providers", () => {
     expect(await (await provider("integrations")).text()).not.toContain("cred_3")
     expect(runtime.credentials).toEqual([])
   })
-
   it("requires owner and CSRF through OAuth, and only replicates current access to an agent runtime", async () => {
     const { bound, provider, headers, settings } = await preferencesClient()
     const other = await preferencesClient()
@@ -367,7 +367,6 @@ describe("browser agent preferences", () => {
     const withoutRepo = await client.put({ ...preferences, expectedVersion: result.version, workspaceRepo: "" })
     expect(await withoutRepo.json()).toMatchObject({ workspaceRepo: "", version: result.version + 1 })
   })
-
   it("serializes competing edits and protects intervening operator updates", async () => {
     const client = await preferencesClient()
     const attempts = await Promise.all([client.put(preferences), client.put({ ...preferences, pollSeconds: 12 })])
@@ -522,7 +521,7 @@ describe("AUTH-1 foundation", () => {
     )
     expect(bearer.ok).toBe(true)
     if (bearer.ok) {
-      expect(bearer.actor).toMatchObject({ kind: "bearer", token: "api" })
+      expect(bearer.actor).toEqual({ kind: "operator" })
       const response = withSessionCookies(new Response("ok"), bearer.actor)
       expect(response.headers.get("set-cookie")).toBeNull()
     }
@@ -568,14 +567,14 @@ describe("AUTH-1 foundation", () => {
   it("routes Work questions and turn actions through cookie, CSRF, and tenant authorization", async () => {
     const bound = await boundSession()
     const key = conversationKey({ tenantID: bound.tenantID, agentID: bound.agentID }, "work")
-    const forwarded: Array<{ key: string; path: string; method?: string; body?: string }> = []
+    const forwarded: Array<{ key: string; path: string; method?: string; body?: string; access?: string | null }> = []
     const calls: Promise<unknown>[] = []
     const testEnv = authEnv({
       CONVERSATION: {
         getByName(conversationKey: string) {
           return { fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
             const path = String(input)
-            forwarded.push({ key: conversationKey, path: new URL(path).pathname, method: init?.method, body: init?.body as string | undefined })
+            forwarded.push({ access: new Headers(init?.headers).get(BROWSER_QUESTIONS_HEADER), key: conversationKey, path: new URL(path).pathname, method: init?.method, body: init?.body as string | undefined })
             return Response.json({ ok: true, path: new URL(path).pathname })
           } }
         },
@@ -589,14 +588,14 @@ describe("AUTH-1 foundation", () => {
     }), testEnv, ctx)
 
     const questionsPath = `/api/conversations/${encodeURIComponent(key)}/questions`
-    const questions = await send(questionsPath)
+    const questions = await send(questionsPath, { headers: { [BROWSER_QUESTIONS_HEADER]: "work" } })
     expect(questions.status).toBe(200)
     expect(await questions.json()).toMatchObject({ path: "/questions" })
 
     const answerPath = `${questionsPath}/permission%2F1`
-    const missingCSRF = await send(answerPath, { method: "POST", headers: { origin: ORIGIN }, body: JSON.stringify({ decision: "once" }) })
+    const missingCSRF = await send(answerPath, { method: "POST", headers: { origin: ORIGIN }, body: JSON.stringify({ turnID: "turn_1", decision: "once" }) })
     expect(missingCSRF.status).toBe(403)
-    const answer = await send(answerPath, { method: "POST", headers: { origin: ORIGIN, "x-csrf-token": csrfToken }, body: JSON.stringify({ decision: "once" }) })
+    const answer = await send(answerPath, { method: "POST", headers: { origin: ORIGIN, "x-csrf-token": csrfToken }, body: JSON.stringify({ turnID: "turn_1", decision: "once" }) })
     expect(answer.status).toBe(200)
 
     const cancelPath = `/api/conversations/${encodeURIComponent(key)}/turns/turn_1/cancel`
@@ -605,20 +604,20 @@ describe("AUTH-1 foundation", () => {
 
     const crossed = await send(`/api/conversations/${encodeURIComponent(conversationKey({ tenantID: "tenant-other", agentID: "agent-other" }, "work"))}/questions`)
     expect(crossed.status).toBe(403)
+    const branch = conversationKey(bound, "branch:delegated")
+    expect((await send(`/api/conversations/${encodeURIComponent(branch)}/questions`)).status).toBe(403)
     expect(forwarded).toEqual([
-      { key, path: "/questions", method: undefined, body: undefined },
-      { key, path: "/questions/permission%2F1", method: "POST", body: JSON.stringify({ decision: "once" }) },
-      { key, path: "/turns/turn_1/cancel", method: "POST", body: "{}" },
+      { key, path: "/questions", access: "manager", method: undefined, body: undefined },
+      { key, path: "/questions/permission%2F1", access: "manager", method: "POST", body: JSON.stringify({ turnID: "turn_1", decision: "once" }) },
+      { key, path: "/turns/turn_1/cancel", access: null, method: "POST", body: "{}" },
     ])
-
-    const bearerRead = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: "Bearer test-token" } }), testEnv, ctx)
-    expect(bearerRead.status).toBe(200)
-    expect(forwarded.at(-1)).toMatchObject({ key, path: "/questions" })
-    const mcpRead = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: "Bearer mcp-tool-token" } }),
-      { ...testEnv, MCP_TOKEN: "mcp-tool-token" }, ctx)
-    expect(mcpRead.status).toBe(401)
-    const unauthenticated = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`), testEnv, ctx)
-    expect(unauthenticated.status).toBe(401)
+    const deniedOperator = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: "Bearer test-token", [BROWSER_QUESTIONS_HEADER]: "manager" } }), testEnv, ctx)
+    expect(deniedOperator.status).toBe(403); expect(await deniedOperator.json()).toMatchObject({ code: "operator_token_not_allowed" })
+    const tenantKey = await issueTestTenantKey(env, { kind: "tenant", tenantID: bound.tenantID, agentID: null, slackTeamID: null, channelID: null }, ["conversations:read"], "foundation read")
+    const bearerRead = await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: `Bearer ${tenantKey}`, [BROWSER_QUESTIONS_HEADER]: "manager" } }), testEnv, ctx)
+    expect(bearerRead.status).toBe(200); expect(forwarded.at(-1)).toMatchObject({ key, path: "/questions", access: null })
+    expect((await worker.fetch(new Request(`${ORIGIN}${questionsPath}`, { headers: { authorization: "Bearer mcp-tool-token" } }), testEnv, ctx)).status).toBe(401)
+    expect((await worker.fetch(new Request(`${ORIGIN}${questionsPath}`), testEnv, ctx)).status).toBe(401)
     await Promise.all(calls)
   })
 
@@ -666,7 +665,7 @@ describe("AUTH-1 foundation", () => {
     expect(providerCalls).toBe(0)
   })
 
-  it("fences signed-in Work reads and writes to its verified default agent while preserving operator access", async () => {
+  it("fences signed-in Work reads and writes to its verified default agent and refuses the operator token on conversations", async () => {
     const bound = await boundSession()
     const owned = { tenantID: bound.tenantID, agentID: bound.agentID }
     const key = conversationKey(owned, "owned-work"), legacy = `legacy-${crypto.randomUUID()}`
@@ -705,7 +704,7 @@ describe("AUTH-1 foundation", () => {
     expect(lookups).toEqual([key])
     expect(await (await send("/api/conversations")).json()).toEqual({ conversations: [registry[1]] })
     expect(registries).toEqual([agentKeyPrefix(owned)])
-    expect(await (await send("/api/usage")).json()).toEqual({ calls: 2, budgetUSD: 4 })
+    expect(await (await send("/api/usage")).json()).toMatchObject({ calls: 2, budgetUSD: 4, limits: { containers: { agent: { limit: 10 } } } })
     expect(usage).toEqual([agentSettingsName(owned)])
 
     const write = await send(`${conversation(key)}/messages`, { method: "POST", body: JSON.stringify({ text: "Test", nativeCheckGrant: {} }) })
@@ -713,9 +712,13 @@ describe("AUTH-1 foundation", () => {
     const work = await send(`${conversation(key)}/messages`, { method: "POST", body: JSON.stringify({ text: "Ordinary owned Work" }) })
     expect(await work.json()).toEqual({ key })
     const operatorHeaders = { authorization: "Bearer test-token" }
-    expect(await (await send(conversation(legacy), { headers: operatorHeaders })).json()).toEqual({ key: legacy })
-    expect(await (await send("/api/conversations", { headers: operatorHeaders })).json()).toEqual({ conversations: registry })
-    expect(await (await send("/api/usage", { headers: operatorHeaders })).json()).toEqual({ calls: 2, budgetUSD: 900 })
+    const deniedOperator = await send(conversation(legacy), { headers: operatorHeaders }); expect(deniedOperator.status).toBe(403)
+    expect(await deniedOperator.json()).toMatchObject({ code: "operator_token_not_allowed" })
+    for (const path of ["/api/conversations", "/api/usage"]) {
+      const refused = await send(path, { headers: operatorHeaders })
+      expect(refused.status).toBe(403)
+      expect(await refused.json()).toMatchObject({ code: "operator_token_not_allowed" })
+    }
 
     await d1().prepare('UPDATE "user" SET email_verified = 0 WHERE id = ?1').bind(bound.userID).run()
     expect((await send(conversation(key))).status).toBe(403)
@@ -793,3 +796,4 @@ it("accepts an email-bound workspace invitation without Slack and fences role ch
   }
   await exerciseTeam(authEnv(), await actor("owner@team.invalid"), await actor("member@team.invalid"))
 })
+registerBoundStops(authEnv, boundSession)

@@ -1,24 +1,23 @@
 import { backend } from "../blood/backend"
 import type { ConversationState } from "../conversation-state"
-import type { conversationProgress } from "../work-progress"
-import type { PublicTurn } from "../turns"
+import { applyTurnEvidence, type PublicTurn } from "../turns"
+import { conversationProgress } from "../work-progress"
 import { sourceCheckpointStatus } from "./source-checkpoint"
+import type { TurnDeadlinePreview } from "../turn-deadline"
 
 type ListedTurn = PublicTurn & { queuePosition: number | null }
 
-type TurnListView = {
-  progress: ReturnType<typeof conversationProgress>
-  turns: ListedTurn[]
-}
-
-/** Live queue entries stay visible beyond the history window; projection runs in Blood. */
-function turnListView(state: ConversationState): TurnListView {
-  return backend.turnListView<TurnListView>(state, Date.now())
+/** Blood selects recent and live turns; match the same evidence as exact-turn reads. */
+function listedTurns(state: ConversationState) {
+  const records = new Map(state.turns?.map(turn => [turn.id, turn]))
+  return backend.turnListTurns<ListedTurn[]>(state).map(view => {
+    const turn = records.get(view.id)
+    return turn ? applyTurnEvidence(turn, view) : view
+  })
 }
 
 /** A bounded view of work from one stored state record. */
-export function turnList(state: ConversationState) {
-  const view = turnListView(state)
+export function turnList(state: ConversationState, deadline?: TurnDeadlinePreview) {
   return {
     phase: state.phase ?? "idle",
     activeTurnID: state.turnID ?? null,
@@ -28,12 +27,13 @@ export function turnList(state: ConversationState) {
     sourceRecovery: sourceCheckpointStatus(state),
     sessionID: state.sessionID ?? null,
     slackConnected: slackConnected(state),
-    ...view.progress,
-    turns: view.turns,
+    ...conversationProgress(state),
+    ...(deadline ? { deadline } : {}),
+    turns: listedTurns(state),
   }
 }
 
-function slackConnected(state: ConversationState): boolean {
+export function slackConnected(state: ConversationState): boolean {
   return Boolean(state.slack || state.slackEngaged || state.transport === "slack")
 }
 

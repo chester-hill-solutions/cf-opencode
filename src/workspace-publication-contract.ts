@@ -5,16 +5,32 @@
  */
 import { backend } from "./blood/backend"
 
+export type PublicationFailureReason =
+  "permission_denied" | "rate_limited" | "unavailable" | "invalid_reference" | "unknown"
+
 export class WorkspacePublicationError extends Error {
   readonly code: "INVALID_PUBLICATION" | "GITHUB_UNAVAILABLE"
-  constructor(code: "INVALID_PUBLICATION" | "GITHUB_UNAVAILABLE", message: string) {
+  readonly failure?: PublicationFailureReason
+  readonly httpStatus?: number
+  constructor(code: "INVALID_PUBLICATION" | "GITHUB_UNAVAILABLE", message: string,
+    options: { failure?: PublicationFailureReason; status?: number } = {}) {
     super(message)
     this.code = code
     this.name = "WorkspacePublicationError"
+    this.failure = options.failure
+    this.httpStatus = options.status
   }
 }
 
 export type PublicationBlock = "WORKSPACE_BUSY" | "GITHUB_CREDENTIAL_UNAVAILABLE"
+
+export type DraftRejectionStatus = 403 | 422
+
+export function isDraftRejectionStatus(value: unknown): value is DraftRejectionStatus {
+  return value === 403 || value === 422
+}
+
+export const DRAFT_REJECTION_RESOLVED = "The failed publication attempt ended. The pushed branch remains on GitHub. Refresh Review and approve the exact revision before starting another publication."
 
 /** Share guidance across passive status and action refusals. Unknown blocks still prevent publishing. */
 export function publicationBlockReason(blocked: unknown): string {

@@ -5,6 +5,7 @@ import { nameRoute, NameStep, type NameBody } from "./blood/api-agent-name-route
 import type { Env } from "./env"
 import { readBoundedJsonResponse } from "./http-json"
 import { changedRows, validAgentRef, type AgentRef, type TenancyDatabase } from "./tenancy"
+import type { WorkspaceRequest } from "./workspace-request"
 import { DEFAULT_AGENT } from "./vault"
 
 type Actor = Extract<AuthActor, { kind: "session" }>
@@ -40,13 +41,14 @@ async function readBody(request: Request, action: NameBody) {
   return { step, body, expected, input: "name" in body ? body.name : undefined }
 }
 
-async function nameView(env: Env, agent: AgentRef, name: string, canRename: boolean) {
+async function nameView(env: Env, { agent, features }: Naming, name: string, canRename: boolean) {
   return Response.json({
-    name, canRename, suggestionAvailable: canRename && await suggestionAvailable(env, agent),
+    name, canRename, suggestionAvailable: canRename && features.nameSuggestions && await suggestionAvailable(env, agent),
   }, { headers })
 }
 
-async function rename(db: TenancyDatabase, actor: Actor, agent: AgentRef, data: { env: Env; input: unknown; expected: unknown }) {
+async function rename(db: TenancyDatabase, actor: Actor, workspace: Naming, data: { env: Env; input: unknown; expected: unknown }) {
+  const { agent } = workspace
   const { env, input, expected } = data
   const name = normalizeAgentName(input)
   if (!name) return error(NameStep.Invalid)
@@ -57,10 +59,11 @@ async function rename(db: TenancyDatabase, actor: Actor, agent: AgentRef, data: 
         WHERE t.id = ?2 AND u.id = ?5 AND u.email_verified = 1)`)
     .bind(name, agent.tenantID, agent.agentID, expected, actor.userID).run()
   const resultStep = nameRoute.written(changedRows(result))
-  return resultStep === NameStep.View ? nameView(env, agent, name, true) : error(resultStep)
+  return resultStep === NameStep.View ? nameView(env, workspace, name, true) : error(resultStep)
 }
 
-async function dispatch(request: Request, env: Env, actor: Actor, agent: AgentRef) {
+async function dispatch(request: Request, env: Env, actor: Actor, workspace: Naming) {
+  const { agent } = workspace
   const db = env.TENANCY
   if (!db) return error(NameStep.Denied)
   const operation = request.method + " " + new URL(request.url).pathname
@@ -73,20 +76,23 @@ async function dispatch(request: Request, env: Env, actor: Actor, agent: AgentRe
   if (!row) return error(NameStep.Denied)
   const action = nameRoute.action(operation, scope, row.owner_user_id === actor.userID, row.owner_user_id === null)
   if (action === NameStep.Denied) return error(action)
-  if (action === NameStep.View || action === NameStep.ReadOnly) return nameView(env, agent, row.name, action === NameStep.View)
+  if (action === NameStep.View || action === NameStep.ReadOnly) return nameView(env, workspace, row.name, action === NameStep.View)
   if (action === NameStep.Settings) return nameSuggestions(env, agent, "GET", {})
 
   const { step, body, expected, input } = await readBody(request, action)
   if (step === NameStep.Submit) return nameSuggestions(env, agent, request.method, body)
   if (step !== NameStep.Rename) return error(step)
-  return rename(db, actor, agent, { env, input, expected })
+  return rename(db, actor, workspace, { env, input, expected })
 }
 
-/** Called only after activeBrowserAgent verifies the session and selection epoch. */
-export async function agentNameRoute(request: Request, env: Env, actor: Actor, agent: AgentRef): Promise<Response> {
-  if (!validAgentRef(agent)) return error(NameStep.Denied)
+type Naming = Pick<WorkspaceRequest, "agent" | "features">
+
+/** Called only after workspace authorization verifies the session and selection epoch. */
+export async function agentNameRoute(request: Request, env: Env, actor: Actor, workspace: Naming): Promise<Response> {
+  if (!validAgentRef(workspace.agent)) return error(NameStep.Denied)
+  if (!workspace.features.nameSuggestions && new URL(request.url).pathname.endsWith("/suggest")) return error(NameStep.Denied)
   try {
-    return await dispatch(request, env, actor, agent)
+    return await dispatch(request, env, actor, workspace)
   } catch {
     return error(NameStep.Unavailable)
   }

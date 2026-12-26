@@ -539,7 +539,7 @@ type WorkerEnv = Omit<BaseEnv, "CONVERSATION"> & {
 
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
-    if (!env.API_TOKEN || !bearerAuthorized(request.headers.get("authorization"), env.API_TOKEN)) {
+    if (!env.OPERATOR_TOKEN || !bearerAuthorized(request.headers.get("authorization"), env.OPERATOR_TOKEN)) {
       return jsonError("unauthorized", 401)
     }
     const url = new URL(request.url)

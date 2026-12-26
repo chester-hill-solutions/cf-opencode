@@ -1,11 +1,11 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
-import { driveConversationJobs, startConversationJobs, waitForConversationJobs } from "./helpers/conversation-jobs"
+import { driveLegacyBootstrap, driveConversationJobs, startConversationJobs, waitForConversationJobs } from "./helpers/conversation-jobs"
 import { emptySessionResponse } from "./helpers/usage-log"
 import type { ConversationState } from "../src/conversation-state"
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 
 async function setTestBudget(dailyBudgetUSD: number): Promise<void> {
   await runInDurableObject(settings(), async (_instance, state) => {
@@ -22,8 +22,7 @@ async function setTestBudget(dailyBudgetUSD: number): Promise<void> {
  * Concurrency regression: two deliveries of the same Slack event reach the same
  * Durable Object at once. The claim must admit exactly one prompt.
  *
- * The container is replaced with an injected transport inside the DO; no
- * network and no global fetch stubbing (the DO runs in its own isolate).
+ * Inject the container transport and intercept Slack at the HTTP boundary.
  */
 
 function fakeContainer(prompts: { count: number }) {
@@ -66,29 +65,29 @@ function deferred() {
 }
 
 describe("admission queue", () => {
-  it("returns the existing queued receipt for a repeated idempotency key", async () => {
+  it("rejects any reuse of a turnless queue key without disturbing either entry", async () => {
     const stub = env.CONVERSATION.getByName("C1:queue-idempotent-receipt")
-    const result = await runInDurableObject(stub, async (instance, runtime) => {
-      await runtime.storage.put("state", {
-        phase: "queued",
-        queue: [
-          { id: "q-head", enqueuedAt: 1, source: "http", text: "first", attempts: 0 },
-          { id: "q-same", enqueuedAt: 2, source: "http", text: "same request", idempotencyKey: "request-1", attempts: 0 },
-        ],
-        seen: [],
-        pending: {},
-      })
-      const response = await instance.fetch(new Request("https://conversation/message", {
-        method: "POST",
-        body: JSON.stringify({ text: "same request", idempotencyKey: "request-1", replaceQueue: true }),
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const input = { text: "same request", idempotencyKey: "request-1" }
+      const queue = [
+        { id: "q-head", enqueuedAt: 1, source: "http", text: "first", attempts: 0 },
+        { id: "q-same", enqueuedAt: 2, source: "http", ...input, attempts: 0 },
+      ]
+      await runtime.storage.put("state", { phase: "queued", queue, seen: [], pending: {} })
+      const post = (body: object, suffix = "") => instance.fetch(new Request("https://conversation/message" + suffix, {
+        method: "POST", body: JSON.stringify(body),
       }))
-      const receipt = await response.json() as { queue?: { id?: string; position?: number; depth?: number; duplicate?: boolean } }
-      const state = await runtime.storage.get<{ queue?: { id: string; text: string }[] }>("state")
-      return { status: response.status, receipt, queue: state?.queue }
+      for (const suffix of ["", "/replay"]) {
+        for (const change of [{}, { replaceQueue: false }, { replaceQueue: true }, { text: "changed" }]) {
+          const response = await post({ ...input, ...change }, suffix)
+          expect(response.status).toBe(409)
+          expect(await response.json()).toEqual({ ok: false, error: "idempotency_conflict" })
+        }
+      }
+      const state = await runtime.storage.get<ConversationState>("state")
+      expect(state?.queue).toEqual(queue)
+      expect(state?.turns ?? []).toEqual([])
     })
-    expect(result.status).toBe(202)
-    expect(result.receipt.queue).toMatchObject({ id: "q-same", position: 2, depth: 2, duplicate: true })
-    expect(result.queue?.map(({ id }) => id)).toEqual(["q-head", "q-same"])
   })
 
   it("drops only a terminally failed head and schedules the next FIFO item", async () => {
@@ -336,7 +335,7 @@ describe("admission queue", () => {
       await state.storage.setAlarm(Date.now() + 60_000)
       await state.storage.put("state", {
         phase: "queued",
-        queued: { text: "original queued prompt", attempts: 0, nextAttemptAt: Date.now() + 60_000 },
+        queue: [{ id: "original-queued", enqueuedAt: 1, source: "http", text: "original queued prompt", attempts: 0, nextAttemptAt: Date.now() + 60_000 }],
         seen: [],
         pending: {},
       })
@@ -382,13 +381,7 @@ describe("admission queue", () => {
       // Consume the one-time legacy alarm translation while the queued item is
       // still future-dated; then explicitly fire its typed admission job below.
       await (await instance.fetch(new Request("https://conversation/health"))).text()
-      state.storage.sql.exec(
-        "UPDATE cf_agents_jobs SET time = ?, running = 0, execution_started_at = NULL WHERE id = ? AND capability = ?",
-        Date.now(),
-        "legacy:bootstrap",
-        "conversation-jobs",
-      )
-      await instance.alarm()
+      await driveLegacyBootstrap(instance, state.storage)
       const draining = await startConversationJobs(instance, state.storage, ["admission:retry"], { queued: true })
       await entered
       const followup = await instance.fetch(
@@ -545,13 +538,19 @@ describe("conversation concurrency", () => {
     })
   })
 
-  it("admits a duplicate Slack event exactly once", async () => {
+  it("admits a duplicate Slack event exactly once", async ({ onTestFinished }) => {
     await setTestBudget(0)
+    const endpoint = "https://slack.com/api/conversations.history"
+    const history = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url !== endpoint || init?.method !== "POST") throw new Error("Unexpected Slack request")
+      return Response.json({ ok: true, messages: [] })
+    })
+    vi.stubGlobal("fetch", history)
+    onTestFinished(() => { vi.unstubAllGlobals() })
     const stub = env.CONVERSATION.getByName("C1:dup")
     const result = await runInDurableObject(stub, async (instance) => {
       const prompts = { count: 0 }
       instance.transport = fakeContainer(prompts)
-      ;(instance as unknown as { slack: unknown }).slack = async () => ({ ok: true, messages: [] })
 
       const body = JSON.stringify({
         eventID: "evt_dup",
@@ -564,11 +563,16 @@ describe("conversation concurrency", () => {
         instance.fetch(new Request("https://conversation/slack", { method: "POST", body })),
       ])
 
-      const bodies = await Promise.all([first.text(), second.text()])
+      const bodies = await Promise.all([first.json(), second.json()])
       return { statuses: [first.status, second.status], bodies, prompts: prompts.count }
     })
 
     expect(result.statuses).toEqual([200, 200])
+    expect(result.bodies).toEqual(expect.arrayContaining([{ ok: true, sessionID: "ses_1" }, { ok: true, duplicate: true }]))
+    // Context failures are swallowed, so verify every attempted request after dispatch.
+    expect(history.mock.calls.map(([url, init]) => ({
+      url, method: init?.method, body: JSON.parse(String(init?.body ?? "null")),
+    }))).toEqual([{ url: endpoint, method: "POST", body: { channel: "C1", latest: "1", inclusive: false, limit: 20 } }])
     expect(result.prompts).toBe(1)
   })
 })

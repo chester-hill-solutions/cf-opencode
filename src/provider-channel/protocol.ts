@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { outputTokenLimit } from "./pricing"
 import { channelRoutes, messagePolicy as policy, requestOptions, requestRefusals } from "../blood/api-channel-routes"
 import { backend } from "../blood/backend"
 import { providerError, type ProviderInput, type ProviderKind, type ProviderTarget } from "./types"
@@ -8,7 +9,7 @@ import {
 } from "./protocol-messages"
 export { serializeProviderReply } from "./protocol-replies"
 
-const outputLimit = z.number()
+const outputLimit = z.number().int().min(1).max(outputTokenLimit)
 const shared = {
   model: z.string(),
   stream: z.boolean().default(policy.stream),
@@ -54,4 +55,3 @@ export function normalizeProviderRequest(kind: ProviderKind, body: unknown, targ
   if (!result.ok) return providerError(result.status, result.code, result.message)
   return withinLimit(result.value) ? result.value : providerError(...requestRefusals.normalized)
 }
-

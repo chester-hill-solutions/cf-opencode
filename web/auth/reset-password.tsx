@@ -18,6 +18,7 @@ import {
   LinkButton,
   Status,
 } from "@aboiteau/ui"
+import { useLinkToken } from "./use-link-token"
 import { requestPasswordReset, resetPassword } from "../shared/session"
 
 export type ResetActionState =
@@ -281,7 +282,7 @@ export function RequestResetView({
 
 /** Connected page: token links get the password form, bare visits the request form. */
 export function ResetPasswordPage() {
-  const token = new URLSearchParams(window.location.search).get("token") ?? ""
+  const token = useLinkToken()
   const [state, setState] = useReducer(reduceReset, initialResetState)
   const [password, setPassword] = useState("")
   const [confirm, setConfirm] = useState("")

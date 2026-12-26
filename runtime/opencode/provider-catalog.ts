@@ -39,7 +39,7 @@ export function standardSignInMethods(methods: IntegrationInfo["methods"]): Sign
   return options
 }
 
-/** A cold 2.4.2 server can answer 200 before plugin discovery finishes.
+/** A cold 2.6.4 server can answer 200 before plugin discovery finishes.
  * Only retry read-only, incomplete snapshots. Never retry a rejected request
  * or infer a connection from non-empty model data. */
 export function readCatalog<T>(

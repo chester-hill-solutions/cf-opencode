@@ -1,9 +1,9 @@
 import type { ProviderSnapshot } from "./blood/api-provider-keys"
-import { decrypt, deriveWorkspaceKey, encrypt, keyFingerprint } from "@chester-hill-solutions/vault/core"
+import { decrypt, deriveWorkspaceKey, encryptForWrite, keyFingerprint, parseCiphertext } from "@chester-hill-solutions/vault/core"
 import type { CredentialEntry } from "@opencode/client"
 import { backend } from "./blood/backend"
 import type { HarnessSettings } from "./settings"
-import { agentVaultWorkspace, settingsAgent, type SettingsHandle } from "./vault"
+import { agentVaultWorkspace, settingsAgent, vaultWriteMode, type SettingsHandle } from "./vault"
 import { conversationKey, parseConversationKey, type AgentRef } from "./tenancy"
 import type { makeClient } from "./opencode"
 
@@ -22,6 +22,24 @@ interface SealedProviders { revision: number; ciphertext: string; expires?: numb
 export type { ProviderSnapshot } from "./blood/api-provider-keys"
 const { path, record } = config
 
+/** Compare the live credential revision inside the serialized key authorization. */
+export async function providerRevision(storage: DurableObjectStorage) {
+  return (await storage.get<SealedProviders>(record))?.revision
+}
+
+// Reader-first Settings must preserve the stored format, even for a different writer.
+function compatibleSnapshot(saved: SealedProviders | undefined, next: SealedProviders) {
+  const revision = next.revision
+  const length = typeof next.ciphertext === "string" ? next.ciphertext.length : -1
+  if (!backend.providerStoreAccept(saved?.revision ?? 0, revision, length)) return false
+  try {
+    const version = parseCiphertext(next.ciphertext).version
+    return version === (saved ? parseCiphertext(saved.ciphertext).version : "v2")
+  } catch {
+    return false
+  }
+}
+
 /** Settings serializes these writes with other edits. Only ciphertext crosses the binding. */
 export async function providerStoreRoute(request: Request, ctx: DurableObjectState, current: HarnessSettings) {
   const scoped = Boolean(settingsAgent(ctx.id.name))
@@ -32,9 +50,7 @@ export async function providerStoreRoute(request: Request, ctx: DurableObjectSta
   if (status === 200) return Response.json(saved ?? null)
   if (status === 405) return new Response(null, { status })
   const next = await request.json<SealedProviders>()
-  const revision = next.revision
-  const length = typeof next.ciphertext === "string" ? next.ciphertext.length : -1
-  if (!backend.providerStoreAccept(saved?.revision ?? 0, revision, length)) return new Response(null, { status: 409 })
+  if (!compatibleSnapshot(saved, next)) return new Response(null, { status: 409 })
   // One atomic put. A credential edit must not invalidate a pending preferences draft.
   const onboarding = { ...current.onboarding, providerRevision: next.revision, providerExpiresAt: next.expires }
   await ctx.storage.put({ [record]: next, settings: { ...current, onboarding } })
@@ -59,10 +75,14 @@ export class AgentProviderStore {
     return deriveWorkspaceKey(this.master, "agent-providers/" + agentVaultWorkspace(this.agent))
   }
 
-  async load(): Promise<ProviderSnapshot> {
+  private async sealed() {
     const response = await this.settings.fetch(path)
     if (!response.ok) throw new Error(config.unavailable)
-    const data = await response.json<SealedProviders | null>()
+    return response.json<SealedProviders | null>()
+  }
+
+  async load(): Promise<ProviderSnapshot> {
+    const data = await this.sealed()
     if (data === null) return structuredClone(config.empty)
     const current = JSON.parse(await decrypt(data.ciphertext, await this.key())) as ProviderSnapshot
     if (current.revision !== data.revision) throw new Error(config.mismatch)
@@ -80,7 +100,11 @@ export class AgentProviderStore {
     const managed = selectSlots(ids, slots.managed)
     const revision = backend.providerStoreNext(current.revision)
     if (!this.master) throw new Error(config.unavailable)
-    const ciphertext = await encrypt(JSON.stringify({ revision, credentials, managed }), await this.key(), await keyFingerprint(this.master))
+    const previous = (await this.sealed())?.ciphertext ?? null
+    const ciphertext = await encryptForWrite(
+      JSON.stringify({ revision, credentials, managed }), await this.key(), await keyFingerprint(this.master),
+      { mode: vaultWriteMode, previous },
+    )
     const oauth = credentials[backend.providerStoreExpiry(credentials.map(item => item.value.type === "oauth"))]?.value
     const expires = oauth?.type === "oauth" ? oauth.expires : undefined
     const saved = await this.settings.fetch(path, { method: "PUT", body: JSON.stringify({ revision, ciphertext, expires }) })

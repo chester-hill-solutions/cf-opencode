@@ -108,15 +108,23 @@ test "memory action parsing" {
     let remember = parse_memory_action_value(std.bytes.of_str(r#"{"action":"remember","scope":"team","text":"hi","user":"U1","by":"U2"}"#))
     assert remember.valid && remember.action == "remember" && remember.scope == "team" && remember.text == "hi"
     assert remember.user == .Some("U1") && remember.by == .Some("U2") && remember.index == .None
-    let forget = parse_memory_action_value(std.bytes.of_str(r#"{"action":"forget","scope":"user","index":3}"#))
+    let forget = parse_memory_action_value(std.bytes.of_str(r#"{"action":"forget","scope":"user","expectedId":"m","index":3}"#))
     assert forget.valid && forget.action == "forget" && forget.scope == "user" && forget.index == .Some(3.0)
-    let other_action = parse_memory_action_value(std.bytes.of_str(r#"{"action":"other","scope":"team","index":2}"#))
-    assert other_action.valid && other_action.action == "forget"
-    let zero = parse_memory_action_value(std.bytes.of_str(r#"{"action":"forget","scope":"team","index":0}"#))
+    let other_action = parse_memory_action_value(std.bytes.of_str(r#"{"action":"other","scope":"team","expectedId":"m","index":2}"#))
+    assert !other_action.valid
+    assert forget.expectedId == .Some("m")
+}
+
+test "memory deletion requires the previewed identity" {
+    let missing = parse_memory_action_value(std.bytes.of_str(r#"{"action":"forget","scope":"team","index":1}"#))
+    assert !missing.valid
+    let empty = parse_memory_action_value(std.bytes.of_str(r#"{"action":"forget","scope":"team","index":1,"expectedId":""}"#))
+    assert !empty.valid
+    let zero = parse_memory_action_value(std.bytes.of_str(r#"{"action":"forget","scope":"team","expectedId":"m","index":0}"#))
     assert !zero.valid
-    let fractional = parse_memory_action_value(std.bytes.of_str(r#"{"action":"forget","scope":"team","index":1.5}"#))
+    let fractional = parse_memory_action_value(std.bytes.of_str(r#"{"action":"forget","scope":"team","expectedId":"m","index":1.5}"#))
     assert !fractional.valid
-    let string_index = parse_memory_action_value(std.bytes.of_str(r#"{"action":"forget","scope":"team","index":"3"}"#))
+    let string_index = parse_memory_action_value(std.bytes.of_str(r#"{"action":"forget","scope":"team","expectedId":"m","index":"3"}"#))
     assert !string_index.valid
     let no_scope = parse_memory_action_value(std.bytes.of_str(r#"{"action":"remember","text":"hi"}"#))
     assert !no_scope.valid

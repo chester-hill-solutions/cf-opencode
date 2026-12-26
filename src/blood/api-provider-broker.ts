@@ -6,7 +6,7 @@ export interface ProviderBrokerWasmExports {
   provider_broker_refusal(status: number): 429 | 503
   provider_broker_plan(out: number, length: number): number
   provider_broker_expiry(created: number): number
-  provider_broker_admission(active: number, cancelled: number, calls: number, consume: number): 0 | 1 | 2
+  provider_broker_admission(active: number, cancelled: number, calls: number, phase: number): 0 | 1 | 2
 }
 
 type Completion = ("charge" | "release" | "serialize" | "fail")[]
@@ -68,7 +68,7 @@ type Plan = {
 
 const plan: Plan = JSON.parse(callOut(wasm.provider_broker_plan))
 type Stage = Exclude<keyof Plan, "repository" | "denied" | "unavailable" | "outcomes" | "egress">
-type Admission = { active: boolean; cancelled: boolean; calls: number; consume: boolean }
+type Admission = { active: boolean; cancelled: boolean; calls: number; phase: string | undefined }
 
 function checkGuards<K extends string>(guards: K[], read: Record<K, () => boolean>) {
   return guards.every(guard => read[guard]())
@@ -88,8 +88,9 @@ export const providerBroker = {
     const guards: Plan[S][number][] = plan[stage]
     return checkGuards(guards, read)
   },
-  admission({ active, cancelled, calls, consume }: Admission) {
-    const code = wasm.provider_broker_admission(+active, +cancelled, calls, +consume)
+  admission({ active, cancelled, calls, phase }: Admission) {
+    const tag = ["check", "consume", "recheck"].indexOf(phase ?? "")
+    const code = wasm.provider_broker_admission(+active, +cancelled, typeof calls === "number" ? calls : NaN, tag)
     return plan.outcomes[code]
   },
 }

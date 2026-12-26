@@ -31,7 +31,9 @@ function toolResult(prompt: Prompt, codemode: boolean) {
     part.text === "The server restarted while you were working. Continue from where you left off without repeating completed work.")
   const message = resumed ? prompt.at(-2) : last
   if (resumed && message?.role !== "tool") throw new Error("Restart fixture has no preceding tool receipt")
-  return message?.role === "tool" ? message.content.find(part => part.type === "tool-result" && part.toolName === name) : undefined
+  return message?.role === "tool" ? message.content.find(
+    (part): part is Extract<typeof part, { type: "tool-result" }> => part.type === "tool-result" && part.toolName === name,
+  ) : undefined
 }
 
 function toolCall(codemode: boolean, tools: AvailableTools | undefined, code: string, callID = "codemode-once"): LanguageModelV3StreamPart {
@@ -44,7 +46,7 @@ function toolCall(codemode: boolean, tools: AvailableTools | undefined, code: st
     : { type: "tool-call", toolCallId: "read-once", toolName, input: "{}" }
 }
 
-function resultParts(result: Extract<NonNullable<ReturnType<typeof toolResult>>, { type: "tool-result" }>): LanguageModelV3StreamPart[] {
+function resultParts(result: NonNullable<ReturnType<typeof toolResult>>): LanguageModelV3StreamPart[] {
   if (result.output.type !== "text") throw new Error("expected a text tool result")
   return [
     { type: "text-start", id: "answer" },

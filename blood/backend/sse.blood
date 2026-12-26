@@ -23,9 +23,17 @@ priv fn find_byte(s: str, needle: u8) -> i64 {
     -1
 }
 
+priv fn append_sse_data(previous: Option<str>, value: str) -> Option<str> {
+    match previous {
+        .None => .Some(value.clone()),
+        .Some(text) => .Some("${text}\n${value}"),
+    }
+}
+
 pub fn parse_sse(buffer: str, chunk: str) -> SseParseResult {
     let rest: str = buffer.clone()
     rest.push(chunk)
+    rest = rest.replace("\r\n", "\n")
     let messages: Vec<SseMessage> = []
     loop {
         let at: Option<u64> = try { .Some(rest.find("\n\n")?) } catch { NotFound {} => .None }
@@ -42,7 +50,10 @@ pub fn parse_sse(buffer: str, chunk: str) -> SseParseResult {
             if line.len() == 0 { continue }
             if line.byte(0) == ':' { continue }
             let colon = find_byte(line, ':')
-            if colon < 0 { continue }
+            if colon < 0 {
+                if line == "data" { data = append_sse_data(data, "") }
+                continue
+            }
             let field = line[0..colon.to_u64()]
             let value_start: u64 = colon.to_u64() + 1
             let value: str = if value_start < line.len() && line.byte(value_start) == ' ' {
@@ -51,10 +62,10 @@ pub fn parse_sse(buffer: str, chunk: str) -> SseParseResult {
                 line[value_start..line.len()].clone()
             }
             if field == "event" { event = .Some(value.clone()) }
-            else if field == "data" { data = .Some(value.clone()) }
+            else if field == "data" { data = append_sse_data(data, value) }
             else if field == "id" { id = .Some(value.clone()) }
         }
-        if event.is_some() || data.is_some() {
+        if (event ?? "") != "" || data.is_some() {
             messages.push(SseMessage { event, data, id })
         }
     }

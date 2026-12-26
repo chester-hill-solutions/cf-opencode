@@ -16,7 +16,6 @@
     "EVENTED_FRESH_CONVERSATIONS": "false",
     "IDLE_CLOSE_SECONDS": "300",
     // Existing Slack tests exercise the legacy routing path; strict mode has its own tests.
-    "TENANCY_MODE": "legacy",
     "CODE_CHAT_CHANNEL": "C0000000000",
     "APP_ORIGIN": "https://app.test",
     "EMAIL_FROM": "no-reply@test.invalid",

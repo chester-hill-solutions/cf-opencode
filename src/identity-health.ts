@@ -1,7 +1,6 @@
 import { authConfigured, signupEnabled } from "./auth-config"
 import { identityResult, identityStep, IdentityStep } from "./blood/api-identity-health"
 import type { Env } from "./env"
-import { tenancyMode } from "./tenancy"
 
 /** Compile the deployed routing and account queries without reading customer rows. */
 const ROUTING_SCHEMA = `SELECT t.id, t.slack_team_id, a.id, a.tenant_id, b.agent_id, b.channel_id, b.slack_team_id
@@ -31,7 +30,7 @@ function configuration(env: Env): IdentityStep {
       case IdentityStep.SignupSet: yes = env.SIGNUP_ENABLED !== undefined; break
       case IdentityStep.RoutingBinding:
       case IdentityStep.AccountBinding: yes = Boolean(env.TENANCY); break
-      case IdentityStep.Strict: yes = tenancyMode(env) === "strict"; break
+      case IdentityStep.Strict: yes = true; break
       case IdentityStep.Auth: yes = authConfigured(env); break
       case IdentityStep.SignupDisabled: yes = env.SIGNUP_ENABLED === "false"; break
       case IdentityStep.Signup: yes = signupEnabled(env); break

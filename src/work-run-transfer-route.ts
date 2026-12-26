@@ -210,8 +210,9 @@ async function authorizedRoute(
   const actor = auth.actor
   const gate = backend.workRunTransferAuthGate({
     recipient: route.recipient,
-    kind: actor.kind,
-    token: actor.kind === "bearer" ? actor.token : "",
+    // The Blood gate names the operator credential bearer/api.
+    kind: actor.kind === "operator" ? "bearer" : actor.kind,
+    token: actor.kind === "operator" ? "api" : "",
   })
   if (gate.action === "recipient") {
     return withSessionCookies(await recipientRoute(route, { request, env, actor, context }), actor)

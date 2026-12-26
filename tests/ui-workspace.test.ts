@@ -2,9 +2,9 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { createElement, type ReactNode } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { ApiError, api } from "../web/shared/api"
-import { loadOverview, parseConversations, parseUsage } from "../web/workspace/data"
+import { loadOverview, parseConversations, parseUsage, type Overview, type Usage } from "../web/workspace/data"
 import { createQuestionRetrySchedule, readWorkspacePreflight, sendAnswer, submitWork } from "../web/workspace/work-data"
-import { readWorkSubmissions, replaceWorkSubmission, workPromptFingerprint, workSubmissionScope } from "../web/workspace/work-submissions"
+import { type PendingSubmission, type WorkSubmission, readWorkSubmissions, replaceWorkSubmission, submissionCanReplay, temporaryRecovery, workPromptFingerprint, workSubmissionScope } from "../web/workspace/work-submissions"
 import { readWorkTurnLink, workTurnPath } from "../src/work-turn-link"
 import { projectQuestions, type PendingQuestion } from "../src/questions"
 import { REPOSITORY_INSPECTION } from "../src/repository-inspection"
@@ -15,7 +15,7 @@ import { parseSourceRestore, parseSourceRestoreFailure, SOURCE_CHECKPOINT_ERRORS
 // tsconfig.ui.json checks the card as TSX. The bun test project cannot include
 // TSX, so the component is loaded by its runtime path rather than a static import.
 const { WorkTurns } = await import("../web/workspace/work-turns" as string) as {
-  WorkTurns: (props: { token: string; conversation: string; work: unknown; readRevision: number; onRefresh(): number; selection: null }) => ReactNode
+  WorkTurns: (props: { token: string; conversation: string; work: unknown; readRevision: number; onRefresh(): number; onResume?(): void; selection: null }) => ReactNode
 }
 const { QuestionCard } = await import("../web/workspace/question-card" as string) as {
   QuestionCard: (props: {
@@ -30,12 +30,15 @@ const { WorkReadiness, readinessFailure } = await import("../web/workspace/work-
   WorkReadiness: (props: { token: string; conversation: string }) => ReactNode
   readinessFailure(cause: unknown): "cold" | "error"
 }
+const { UsageSection } = await import("../web/workspace/usage-view" as string) as {
+  UsageSection: (props: { data: Overview }) => ReactNode
+}
 
 const usage = { date: "2026-11-15", costUSD: 1.25, reservedUSD: 0.2, admittedUSD: 1.45, budgetUSD: 5 }
 afterEach(() => { fetchMock?.mockRestore(); fetchMock = undefined })
 let fetchMock: ReturnType<typeof spyOn<typeof globalThis, "fetch">> | undefined
 
-function permissionQuestion(options: string[], id = "permission/1"): PendingQuestion {
+function permissionQuestion(options: string[], id = "permission/1"): Extract<PendingQuestion, { kind: "permission" }> {
   return { kind: "permission", id, prompt: "repository_inspection: README.md", options, turnID: "turn_2" }
 }
 
@@ -77,6 +80,94 @@ describe("workspace API boundary", () => {
     for (const invalid of [null, {}, { ...usage, costUSD: null }, { ...usage, reservedUSD: -1 }, { ...usage, admittedUSD: Infinity }]) {
       expect(() => parseUsage(invalid)).toThrow("Usage totals could not be read")
     }
+  })
+
+  const liveExposure: NonNullable<Usage["exposure"]> = {
+    actualUSD: 1.25, reservedUSD: 0.3, worstCaseReservedUSD: 0.25, admittedUSD: 1.55,
+    overshootUSD: 0.5, overshootCount: 1, holds: { total: 2, priced: 2, legacy: 0 },
+    priceVersions: ["spend-catalog-2026-12-18.1/openai/gpt-6-luna"], exposureStatus: "live",
+    unknown: { acknowledgedCount: 2, historicalUsageUnreconciled: false },
+    guarantee: {
+      level: "admission-gate",
+      label: "Daily admission gate: gates new turns and authorized calls. It is not a provider spending cap; running or unpriced usage can exceed it.",
+      providerSideCap: "not-attested",
+    },
+    catalogVersion: "spend-catalog-2026-12-18.1",
+  }
+
+  function usageWithExposure(exposure: unknown): unknown {
+    return { ...usage, exposure }
+  }
+
+  function renderUsage(value: Usage): string {
+    return renderToStaticMarkup(createElement(UsageSection, {
+      data: { usage: { kind: "ready", data: value }, conversations: { kind: "ready", data: [] } },
+    }))
+  }
+
+  test("parses live, unavailable and legacy exposure while rejecting malformed exposure", () => {
+    const live = parseUsage(usageWithExposure(liveExposure))
+    expect(live.exposure).toEqual(liveExposure)
+    expect(parseUsage(usage)).toEqual(usage)
+    const unavailable = parseUsage(usageWithExposure({
+      ...liveExposure, exposureStatus: "unavailable", overshootUSD: null, overshootCount: null,
+      holds: null, priceVersions: [], worstCaseReservedUSD: 0.3,
+    }))
+    expect(unavailable.exposure).toMatchObject({
+      exposureStatus: "unavailable", overshootUSD: null, overshootCount: null, holds: null,
+      worstCaseReservedUSD: 0.3,
+    })
+    const missingStatus = parseUsage(usageWithExposure({ ...liveExposure, exposureStatus: "other" }))
+    expect(missingStatus.exposure?.exposureStatus).toBe("unavailable")
+    expect(parseUsage(usageWithExposure({ ...liveExposure, holds: null })).exposure?.holds).toBeNull()
+    for (const invalid of [
+      null, {}, { ...liveExposure, actualUSD: "1" }, { ...liveExposure, overshootUSD: -1 },
+      { ...liveExposure, unknown: { acknowledgedCount: "x", historicalUsageUnreconciled: false } },
+      { ...liveExposure, guarantee: { level: "x" } },
+      { ...liveExposure, priceVersions: "not-array" },
+    ]) expect(() => parseUsage(usageWithExposure(invalid))).toThrow("Usage exposure could not be read")
+  })
+
+  test("renders live exposure with worst-case reserved, catalog, unknown count and overshoot", () => {
+    const markup = renderUsage(parseUsage(usageWithExposure(liveExposure)))
+    expect(markup).toContain("Reported spend (actual)")
+    expect(markup).toContain("$1.25")
+    expect(markup).toContain("Reserved (worst-case holds)")
+    expect(markup).toContain("$0.25")
+    expect(markup).toContain("Overshoot above holds")
+    expect(markup).toContain("$0.50")
+    expect(markup).toContain("<dt>Unknown reconciliation receipts</dt><dd>2</dd>")
+    expect(markup).toContain("not a provider spending cap")
+    expect(markup).toContain("Price catalog spend-catalog-2026-12-18.1.")
+    expect(markup).not.toContain("Exposure status unavailable")
+  })
+
+  test("distinguishes no settled hold evidence from zero overshoot and unavailable exposure", () => {
+    const noEvidence = renderUsage(parseUsage(usageWithExposure({ ...liveExposure, overshootUSD: null, overshootCount: 0 })))
+    expect(noEvidence).toContain("Not measured")
+    expect(noEvidence).toContain("No settled source recorded a hold, so overshoot is not measured.")
+    const zeroEvidence = renderUsage(parseUsage(usageWithExposure({ ...liveExposure, overshootUSD: 0, overshootCount: 0 })))
+    expect(zeroEvidence).toContain("$0.00")
+    expect(zeroEvidence).not.toContain("No settled source recorded a hold")
+    const unavailable = renderUsage(parseUsage(usageWithExposure({
+      ...liveExposure, exposureStatus: "unavailable", overshootUSD: null, overshootCount: null,
+      holds: null, priceVersions: [], worstCaseReservedUSD: 0.3,
+    })))
+    expect(unavailable).toContain("Not measured")
+    expect(unavailable).toContain("Reserved (daily hold total)")
+    expect(unavailable).toContain("$0.20")
+    expect(unavailable).not.toContain("Reserved (worst-case holds)")
+    expect(unavailable).not.toContain("$0.30")
+    expect(unavailable).toContain("Exposure status unavailable; showing daily totals only.")
+    expect(unavailable).toContain("Overshoot is unavailable while exposure status is unavailable.")
+    expect(unavailable).not.toContain("No settled source recorded a hold")
+    const legacy = renderUsage(parseUsage(usage))
+    expect(legacy).toContain("Not measured")
+    expect(legacy).toContain("Reserved (daily hold total)")
+    expect(legacy).not.toContain("Reserved (worst-case holds)")
+    expect(legacy).toContain("Daily admission gate")
+    expect(legacy).toContain("Overshoot is not measured for usage without exposure metadata.")
+    expect(legacy).not.toContain("Price catalog")
   })
 
   test("empty registries are valid and known conversations are sorted without changing the response", () => {
@@ -322,7 +413,7 @@ test("vault questions mask secrets, keep validation and ignore suggested values"
 })
 
 describe("permission question card", () => {
-  test("offers exactly the decisions each request advertises", () => {
+  test("keeps turn-scoped alternatives and suppresses persistence without saved project patterns", () => {
     const [inspection, shell] = projectQuestions({
       turnID: "turn_2",
       permissions: [
@@ -332,12 +423,24 @@ describe("permission question card", () => {
     })
     if (!inspection || !shell) throw new Error("Missing permission fixtures")
     expect(optionLabels(renderQuestion(inspection))).toEqual(["Allow once", "Allow repository inspection", "Reject"])
-    expect(optionLabels(renderQuestion(shell))).toEqual(["Allow once", "Always allow", "Reject", "Use repository tools"])
+    expect(optionLabels(renderQuestion(shell))).toEqual(["Allow once", "Reject", "Use repository tools"])
   })
 
   test("renders every supported decision and hides unknown ones", () => {
-    const markup = renderQuestion(permissionQuestion(["once", "always", "reject", "allow_repository_inspection", "use_repository_tools", "maybe"]))
+    const permission = permissionQuestion(["once", "always", "reject", "allow_repository_inspection", "use_repository_tools", "maybe"])
+    const markup = renderQuestion({ ...permission, action: "shell", save: ["bun test *"] })
+    expect(markup).not.toContain("checked")
+    expect(markup).not.toContain("Reason for the agent")
     expect(optionLabels(markup)).toEqual(["Allow once", "Always allow", "Reject", "Allow repository inspection", "Use repository tools"])
+  })
+
+  test("a duplicate choice grants no default and incomplete persistent rules cannot be sent", () => {
+    const permission = permissionQuestion(["once", "reject", "once", "always"])
+    for (const scope of [{ action: "shell", save: [] }, { action: "shell", save: [" "] }, { save: ["*"] }]) {
+      const html = renderQuestion({ ...permission, ...scope })
+      expect(optionLabels(html)).toEqual(["Allow once", "Reject"])
+      expect(html).not.toContain("checked")
+    }
   })
 
   test("shows a note instead of a submit button when nothing is supported", () => {
@@ -364,6 +467,20 @@ function withWorkStorage(run: (storage: Map<string, string>) => void) {
   }
 }
 
+test("Work and Chat allow receipt lookup only for pending submissions less than seven days old", () => {
+  const startedAt = Date.UTC(2026, 11, 1)
+  const expiresAt = Date.UTC(2026, 11, 8)
+  const work = { kind: "pending" as const, key: crypto.randomUUID(), startedAt,
+    fingerprint: "a".repeat(64), conversation: "tenant:team:agent:ops:work-1" }
+  for (const attempt of [work, { ...work, chat: true as const }]) {
+    expect(submissionCanReplay(attempt, startedAt - 1)).toBe(false)
+    expect(submissionCanReplay(attempt, startedAt)).toBe(true)
+    expect(submissionCanReplay(attempt, expiresAt - 1)).toBe(true)
+    expect(submissionCanReplay(attempt, expiresAt)).toBe(false)
+    expect(submissionCanReplay({ ...attempt, kind: "receipt", turnID: "turn_recovered" }, startedAt)).toBe(false)
+  }
+})
+
 test("per-agent recovery migrates a shared record once and never replays cleared requests", () => {
   const owner = "synthetic-owner"
   const agent = { tenantID: "team", agentID: "ops" }
@@ -371,7 +488,7 @@ test("per-agent recovery migrates a shared record once and never replays cleared
   const attempt = { kind: "pending" as const, key: crypto.randomUUID(), startedAt: 1,
     fingerprint: "a".repeat(64), conversation: "tenant:team:agent:ops:work-1" }
   const sibling = { ...attempt, conversation: "tenant:team:agent:ops2:work-1" }
-  const receipt = { ...attempt, kind: "receipt" as const, turnID: "turn_recovered" }
+  const receipt = { conversation: attempt.conversation, key: attempt.key, startedAt: attempt.startedAt, kind: "receipt" as const, turnID: "turn_recovered" }
   withWorkStorage(storage => {
     storage.set(owner, JSON.stringify([sibling, attempt]))
     expect(readWorkSubmissions(owner, agent)).toEqual([attempt])
@@ -387,20 +504,132 @@ test("per-agent recovery migrates a shared record once and never replays cleared
   })
 })
 
-test("one agent cannot fill another agent’s recovery capacity", () => {
+test("a full recovery cache retains all pending requests and allows a page-only submission", () => {
   const agent = { tenantID: "team", agentID: "ops" }
   const attempt = { kind: "pending" as const, key: crypto.randomUUID(), startedAt: 1,
     fingerprint: "a".repeat(64), conversation: "tenant:team:agent:ops:work" }
-  withWorkStorage(() => {
+  withWorkStorage(storage => {
     for (let index = 0; index < 20; index++) {
       const conversation = attempt.conversation + index
       replaceWorkSubmission("owner", conversation, undefined, { ...attempt, conversation })
     }
-    expect(() => replaceWorkSubmission("owner", attempt.conversation, undefined, attempt)).toThrow("Too many requests")
+    const before = [...storage.entries()]
+    expect(replaceWorkSubmission("owner", attempt.conversation, undefined, attempt)).toHaveLength(21)
+    expect(temporaryRecovery("owner", attempt.conversation)).toBe(true)
+    expect([...storage.entries()]).toEqual(before)
     const sibling = { ...attempt, conversation: "tenant:team:agent:support:work" }
     expect(replaceWorkSubmission("owner", sibling.conversation, undefined, sibling)).toEqual([sibling])
-    expect(readWorkSubmissions("owner", agent)).toHaveLength(20)
+    expect(readWorkSubmissions("owner", agent)).toHaveLength(21)
     expect(readWorkSubmissions("different-owner", agent)).toEqual([])
+  })
+})
+
+const recoveryAgent = { tenantID: "team", agentID: "ops" }
+const recoveryConversation = "tenant:team:agent:ops:work-1"
+const pendingRequest = () => ({
+  conversation: recoveryConversation, key: crypto.randomUUID(), startedAt: Date.now(),
+  kind: "pending" as const, fingerprint: "b".repeat(64),
+})
+const receiptFor = ({ conversation, key, startedAt }: ReturnType<typeof pendingRequest>) => ({
+  conversation, key, startedAt, kind: "receipt" as const, turnID: "turn_original",
+})
+
+test("malformed Work records cannot block sending or erase valid siblings", () => {
+  withWorkStorage(storage => {
+    for (const broken of ["{", "[{}]", "null"]) {
+      const owner = crypto.randomUUID()
+      const bucket = owner + ".requests.tenant:team:agent:ops:"
+      storage.set(bucket, broken)
+      expect(readWorkSubmissions(owner, recoveryAgent)).toEqual([])
+      const attempt = pendingRequest()
+      replaceWorkSubmission(owner, recoveryConversation, undefined, attempt)
+      expect(JSON.parse(storage.get(bucket) ?? "")).toEqual([attempt])
+    }
+    const owner = crypto.randomUUID()
+    const bucket = owner + ".requests.tenant:team:agent:ops:"
+    const valid = pendingRequest()
+    const foreign = { ...pendingRequest(), conversation: "tenant:team:agent:ops2:work-2" }
+    storage.set(bucket, JSON.stringify([null, {}, { ...valid, text: "must not persist" }, foreign]))
+    storage.set("unrelated", "untouched")
+    const second = { ...pendingRequest(), conversation: "tenant:team:agent:ops:work-2" }
+    expect(readWorkSubmissions(owner, recoveryAgent)).toEqual([valid])
+    replaceWorkSubmission(owner, second.conversation, undefined, second)
+    expect(JSON.parse(storage.get(bucket) ?? "")).toEqual([second, valid])
+    expect(storage.get("unrelated")).toBe("untouched")
+  })
+})
+
+for (const blocked of ["getItem", "setItem"] as const) {
+  test(`${blocked} failure permits exact recovery without exposing or blindly overwriting another request`, () => {
+    withWorkStorage(storage => {
+      const owner = crypto.randomUUID()
+      const bucket = owner + ".requests.tenant:team:agent:ops:"
+      const attempt = pendingRequest()
+      const receipt = receiptFor(attempt)
+      const original = sessionStorage[blocked]
+      sessionStorage[blocked] = () => { throw new Error("storage denied") }
+      replaceWorkSubmission(owner, recoveryConversation, undefined, attempt)
+      expect(temporaryRecovery(owner, recoveryConversation)).toBe(true)
+      expect(readWorkSubmissions(owner, recoveryAgent)).toEqual([attempt])
+      expect(readWorkSubmissions(owner, { ...recoveryAgent, agentID: "ops2" })).toEqual([])
+      expect(readWorkSubmissions("another-account", recoveryAgent)).toEqual([])
+      expect(storage.size).toBe(0)
+      // Reads resume after a denial, revealing a receipt older than the active request.
+      storage.set(bucket, JSON.stringify([{ ...receipt, key: crypto.randomUUID(), startedAt: attempt.startedAt - 1 }]))
+      Reflect.set(sessionStorage, blocked, original)
+      expect(readWorkSubmissions(owner, recoveryAgent)).toEqual([attempt])
+      expect(replaceWorkSubmission(owner, recoveryConversation, attempt, receipt)).toEqual([receipt])
+      expect(temporaryRecovery(owner, recoveryConversation)).toBe(false)
+      storage.set(bucket, JSON.stringify([attempt]))
+      expect(readWorkSubmissions(owner, recoveryAgent)).toEqual([receipt])
+      expect(() => replaceWorkSubmission(owner, recoveryConversation, attempt, undefined)).toThrow("This request changed")
+    })
+  })
+}
+
+test("a rejected new request restores the unresolved original for lookup only", async () => {
+  const { refusal } = await import("../web/workspace/work-composer" as string) as {
+    refusal(cause: unknown, attempt: PendingSubmission, retry: boolean, previous?: WorkSubmission): WorkSubmission | undefined
+  }
+  const unavailable = new ApiError(503, "request_index_unavailable")
+  for (const cause of [...[400, 401, 429].map(status => new ApiError(status, "refused")), unavailable]) {
+    withWorkStorage(storage => {
+      const owner = crypto.randomUUID()
+      const previous = pendingRequest()
+      const next = pendingRequest()
+      replaceWorkSubmission(owner, recoveryConversation, undefined, previous)
+      replaceWorkSubmission(owner, recoveryConversation, previous, next)
+      const restored = refusal(cause, next, false, previous)
+      expect(restored).toEqual(previous)
+      replaceWorkSubmission(owner, recoveryConversation, next, restored)
+      expect(JSON.parse(storage.get(owner + ".requests.tenant:team:agent:ops:") ?? "")).toEqual([previous])
+      expect(readWorkSubmissions(owner, recoveryAgent)).toEqual([previous])
+      expect(refusal(cause, next, false)).toBeUndefined()
+      expect(refusal(cause, previous, true, previous)).toEqual(previous)
+      expect(refusal(new Error("offline"), next, false, previous)).toEqual(next)
+      expect(refusal(new ApiError(503, "unavailable"), next, false, previous)).toEqual(next)
+      expect(refusal(new ApiError(503, "request_index_unavailable"), next, true, previous)).toEqual(next)
+      expect(refusal(new ApiError(502, "request_index_unavailable"), next, false)).toEqual(next)
+      expect(() => replaceWorkSubmission(owner, recoveryConversation, next, undefined)).toThrow("This request changed")
+    })
+  }
+})
+
+test("a late result cannot replace a superseding request or changed fingerprint", () => {
+  withWorkStorage(storage => {
+    const owner = crypto.randomUUID()
+    const bucket = owner + ".requests.tenant:team:agent:ops:"
+    const attempt = pendingRequest()
+    replaceWorkSubmission(owner, recoveryConversation, undefined, attempt)
+    for (const newer of [
+      { ...attempt, fingerprint: "f".repeat(64) },
+      { ...pendingRequest(), startedAt: attempt.startedAt },
+      { ...pendingRequest(), startedAt: attempt.startedAt + 1 },
+    ]) {
+      storage.set(bucket, JSON.stringify([newer]))
+      expect(() => replaceWorkSubmission(owner, recoveryConversation, attempt, receiptFor(attempt))).toThrow("This request changed")
+      expect(readWorkSubmissions(owner, recoveryAgent)).toEqual([newer])
+    }
   })
 })
 
@@ -441,4 +670,110 @@ test("failed turns render admission next-step guidance in Work", () => {
     work: { ...work, turns: [{ ...failedTurn, admissionFailure: undefined }] },
   }))
   expect(clean).not.toContain("Choose an available model")
+})
+
+test("Work shows the bounded deadline preview without implying enforcement", () => {
+  const deadline = {
+    enforced: false, asOfMs: 1, activeElapsedMs: 10 * 60_000, wallElapsedMs: 25 * 60_000,
+    remainingActiveMs: 20 * 60_000, remainingWallMs: 35 * 60_000, remainingMs: 20 * 60_000,
+    due: "warn", stopReason: null as "active" | "wall" | null,
+  }
+  function render(preview: typeof deadline) {
+    return renderToStaticMarkup(createElement(WorkTurns, {
+      token: "test", conversation: "work:1", readRevision: 0, onRefresh: () => 0, selection: null,
+      work: { turns: [], slackConnected: false, activeTurnID: null, phase: "running", deadline: preview },
+    }))
+  }
+  const markup = render(deadline)
+  expect(markup).toContain("Deadline preview (read-only; execution is not automatically stopped)")
+  expect(markup).toContain("warning threshold due")
+  expect(markup).toContain("active 20m 0s remaining")
+  expect(markup).toContain("wall 35m 0s remaining")
+  expect(markup).toContain("15m 0s paused")
+  expect(render({ ...deadline, due: "stop", stopReason: "wall", remainingMs: 0, remainingWallMs: 0 }))
+    .toContain("stop deadline due (wall clock limit)")
+})
+
+test("Work shows only known failure reasons on the failed turn and prefers admission guidance", () => {
+  function render(failureReason: string, state = "failed", admissionFailure?: string, accounting = "settled") {
+    const turn = {
+      id: "turn_failed", state, failureReason, admissionFailure, acceptedAt: "2026-12-09T00:00:00.000Z",
+      queuePosition: null, accounting: { state: accounting },
+      cancellation: { requested: false, observedStop: false, settled: false },
+    }
+    return renderToStaticMarkup(createElement(WorkTurns, {
+      token: "test", conversation: "work:1", readRevision: 0, onRefresh: () => 0, selection: null,
+      work: { turns: [turn], slackConnected: false, activeTurnID: null, phase: "idle" },
+    }))
+  }
+  const failed = "The run ended with an error."
+  expect(render("execution_failed")).toContain(failed)
+  expect(render("turn_timed_out")).toContain("The run timed out.")
+  for (const [reason, notice] of [
+    ["session_missing", "The runtime lost this session."],
+    ["quota_stopped", "A quota limit stopped this run."],
+  ] as const) {
+    for (const accounting of ["held", "unknown", "settled"]) {
+      const markup = render(reason, "failed", undefined, accounting)
+      expect(markup).toContain(notice)
+      expect(markup.includes("Usage hold active")).toBe(accounting === "held")
+      expect(markup.includes("Final usage unavailable.")).toBe(accounting === "unknown")
+      expect(markup).not.toMatch(/session_missing|quota_stopped|stop confirmed|reservation closed|operator closed|resume work|retry|lease released|usage settled/i)
+    }
+    expect(render(reason, "running")).not.toContain(notice)
+    expect(render(reason, "failed", "model_unavailable")).not.toContain(notice)
+  }
+  expect(render("execution_failed", "running")).not.toContain(failed)
+  expect(render("private provider detail")).not.toContain("private provider detail")
+  expect(render("__proto__")).not.toContain("connection-note")
+  const admission = render("execution_failed", "failed", "model_unavailable")
+  expect(admission).toContain("The selected model is unavailable.")
+  expect(admission).not.toContain(failed)
+})
+
+test("Work distinguishes a retired reservation with unknown cost from a confirmed interruption", () => {
+  for (const { observedStop, settled } of [{ observedStop: true, settled: true }, { observedStop: false, settled: true }, { observedStop: false, settled: false }]) {
+    const turn = {
+      id: "turn_stopped", state: observedStop ? "cancelled" : "failed", acceptedAt: "2026-12-09T00:00:00.000Z",
+      queuePosition: null, accounting: { state: "unknown" }, cancellation: { requested: true, observedStop, settled },
+    }
+    const markup = renderToStaticMarkup(createElement(WorkTurns, {
+      token: "test", conversation: "work:1", readRevision: 0, onRefresh: () => 0, selection: null,
+      work: { turns: [turn], slackConnected: false, activeTurnID: null, phase: "idle" },
+    }))
+    expect(markup).toContain(observedStop ? "Stop confirmed." : "Interruption unconfirmed.")
+    expect(markup).toContain(settled ? "Reservation closed. Cost unknown." : "Settlement pending.")
+    if (!settled) expect(markup).not.toContain("Cost unknown")
+    expect(markup).not.toContain("Usage settled")
+  }
+})
+
+test("Work identifies explicit operator closure without inventing a stop or a final cost", () => {
+  function render(state: string, failureReason?: string, observedStop = false) {
+    const turn = {
+      id: "closed", state: observedStop ? "cancelled" : "failed", failureReason,
+      acceptedAt: "2026-12-09T00:00:00.000Z", startedAt: "2026-12-09T00:01:00.000Z",
+      accounting: { state }, queuePosition: null, cancellation: { requested: true, observedStop, settled: true },
+    }
+    return renderToStaticMarkup(createElement(WorkTurns, {
+      token: "test", conversation: "work:1", readRevision: 0, onRefresh: () => 0, onResume: () => {}, selection: null,
+      work: { turns: [turn], slackConnected: false, activeTurnID: null, phase: "idle" },
+    }))
+  }
+  const closed = render("unknown", "operator_abandoned")
+  expect(closed).toMatch(/\boperator\b/i)
+  expect(closed).toContain("Reservation closed. Cost unknown.")
+  expect(closed).toContain("Interruption unconfirmed.")
+  expect(closed).not.toMatch(/operator_abandoned|interruption confirmed|Stop confirmed|Usage settled|billed|Resume work|Usage hold active/i)
+  const measured = render("settled")
+  expect(measured).toContain("Usage settled.")
+  expect(measured).not.toMatch(/Cost unknown|Resume work|Stop confirmed|operator/i)
+  expect(render("held")).toContain("Usage hold active")
+  expect(render("unknown")).toContain("Interruption unconfirmed.")
+  expect(render("unknown")).not.toMatch(/\boperator\b/i)
+  const stopped = render("unknown", undefined, true)
+  expect(stopped).toContain("Stop confirmed.")
+  expect(stopped).toContain("Resume work")
+  expect(stopped).not.toMatch(/\boperator\b/i)
+  expect(render("unknown", "quota_stopped", true)).not.toContain("A quota limit stopped this run.")
 })

@@ -13,7 +13,7 @@ import { StowWorkspaceCheckSource } from "../src/stow-workspace-check-source"
 import type { WorkspaceRepositoryBinding } from "../src/workspace-repository"
 import { verifyWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
 
-const credential = "privateimportfixturetoken2026"
+const credential = "gpx_" + "a".repeat(64)
 const selection = { repository: "https://github.com/fixture/private", baseBranch: "main", workingBranch: "aboiteau/import" }
 const uuid = () => randomUUID()
 const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null", GIT_ALLOW_PROTOCOL: "file:https" }
@@ -162,6 +162,33 @@ function prepareHost(root: string, fixture: Awaited<ReturnType<typeof makeGitFix
   return { workspace, stateRoot, runDir, binding, host }
 }
 
+describe("managed Stow blob conflicts", () => {
+  test("reuses verified identical content across distinct paths and file modes", async () => {
+    const shared = new Map<string, Uint8Array>()
+    const { api, read } = stowProcess(shared)
+    const revisionID = uuid(), data = Uint8Array.of(0, 255)
+    const files = [{ path: "one", data, executable: false }, { path: "two", data, executable: true }]
+    expect(await stowModule.createWorkspace(api, files, revisionID)).toMatchObject({ status: "committed", revisionID })
+    expect([...shared.keys()].filter(key => key.startsWith("workspace/blobs/"))).toHaveLength(1)
+    expect((await read(revisionID)).files).toMatchObject([{ path: "one", mode: 0o644, data }, { path: "two", mode: 0o755, data }])
+  })
+
+  test("refuses conflicting bytes and unrelated write failures before publishing a revision", async () => {
+    const data = Uint8Array.of(0, 255), files = [{ path: "one", data, executable: false }]
+    const key = "workspace/blobs/" + createHash("sha256").update(data).digest("hex")
+    const shared = new Map([[key, Uint8Array.of(255, 0)]])
+    const { api } = stowProcess(shared)
+    await expect(stowModule.createWorkspace(api, files, uuid())).rejects.toThrow("immutable blob key contains different bytes")
+    shared.set(key, data)
+    const unavailable: StowAPI = { ...api, async put(name, bytes, options) {
+      if (name === key) throw new Error("storage unavailable")
+      await api.put(name, bytes, options)
+    } }
+    await expect(stowModule.createWorkspace(unavailable, files, uuid())).rejects.toThrow("storage unavailable")
+    expect([...shared.keys()]).toEqual([key])
+  })
+})
+
 describe("authenticated private Git import into Stow", () => {
   test("materializes through the repository controller and restores the named Stow base after restart", async () => {
     const root = mkdtempSync(join(tmpdir(), "aboiteau-private-import-")), fixture = await makeGitFixture(root)
@@ -219,18 +246,24 @@ describe("authenticated private Git import into Stow", () => {
     }
   })
 
-  test("rejects the wrong credential before materialization or Stow head publication", async () => {
+  test("rejects a non-matching gpx grant at the loopback proxy before Stow head publication", async () => {
     const root = mkdtempSync(join(tmpdir(), "aboiteau-private-import-denied-")), fixture = await makeGitFixture(root)
     const shared = new Map<string, Uint8Array>()
     let writes = 0
     try {
-      const wrongCredential = "wrongprivateimporttoken2026"
+      const wrongCredential = "gpx_" + "b".repeat(64)
+      // The old direct GitHub Basic header is refused by the loopback proxy.
+      const old = await fetch(fixture.url + "/info/refs?service=git-upload-pack", {
+        headers: { authorization: `Basic ${Buffer.from("x-access-token:real-github-token").toString("base64")}` },
+      })
+      expect(old.status).toBe(401)
       const host = prepareHost(root, fixture, wrongCredential)
       const store = stowProcess(shared)
       await expect(importWorkspaceRepository({ host: host.host, workspace: host.workspace, store: {
         ...store.store,
         create: async (files, candidateRevisionID) => { writes++; return store.store.create(files, candidateRevisionID) },
       } })).rejects.toThrow()
+      // The loopback proxy accepts only the issued gpx_ grant; the old direct GitHub header is refused.
       expect(fixture.counts().rejected).toBeGreaterThan(0)
       expect(writes).toBe(0)
       expect(await import("node:fs/promises").then(fs => fs.readdir(host.workspace))).toEqual([".stow"])

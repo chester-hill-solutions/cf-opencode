@@ -24,9 +24,7 @@ interface RouteContext { request: Request; access: AccessPlan; actor: ActorCall;
 
 function collectorEnv(env: Env) {
   return {
-    collectorToken: env.CHECK_COLLECTOR_TOKEN,
-    apiToken: env.API_TOKEN,
-    mcpToken: env.MCP_TOKEN,
+    collectorToken: env.CHECK_COLLECTOR_TOKEN === env.OPERATOR_TOKEN ? undefined : env.CHECK_COLLECTOR_TOKEN,
     collectorID: env.CHECK_COLLECTOR_ID,
     imageID: env.CHECK_RUNNER_IMAGE_ID,
     setupImageID: env.CHECK_SETUP_IMAGE_ID,
@@ -81,8 +79,11 @@ async function forwardSetupReport(env: Env, key: string, report: WorkspaceOfflin
 }
 
 async function handleOfflineSetupReport(request: Request, env: Env, rawKey: string): Promise<Response> {
+  // Offline intake authenticates before reporting a misconfigured collector.
+  // Blood's apiToken field needs only the alias, never a distinct operator token.
+  const collectorToken = env.CHECK_COLLECTOR_TOKEN
   const plan = backend.workspaceCheckCollectorOfflinePlan({
-    env: collectorEnv(env),
+    env: { ...collectorEnv(env), collectorToken, apiToken: collectorToken === env.OPERATOR_TOKEN ? collectorToken : undefined },
     authorization: request.headers.get("authorization") ?? "",
     method: request.method,
     rawKey,

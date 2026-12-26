@@ -1,28 +1,69 @@
-import { manageProviderKeys } from "./provider-channel/keys"
+import { githubCodePath, githubStartPath } from "./agent-github-contract"
+import { githubConsentDecisionPath, githubConsentPath } from "./agent-credential-consent"
+import { agentCredentialConsentRoute } from "./agent-credential-consent-route"
+import { objectiveRoute } from "./objective-route"
+import { recentRequestRoute } from "./recent-request-route"
+import { agentGithub, githubConnectionPath, githubPermission } from "./agent-github"
+import { browserAccess } from "./blood/api-browser-agent-access"
+import { browserWork as work } from "./blood/api-browser-work-scope"
+import { keyPath, manageProviderKeys } from "./provider-channel/keys"
 import { teamRoute, slackRoute } from "./workspace-team-route"
 import { agentNameRoute } from "./agent-name-route"
 import { agentAutomations } from "./agent-automations"
 import { webhookManagement } from "./automation-webhook-route"
 import { agentProviderRoute, saveWithLiveModel } from "./agent-provider-route"
-import { activeBrowserAgent } from "./browser-agent-access"
+import { workspaceRequest, type WorkspaceRequest } from "./workspace-request"
+import { authorizeWorkspace, can, type AuthorizedWorkspace } from "./workspace-authorization"
 import type { AuthActor } from "./auth-session"
-import { PINNED_STARTS_HEADER } from "./agent-preferences"
-import { browserAccess } from "./blood/api-browser-agent-access"
-import { browserWork as work, type WorkRoute } from "./blood/api-browser-work-scope"
+import { AGENT_PREFERENCES_PATH, PINNED_STARTS_HEADER } from "./agent-preferences"
+import type { BrowserQuestionAccess } from "./questions"
+import { isBranchConversation, KEY_PATTERN, safeDecode } from "./conversation-key"
 import type { Env } from "./env"
 import { readBoundedJsonResponse } from "./http-json"
-import { agentKeyPrefix, type AgentRef } from "./tenancy"
+import { agentKeyPrefix, parseConversationKey, type AgentRef } from "./tenancy"
 import { agentSettingsName } from "./vault"
 import { branchReference, parseWorkspaceRepositoryBinding } from "./workspace-repository"
 import { settingsDo } from "./worker-routes"
+import { limitsRoute } from "./quota-limits-route"
 
 type BrowserActor = Extract<AuthActor, { kind: "session" }>
+const recentOperation = "GET /api/recent-requests"
+const limitsOperation = "GET /api/limits"
 const { headers: noStore, sessionHeader, scopeHeader } = browserAccess.controls
 const plans = work.controls
 function failure({ error, status }: typeof plans.denied) {
   return Response.json({ error }, { status, headers: noStore })
 }
 const unavailable = () => failure(plans.unavailable)
+const denied = () => failure(plans.denied)
+
+const browserPaths: Readonly<Record<string, readonly RegExp[]>> = {
+  GET: [
+    /^$/, /^(?:context|events|questions)$/, /^turns(?:\/[^/]+(?:\/reply)?)?$/,
+    /^workspace\/(?:profile|discard|repository|preflight|sync|publish|automation)$/,
+    /^workspace\/review(?:\/(?:changes|patch|summary|source-checkpoint\/patch))?$/,
+  ],
+  POST: [
+    /^messages(?:\/replay)?$/, /^questions\/[^/]+$/, /^turns\/[^/]+\/cancel$/,
+    /^workspace\/(?:checks|discard|sync|publish|review\/(?:restore|github-ci))$/,
+    /^workspace\/automation\/(?:preview|run|github\/preview|slack-destination\/verify)$/,
+  ],
+  DELETE: [/^workspace\/automation$/],
+  PUT: [/^workspace\/(?:automation|profile|repository|sync)$/],
+}
+
+function isAgentKey(key: string, agent: AgentRef): boolean {
+  const parsed = parseConversationKey(key)
+  return KEY_PATTERN.test(key) && parsed?.tenantID === agent.tenantID && parsed.agentID === agent.agentID && key.length > agentKeyPrefix(agent).length
+}
+
+function scopedConversation(request: Request, parts: string[], agent: AgentRef): boolean {
+  if (parts[0] !== "api" || parts[1] !== "conversations" || !parts[2]) return false
+  const key = safeDecode(parts[2])
+  if (parts[3] === "questions" && isBranchConversation(key)) return false
+  const allowed = browserPaths[request.method]
+  return Boolean(key && isAgentKey(key, agent) && allowed?.some(pattern => pattern.test(parts.slice(3).join("/"))))
+}
 
 function registryItem(value: unknown, agent: AgentRef) {
   if (!value || typeof value !== "object") return []
@@ -59,20 +100,13 @@ async function scopedRegistry(env: Env, agent: AgentRef): Promise<Response> {
     { headers: noStore })
 }
 
-async function scopedUsage(env: Env, agent: AgentRef): Promise<Response> {
-  const settings = env.SETTINGS.getByName(agentSettingsName(agent))
-  const [usage, config] = await Promise.all([settings.fetch("https://settings/usage/today"), settings.fetch("https://settings/get")])
-  if (!usage.ok || !config.ok) return unavailable()
-  const [totals, { dailyBudgetUSD }] = await Promise.all([usage.json<Record<string, unknown>>(), config.json<{ dailyBudgetUSD?: number }>()])
-  return Response.json({ ...totals, budgetUSD: dailyBudgetUSD ?? plans.budgetUSD }, { headers: noStore })
-}
-
-async function scopedPreferences(request: Request, env: Env, agent: AgentRef, route: "preferences" | "save"): Promise<Response> {
+async function scopedPreferences(request: Request, env: Env, { agent, features }: WorkspaceRequest): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "PUT") return denied()
   const settings = env.SETTINGS.getByName(agentSettingsName(agent))
   const target = "https://settings/preferences"
-  if (route === "preferences") {
+  if (request.method === "GET") {
     const current = await settings.fetch(target)
-    if (env.WORKSPACE_PINNED_STARTS !== "true") return current
+    if (!features.pinnedStarts) return current
     const response = new Response(current.body, current)
     response.headers.set(PINNED_STARTS_HEADER, "1")
     return response
@@ -84,65 +118,145 @@ async function scopedPreferences(request: Request, env: Env, agent: AgentRef, ro
 }
 
 /** Only an explicitly allowed browser operation may reach the existing Work table. */
-export async function browserWorkBoundary(request: Request, env: Env, url: URL, actor: AuthActor): Promise<Response | undefined> {
-  if (actor.kind === "bearer") return undefined
-  const { method } = request
-  const { pathname } = url
+export async function browserWorkBoundary(request: Request, env: Env, url: URL, actor: AuthActor): Promise<Response | BrowserQuestionAccess | undefined> {
+  if (actor.kind !== "session") return request.method + " " + url.pathname === recentOperation ? denied() : undefined
   try {
-    const selection = await activeBrowserAgent(request, env, actor)
-    if (selection instanceof Response) return selection
-    const { active: agent, agentScope } = selection
-    const route = work.route(method, pathname, selection, sameTenant(actor, agent))
-    if (route === "pass") return undefined
-    if (!agent) return failure(plans.denied)
-    if (route === "slack") return slackRoute(request, env, actor.userID, agent).catch(unavailable)
-    if (route === "team") return teamRoute(request, env, actor.userID, agent).catch(unavailable)
-    const delegated = await delegatedAction(route, env, agent)
-    if (delegated) return delegated
-    return scopedAction({ route, request, env, url, actor, agent, agentScope })
+    const workspace = await authorizeWorkspace(request, env, actor)
+    if (workspace instanceof Response) return workspace
+    return await browserWorkspaceAction(request, env, url, { actor, workspace: workspaceRequest(env, workspace) })
   } catch { return unavailable() }
 }
 
-async function delegatedAction(route: WorkRoute, env: Env, agent: AgentRef) {
-  if (route !== "admin") return
+type BrowserScope = { actor: BrowserActor; workspace: WorkspaceRequest }
+
+function slackAccessAction(request: Request, env: Env, url: URL, { actor, workspace }: BrowserScope): Promise<Response> | Response | undefined {
+  if (url.pathname !== "/api/agent/slack-access") return undefined
+  if (!can(workspace, "slack.manage")) return request.method === "GET"
+    ? Response.json({ role: "restricted" }, { headers: noStore }) : denied()
+  return slackRoute(request, env, actor.userID, workspace.agent)
+}
+
+function quotaReadAction(request: Request, env: Env, url: URL, scope: BrowserScope): Promise<Response> | undefined {
+  const operation = request.method + " " + url.pathname
+  if (operation !== "GET /api/usage" && operation !== limitsOperation) return undefined
+  if (!can(scope.workspace, "usage.read")) return Promise.resolve(denied())
+  return operation === limitsOperation
+    ? limitsRoute(env, url, scope.actor)
+    : scope.workspace.pricing.usage(url)
+}
+
+function browserWorkspaceAction(request: Request, env: Env, url: URL, scope: BrowserScope) {
+  const { actor, workspace } = scope
+  const { agent } = workspace
+  const operation = request.method + " " + url.pathname
+  if (operation === "GET /api/models") return undefined
+  const slack = slackAccessAction(request, env, url, scope)
+  if (slack) return slack
+  // Invitations and team edits are authorized in the serialized directory.
+  // A recipient can preview and join without already being a member.
+  if (url.pathname.startsWith("/api/workspace/")) return teamRoute(request, env, actor.userID, agent)
+  if (operation === "GET /api/conversations") return can(workspace, "work.use") ? scopedRegistry(env, agent) : denied()
+  const quota = quotaReadAction(request, env, url, scope)
+  if (quota) return quota
+  return scopedAction({ request, env, url, actor, workspace, operation })
+}
+
+async function adminName(env: Env, agent: AgentRef) {
   const row = await env.TENANCY?.prepare("SELECT name FROM agents WHERE id=?1 AND tenant_id=?2")
     .bind(agent.agentID, agent.tenantID).first<{ name: string }>()
   if (!row) return unavailable()
   return Response.json({ name: row.name, ...plans.admin }, { headers: noStore })
 }
 
-function sameTenant(actor: BrowserActor, agent: AgentRef | null) {
-  return Boolean(agent && actor.binding?.tenantID === agent.tenantID)
-}
-
-interface Action {
-  route: WorkRoute; request: Request; env: Env; url: URL
-  actor: BrowserActor; agent: AgentRef; agentScope: string
-}
-
-function scopedAction(action: Action) {
-  const { route, request, env, agent } = action
-  switch (route) {
-    case "preferences":
-    case "save": return scopedPreferences(request, env, agent, route).catch(unavailable)
-    case "registry": return scopedRegistry(env, agent).catch(unavailable)
-    case "usage": return scopedUsage(env, agent).catch(unavailable)
-    case "snapshot": return new Response(null, { status: plans.snapshot, headers: noStore })
-    default: return agentAction(action)
+function scopedAction({ request, env, url, actor, workspace, operation }: {
+  request: Request; env: Env; url: URL; actor: BrowserActor; workspace: WorkspaceRequest; operation: string
+}) {
+  const { agent, agentScope } = workspace
+  if (url.pathname === keyPath) {
+    if (!can(workspace, "provider-keys.manage")) return denied()
+    return manageProviderKeys(request, env, actor, { agent, scope: agentScope })
   }
+  if (/^\/api\/conversations\/[^/]+\/workspace\/automation\/webhook$/.test(url.pathname)) {
+    if (!can(workspace, "webhooks.manage") || !matchesSelection(request, actor, agentScope)) return denied()
+    return webhookManagement(request, env, agent, actor.userID)
+  }
+  if (operation === "GET /api/agent/automations") {
+    return can(workspace, "automations.manage") ? agentAutomations(env, url, agent) : denied()
+  }
+  if (url.pathname.startsWith("/api/agent/")) return settingsAction(request, env, actor, workspace)
+  return workAction(request, env, url, { actor, workspace })
 }
 
-function agentAction({ route, request, env, url, actor, agent, agentScope }: Action) {
-  switch (route) {
-    case "keys": return manageProviderKeys(request, env, actor, { agent, scope: agentScope }).catch(unavailable)
-    case "name": return agentNameRoute(request, env, actor, agent)
-    case "webhook": {
-      const session = request.headers.get(sessionHeader) === actor.sessionID
-      if (!work.selected(session, session && request.headers.get(scopeHeader) === agentScope)) return failure(plans.denied)
-      return webhookManagement(request, env, agent, actor.userID).catch(unavailable)
-    }
-    case "automations": return agentAutomations(env, url, agent).catch(unavailable)
-    case "provider": return agentProviderRoute(request, env, agent, JSON.stringify([actor.userID, actor.sessionID, agentScope])).catch(unavailable)
-    default: return failure(plans.denied)
+function workAction(request: Request, env: Env, url: URL, { actor, workspace }: { actor: BrowserActor; workspace: AuthorizedWorkspace }) {
+  const { agent, agentScope } = workspace
+  if (request.method + " " + url.pathname === recentOperation) {
+    if (!can(workspace, "work.use") || !matchesSelection(request, actor, agentScope)) return denied()
+    return recentRequestRoute(request, env, { actor, workspace })
   }
+  if (url.pathname.startsWith("/api/objectives/")) {
+    if (!can(workspace, "work.use") || !matchesSelection(request, actor, agentScope)) return denied()
+    return objectiveRoute(request, env, agent, { userID: actor.userID, owner: workspace.role === "owner" })
+  }
+  return authorizedWork(request, url, actor, workspace)
+}
+
+function settingsAction(request: Request, env: Env, actor: BrowserActor, workspace: WorkspaceRequest) {
+  const { agent, role } = workspace
+  const { pathname } = new URL(request.url)
+  if (githubOperation(pathname, request.method)) return githubAction(request, env, actor, workspace)
+  if (/^\/api\/agent\/(models|integrations)(\/|$)/.test(pathname)) return providerAction(request, env, actor, workspace)
+  if (!can(workspace, "agent.configure")) return denied()
+  if (pathname === "/api/agent/name" && request.method === "GET") {
+    return role === "admin" ? adminName(env, agent) : agentNameRoute(request, env, actor, workspace)
+  }
+  if (/^\/api\/agent\/name(?:\/suggest)?$/.test(pathname)) {
+    return can(workspace, "agent.rename") ? agentNameRoute(request, env, actor, workspace) : denied()
+  }
+  if (pathname === AGENT_PREFERENCES_PATH) return scopedPreferences(request, env, workspace)
+  return denied()
+}
+
+function providerAction(request: Request, env: Env, actor: BrowserActor, workspace: AuthorizedWorkspace) {
+  const { agent, agentScope } = workspace
+  if (!can(workspace, request.method === "GET" ? "providers.read" : "providers.manage")) return denied()
+  return agentProviderRoute(request, env, agent, JSON.stringify([actor.userID, actor.sessionID, agentScope]))
+}
+
+function matchesSelection(request: Request, actor: BrowserActor, agentScope: string) {
+  const session = request.headers.get(sessionHeader) === actor.sessionID
+  return work.selected(session, session && request.headers.get(scopeHeader) === agentScope)
+}
+
+function authorizedWork(request: Request, url: URL, actor: BrowserActor, workspace: AuthorizedWorkspace): Response | BrowserQuestionAccess {
+  const { agent } = workspace
+  const parts = url.pathname.split("/").filter(Boolean)
+  if (!scopedConversation(request, parts, agent)) return denied()
+  const automation = parts[3] === "workspace" && parts[4] === "automation"
+  if (!can(workspace, automation ? "automations.manage" : "work.use")) return denied()
+  // A long-lived stream would outlive the access grant. Require a separately
+  // authorized snapshot for every shared-agent reply update.
+  if (parts[3] === "events" && actor.binding?.tenantID !== agent.tenantID) {
+    return new Response(null, { status: plans.snapshot, headers: noStore })
+  }
+  return can(workspace, "approvals.persist") ? "manager" : "work"
+}
+
+function githubConsentOperation(pathname: string, method: string) {
+  return (pathname === githubConsentPath && method === "GET") || (pathname === githubConsentDecisionPath && method === "POST")
+}
+
+function githubOperation(pathname: string, method: string) {
+  return pathname === githubConnectionPath || pathname === githubCodePath || (method === "POST" && pathname === githubStartPath) ||
+    githubConsentOperation(pathname, method)
+}
+
+function githubAction(request: Request, env: Env, actor: BrowserActor, workspace: AuthorizedWorkspace) {
+  if (!["GET", "POST", "PUT", "PATCH", "DELETE"].includes(request.method)) return denied()
+  const pathname = new URL(request.url).pathname
+  if (githubConsentOperation(pathname, request.method)) {
+    return matchesSelection(request, actor, workspace.agentScope) ? agentCredentialConsentRoute(request, env, actor, workspace) : denied()
+  }
+  const permission = githubPermission(pathname === githubStartPath ? "START" : request.method, pathname === githubCodePath ? "code" : "metadata")
+  if (!permission || !can(workspace, permission) || !matchesSelection(request, actor, workspace.agentScope)) return denied()
+  return agentGithub(request, env, actor, workspace)
 }

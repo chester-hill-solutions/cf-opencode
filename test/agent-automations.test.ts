@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it } from "vitest"
+import { beforeAll, beforeEach, describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { agentAutomations, type AgentAutomations } from "../src/agent-automations"
 import { AUTOMATION_PAGE_SIZE, pruneRecentConversations } from "../src/automation-index"
 import { conversationKey } from "../src/tenancy"
+import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 import type { AutomationStatus } from "../src/workspace-automation"
 
 const origin = "https://harness.test"
@@ -27,6 +28,11 @@ async function create(key = source, enabled = false) {
   const { rule } = await saved.json<AutomationStatus>()
   return { input, fence: { expectedRevision: rule?.revision, expectedRuleID: rule?.ruleID } }
 }
+
+beforeAll(async () => {
+  const token = await issueTestTenantKey(env, tenantKeyScope("one"), undefined, "agent automation fixture")
+  headers.authorization = "Bearer " + token
+})
 
 beforeEach(async () => {
   source = conversationKey(agent, "work-" + crypto.randomUUID())

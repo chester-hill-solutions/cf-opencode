@@ -1,10 +1,12 @@
-import { describe, expect, it } from "vitest"
+import type { ConversationScheduler } from "../src/conversation/scheduler"
+import { describe, expect, it, vi } from "vitest"
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import type { Conversation } from "../src/conversation"
 import type { ConversationState } from "../src/state"
+import { driveLegacyBootstrap, makeConversationJobsDue } from "./helpers/conversation-jobs"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 
-const settings = () => env.SETTINGS.getByName("global")
+const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 const stub = (key: string) => env.CONVERSATION.getByName(`C1:${key}`)
 const domainWakeIDs = ["turn:observe", "admission:retry", "checkpoint:retry", "recovery:wake"]
 
@@ -244,19 +246,143 @@ describe("Conversation Lifecycle startup recovery", () => {
       const calls: string[] = []
       const prompts = { count: 0 }
       instance.transport = runtimeProbe(calls, prompts)
-      runtime.storage.sql.exec(
-        "UPDATE cf_agents_jobs SET time = ?, running = 0, execution_started_at = NULL WHERE id = ? AND capability = ?",
-        Date.now(),
-        "legacy:bootstrap",
-        "conversation-jobs",
-      )
-      await instance.alarm()
+      await driveLegacyBootstrap(instance, runtime.storage)
       await waitForNoClaims(runtime.storage)
       return { domain: jobs(runtime.storage).filter((job) => domainWakeIDs.includes(job.id)), calls, prompts: prompts.count }
     })
     await reader?.cancel().catch(() => {})
     expect(afterDue.domain.some((job) => job.id === "turn:observe")).toBe(true)
     expect(afterDue.prompts).toBe(0)
+  })
+
+  it.each(["cancel", "replace", "epoch", "invalid", "marker", "early", "lost reply"])(
+    "fences a translated v1 bootstrap at delivery: %s", async fault => {
+      const conversation = stub("bootstrap-fence-" + fault.replace(" ", "-"))
+      const key = "lifecycleLegacyAlarmMigration"
+      const dueAt = Date.now() + 60_000
+      const calls: string[] = []
+      await runInDurableObject(conversation, async (_, { storage }) => {
+        await storage.put("state", { phase: "queued", seen: [], pending: {},
+          queue: [{ id: "original", source: "http", text: "offline", attempts: 0, enqueuedAt: 1, nextAttemptAt: dueAt + 90_000 }],
+        } satisfies ConversationState)
+        await storage.setAlarm(dueAt)
+      })
+      await evictDurableObject(conversation)
+      await runInDurableObject(conversation, async (instance, { storage }) => {
+        instance.transport = noRuntimeCalls(calls)
+        await (await instance.fetch(new Request("https://conversation/health"))).text()
+        const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+        const capability = scheduler.capability
+        const row = await waitForJob(storage, "legacy:bootstrap")
+        if (!row?.payload) throw new Error("missing bootstrap")
+        const marker = await storage.get<LegacyAlarmMarker>(key)
+        expect(marker).toEqual({ version: 1, scheduled: true, consumed: false, dueAt })
+        if (fault === "invalid") storage.sql.exec("UPDATE cf_agents_jobs SET payload = ? WHERE id = ?",
+          JSON.stringify({ ...JSON.parse(row.payload), unexpected: true }), row.id)
+        if (fault === "marker") await storage.put(key, { ...marker, extra: true })
+        const before = await storage.get(key)
+        const dispatch = capability.onJob.bind(capability)
+        const intercept = vi.spyOn(capability, "onJob").mockImplementationOnce(async context => {
+          expect(context.job.id).toBe("legacy:bootstrap")
+          if (fault === "cancel") await scheduler.cancel("legacy:bootstrap")
+          if (fault === "replace") await scheduler.schedule("legacy:bootstrap", dueAt + 90_000, { reason: "replacement" })
+          if (fault === "epoch") await storage.put("conversationJobEpoch", Number(await storage.get("conversationJobEpoch")) + 1)
+          const result = await dispatch(context)
+          if (fault === "lost reply") throw new Error("synthetic lost bootstrap reply")
+          return result
+        })
+        try {
+          if (fault === "early") {
+            await makeConversationJobsDue(storage, ["legacy:bootstrap"])
+            await instance.alarm()
+          } else await driveLegacyBootstrap(instance, storage)
+          expect(intercept).toHaveBeenCalledTimes(1)
+        } finally { intercept.mockRestore() }
+        await checkBootstrapRow(fault, capability, storage, dueAt)
+        if (fault !== "lost reply") {
+          expect(await storage.get(key)).toEqual(before)
+          expect(capability.has("admission:retry")).toBe(false)
+          return
+        }
+        expect(await storage.get(key)).toEqual({ ...marker, scheduled: false, consumed: true })
+        expect(capability.has("legacy:bootstrap")).toBe(false)
+        expect((await storage.get<ConversationState>("state"))?.lifecycleJobError).toBeUndefined()
+        expect(capability.getPayload("admission:retry")).toMatchObject({ queueID: "original", dueAt: dueAt + 90_000 })
+      })
+      if (fault === "lost reply") {
+        await evictDurableObject(conversation)
+        await runInDurableObject(conversation, async (instance, { storage }) => {
+          instance.transport = noRuntimeCalls(calls)
+          const before = jobs(storage)
+          await instance.alarm()
+          expect(jobs(storage)).toEqual(before)
+          expect(await storage.get(key)).toMatchObject({ scheduled: false, consumed: true })
+        })
+      }
+      expect(calls).toEqual([])
+    },
+  )
+
+  it("consumes a scheduled legacy alarm once after sealing, without rehydrating on restart or replay", async () => {
+    const conversation = stub("startup-sealed-legacy")
+    const reservation = "reservation-sealed-legacy"
+    const key = "lifecycleLegacyAlarmMigration"
+    const dueAt = Date.now() + 60_000
+    const calls: string[] = []
+    const before = await runInDurableObject(conversation, async (_instance, runtime) => {
+      const id = runtime.id.toString()
+      const state = await seedHeldState(runtime.storage, id, reservation, "ses_sealed_legacy")
+      await runtime.storage.setAlarm(dueAt)
+      expect(await runtime.storage.get(key)).toBeUndefined()
+      return { state, authority: await ledger(id, reservation) }
+    })
+
+    await evictDurableObject(conversation)
+    const scheduled = { version: 1, dueAt, scheduled: true, consumed: false }
+    await runInDurableObject(conversation, async (instance, { storage }) => {
+      instance.transport = noRuntimeCalls(calls)
+      expect((await instance.fetch(new Request("https://conversation/health"))).status).toBe(200)
+      const row = await waitForJob(storage, "legacy:bootstrap")
+      expect(row).toMatchObject({ time: dueAt, fn: "legacyBootstrap", capability: "conversation-jobs" })
+      expect(JSON.parse(row?.payload ?? "{}")).toMatchObject({
+        epoch: await storage.get("conversationJobEpoch"), dueAt, reason: "legacy-alarm-bootstrap",
+      })
+      expect(await storage.get(key)).toEqual(scheduled)
+      await storage.put("lifecycleJobsSealed", true)
+    })
+
+    const consumed = { ...scheduled, scheduled: false, consumed: true }
+    for (const replay of [false, true]) {
+      await evictDurableObject(conversation)
+      await runInDurableObject(conversation, async (instance, { storage, id }) => {
+        instance.transport = noRuntimeCalls(calls)
+        expect(await storage.get(key)).toEqual(replay ? consumed : scheduled)
+        // Observe both branches: the rehydrator itself also checks the seal,
+        // so an empty queue alone cannot prove it was never entered.
+        const scheduler = instance["scheduler"] as unknown as {
+          runLegacyAlarmBootstrap(): Promise<void>
+          rehydrateConversationJobs(): Promise<void>
+        }
+        const bootstrap = vi.spyOn(scheduler, "runLegacyAlarmBootstrap")
+        const rehydrate = vi.spyOn(scheduler, "rehydrateConversationJobs")
+        try {
+          if (replay) await instance.alarm()
+          else await driveLegacyBootstrap(instance, storage)
+          await waitForNoClaims(storage)
+          expect(bootstrap).toHaveBeenCalledTimes(replay ? 0 : 1)
+          expect(rehydrate).not.toHaveBeenCalled()
+        } finally {
+          bootstrap.mockRestore()
+          rehydrate.mockRestore()
+        }
+        expect(await storage.get(key)).toEqual(consumed)
+        expect(await storage.get("lifecycleJobsSealed")).toBe(true)
+        expect(jobs(storage)).toEqual([])
+        expect(await storage.get("state")).toEqual(before.state)
+        expect(await ledger(id.toString(), reservation)).toEqual(before.authority)
+        expect(calls).toEqual([])
+      })
+    }
   })
 
   it("bootstraps a legacy alarm-only delivery with null alarm once, then treats later heartbeat as ordinary", async () => {
@@ -452,3 +578,15 @@ describe("Conversation Lifecycle startup recovery", () => {
     expect(result.afterFirst).toBeDefined()
   }, 20_000)
 })
+
+async function checkBootstrapRow(
+  fault: string, capability: ConversationScheduler["capability"], storage: DurableObjectStorage, dueAt: number,
+) {
+  const pending = capability.getPayload("legacy:bootstrap")
+  if (fault === "invalid" || fault === "marker") {
+    expect(pending).toBeUndefined()
+    expect((await storage.get<ConversationState>("state"))?.lifecycleJobError?.kind).toBe("legacy:bootstrap")
+  }
+  if (fault === "early") expect(pending?.dueAt).toBe(dueAt)
+  if (fault === "replace") expect(pending?.reason).toBe("replacement")
+}

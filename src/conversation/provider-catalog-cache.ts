@@ -58,6 +58,7 @@ export class ProviderCatalogCache {
     const payload = result.payload as AttachedMetadata
     if (!command.owner || !result.cacheable) return payload
     if (result.key === null || result.expires === null) return payload
+    const key = result.key
     const entry: Entry = {
       owner: command.owner,
       revision: snapshot.revision,
@@ -65,11 +66,11 @@ export class ProviderCatalogCache {
       expires: result.expires,
       metadata,
     }
-    if (result.storeMemory) this.entries.set(result.key, entry)
-    else this.entries.delete(result.key)
+    if (result.storeMemory) this.entries.set(key, entry)
+    else this.entries.delete(key)
     if (this.storage) {
-      if (result.storeStorage) await this.storage.put(result.key, entry)
-      else await this.storage.delete(result.key)
+      if (result.storeStorage) await this.storage.put(key, entry)
+      else await this.storage.delete(key)
     }
     return result.payload as AttachedMetadata & { cache: { status: "live"; asOf: number } }
   }

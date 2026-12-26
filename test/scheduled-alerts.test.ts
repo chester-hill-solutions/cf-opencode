@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { env, runInDurableObject } from "cloudflare:test"
+import { env, runInDurableObject, SELF } from "cloudflare:test"
 import worker from "../src/index"
 import type { Env } from "../src/env"
 import { ALERT_SOURCE_LIMIT, AlertSourceLimitError } from "../src/alert-aggregation"
@@ -26,10 +26,7 @@ function tenancy(): TenancyDatabase {
 
 /** Strict: D1 bound, no explicit legacy window (the test config sets one). */
 const strictEnv = (extra: Partial<Env> = {}): Env =>
-  ({ ...env, TENANCY_MODE: undefined, ALERT_CHANNEL: "C_ALERTS", ESCALATION_CHANNEL: "C_ESCALATION", ...extra }) as unknown as Env
-/** Legacy: the global DO is the only source, exactly as the pre-tenancy cron. */
-const legacyEnv = (): Env => strictEnv({ TENANCY_MODE: "legacy" })
-
+  ({ ...env, ALERT_CHANNEL: "C_ALERTS", ESCALATION_CHANNEL: "C_ESCALATION", ...extra }) as unknown as Env
 async function reset(): Promise<void> {
   const db = tenancy()
   await db.prepare("DELETE FROM channel_bindings").bind().run()
@@ -176,18 +173,63 @@ describe("scheduled alert check", () => {
     expect(await storedMetrics()).toMatchObject({ "alert.source.failed": 2 })
   })
 
-  it("keeps the legacy global-DO result unchanged", async () => {
+  it("never falls back to the legacy global DO", async () => {
     await register(A)
     await seed(agentSettingsName(A), { metrics: { "turn.failed": 100 }, spendUSD: 99, budgetUSD: 1000 })
     await seed(GLOBAL, { metrics: { "turn.failed": 2 }, spendUSD: 3, budgetUSD: 10 })
     const posts = slackSpy()
 
-    const result = await runCheck(legacyEnv())
-    expect(result.body.alerts).toEqual([{ name: "turn.failed", message: "Failed turns: 2 today", value: 2, severity: "notice" }])
+    const result = await runCheck(strictEnv())
+    expect(result.body.alerts).toEqual([{ name: "turn.failed", message: "Failed turns: 100 today", value: 100, severity: "notice" }])
     expect(posts).toHaveLength(1)
-    expect(posts[0]?.text).toContain("Failed turns: 2 today")
-    expect(await marks()).toEqual({ "turn.failed": 2 })
+    expect(posts[0]?.text).toContain("Failed turns: 100 today")
+    expect(await marks()).toEqual({ "turn.failed": 100 })
     expect(await storedMetrics()).toEqual({ "turn.failed": 2 })
+  })
+
+  it("evaluates quota alerts without a request body across agent DOs and dedupes them", async () => {
+    await register(A)
+    await register(B)
+    await seed(agentSettingsName(A), {
+      metrics: {
+        "quota.rejected": 2, "quota.blocked": 1, "quota.stopped": 1,
+        "quota.storage_rejected": 1, "quota.lease.stop_failed": 1,
+      },
+    })
+    await seed(agentSettingsName(B), { metrics: { "quota.unavailable": 3 } })
+    const posts = slackSpy()
+
+    const first = await runCheck(strictEnv())
+    expect(first.status).toBe(200)
+    const severity = Object.fromEntries(first.body.alerts.map((alert) => [alert.name, (alert as { severity?: string }).severity]))
+    expect(severity).toMatchObject({
+      "quota.rejected": "notice",
+      "quota.blocked": "notice",
+      "quota.stopped": "escalation",
+      "quota.storage_rejected": "escalation",
+      "quota.lease.stop_failed": "escalation",
+      "quota.unavailable": "escalation",
+    })
+    expect(posts.filter((post) => post.channel === "C_ESCALATION")).toHaveLength(4)
+    expect(posts.filter((post) => post.channel === "C_ALERTS")).toHaveLength(2)
+
+    const listed = await SELF.fetch(`https://harness.test/api/alerts?date=${today()}`, {
+      headers: { authorization: "Bearer test-token" },
+    })
+    expect(listed.status).toBe(200)
+    const listedBody = await listed.json() as { alerts: Array<{ name: string }> }
+    expect(listedBody.alerts.map((alert) => alert.name)).toEqual(expect.arrayContaining(Object.keys(severity)))
+
+    const second = await runCheck(strictEnv())
+    expect(second.body.alerts).toEqual([])
+    expect(posts).toHaveLength(6)
+  })
+
+  it("evaluates the Settings DO alert route when no body is supplied", async () => {
+    await seed(GLOBAL, { metrics: { "quota.rejected": 1 } })
+    const response = await settings(GLOBAL).fetch("https://settings/alerts/check", { method: "POST" })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ alerts: [] })
   })
 
   it("fails visibly when the registry exceeds the fan-out cap", async () => {
@@ -224,7 +266,8 @@ describe("scheduled alert check", () => {
         try { return [JSON.parse(line) as { event?: string; error?: string }] } catch { return [] }
       })
       const escalation = events.find((entry) => entry.event === "alert.source.escalation_failed")
-      expect(escalation?.error).toBe("escalation channel unavailable")
+      expect(escalation).toMatchObject({ failed: 1 })
+      expect(lines.join(" ")).not.toContain("escalation channel unavailable")
     } finally {
       log.mockRestore()
     }

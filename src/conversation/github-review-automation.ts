@@ -1,8 +1,10 @@
 import type { Env } from "../env"
 import type { ConversationStore, AutomationScope } from "../state"
 import { readBoundedJsonResponse } from "../http-json"
-import { readCredential } from "../credential-read"
-import { GITHUB_TOKEN_KEY, conversationSettings } from "../vault"
+import { readGitHubCredential } from "../credential-read"
+import { DEFAULT_AGENT, conversationSettings } from "../vault"
+import { modelCredential } from "../provider-channel/keys"
+import { parseConversationKey } from "../tenancy"
 import { readGitHubReviewRepository } from "../github-review-source"
 import { deriveGitHubReviewWebhookSecret, githubReviewWebhookPath } from "../github-review-webhook"
 import { GitHubReviewAccounting, parseGitHubReviewProviderConfig } from "./github-review-accounting"
@@ -53,13 +55,13 @@ export class GitHubReviewAutomation {
   private readonly runner: GitHubReviewRunner
 
   constructor(private readonly options: AutomationOptions) {
-    const { env, id } = options
+    const { id } = options
     this.journal = new GitHubReviewJournal({ storage: options.storage, store: options.store, schedule: options.schedule, now: () => Date.now() })
     this.runner = new GitHubReviewRunner({
       conversationID: id, journal: this.journal,
       accounting: new GitHubReviewAccounting(id, { fetch: (input, init) => this.settings().fetch(input, init) }),
-      lock: options.lock, scope: () => this.scope(), token: () => this.token(),
-      configuration: () => this.providerConfig(), providerCredential: async () => env.PROVIDER_PROXY_API_KEY,
+      lock: options.lock, scope: () => this.scope(), token: repository => this.token(repository),
+      configuration: () => this.providerConfig(), providerCredential: () => this.providerCredential(),
       fetchProvider: (request) => fetch(request), now: () => Date.now(),
     })
   }
@@ -68,9 +70,15 @@ export class GitHubReviewAutomation {
     return parseGitHubReviewProviderConfig(this.options.env.GITHUB_REVIEW_PROVIDER)
   }
 
+  /** Per-agent provider credential from the vault; no deployment-wide fallback. */
+  private async providerCredential(): Promise<string | undefined> {
+    const agent = parseConversationKey(this.options.key()) ?? DEFAULT_AGENT
+    return (await modelCredential(this.options.env, agent))?.key
+  }
+
   private settings() { return conversationSettings(this.options.env, this.options.key()) }
 
-  private token() { return readCredential(this.settings(), GITHUB_TOKEN_KEY) }
+  private token(repository: string) { return readGitHubCredential(this.settings(), repository) }
 
   private async scope(): Promise<ReviewScope | undefined> {
     const scope = await this.options.scope()
@@ -152,7 +160,7 @@ export class GitHubReviewAutomation {
     const basis = backend.githubReviewAutomationRuleBasis(previous ?? null, scope)
     let repositoryID = basis.repositoryID
     if (repositoryID === null) {
-      repositoryID = (await readGitHubReviewRepository({ repository: scope.repository, token: await this.token() }).catch(() => null))?.repositoryID ?? null
+      repositoryID = (await readGitHubReviewRepository({ repository: scope.repository, token: await this.token(scope.repository) }).catch(() => null))?.repositoryID ?? null
     }
     if (!backend.githubReviewAutomationRepositoryGate(repositoryID)) return errorResponse("repository_unverified")
     const newRuleID = basis.ruleID === null ? crypto.randomUUID() : null
@@ -160,11 +168,12 @@ export class GitHubReviewAutomation {
   }
 
   private async available(): Promise<boolean> {
-    const { GITHUB_REVIEW_WEBHOOK_KEY: master, PROVIDER_PROXY_API_KEY: provider } = this.options.env
+    const { GITHUB_REVIEW_WEBHOOK_KEY: master } = this.options.env
     const key = this.options.key()
-    if (!backend.githubReviewAutomationAvailableCredentials(master ?? null, key ?? null, provider ?? null)) return false
-    if (!backend.githubReviewAutomationAvailableConfig(this.providerConfig() ?? null)) return false
     if (!master || !key) return false
+    const provider = await this.providerCredential()
+    if (!backend.githubReviewAutomationAvailableCredentials(master, key, provider ?? null)) return false
+    if (!backend.githubReviewAutomationAvailableConfig(this.providerConfig() ?? null)) return false
     return Boolean(await deriveGitHubReviewWebhookSecret(master, key, "00000000-0000-4000-8000-000000000000").catch(() => undefined))
   }
 

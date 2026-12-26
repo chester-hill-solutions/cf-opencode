@@ -42,7 +42,8 @@ function Picker({ data, start }: { data: AgentIntegration[]; start: Start }) {
   const active = providers.find(provider => provider.id === selected)
   const openCode = providers.find(provider => provider.id === "opencode")
   const account = openCode?.methods.find(method => method.type === "oauth")
-  if (!providers.length && data.some(provider => provider.connections.length)) return null
+  const connected = data.some(provider => provider.connections.length)
+  if (!providers.length && connected) return null
   if (!providers.length) return <p>No providers available. Ask your operator to check OpenCode.</p>
   return (
     <div className="provider-picker">
@@ -56,7 +57,7 @@ function Picker({ data, start }: { data: AgentIntegration[]; start: Start }) {
       <div className="provider-actions">
         {active && <ProviderMethods provider={active} start={start} />}
         {!active && openCode && account && (
-          <Button type="button" size="sm" variant="outline"
+          <Button type="button" variant={connected ? "outline" : "default"}
             onPress={() => start({ kind: "oauth", provider: openCode, method: account })}>
             Sign in to OpenCode
           </Button>
@@ -83,6 +84,9 @@ function Connections({ data, start }: { data: AgentIntegration[]; start: Start }
   return (
     <>
       {rows.length > 0 && <ul className="provider-list" aria-label="Agent connections">{rows}</ul>}
+      {!rows.length && data.some(provider => provider.methods.length) && (
+        <p className="connection-note">Connect a provider to see its models, then choose a default model below.</p>
+      )}
       <Picker data={data} start={start} />
     </>
   )

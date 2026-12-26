@@ -24,6 +24,7 @@ export interface MemoryPortRememberBodyInput {
 }
 
 export interface MemoryPortForgetBodyInput {
+  expectedId?: unknown
   scope?: unknown
   index?: unknown
   user?: unknown

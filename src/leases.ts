@@ -1,6 +1,8 @@
 /**
- * Container lease arithmetic, distinct from a credential lease. The Settings DO
- * owns the storage; blood/backend/leases.blood decides the outcome.
+ * Published pure container-lease arithmetic, distinct from a credential lease.
+ * The tenant/account quota authority (tenancy-quota.ts) now owns the atomic
+ * lease store and caps; this decision helper remains for pure policy checks.
+ * Blood implements the pure decision in blood/backend/leases.blood.
  */
 import { backend } from "./blood/backend"
 

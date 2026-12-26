@@ -2,7 +2,7 @@
 import { backend } from "../blood/backend"
 
 export const SESSION_OWNER_KEY = "conversation:session-owner"
-const EMBEDDED_MARKER = { schemaVersion: 1, owner: "embedded" } as const
+export const EMBEDDED_MARKER = { schemaVersion: 1, owner: "embedded" } as const
 
 type SessionOwnerMarker = typeof EMBEDDED_MARKER
 interface OwnerTransaction {

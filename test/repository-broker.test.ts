@@ -1,29 +1,26 @@
+import { prepareRepositoryBroker } from "../src/provider-channel/repository-broker"
+import { newTurn, publicTurn, turnDigest } from "../src/turns"
+import { ConversationStore } from "../src/state"
+import { ConversationDeliveryControls } from "../src/conversation/delivery-controls"
+import { WORK_RUN_TRANSFER_SOURCE_PATH } from "../src/work-run-transfer"
+import { cancelTurn, passiveReadRoute, turnStatusReceipt } from "../src/conversation/turn-replies"
 import { afterEach, beforeAll, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
+import { repositoryFixture, secret } from "./helpers/repository-fixture"
 // @ts-expect-error SQL file loaded as raw text by Vite.
 import migration from "../migrations/0002_auth_identity.sql?raw"
+import { exerciseSpend } from "./helpers/repository-spend"
+import { repositorySpend } from "../src/provider-channel/repository-spend"
 import { applyMigration } from "./helpers/tenancy-schema"
-import { ACCOUNTING_POLICY_ID } from "../src/accounting-policy"
-import { AgentProviderStore } from "../src/agent-provider-store"
-import { branchScope } from "../src/branch-grant"
-import { sha256Hex } from "../src/control-auth"
 import { hashOperatorQuiescence } from "../src/operator-reconciliation"
-import { prepareRepositoryBroker, confirmRepositoryBroker, repositoryBrokerRequest } from "../src/provider-channel/repository-broker"
-import type { RepositoryHost, RepositoryTurn } from "../src/provider-channel/repository-broker-authority"
 import { beginCall, readSession, recoverRepositoryCall, update } from "../src/provider-channel/repository-broker-calls"
 import { settleModel } from "../src/provider-channel/model"
-import { channelModel } from "../src/provider-channel/types"
 import { brokerConfig } from "../src/provider-proxy-config"
 import { agentSettingsName } from "../src/vault"
-import { ownerIdentity } from "../src/workspace-owner-identity"
 
 const actor = { tenantID: "repo", agentID: "runner" }
 const db = env.TENANCY as D1Database
 const settings = env.SETTINGS.getByName(agentSettingsName(actor))
-const image = "fixture@sha256:" + "a".repeat(64)
-const secret = 'synthetic-"upstream"-' + crypto.randomUUID()
-const origin = "http://provider.aboiteau/v1/chat/completions"
-const model = "openai/" + channelModel
 
 beforeAll(async () => {
   await applyMigration(db, migration)
@@ -33,87 +30,12 @@ beforeAll(async () => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
-async function authority() {
-  const owner = await ownerIdentity(env, actor)
-  const token = crypto.randomUUID()
-  if (!owner) throw new Error("owner required")
-  const expiresAt = Date.now() + 900_000
-  const repository = "https://github.com/example/synthetic"
-  const resource = { repository, runID: crypto.randomUUID(), slots: ["worker"], expectedBaseCommit: "a".repeat(40), baseBranch: "main" }
-  const bearer = { ...actor, ...resource, expiresAt: new Date(expiresAt).toISOString(), tokenSHA256: await sha256Hex(token) }
-  const target = (await branchScope(bearer)).branches[0]
-  if (!target) throw new Error("missing target")
-  const grant = {
-    actor, subjectID: owner.hash, policyRevision: "one", objectiveID: resource.runID, budgetUSD: 1,
-    expiresAt, revoked: false, audience: "repository-broker",
-  }
-  const intent = { objectiveID: grant.objectiveID, audience: grant.audience, slot: target.slot, taskID: "task", digest: "d".repeat(64) }
-  const current: RepositoryTurn = {
-    authorization: new Request("https://fixture.invalid", { headers: { authorization: "Bearer " + token } }),
-    snapshot: {
-      parent: { ...grant, ...resource, id: "parent", operations: ["dispatch"] },
-      grant: { ...grant, ...intent, id: "child", parentID: "parent", operations: ["dispatch"] },
-      policyRevision: "one", budget: { spentUSD: 0, reservedUSD: 0, requestedUSD: 0 },
-    },
-    intent: { ...intent, grantID: "child", operation: "dispatch" },
-    repository: { ...target.selection, bindingID: crypto.randomUUID(), status: "bound", schemaVersion: 1, baseCommit: resource.expectedBaseCommit },
-    key: target.key, turnID: "turn_synthetic",
-  }
-  return { current, bearer, token }
-}
-
-async function fixture(storage: RepositoryHost["storage"]) {
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({
-    choices: [{ message: { role: "assistant", content: "Done" }, finish_reason: "stop" }],
-    usage: { prompt_tokens: 9, completion_tokens: 2, total_tokens: 11 },
-  })))
+async function exercise(run: (context: Awaited<ReturnType<typeof repositoryFixture>>) => Promise<void>) {
   await runInDurableObject(settings, (_instance, state) => state.storage.deleteAll())
-  const store = new AgentProviderStore(settings, actor, env.VAULT_MASTER_KEY)
-  const save = async (key: string) => store.save(await store.load(), "openai", {
-    id: "cred_test", integrationID: "openai", active: true, label: "test", value: { type: "key", key },
-  })
-  await save(secret)
-  const { current, bearer, token } = await authority()
-  const body = JSON.stringify({ model, workspaceRepo: current.repository.repository, dailyBudgetUSD: 0.3 })
-  expect((await settings.fetch("https://settings/put", { method: "POST", body })).ok).toBe(true)
-  const labels: Record<string, string> = {}
-  const container = { running: false, inspect: async () => ({ image, labels }), interceptOutboundHttp: vi.fn(async () => {}) }
-  const host: RepositoryHost = {
-    env: { ...env, TENANCY: db, TENANCY_MODE: "strict", WORKSPACE_PINNED_STARTS: "true",
-      PROVIDER_CHANNEL_MODES: "brokered-agent", BRANCH_MCP_GRANTS: JSON.stringify([bearer]) },
-    storage, container, current: async () => current,
-  }
-  const intercept: Fetcher = {
-    fetch: async request => repositoryBrokerRequest(host, new Request(request)),
-    connect() { throw new Error("unexpected socket") },
-  }
-  const prepare = (pin = image) => prepareRepositoryBroker(host, pin, intercept)
-  const start = async () => {
-    const { startup, configure } = await prepare()
-    Object.assign(labels, startup.labels)
-    container.running = true
-    current.generation = crypto.randomUUID()
-    const confirm = (broker = "v1", workspaceRepository = configure.workspaceRepository) =>
-      confirmRepositoryBroker(host, Response.json({ ok: true, broker }), Response.json({
-        ok: true, opencodeGeneration: current.generation, workspaceRepository, accountingPolicy: ACCOUNTING_POLICY_ID,
-      }))
-    const call = (text = "hello", credential = configure.brokerToken, extra = {}) => intercept.fetch(new Request(origin, {
-      method: "POST", headers: { authorization: "Bearer " + credential, "content-type": "application/json", "x-secret": "untrusted" },
-      body: JSON.stringify({ model: channelModel, messages: [{ role: "user", content: text }], ...extra }),
-    }))
-    return { startup, configure, confirm, call }
-  }
-  return { host, container, current, labels, save, prepare, start, token, intercept }
+  return run(await repositoryFixture(actor))
 }
 
-async function exercise(run: (context: Awaited<ReturnType<typeof fixture>>) => Promise<void>) {
-  const stub = env.SETTINGS.getByName("repo-test:" + crypto.randomUUID())
-  const storage: RepositoryHost["storage"] = {
-    get: <T>(key: string) => runInDurableObject(stub, (_instance, ctx) => ctx.storage.get<T>(key)),
-    transaction: fn => runInDurableObject(stub, (_instance, ctx) => ctx.storage.transaction(fn)),
-  }
-  return run(await fixture(storage))
-}
+exerciseSpend(exercise, settings)
 
 it("constructs a fresh, network-disabled launch and exposes only a scoped model capability", () =>
   exercise(async ({ host, container, start, token, intercept }) => {
@@ -205,8 +127,8 @@ it("serializes duplicate submissions and closes the last-check revocation window
     expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0 })
   }))
 
-it("keeps an uncertain dispatch held until a matching reviewed Settings reconciliation", () =>
-  exercise(async ({ host, start }) => {
+it.each([false, true])("keeps an uncertain dispatch held until reviewed Settings reconciliation (unknown=%s)", unknown =>
+  exercise(async ({ host, start, stub, current }) => {
     const { call, confirm } = await start()
     await confirm()
     vi.mocked(fetch).mockRejectedValueOnce(new Error(secret))
@@ -215,6 +137,16 @@ it("keeps an uncertain dispatch held until a matching reviewed Settings reconcil
     const pending = await recoverRepositoryCall(host)
     if (!pending?.hold) throw new Error("expected hold")
     expect(pending.phase).toBe("uncertain")
+    const closure = () => runInDurableObject(stub(), async (_, ctx) => {
+      const turn = await new ConversationStore(ctx.storage).getTurn(current.turnID)
+      return turn && publicTurn(turn)
+    })
+    await runInDurableObject(stub(), async (_, ctx) => {
+      const store = new ConversationStore(ctx.storage)
+      await store.markTurnStopRequested(current.turnID)
+      await store.settleTurnRecord(current.turnID, true)
+    })
+    expect(await closure()).toMatchObject({ accounting: { state: "unknown" }, cancellation: { settled: false } })
     const { reservationID, conversationID, date } = pending.hold
     const sessionID = reservationID
     const route = "https://settings/usage/reconciliation"
@@ -228,16 +160,45 @@ it("keeps an uncertain dispatch held until a matching reviewed Settings reconcil
       quiescenceDigest: await hashOperatorQuiescence(quiescence), kind: "observed_actual", actualCostUSD: 0.01,
       input: 12, output: 5, assistantMessageID: "observed", evidenceReference: "fixture", evidenceSHA256: "a".repeat(64),
       operator: "tester", approvalReference: "synthetic-review",
+      ...(unknown && { kind: "acknowledged_unknown", usageDate: null, actualCostUSD: null, input: null, output: null,
+        assistantMessageID: undefined, acceptUnknownRisk: true }),
     }
     expect((await settings.fetch(route, { method: "POST", body: JSON.stringify(proposal) })).ok).toBe(true)
     expect(await recoverRepositoryCall(host)).toMatchObject({ phase: "reconciled", receiptID: proposal.receiptID })
+    expect(await closure()).toMatchObject({
+      accounting: { state: unknown ? "unknown" : "settled" }, cancellation: { settled: true, observedStop: false },
+    })
+    expect(await repositorySpend(host)).toMatchObject({
+      ledgerConfirmed: true, knownUSD: unknown ? 0 : 0.01, costUSD: unknown ? null : 0.01, overEnvelope: unknown ? null : false,
+      attempts: [{ receiptID: proposal.receiptID }],
+    })
     expect((await call("other")).status).toBe(403)
-    expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0, admittedUSD: 0.01 })
+    expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0, admittedUSD: unknown ? 0 : 0.01 })
     expect(fetch).toHaveBeenCalledTimes(1)
   }))
 
-it("recovers a lost settlement acknowledgement idempotently without repeating inference", () =>
-  exercise(async ({ host, start }) => {
+async function closedWorkStatus(stub: Awaited<ReturnType<typeof repositoryFixture>>["stub"], id: string) {
+  return runInDurableObject(stub(), async (_, ctx) => {
+    const store = new ConversationStore(ctx.storage)
+    await store.markTurnStopRequested(id)
+    await store.settleTurnRecord(id, true)
+    return (await turnStatusReceipt(store, id)).json()
+  })
+}
+
+it("keeps a pending admission distinct from a billable send during Work closure", () =>
+  exercise(async ({ host, start, stub, current }) => {
+    await (await start()).confirm()
+    await update(host, saved => saved.calls.push({ id: crypto.randomUUID(), digest: "c".repeat(64), phase: "reserving" }))
+    expect(await closedWorkStatus(stub, current.turnID)).toMatchObject({ turn: { cancellation: { settled: false } } })
+    expect(await repositorySpend(host)).toMatchObject({ costUSD: 0, ledgerConfirmed: false })
+    await recoverRepositoryCall(host)
+    expect(await closedWorkStatus(stub, current.turnID)).toMatchObject({ turn: { cancellation: { settled: true } } })
+    expect(fetch).not.toHaveBeenCalled()
+  }))
+
+it.each(["usage", "release"])("recovers a lost %s acknowledgement without repeating inference", stage =>
+  exercise(async ({ host, start, stub, current }) => {
     await (await start()).confirm()
     const session = await readSession(host)
     const hold = await beginCall(host, "c".repeat(64), session)
@@ -248,9 +209,20 @@ it("recovers a lost settlement acknowledgement idempotently without repeating in
       if (!call) throw new Error("Missing call")
       Object.assign(call, { phase: "settling", charge })
     })
-    await settleModel(host.env, actor, hold, charge)
+    if (stage === "release") await settleModel(host.env, actor, hold, charge)
+    else {
+      const data = { ...hold, ...charge, sourceID: hold.reservationID, sessionID: hold.reservationID }
+      expect((await settings.fetch("https://settings/usage", { method: "POST", body: JSON.stringify(data) })).ok).toBe(true)
+    }
+    expect(await repositorySpend(host)).toMatchObject({ ledgerConfirmed: false, unconfirmedReservationUSD: 0.266, costUSD: 0.01 })
+    expect(await closedWorkStatus(stub, current.turnID)).toMatchObject({ turn: {
+      cancellation: { settled: false }, accounting: { state: "unknown" },
+    } })
     expect((await recoverRepositoryCall(host))?.phase).toBe("settled")
     expect((await recoverRepositoryCall(host))?.phase).toBe("settled")
+    expect(await closedWorkStatus(stub, current.turnID)).toMatchObject({ turn: {
+      cancellation: { settled: true }, accounting: { state: "settled" },
+    } })
     expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0, admittedUSD: 0.01 })
     expect(fetch).not.toHaveBeenCalled()
   }))
@@ -265,10 +237,10 @@ it("aborts before admission on lost turn authority and before inference on daily
     expect((await readSession(host)).calls).toHaveLength(0)
     host.current = current
     expect((await settings.fetch("https://settings/usage/reserve", {
-      method: "POST", body: JSON.stringify({ reservationID: "sibling", conversationID: "other", costUSD: 0.1 }),
+      method: "POST", body: JSON.stringify({ reservationID: "sibling", conversationID: "other", costUSD: 0.8 }),
     })).ok).toBe(true)
     expect((await call()).status).toBe(429)
-    expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0.1 })
+    expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0.8 })
     expect(fetch).not.toHaveBeenCalled()
   }))
 
@@ -284,4 +256,137 @@ it("withholds a provider echo even when JSON escaping changes the synthetic cred
     expect(response.status).toBe(502)
     expect(await response.text()).toBe("")
     expect((await recoverRepositoryCall(host))?.phase).toBe("uncertain")
+  }))
+
+it("refuses to allocate a broker after cancellation, even with a current grant", () =>
+  exercise(async ({ stub, current, admit, host, intercept }) => {
+    await admit()
+    await runInDurableObject(stub(), async (_instance, ctx) => {
+      const store = new ConversationStore(ctx.storage)
+      expect(await store.markTurnStopRequested(current.turnID)).toBe(true)
+    })
+    await expect(prepareRepositoryBroker(host, "fixture@sha256:" + "a".repeat(64), intercept)).rejects.toThrow()
+    expect(fetch).not.toHaveBeenCalled()
+  }))
+
+it("refuses a stale grant after a different Work session replaces the same turn", () =>
+  exercise(async ({ stub, start }) => {
+    const { confirm, call } = await start()
+    await confirm()
+    await runInDurableObject(stub(), (_instance, ctx) =>
+      new ConversationStore(ctx.storage).patch({ sessionID: "ses_successor" }))
+    expect((await call()).status).toBe(403)
+    expect(fetch).not.toHaveBeenCalled()
+  }))
+
+it("rechecks cancellation at the provider effect boundary and sends nothing", () =>
+  exercise(async ({ host, stub, current, start }) => {
+    const { confirm, call } = await start()
+    await confirm()
+    const original = host.current
+    let stopped = false
+    host.current = async () => {
+      if (!stopped && (await readSession(host)).calls.length === 1) {
+        stopped = await runInDurableObject(stub(), (_instance, ctx) =>
+          new ConversationStore(ctx.storage).markTurnStopRequested(current.turnID))
+      }
+      return original()
+    }
+    expect((await call()).status).toBe(502)
+    expect(stopped).toBe(true)
+    expect(fetch).not.toHaveBeenCalled()
+    expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0 })
+  }))
+
+it.each([true, false])("rolls back a failed deferred stop but retains an ambiguous sent stop (warm=%s)", warm =>
+  exercise(async ({ stub, current, start, host }) => {
+    const { confirm, call } = await start()
+    await confirm()
+    await runInDurableObject(stub(), async (_instance, ctx) => {
+      const store = new ConversationStore(ctx.storage)
+      const controls = new ConversationDeliveryControls({
+        storage: ctx.storage, store, withLock: task => task(), runtimeAvailable: () => warm,
+        admitting: () => false, unavailable: async () => false, queueLimit: 10, steer: async () => {},
+        interrupt: async () => { throw new Error("lost acknowledgement") },
+        schedule: async () => { throw new Error("alarm unavailable") }, cancelAdmission: async () => {}, event: async () => {},
+      })
+      const cancel = () => cancelTurn(controls, current.turnID)
+      expect((await cancel()).status).toBe(warm ? 502 : 503)
+      const turn = await store.getTurn(current.turnID)
+      const intent = await ctx.storage.get("interruptIntent")
+      if (warm) {
+        expect((await cancel()).status).toBe(409)
+        expect(turn?.cancellation).toMatchObject({ requested: true, observedStop: false, settled: false })
+        expect(intent).toMatchObject({ status: "ambiguous" })
+      } else {
+        expect(turn?.cancellation).toBeUndefined()
+        expect(intent).toBeUndefined()
+      }
+    })
+    expect((await readSession(host)).stop).toBe(warm ? "requested" : undefined)
+    expect((await call()).status).toBe(warm ? 403 : 200)
+    expect(fetch).toHaveBeenCalledTimes(warm ? 0 : 1)
+  }))
+
+it("rejects a grant for a different checkout of the same branch", () =>
+  exercise(async ({ current, prepare }) => {
+    current.repository.bindingID = crypto.randomUUID()
+    await expect(prepare()).rejects.toThrow()
+    expect(fetch).not.toHaveBeenCalled()
+  }))
+
+it("keeps missing provider usage visible on an otherwise completed turn and refuses transfer", () =>
+  exercise(async ({ stub, current, start }) => {
+    const { confirm, call } = await start()
+    await confirm()
+    vi.mocked(fetch).mockRejectedValueOnce(new Error("unknown usage"))
+    expect((await call()).status).toBe(502)
+    const id = current.turnID
+    await runInDurableObject(stub(), async (_, ctx) => {
+      const store = new ConversationStore(ctx.storage)
+      await store.settleTurnRecord(id, false)
+      const status = await turnStatusReceipt(store, id)
+      expect(await status.json()).toMatchObject({ turn: {
+        state: "completed", accounting: { state: "unknown" }, cancellation: { requested: false },
+      } })
+      const unused = async () => { throw new Error("unexpected action") }
+      const result = await passiveReadRoute(new Request("https://conversation" + WORK_RUN_TRANSFER_SOURCE_PATH + id),
+        store, { cancel: unused, questions: unused, answer: unused })
+      expect(await result?.json()).toEqual({ error: "transfer_source_not_settled" })
+    })
+  }))
+
+it("refuses a running Work turn with no persisted coding admission", () =>
+  exercise(async ({ host, current, review, goal, intercept }) => {
+    // A matching order and a synthetic running turn alone used to suffice.
+    const { workOrder } = goal.record.current
+    const digest = await turnDigest({ delivery: "queue", text: workOrder.goal, workOrder })
+    const turn = newTurn({ delivery: "queue", state: "running", digest })
+    await host.storage.transaction(async txn => {
+      const store = new ConversationStore(txn)
+      await store.beginTurn({ ...turn, id: current.turnID, sessionID: review.sessionID }, { active: true, workOrder })
+      await store.patch({ phase: "running", sessionID: review.sessionID })
+    })
+    const prepared = prepareRepositoryBroker(host, "fixture@sha256:" + "a".repeat(64), intercept)
+    await expect(prepared.then(() => true)).rejects.toThrow()
+    expect(fetch).not.toHaveBeenCalled()
+  }))
+
+it("does not send when the durable stop wins after verification but before the dispatch claim", () =>
+  exercise(async ({ host, start, current, stub }) => {
+    const { confirm, call } = await start()
+    await confirm()
+    const transaction = host.storage.transaction
+    let stopped = false
+    host.storage.transaction = async task => {
+      if (!stopped && (await readSession(host)).calls.at(-1)?.phase === "uncertain") {
+        stopped = await runInDurableObject(stub(), (_, ctx) =>
+          new ConversationStore(ctx.storage).markTurnStopRequested(current.turnID))
+      }
+      return transaction(task)
+    }
+    expect((await call()).status).toBe(502)
+    expect(stopped).toBe(true)
+    expect(fetch).not.toHaveBeenCalled()
+    expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0 })
   }))

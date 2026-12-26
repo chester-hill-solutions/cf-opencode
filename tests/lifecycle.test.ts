@@ -46,6 +46,6 @@ describe("staleAction", () => {
 
   test("leaves idle and queued conversations alone", () => {
     expect(staleAction(state({ phase: "idle" }), now, false)).toBeUndefined()
-    expect(staleAction(state({ phase: "queued", queued: { text: "x", attempts: 1 } }), now, false)).toBeUndefined()
+    expect(staleAction(state({ phase: "queued", queue: [{ id: "q1", enqueuedAt: 1, source: "http", text: "x", attempts: 1 }] }), now, false)).toBeUndefined()
   })
 })

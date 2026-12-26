@@ -9,14 +9,16 @@ import { parseWorkspaceIdentity, parseWorkspaceReadiness, type WorkspaceReadines
 import { executeRepositoryAction, WorkspaceRepositoryHost } from "./workspace-repository"
 import { importWorkspaceRepository } from "./workspace-repository-import"
 import { stowWorkspaceRepositoryImportStore } from "./workspace-repository-import-stow"
+import type { WorkspaceObjectAPI } from "./runtime/stow/workspace.mjs"
 
 export interface WorkspaceRepositoryImportScope {
+  publisher?: WorkspaceObjectAPI
   workspace: string
   stateRoot: string
   runDir: string
   readiness: WorkspaceReadiness
   binding: WorkspaceRepositoryBinding
-  githubToken: () => string
+  authorization?: () => string
   perform?: (action: Parameters<typeof executeRepositoryAction>[0]) => ReturnType<typeof executeRepositoryAction>
 }
 
@@ -138,7 +140,7 @@ async function importForScope(input: ImportRequest, scope: WorkspaceRepositoryIm
     workspace: scope.workspace,
     stateRoot: scope.stateRoot,
     runDir: scope.runDir,
-    authorization: scope.githubToken,
+    ...(scope.authorization ? { authorization: scope.authorization } : {}),
     perform: action => scope.perform ? scope.perform(action) : executeRepositoryAction(action),
   })
   host.configure(scope.binding)
@@ -151,7 +153,7 @@ async function importForScope(input: ImportRequest, scope: WorkspaceRepositoryIm
   const imported = await importWorkspaceRepository({
     host,
     workspace: scope.workspace,
-    store: stowWorkspaceRepositoryImportStore(readiness),
+    store: stowWorkspaceRepositoryImportStore(readiness, scope.publisher),
   })
   return response(200, {
     schemaVersion: 1,

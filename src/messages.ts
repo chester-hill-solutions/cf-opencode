@@ -1,5 +1,6 @@
 /** Message-shape helpers shared by the reply pump and its tests. The parsing and selection run in blood/backend/messages.blood. */
 import { backend } from "./blood/backend"
+import type { TurnFailureJson } from "./blood/types"
 
 export interface MessageInfo {
   /** Stable message id; used to find the start of the current turn. */
@@ -14,7 +15,7 @@ export interface MessageInfo {
   time?: { created?: number; completed?: number }
   finish?: string
   /** Provider/runtime failure attached to a terminal `idle` message. */
-  error?: { type?: string; message?: string } | string
+  error?: { type?: string; name?: string; code?: string; reason?: string; message?: string } | string
   /** Spend for this step, when the runtime reports it. */
   cost?: number
   tokens?: { input?: number; output?: number }
@@ -35,20 +36,26 @@ function query(messages: MessageInfo[], afterID?: string, runStartedAt?: number,
   }
 }
 
-function projectFailure(result: {
-  present: boolean
-  message: string
-  at_present: boolean
-  at: number
-  id_present: boolean
-  id: string
-}): TurnFailure | undefined {
+function projectFailure(messages: MessageInfo[], start: number, result: TurnFailureJson): TurnFailure | undefined {
   if (!result.present) return undefined
+  const at = result.at_present ? result.at : undefined
+  const id = result.id_present ? result.id : undefined
+  const kind = selectedFailureKind(messages.slice(start), id, at)
   return {
+    ...(kind ? { kind } : {}),
     message: result.message,
-    ...(result.at_present ? { at: result.at } : {}),
-    ...(result.id_present ? { id: result.id } : {}),
+    ...(result.at_present ? { at } : {}),
+    ...(result.id_present ? { id } : {}),
   }
+}
+
+// Blood selects the last failing assistant before falling back to idle.
+// Match the selected message even when neither error has an ID.
+function selectedFailureKind(turn: MessageInfo[], id?: string, at?: number) {
+  const assistant = turn.filter(item => item.type === "assistant" && item.error).at(-1)
+  const source = assistant && assistant.id === id && assistant.time?.created === at
+    ? assistant : turn.filter(item => item.type === "idle" && item.error).at(-1)
+  return source?.error ? failureKindForError(source.error) : undefined
 }
 
 export interface TurnObservation {
@@ -87,7 +94,7 @@ export function observeTurnMessages(messages: MessageInfo[], options: ObserveTur
     start: result.start,
     reply: result.reply,
     settled: result.settled,
-    failure: projectFailure(result.failure),
+    failure: projectFailure(messages, result.start, result.failure),
     toolActivityAt: result.tool_activity_present ? result.tool_activity : undefined,
   }
 }
@@ -132,14 +139,113 @@ export function isSettled(messages: MessageInfo[], afterID?: string): boolean {
   return backend.isSettled(query(messages, afterID))
 }
 
+export type TurnFailureKind = "denied_tool" | "intentional_end" | "transient_interruption" | "failure"
+
 export interface TurnFailure {
   message: string
   /** Creation time of the failing message, for at-most-once delivery. */
   at?: number
   /** The failing message's id, so a retried step's error can be excluded. */
   id?: string
+  /**
+   * Structured kind derived from recognised runtime error payload tags. Legacy
+   * message-only payloads and unrecognised structured tags leave this absent
+   * and use the bounded text fallback.
+   */
+  kind?: TurnFailureKind
 }
 
+const TRANSIENT_TOKENS = new Set([
+  "interrupted", "transient", "unavailable", "restart", "restarted", "recycled", "overloaded",
+  "timeout", "timed_out", "aborted",
+])
+const TRANSIENT_REASON_TOKENS = new Set([
+  "shutdown", "runtime", "transient", "restart", "restarted", "interrupted", "unavailable",
+  "overloaded", "timeout",
+])
+const TRANSIENT_ACTIVITY = new Set([
+  "shutdown", "interrupted", "restart", "restarted", "recycled", "unavailable", "overloaded",
+  "timeout", "timed_out", "aborted",
+])
+const RUNTIME_CONTEXT = new Set(["runtime", "container", "provider", "stream", "session", "step", "execution"])
+const FAILURE_TOKENS = new Set([
+  "invalid", "unauthorized", "unauthorised", "forbidden", "billing", "quota", "credits", "credit",
+  "payment", "content_filter", "policy", "authentication", "credentials", "insufficient", "malformed",
+])
+const INTENTIONAL_TOKENS = new Set(["user", "client", "operator", "intentional"])
+const INTENTIONAL_REASON_TOKENS = new Set([
+  "user", "client", "operator", "stop", "stopped", "stopping", "cancel", "cancelled", "canceled",
+  "abort", "aborted", "intentional",
+])
+const DENIED_ACTIONS = new Set(["denied", "rejected", "declined", "forbidden"])
+const DENIED_TARGETS = new Set(["permission", "tool", "tools", "approval"])
+
+interface FailureTags {
+  reasonTokens: string[]
+  tokenized: string[][]
+  tokens: string[]
+}
+
+function structuredTokens(value: string): string[] {
+  return value
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+}
+
+function failureTags(error: NonNullable<MessageInfo["error"]>): FailureTags | undefined {
+  if (typeof error === "string") return undefined
+  const values = [error.type, error.name, error.code, error.reason]
+    .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+  if (!values.length) return undefined
+  const tokenized = values.map(structuredTokens).filter((parts) => parts.length > 0)
+  const reasonTokens = typeof error.reason === "string" ? structuredTokens(error.reason) : []
+  return { reasonTokens, tokenized, tokens: tokenized.flat() }
+}
+
+function hasAny(tokens: readonly string[], allowed: ReadonlySet<string>): boolean {
+  return tokens.some((token) => allowed.has(token))
+}
+
+function hasTokenPair(tokenized: readonly string[][], first: ReadonlySet<string>, second: ReadonlySet<string>): boolean {
+  return tokenized.some((parts) => hasAny(parts, first) && hasAny(parts, second))
+}
+
+function isIntentionalFailure(tags: FailureTags): boolean {
+  return hasAny(tags.tokens, INTENTIONAL_TOKENS) || hasAny(tags.reasonTokens, INTENTIONAL_REASON_TOKENS)
+}
+
+function isDeniedFailure(tags: FailureTags): boolean {
+  return hasTokenPair(tags.tokenized, DENIED_ACTIONS, DENIED_TARGETS)
+}
+
+function isTransientFailure(tags: FailureTags): boolean {
+  if (hasAny(tags.reasonTokens, TRANSIENT_REASON_TOKENS)) return true
+  if (hasAny(tags.tokens, TRANSIENT_TOKENS)) return true
+  if (hasTokenPair(tags.tokenized, RUNTIME_CONTEXT, TRANSIENT_ACTIVITY)) return true
+  if (hasTokenPair(tags.tokenized, new Set(["rate"]), new Set(["limit", "limited"]))) return true
+  return hasTokenPair(tags.tokenized, new Set(["container", "runtime"]), new Set(["stopped"]))
+}
+
+function isGenericFailure(tags: FailureTags): boolean {
+  if (hasAny(tags.tokens, FAILURE_TOKENS)) return true
+  if (hasTokenPair(tags.tokenized, new Set(["content"]), new Set(["filter"]))) return true
+  if (hasTokenPair(tags.tokenized, new Set(["model"]), new Set(["not", "unknown", "unavailable"]))) return true
+  return hasTokenPair(tags.tokenized, new Set(["not"]), new Set(["found"]))
+}
+
+/** Classify only explicit structured error tags; never infer intent from prose here. */
+function failureKindForError(error: NonNullable<MessageInfo["error"]>): TurnFailureKind | undefined {
+  const tags = failureTags(error)
+  if (!tags) return undefined
+  if (isIntentionalFailure(tags)) return "intentional_end"
+  if (isDeniedFailure(tags)) return "denied_tool"
+  if (isGenericFailure(tags)) return "failure"
+  if (isTransientFailure(tags)) return "transient_interruption"
+  return undefined
+}
 /**
  * A turn can also end without an assistant message: a provider that cannot
  * route the model (or a runtime fault) ends the session with a terminal `idle`
@@ -155,7 +261,9 @@ export function turnFailure(
   afterID?: string,
   runStartedAt?: number,
 ): TurnFailure | undefined {
-  return projectFailure(backend.turnFailure(query(messages, afterID, runStartedAt)))
+  const input = query(messages, afterID, runStartedAt)
+  const result = backend.turnFailure(input)
+  return result.present ? projectFailure(messages, backend.turnMessagesStart(input), result) : undefined
 }
 
 /** Stable identity for a failure, so a redelivered poll does not repeat it. */

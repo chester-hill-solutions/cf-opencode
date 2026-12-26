@@ -11,7 +11,7 @@ const plan = backend.slackInteractionPlan
 const config = plan("config", undefined)
 
 type Options = {
-  env: ActorEnv & Pick<Env, "TENANCY" | "TENANCY_MODE">
+  env: ActorEnv & Pick<Env, "TENANCY">
   dispatch(key: string, path: "/form" | "/permission", body: Record<string, unknown>): Promise<Response>
 }
 

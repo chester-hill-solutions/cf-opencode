@@ -1,3 +1,4 @@
+import { providerProxyBaseURL } from "./provider-proxy-base"
 import { channelModel } from "./provider-channel/types"
 import { config as proxy, providerEgressBackend } from "./blood/api-provider-egress"
 
@@ -25,7 +26,7 @@ export function providerProxyConfig(model: string, token: string): ProviderProxy
         name: proxy.providerName,
         package: proxy.providerPackage,
         settings: {
-          baseURL: `http://${proxy.host}/v1`,
+          baseURL: `${providerProxyBaseURL()}/v1`,
           apiKey: token,
         },
         models: {

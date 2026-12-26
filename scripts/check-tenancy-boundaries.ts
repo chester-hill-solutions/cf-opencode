@@ -118,13 +118,23 @@ const BOUNDARY_RULES: BoundaryRule[] = [
   {
     id: "account-state-literal",
     legacy: "legacyAccountSeed",
-    pattern: /backend\.legacyAccountStateKey\(\) as "account\/state\.tar\.gz"|\.legacyAccountStateKey\b|account\/state\.tar\.gz/g,
-    summary: "The legacy account seed path lives in tenancy.ts only.",
+    pattern: /backend\.legacyAccountStateKey\(\) as "account\/state\.tar\.gz"|\.legacyAccountStateKey\b|(?<!\/)account\/state\.tar\.gz/g,
+    summary: "The old unscoped seed may only be identified by the storage inventory.",
   },
 ]
 
 /** Sanctioned legacy sites. Every entry names why the fallback is still correct. */
 const LEGACY_ALLOWANCES: LegacyAllowance[] = [
+  {
+    legacy: "legacyAccountSeed",
+    description: "Identify the historical archive without routing new writes to it.",
+    sites: [
+      { file: "src/tenancy.ts", line: 'export const LEGACY_ACCOUNT_STATE_KEY = backend.legacyAccountStateKey() as "account/state.tar.gz"',
+        reason: "preserve the exported historical identifier" },
+      { file: "src/storage-inventory.ts", line: 'const LEGACY_SEED_KEY = "account/state.tar.gz"',
+        reason: "recognize an existing unscoped seed during inventory" },
+    ],
+  },
   {
     legacy: "legacySettings",
     description: "Pre-tenant surfaces that legitimately address the global Settings DO.",
@@ -269,9 +279,6 @@ function violation(match: LineMatch, file: string, detail: string): TenancyViola
 }
 
 function checkMatch(match: LineMatch, file: string, used: Set<LegacySite>): TenancyViolation | undefined {
-  // The literal is an erased public type. Only the Blood getter can supply the value.
-  if (match.rule.id === "account-state-literal" && file === "src/tenancy.ts" &&
-      match.line === 'export const LEGACY_ACCOUNT_STATE_KEY = backend.legacyAccountStateKey() as "account/state.tar.gz"') return
   // A shape rule proves the safe form itself: accountStateKey(seedAgent(...))
   // needs no line allowance, while a bare legacy call is always a violation.
   if (match.rule.requires) {
@@ -357,5 +364,4 @@ async function main(): Promise<void> {
   if (scan.violations.length) process.exitCode = 1
 }
 
-const entry = import.meta as ImportMeta & { main?: boolean }
-if (entry.main) await main()
+if (import.meta.main) await main()

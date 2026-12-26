@@ -1,17 +1,17 @@
 /**
  * Alert rules, kept pure so the scheduled check is testable without a DO.
- * Counter growth, the 80% budget threshold and severity routing run in
- * blood/backend/alerts.blood.
+ * Blood evaluates the original counters and budget. Quota counters follow
+ * the original counters and precede the budget notice.
  */
 import { backend } from "./blood/backend"
 
 export interface AlertInput {
-  metrics: Record<string, number>
-  spendUSD: number
-  budgetUSD: number
-  leases: { cap: number; active: number }
+  metrics?: Record<string, number>
+  spendUSD?: number
+  budgetUSD?: number
+  leases?: { cap: number; active: number }
   /** Highest counter (or spend) already alerted today, by alert name. */
-  marks: Record<string, number>
+  marks?: Record<string, number>
 }
 
 export interface Alert {
@@ -25,6 +25,24 @@ export interface Alert {
   severity: "escalation" | "notice"
 }
 
+const QUOTA_COUNTERS: Array<[string, string, Alert["severity"]]> = [
+  ["quota.rejected", "Quota/capacity refusals", "notice"],
+  ["quota.blocked", "Queued work blocked by quota", "notice"],
+  ["quota.stopped", "Containers stopped by quota", "escalation"],
+  ["quota.storage_rejected", "Storage quota refusals", "escalation"],
+  ["quota.unavailable", "Quota authority unavailable", "escalation"],
+  ["quota.lease.stop_failed", "Quota stop could not be confirmed", "escalation"],
+]
+
 export function evaluateAlerts(input: AlertInput): Alert[] {
-  return backend.evaluateAlerts(input)
+  const alerts = backend.evaluateAlerts(input)
+  const budget = alerts.at(-1)?.name === "budget" ? alerts.pop() : undefined
+  for (const [name, label, severity] of QUOTA_COUNTERS) {
+    const value = input.metrics?.[name] ?? 0
+    if (value > (input.marks?.[name] ?? 0)) {
+      alerts.push({ name, message: `${label}: ${value} today`, value, severity })
+    }
+  }
+  if (budget) alerts.push(budget)
+  return alerts
 }

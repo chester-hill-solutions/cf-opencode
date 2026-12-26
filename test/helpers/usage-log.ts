@@ -69,7 +69,7 @@ export function usageLogResponse(
   const appendAuxiliary = (afterAssistantMessageID?: string) => {
     for (let index = auxiliary.length - 1; index >= 0; index--) {
       const item = auxiliary[index]
-      if (item?.afterAssistantMessageID !== afterAssistantMessageID) continue
+      if (!item || item.afterAssistantMessageID !== afterAssistantMessageID) continue
       seq++
       items.push({
         id: item.id,

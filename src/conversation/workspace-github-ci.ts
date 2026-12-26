@@ -1,8 +1,9 @@
+import type { KeyValueStorage } from "../state"
 import { backend } from "../blood/backend"
-import { readCredential } from "../credential-read"
+import { readGitHubCredential } from "../credential-read"
 import { readGitHubWorkflowRuns } from "../github-workflow-runs"
 import type { ConversationStore } from "../state"
-import { GITHUB_TOKEN_KEY, type SettingsHandle } from "../vault"
+import type { SettingsHandle } from "../vault"
 import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER,
   type WorkspaceGitHubCIObservation, type WorkspaceGitHubCIReview } from "../workspace-github-ci"
 import { type WorkspaceRepositoryReceipt, WorkspaceRepositoryValidationError } from "../workspace-repository"
@@ -39,7 +40,7 @@ export class WorkspaceGitHubCI {
   private refreshing = false
 
   constructor(private readonly ports: {
-    storage: Pick<DurableObjectStorage, "get" | "put" | "delete">
+    storage: KeyValueStorage
     store: Pick<ConversationStore, "get">
     settings(): SettingsHandle | undefined
     head(binding: WorkspaceRepositoryReceipt): Promise<WorkspaceReviewHead | null>
@@ -101,7 +102,7 @@ export class WorkspaceGitHubCI {
 
   private async query({ binding, revision, settings }: RefreshScope): Promise<Response> {
     const { repositoryID, runs, truncated } = await readGitHubWorkflowRuns({ repository: binding.repository, commit: revision.commit,
-      token: await readCredential(settings, GITHUB_TOKEN_KEY) })
+      token: await readGitHubCredential(settings, binding.repository) })
     const observation: WorkspaceGitHubCIObservation = { commit: revision.commit, tree: revision.tree, runs, truncated, observedAt: Date.now() }
     return this.ports.admission(async () => {
       if (!sameBinding((await this.ports.store.get()).workspaceRepository, binding)) return errorResponse("changed")

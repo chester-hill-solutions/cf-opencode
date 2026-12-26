@@ -1,14 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import worker from "../src/index"
 import type { Env } from "../src/env"
 import { ConversationStore } from "../src/state"
-import { workspaceCheckObjectOID } from "../src/workspace-check-snapshot"
+import { checkedSource } from "./helpers/checked-source"
 import { parseWorkspaceCheckCollectorClaim, type WorkspaceCheckCollectorClaim } from "../src/workspace-check-dispatch"
 import type { WorkspaceCheckLocalReceipt } from "../src/workspace-check"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { newTurn } from "../src/turns"
 import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER, WORKSPACE_GITHUB_CI_PATH } from "../src/workspace-github-ci"
+import { defaultConversationKey, defaultTenantAuth, issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
+import { browserEnv, browserLogin, ensureMatrixSchema } from "./helpers/isolation-matrix"
+import { DEFAULT_AGENT } from "../src/vault"
 
 const token = "test-summary-collector-capability-0123456789"
 const collectorID = "22222222-2222-4222-8222-222222222222"
@@ -17,22 +20,7 @@ const channel = "SUMMARYTEST"
 const config = { CHECK_COLLECTOR_TOKEN: token, CHECK_COLLECTOR_ID: collectorID, CHECK_RUNNER_IMAGE_ID: imageID, CHECK_RUNNER_PLATFORM: "linux/amd64", CHECK_RUNNER_TIMEOUT_MS: "1000", CHECK_SLACK_CHANNEL_ID: channel }
 const auth = { authorization: "Bearer test-token" }
 const collectorAuth = { authorization: `Bearer ${token}`, "content-type": "application/json" }
-const encoder = new TextEncoder()
-const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes))
 const baseURL = (key: string) => `https://harness.test/api/conversations/${encodeURIComponent(key)}`
-
-async function checkedSource(content: string) {
-  const blob = encoder.encode(content), blobOID = await workspaceCheckObjectOID("blob", blob, "SHA-1")
-  const prefix = encoder.encode("100644 file.txt\0"), tree = new Uint8Array(prefix.length + 20)
-  const objectBytes = blobOID.match(/../g)
-  if (!objectBytes) throw new Error("Fixture blob ID is invalid")
-  tree.set(prefix); tree.set(Uint8Array.from(objectBytes, value => parseInt(value, 16)), prefix.length)
-  const treeOID = await workspaceCheckObjectOID("tree", tree, "SHA-1")
-  const commit = encoder.encode(`tree ${treeOID}\nauthor Fixture <f@example.invalid> 1 +0000\ncommitter Fixture <f@example.invalid> 1 +0000\n\nfixture\n`)
-  const commitOID = await workspaceCheckObjectOID("commit", commit, "SHA-1")
-  return { schemaVersion: 1, mode: "committed_only", worktreeChanges: "unverified", commit: commitOID, tree: treeOID,
-    objects: [{ oid: commitOID, type: "commit", contentBase64: b64(commit) }, { oid: treeOID, type: "tree", contentBase64: b64(tree) }, { oid: blobOID, type: "blob", contentBase64: b64(blob) }] }
-}
 
 function summaryURL(key: string, revision: { bindingID: string; base: string; commit: string; tree: string }, turnID?: string) {
   const query = new URLSearchParams(revision)
@@ -119,14 +107,25 @@ async function fixture(key: string) {
   return { ...seeded, get graph() { return seeded.getGraph() }, createReceipt }
 }
 
-beforeEach(async () => { await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, state) => state.storage.deleteAll()) })
+beforeAll(async () => { await ensureMatrixSchema() })
+
+beforeEach(async () => {
+  auth.authorization = (await defaultTenantAuth(env)).authorization
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, state) => state.storage.deleteAll())
+})
 afterEach(() => vi.restoreAllMocks())
 
-function ciReviewFixture(key: string, work: Awaited<ReturnType<typeof fixture>>) {
+async function ciReviewFixture(key: string, work: Awaited<ReturnType<typeof fixture>>) {
+  await ensureMatrixSchema()
+  const session = await browserLogin(DEFAULT_AGENT.tenantID, DEFAULT_AGENT.agentID)
+  const env = browserEnv()
+  const ctx = { waitUntil() {} } as unknown as ExecutionContext
+  const headers = () => session.headers()
+  const call = (path: string, init: RequestInit = {}) => worker.fetch(new Request(`https://harness.test${path}`, init), env, ctx)
   const revision = () => ({ bindingID: work.binding.bindingID, base: work.binding.baseCommit, commit: work.graph.commit, tree: work.graph.tree })
-  const refresh = () => SELF.fetch(`${baseURL(key)}${WORKSPACE_GITHUB_CI_PATH}?${new URLSearchParams(revision())}`, { method: "POST", headers: auth })
-  const review = () => SELF.fetch(`${baseURL(key)}/workspace/review`, { headers: auth }).then(response => response.json())
-  const summary = () => SELF.fetch(summaryURL(key, revision()), { headers: auth }).then(response => response.text())
+  const refresh = async () => call(`${baseURL(key).slice("https://harness.test".length)}${WORKSPACE_GITHUB_CI_PATH}?${new URLSearchParams(revision())}`, { method: "POST", headers: await headers() })
+  const review = async () => call(`${baseURL(key).slice("https://harness.test".length)}/workspace/review`, { headers: await headers() }).then(response => response.json())
+  const summary = async () => call(`${summaryURL(key, revision()).slice("https://harness.test".length)}`, { headers: await headers() }).then(response => response.text())
   return { refresh, review, summary }
 }
 
@@ -157,7 +156,7 @@ function githubRuns(...runs: ReturnType<typeof runFor>[]) {
 
 describe("exact retained GitHub Actions evidence", () => {
   it("moves the failing result to history, checks the corrected revision, and exports only its provider observation", async () => {
-    const key = `github-ci:${crypto.randomUUID()}`, f = await fixture(key), ci = ciReviewFixture(key, f)
+    const key = defaultConversationKey(`github-ci:${crypto.randomUUID()}`), f = await fixture(key), ci = await ciReviewFixture(key, f)
     const priorCommit = f.graph.commit, priorTree = f.graph.tree
     let outcome: "failure" | "success" = "failure", id = 420, attempt = 1
     let denied = false
@@ -193,7 +192,7 @@ describe("exact retained GitHub Actions evidence", () => {
   })
 
   it("refuses unrelated and raced evidence, then retains an honest empty observation", async () => {
-    const key = `github-ci-race:${crypto.randomUUID()}`, f = await fixture(key), ci = ciReviewFixture(key, f)
+    const key = defaultConversationKey(`github-ci-race:${crypto.randomUUID()}`), f = await fixture(key), ci = await ciReviewFixture(key, f)
     const upstream = mockGitHub(commit => githubRuns({ ...runFor(commit, 420, "success"), event: "pull_request" },
       { ...runFor(commit, 421, "success"), repository: { ...githubRepo, id: 9000 } }))
     expect((await ci.refresh()).status).toBe(503)
@@ -216,28 +215,29 @@ describe("exact retained GitHub Actions evidence", () => {
     })
   })
 
-  it("does not trust client-injected provider authority or cross the strict legacy scope", async () => {
-    const key = `github-ci-auth:${crypto.randomUUID()}`, f = await fixture(key), ci = ciReviewFixture(key, f)
+  it("does not trust client-injected provider authority", async () => {
+    const tenantID = `review-auth-${crypto.randomUUID().slice(0, 8)}`
+    const key = `tenant:${tenantID}:agent:agent-review:github-ci-auth:${crypto.randomUUID()}`
+    const f = await fixture(key)
     const upstream = mockGitHub(() => githubRuns())
-    const settings = { ...env, MCP_TOKEN: "ci-mcp-test" } as Env
-    const forged = { authorization: "Bearer ci-mcp-test", [WORKSPACE_GITHUB_CI_AUTHORITY_HEADER]: "1" }
+    const token = await issueTestTenantKey(env, tenantKeyScope(tenantID, "agent-review"), ["conversations:read"], "provider authority fixture")
+    const forged = { authorization: `Bearer ${token}`, [WORKSPACE_GITHUB_CI_AUTHORITY_HEADER]: "1" }
     const context = { waitUntil() {} } as unknown as ExecutionContext
     const tuple = new URLSearchParams({ bindingID: f.binding.bindingID, base: f.binding.baseCommit, commit: f.graph.commit, tree: f.graph.tree })
-    const attempt = await worker.fetch(new Request(`${baseURL(key)}${WORKSPACE_GITHUB_CI_PATH}?${tuple}`, { method: "POST", headers: forged }), settings, context)
+    const attempt = await worker.fetch(new Request(`${baseURL(key)}${WORKSPACE_GITHUB_CI_PATH}?${tuple}`, { method: "POST", headers: forged }), env, context)
     expect(attempt.status).toBe(403)
-    const read = await worker.fetch(new Request(`${baseURL(key)}/workspace/review`, { headers: forged }), settings, context)
+    const read = await worker.fetch(new Request(`${baseURL(key)}/workspace/review`, { headers: forged }), env, context)
     expect(read.status).toBe(200)
-    expect(await read.json()).not.toHaveProperty("githubCI")
-    await runInDurableObject(env.CONVERSATION.getByName(key), instance => { Object.assign(Reflect.get(instance, "env"), { TENANCY_MODE: "strict" }) })
-    expect((await ci.refresh()).status).toBe(403)
-    expect(await ci.review()).not.toHaveProperty("githubCI")
+    const body = await read.json() as { githubCI?: { current?: string; observations?: unknown[] } }
+    expect(body.githubCI?.observations ?? []).toEqual([])
+    expect(JSON.stringify(body)).not.toContain("UPSTREAM")
     expect(upstream).not.toHaveBeenCalled()
   })
 })
 
 describe("workspace review plaintext summary", () => {
   it("exports only the exact current receipt and selected Work order without mutating state", async () => {
-    const key = `review-summary:${crypto.randomUUID()}`, f = await fixture(key)
+    const key = defaultConversationKey(`review-summary:${crypto.randomUUID()}`), f = await fixture(key)
     const olderRequestID = await f.createReceipt("older-summary-check", "test/older.test.ts")
     await f.changeHead("new exact current source\n")
     const currentRequestID = await f.createReceipt("current-summary-check", "test/current.test.ts")
@@ -282,7 +282,7 @@ describe("workspace review plaintext summary", () => {
   })
 
   it("refuses a moved-during-read, stale and cold revision without an attachment", async () => {
-    const key = `review-summary-stale:${crypto.randomUUID()}`, f = await fixture(key)
+    const key = defaultConversationKey(`review-summary-stale:${crypto.randomUUID()}`), f = await fixture(key)
     await f.createReceipt("summary-stale-check", "test/stale.test.ts")
     const revision = { bindingID: f.binding.bindingID, base: f.binding.baseCommit, commit: f.graph.commit, tree: f.graph.tree }
     const url = summaryURL(key, revision)

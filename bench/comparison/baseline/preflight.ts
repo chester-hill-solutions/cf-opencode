@@ -1,11 +1,10 @@
 import { resolve } from "node:path"
 import { QUALIFICATION_ARTIFACT } from "../../../scripts/native-storage-qualification/artifact"
+import { bundleOracle, oracleModule } from "../qualification"
 import { protocolDigest } from "../prepare"
 
 const root=resolve(import.meta.dir,"../../.."), output=resolve(root,".wrangler/comparison-preflight")
-const oracle=await Bun.build({entrypoints:[resolve(import.meta.dir,"../oracle.ts")],target:"bun",minify:false})
-if(!oracle.success || oracle.outputs.length!==1)throw new Error("trusted oracle bundling failed")
-await Bun.write(resolve(output,"oracle-source.ts"),`export const TRUSTED_ORACLE = ${JSON.stringify(await oracle.outputs[0]!.text())}\n`)
+await Bun.write(resolve(output,"oracle-source.ts"), oracleModule(await bundleOracle()))
 const config=JSON.parse((await Bun.file(resolve(import.meta.dir,"wrangler.template.jsonc")).text()))
 config.name="aboiteau-r0-23-offline-preflight"
 config.account_id="00000000000000000000000000000000"

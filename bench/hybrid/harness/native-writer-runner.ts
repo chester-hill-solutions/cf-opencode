@@ -34,7 +34,8 @@ if (mode === "machine-identity") {
   const collected = await collectNativeWriterMachine(directory, input, mode)
   const result = collected.result
   const proof = { ...collected.settlement.facts,
-    ...(collected.settlement.status === "publish" ? { publication: collected.settlement.publication } : { failure: collected.settlement.failure }) }
+    ...(collected.settlement.status === "publish" ? { publication: collected.settlement.publication } :
+      { failure: collected.settlement.failure, reason: collected.settlement.reason }) }
   console.log(JSON.stringify({ proof, resultStatus: result.status, commandOutcome: result.commandOutcome,
     startedAt: result.qemuStartedAt, stoppedAt: result.qemuFinishedAt,
     guestLog: Buffer.from(result.stderr, "base64").toString() }))

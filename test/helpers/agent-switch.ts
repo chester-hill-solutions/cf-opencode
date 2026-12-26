@@ -1,4 +1,4 @@
-import { createExecutionContext } from "cloudflare:test"
+import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test"
 import { expect } from "vitest"
 import worker from "../../src/index"
 import type { Env } from "../../src/env"
@@ -13,9 +13,17 @@ type View = { binding: AgentRef | null; agentScope: string; agents: AgentRef[]; 
 const switchPath = "/api/session/agent"
 const operatorPath = "/api/tenants/default/agents/default/browser-access"
 
+/** Finish deferred registry writes before tests inspect or remove their own records. */
+export async function browserRequest(env: Env, request: Request) {
+  const context = createExecutionContext()
+  const response = await worker.fetch(request, env, context)
+  await waitOnExecutionContext(context)
+  return response
+}
+
 export function browser(env: Env, login: Login) {
   const origin = env.APP_ORIGIN ?? ""
-  const send = (path: string, init: RequestInit) => worker.fetch(new Request(origin + path, init), env, createExecutionContext())
+  const send = (path: string, init: RequestInit) => browserRequest(env, new Request(origin + path, init))
   const read = async () => (await send("/api/session", { headers: { cookie: login.cookie } })).json<View>()
   const call = (view: View, path: string, value?: object, method = value ? "POST" : "GET") => send(path, {
     method, body: JSON.stringify(value), headers: {

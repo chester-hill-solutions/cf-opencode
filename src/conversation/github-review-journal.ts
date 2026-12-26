@@ -2,6 +2,7 @@ import { newTurn, turnDigest, type TurnRecord } from "../turns"
 import type { ConversationStore } from "../state"
 import { githubReviewOccurrenceIdentity, type GitHubReviewEvent, type GitHubReviewRule } from "../github-review-trigger"
 import type { GitHubReviewReportOutcome, GitHubReviewReportSource } from "../github-review-report"
+import type { HoldPricing } from "../spend-catalog"
 import type { GitHubReviewProviderConfig } from "./github-review-accounting"
 import { backend } from "../blood/backend"
 
@@ -21,6 +22,7 @@ export interface ReviewSettings extends GitHubReviewRule {
 interface ReviewReservation {
   config: GitHubReviewProviderConfig
   costUSD: number
+  pricing?: HoldPricing
   date?: string
   dispatchedDate?: string
 }

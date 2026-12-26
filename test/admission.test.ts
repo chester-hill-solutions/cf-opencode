@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest"
-import { env, runInDurableObject } from "cloudflare:test"
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
+import type { ConversationAdmissions } from "../src/conversation/admissions"
+import { ConversationStore } from "../src/state"
+import { newTurn, turnDigest } from "../src/turns"
 import { usageLogResponse } from "./helpers/usage-log"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
+import { memoryServices } from "../src/conversation/memory-port"
+import { conversationSettings } from "../src/vault"
 
 /**
  * Two messages arriving together must admit exactly one turn and queue the
@@ -13,6 +18,7 @@ function fakeContainer() {
   let prompted = false
   let answered = false
   const promptIDs: string[] = []
+  const prompts: string[] = []
 
   const transport = (port: number) => ({
     async fetch(input: Request | string | URL): Promise<Response> {
@@ -38,6 +44,7 @@ function fakeContainer() {
         prompted = true
         const body = await request.json<{ id: string }>()
         promptIDs.push(body.id)
+        prompts.push(JSON.stringify(body))
         return json({ data: {} })
       }
       if (url.pathname === "/api/session/ses_1/context") {
@@ -74,7 +81,7 @@ function fakeContainer() {
     },
   })
 
-  return { transport, promptIDs, answer: () => (answered = true) }
+  return { transport, promptIDs, prompts, answer: () => (answered = true) }
 }
 
 async function send(instance: { fetch(request: Request): Promise<Response> }, text: string) {
@@ -97,6 +104,75 @@ async function currentReservationID(storage: DurableObjectStorage) {
 }
 
 describe("simultaneous admissions", () => {
+  it("does not replay forgotten or foreign notes when a queued Slack DM drains", async () => {
+    const key = "D454:dm"
+    const memory = memoryServices(() => conversationSettings(env, key))
+    const shared = await memory.remember("team", "shared-454")
+    const personal = await memory.remember("user", "owner-454", "U1")
+    expect(await memory.remember("user", "foreign-454", "U2")).toMatchObject({ ok: true })
+    if (!shared.ok || !personal.ok) throw new Error("missing synthetic notes")
+    await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, runtime) => {
+      const fake = fakeContainer()
+      instance.transport = fake.transport
+      const { slackAdapter } = instance as unknown as { slackAdapter: { slack: () => Promise<unknown> } }
+      slackAdapter.slack = async () => ({ ok: true, messages: [
+        { ts: "0.9", user: "U1", text: "<@UOLD> !remember revoked-dm" },
+        { ts: "0.7", user: "U1", text: "!rem<@UOLD>ember revoked-dm-token" },
+        { ts: "0.6", user: "U1", text: "!remember<@UOLD> team revoked-dm-boundary" },
+        { ts: "0.8", user: "U1", text: "<@UOLD> valid context" },
+      ] })
+      const dm = async (text: string, ts: string) => (await instance.fetch(new Request("https://conversation/slack", {
+        method: "POST", body: JSON.stringify({ eventID: "event-" + ts,
+          event: { type: "message", user: "U1", channel: "D454", channel_type: "im", ts, text } }),
+      }))).json()
+      expect(await dm("first turn", "1")).toMatchObject({ ok: true, sessionID: "ses_1" })
+      expect(fake.prompts[0]).toContain("owner-454")
+      expect(fake.prompts[0]).toContain("shared-454")
+      expect(fake.prompts[0]).toContain("valid context")
+      expect(fake.prompts[0]).not.toMatch(/foreign-454|revoked-dm/)
+      expect(await dm("follow up", "2")).toMatchObject({ queued: true })
+      const stored = await runtime.storage.get<{ queue: { text: string }[] }>("state")
+      const queued = stored?.queue[0]?.text
+      expect(queued).toContain("follow up")
+      expect(await memory.forget({ scope: "team", index: 1, expectedId: shared.entry.id })).toMatchObject({ ok: true })
+      expect(await memory.forget({ scope: "user", index: 1, expectedId: personal.entry.id }, "U1")).toMatchObject({ ok: true })
+      expect(await memory.context("U1")).toEqual({ team: [], user: [] })
+      expect((await memory.context("U2")).user).toMatchObject([{ text: "foreign-454" }])
+      fake.answer()
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      await driveConversationJobs(instance, runtime.storage, ["admission:retry"], { queued: true })
+      expect(fake.prompts[1]).toContain("follow up")
+      expect(fake.prompts[1]).not.toMatch(/(?:owner|shared|foreign)-454|revoked-dm/)
+      expect(queued).not.toMatch(/(?:owner|shared|foreign)-454|revoked-dm/)
+    })
+  })
+
+  it("preserves a legacy Slack queue payload and its original digest across eviction and dispatch", async () => {
+    const stub = () => env.CONVERSATION.getByName("DOLD:dm")
+    const text = '<memory scope="user">\n- legacy-454 café\n</memory>\n\nold request'
+    const digest = "2c60ded8bb130a01553a113da0ebd942"
+    expect(await turnDigest({ text, delivery: "queue" })).toBe(digest)
+    const turn = newTurn({ state: "queued", delivery: "queue", digest })
+    await runInDurableObject(stub(), async instance => {
+      const admissions: ConversationAdmissions = Reflect.get(instance, "admissions")
+      Reflect.get(instance, "slackAdapter").slack = async () => ({ ok: true })
+      expect(await admissions.enqueue(text, { channel: "DOLD" }, { turn })).toMatchObject({ kind: "enqueued" })
+    })
+    await evictDurableObject(stub())
+    await runInDurableObject(stub(), async (instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      expect((await store.get()).queue?.[0]).toMatchObject({ text, turnID: turn.id })
+      expect((await store.getTurn(turn.id))?.digest).toBe(digest)
+      const fake = fakeContainer()
+      instance.transport = fake.transport
+      Reflect.get(instance, "slackAdapter").slack = async () => ({ ok: true })
+      await driveConversationJobs(instance, runtime.storage, ["admission:retry"], { queued: true })
+      expect(fake.prompts).toHaveLength(1)
+      expect(JSON.parse(fake.prompts[0] ?? "{}")).toMatchObject({ text })
+      expect((await store.getTurn(turn.id))?.digest).toBe(digest)
+    })
+  })
+
   it("admits one message, queues the other, and drains after the turn", async () => {
     const stub = env.CONVERSATION.getByName("C1:simultaneous")
     await runInDurableObject(stub, async (instance, runtime) => {

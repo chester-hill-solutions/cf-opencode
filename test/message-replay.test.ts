@@ -2,20 +2,22 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { expect, it } from "vitest"
 import { ConversationStore } from "../src/state"
 import { admitTurn, turnDigest, type TurnRecord } from "../src/turns"
+import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
-it("recovers the original Work receipt until key eviction and never admits missing replay", async () => {
-  const key = "work-replay-capacity"
+it("replays the original Work receipt after key rollover without admitting another turn", async () => {
+  const key = defaultConversationKey("work-replay-capacity")
   const stub = env.CONVERSATION.getByName(key)
+  const auth = await defaultTenantAuth(env)
   const input = { text: "update fixture", delivery: "queue", idempotencyKey: "original-key" }
   const now = Date.now() - 1_000
   const digest = await turnDigest({ text: input.text, delivery: "queue" })
   const turn: TurnRecord = { id: "turn_original", state: "completed", acceptedAt: now, delivery: "queue", digest }
   // Simulate a lost response, then real admissions in this same conversation.
   // Use the production retention sweep rather than seeding an oversized key map.
-  const admit = async (storage: DurableObjectStorage, from: number, through: number) => {
+  const seed = async (storage: DurableObjectStorage) => {
     const store = new ConversationStore(storage)
     let state = await store.get()
-    for (let index = from; index <= through; index++) {
+    for (let index = 0; index < 200; index++) {
       const entry = index === 0 ? turn : { ...turn, id: `turn_${index}`, acceptedAt: now + index }
       const key = index === 0 ? input.idempotencyKey : `key-${index}`
       const { next } = admitTurn(state, entry, { key, now: entry.acceptedAt })
@@ -27,30 +29,47 @@ it("recovers the original Work receipt until key eviction and never admits missi
   let runtimeBorrows = 0
   await runInDurableObject(stub, async (instance, state) => {
     instance.transport = () => { runtimeBorrows++; throw new Error("Replay must not borrow the runtime") }
-    await admit(state.storage, 0, 199)
+    await seed(state.storage)
   })
 
-  const url = `https://harness.test/api/conversations/${key}/messages/replay`
-  const replay = (body = input) => SELF.fetch(url, {
-    method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" }, body: JSON.stringify(body),
+  const url = `https://harness.test/api/conversations/${encodeURIComponent(key)}/messages`
+  const request = (suffix: "" | "/replay", body = input) => SELF.fetch(url + suffix, {
+    method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify(body),
   })
-  expect((await SELF.fetch(url, { method: "POST" })).status).toBe(401)
-  const retained = await replay()
+  expect((await SELF.fetch(url + "/replay", { method: "POST" })).status).toBe(401)
+  const missing = await request("/replay", { ...input, idempotencyKey: "never-accepted" })
+  expect(missing.status).toBe(410)
+  expect(await missing.json()).toMatchObject({ error: "submission_key_missing", disposition: "missing" })
+  const retained = await request("/replay")
   expect(retained.status).toBe(200)
-  expect(await retained.json()).toMatchObject({ replayed: true, turn: { id: turn.id } })
-  const conflict = await replay({ ...input, text: "changed" })
+  const receipt = await retained.json()
+  expect(receipt).toMatchObject({ replayed: true, duplicate: true, turn: { id: turn.id, state: "completed" } })
+  const conflict = await request("/replay", { ...input, text: "changed" })
   expect(conflict.status).toBe(409)
   expect(await conflict.json()).toMatchObject({ error: "idempotency_conflict" })
 
   for (const newer of [200, 201]) {
-    await runInDurableObject(stub, (_instance, state) => admit(state.storage, newer, newer))
-    const evicted = await replay()
-    expect(evicted.status).toBe(410)
-    expect(await evicted.json()).toMatchObject({ error: "submission_key_missing", disposition: "missing" })
+    await runInDurableObject(stub, async (_instance, state) => {
+      const store = new ConversationStore(state.storage)
+      const entry = { ...turn, id: `turn_${newer}`, acceptedAt: now + newer }
+      expect((await store.beginTurn(entry, { key: `key-${newer}` })).kind).toBe("created")
+    })
+    const retries = await Promise.all([request("/replay"), request(""), request("")])
+    for (const retry of retries) {
+      expect(retry.status).toBe(200)
+      expect(await retry.json()).toEqual(receipt)
+    }
+    for (const path of ["", "/replay"] as const) {
+      const changed = await request(path, { ...input, text: "changed" })
+      expect(changed.status).toBe(409)
+      expect(await changed.json()).toMatchObject({ error: "idempotency_conflict", turnID: turn.id })
+    }
     await runInDurableObject(stub, async (_instance, state) => {
       const current = await new ConversationStore(state.storage).get()
       expect(current.turns).toHaveLength(newer + 1)
-      expect(current.turns?.[0]).toEqual(turn)
+      expect(current.turns?.[0]).toMatchObject(turn)
+      expect(JSON.stringify(current.turns)).not.toContain(input.idempotencyKey)
+      expect(JSON.stringify(current.turns)).not.toContain(input.text)
       expect(Object.keys(current.turnKeys ?? {})).toHaveLength(200)
       expect(current.turnKeys?.[input.idempotencyKey]).toBeUndefined()
       expect(current.queue ?? []).toEqual([])
@@ -62,14 +81,14 @@ it("recovers the original Work receipt until key eviction and never admits missi
 })
 
 it("retains one exact structured order, with normalized replay and legacy plain-message identity", async () => {
-  const key = "structured-exact-replay"
+  const key = defaultConversationKey("structured-exact-replay")
   const stub = env.CONVERSATION.getByName(key)
   let runtimeBorrows = 0
   await runInDurableObject(stub, (instance) => {
     instance.transport = () => { runtimeBorrows++; throw new Error("An order receipt must not borrow the runtime") }
   })
-  const url = `https://harness.test/api/conversations/${key}`
-  const headers = { authorization: "Bearer test-token", "content-type": "application/json" }
+  const url = `https://harness.test/api/conversations/${encodeURIComponent(key)}`
+  const headers = { ...await defaultTenantAuth(env), "content-type": "application/json" }
   const request = (suffix: string, body?: unknown) => SELF.fetch(url + suffix, body === undefined
     ? { headers }
     : { method: "POST", headers, body: JSON.stringify(body) })
@@ -116,12 +135,13 @@ it("retains one exact structured order, with normalized replay and legacy plain-
 })
 
 it("keeps a chat goal on one turn without changing ordinary message retention", async () => {
-  const key = "chat-replay"
+  const key = defaultConversationKey("chat-replay")
+  const auth = await defaultTenantAuth(env)
   await runInDurableObject(env.CONVERSATION.getByName(key), instance => {
     instance.transport = () => { throw new Error("The chat receipt must not borrow a runtime") }
   })
-  const request = (path: string, body?: unknown) => SELF.fetch(`https://harness.test/api/conversations/${key}${path}`, {
-    method: body === undefined ? "GET" : "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+  const request = (path: string, body?: unknown) => SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(key)}${path}`, {
+    method: body === undefined ? "GET" : "POST", headers: { ...auth, "content-type": "application/json" },
     body: JSON.stringify(body),
   })
   const input = { text: "Chat goal", delivery: "queue", idempotencyKey: "chat-key", workOrder: { retainGoal: true } }

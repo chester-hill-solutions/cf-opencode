@@ -50,7 +50,10 @@ async function resolve(env: AccessEnv, actor: AuthActor, purpose: Purpose, targe
     grantRead(env, home, reads),
     reads === Reads.None ? [] : teamOptions({ SETTINGS: env.SETTINGS, TENANCY: env.TENANCY }, home.userID, selector),
   ])
-  return agentAccess.resolve({ grant, options, choice, personal, target })
+  const resolved = agentAccess.resolve({ grant, options, choice, personal, target })
+  const { active } = resolved
+  const role = active ? resolved.agents.find(option => option.tenantID === active.tenantID && option.agentID === active.agentID)?.role : undefined
+  return { ...resolved, role }
 }
 
 /** The login remains bound to its personal agent for revocation, even while using a grant. */

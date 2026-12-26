@@ -1,5 +1,5 @@
 import { useReducer, useRef } from "react"
-import { FileJson, GitPullRequest } from "lucide-react"
+import { FileJson } from "lucide-react"
 import { Button, Dialog, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@aboiteau/ui"
 import { readReceipt, type Snapshot } from "./receipt"
 import { Report } from "./report"
@@ -42,9 +42,10 @@ function SnapshotHeader({ snapshot }: { snapshot: Snapshot }) {
 
 function Instructions() {
   return <div className="objective-intro">
-    <span className="objective-symbol"><GitPullRequest size={28} aria-hidden="true" /></span>
-    <h3>Review two workers together</h3>
-    <p>Open a local pilot or execution receipt, or a saved status file. Compare worker turns, trace blocked checks and inspect the combined revision.</p>
+    <span className="objective-symbol"><FileJson size={28} aria-hidden="true" /></span>
+    <h3>Inspect a JSON file</h3>
+    <p>Open a pilot or execution receipt, or a saved status file. It shows what the local run recorded at that time.</p>
+    <p className="objective-note">For a plan saved to your account, use <strong>Saved goal</strong> in Work.</p>
     <details>
       <summary>How to create a receipt</summary>
       <p>In a trusted Aboiteau checkout with dependencies installed, run this command and save its JSON output to a new file.</p>
@@ -71,7 +72,7 @@ function ReviewContents() {
   }
   return <>
     <DialogHeader>
-      <DialogTitle>Objective review</DialogTitle>
+      <DialogTitle>Review local receipt</DialogTitle>
       <DialogDescription>Local file · Read only · Nothing uploaded</DialogDescription>
     </DialogHeader>
     <div className="objective-body" tabIndex={-1} ref={body}>
@@ -101,7 +102,7 @@ function ReviewContents() {
 
 export function ObjectivePanel() {
   return <DialogTrigger>
-    <Button variant="outline" type="button"><GitPullRequest size={16} aria-hidden="true" />Review objective</Button>
+    <Button variant="outline" type="button"><FileJson size={16} aria-hidden="true" />Review local receipt</Button>
     <Dialog className="objective-panel">
       <ReviewContents />
     </Dialog>

@@ -1,6 +1,6 @@
 import { backend } from "../src/blood/backend"
 import { wasm } from "../src/blood/runtime"
-import { beforeEach, describe, expect, it } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { ConversationStore } from "../src/state"
 import { runtimeCache } from "./helpers/runtime-cache"
@@ -13,6 +13,42 @@ import { ConversationFinalReplies } from "../src/conversation/final-replies"
 import { chunkText } from "../src/adapters/slack"
 import type { ConversationScheduler } from "../src/conversation/scheduler"
 import { newTurn } from "../src/turns"
+
+// The final-reply sender is stubbed separately. Ordinary settlement notices
+// still go through the Slack adapter in the conversation's Worker isolate.
+function withOfflineSlack(name: string, run: (
+  instance: Conversation, runtime: DurableObjectState, expectPauseNotice: () => void,
+) => Promise<void>) {
+  return runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:" + name), async (instance, runtime) => {
+    const posts: unknown[] = [], pending: Promise<unknown>[] = []
+    const slack = Reflect.get(Reflect.get(instance, "slackAdapter"), "options")
+    const waitUntil = slack.waitUntil
+    const outbound = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const request = new Request(input, init)
+      if (request.url !== "https://slack.com/api/chat.postMessage" || request.method !== "POST") {
+        throw new Error("Unexpected external request during Slack settlement")
+      }
+      posts.push(await request.json())
+      return Response.json({ ok: true, ts: "100.3" })
+    })
+    let expected: unknown[] = []
+    try {
+      slack.waitUntil = (task: Promise<unknown>) => pending.push(task)
+      await run(instance, runtime, () => {
+        expected = [{ channel: "CREPLYTEST", thread_ts: "100.1",
+          text: "⚠️ Settlement paused: reservation release was not acknowledged; reservation retained" }]
+        expect(posts).toEqual(expected)
+      })
+      await Promise.all(pending)
+      // The adapter may catch failures, so count even rejected attempts.
+      expect(outbound.mock.calls.length).toBe(expected.length)
+      expect(posts).toEqual(expected)
+    } finally {
+      slack.waitUntil = waitUntil
+      outbound.mockRestore()
+    }
+  })
+}
 
 async function fixture(instance: Conversation, runtime: DurableObjectState, failFirst: boolean, {
   text = "A concrete final answer.", execution,
@@ -50,7 +86,7 @@ async function fixture(instance: Conversation, runtime: DurableObjectState, fail
   } })
   await Reflect.get(instance, "controlPlane").token()
   runtimeCache(instance).markVerified(instance.transport(4000), accountingPolicyStart.opencodeGeneration, true)
-  const reservationID = crypto.randomUUID(), central = env.SETTINGS.getByName("global")
+  const reservationID = crypto.randomUUID(), central = env.SETTINGS.getByName("tenant:default:agent:default")
   const reserve = await central.fetch("https://settings/usage/reserve", { method: "POST", body: JSON.stringify({ conversationID: runtime.id.toString(), reservationID, costUSD: 0.1 }) })
   expect(reserve.status).toBe(200)
   const { date } = await reserve.json() as { date: string }
@@ -98,8 +134,8 @@ function refuseFirstRelease(instance: Conversation) {
 }
 
 beforeEach(async () => {
-  await runInDurableObject(env.SETTINGS.getByName("global"), async (_instance, runtime) => runtime.storage.deleteAll())
-  await env.SETTINGS.getByName("global").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 1 }) })
+  await runInDurableObject(env.SETTINGS.getByName("tenant:default:agent:default"), async (_instance, runtime) => runtime.storage.deleteAll())
+  await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/put", { method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 1 }) })
 })
 
 describe("final Slack response acknowledgement", () => {
@@ -138,7 +174,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("delivers a terminal text reply through normal settlement without an outage", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:delivery-control"), async (instance, runtime) => {
+    await withOfflineSlack("delivery-control", async (instance, runtime) => {
       const f = await fixture(instance, runtime, false)
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       await f.delivery()
@@ -149,7 +185,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("persists bounded Markdown segments for a UTF-8 reply above the legacy limit", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:byte-limit"), async (instance, runtime) => {
+    await withOfflineSlack("byte-limit", async (instance, runtime) => {
       const text = "é".repeat(49_152) + "!"
       expect(new TextEncoder().encode(text).byteLength).toBe(98_305)
       const f = await fixture(instance, runtime, false, { text })
@@ -177,7 +213,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("replays an oversized Slack fallback across release retry and admits the queued successor", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:oversized-reply"), async (instance, runtime) => {
+    await withOfflineSlack("oversized-reply", async (instance, runtime, expectPauseNotice) => {
       const text = "👌".repeat(65_537) + "!"
       expect(new TextEncoder().encode(text).byteLength).toBeGreaterThan(256 * 1024)
       const f = await fixture(instance, runtime, false, { text })
@@ -200,6 +236,7 @@ describe("final Slack response acknowledgement", () => {
         turnCompletion: { turnID: turn.id, outcome: "completed" },
       })
       expect(releaseAttempts()).toBe(1)
+      expectPauseNotice()
       const rows = await runtime.storage.list({ prefix: "finalReply:" })
       const [entry] = [...rows]
       expect(rows.size).toBe(1)
@@ -238,7 +275,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("records Slack backlog refusal once and settles without displacing pending replies", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:saturated-outbox"), async (instance, runtime) => {
+    await withOfflineSlack("saturated-outbox", async (instance, runtime, expectPauseNotice) => {
       const f = await fixture(instance, runtime, false)
       const initial = await f.store.get()
       for (let index = 1; index <= 20; index++) {
@@ -253,6 +290,7 @@ describe("final Slack response acknowledgement", () => {
       const releaseAttempts = refuseFirstRelease(instance)
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       expect(releaseAttempts()).toBe(1)
+      expectPauseNotice()
       expect((await f.store.get()).budgetReservation).toEqual(initial.budgetReservation)
 
       Reflect.set(instance, "finalReplies", new ConversationFinalReplies(f.replyOptions))
@@ -273,7 +311,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("keeps an interrupted turn's partial text in its turn history and out of Slack", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:interrupted-draft"), async (instance, runtime) => {
+    await withOfflineSlack("interrupted-draft", async (instance, runtime) => {
       const draft = "I'll read the README first, then ask."
       const f = await fixture(instance, runtime, false, { text: draft, execution: "interrupted" })
       const turnID = await trackRequestedStop(f.store)
@@ -307,7 +345,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("preserves the final Slack answer when a requested stop loses to natural completion", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:completed-before-stop"), async (instance, runtime) => {
+    await withOfflineSlack("completed-before-stop", async (instance, runtime) => {
       const f = await fixture(instance, runtime, false)
       const turnID = await trackRequestedStop(f.store)
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
@@ -319,7 +357,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("discards a legacy pending reply for a verified stop after the outbox is recreated", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:legacy-interrupted-draft"), async (instance, runtime) => {
+    await withOfflineSlack("legacy-interrupted-draft", async (instance, runtime) => {
       const f = await fixture(instance, runtime, false)
       const turnID = await trackRequestedStop(f.store)
       await f.finalReplies.prepare(await f.store.get(), "Draft from interrupted turn.", "assistant-before-stop")
@@ -345,7 +383,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("delivers an identical answer in a new turn after accepted-turn job bookkeeping fails", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:identical-after-start-fault"), async (instance, runtime) => {
+    await withOfflineSlack("identical-after-start-fault", async (instance, runtime) => {
       const f = await fixture(instance, runtime, false)
       await f.store.patch({ lastReply: "A concrete final answer.", lastSlackReply: "A concrete final answer." })
       const admissions = Reflect.get(instance, "admissions"), options = Reflect.get(admissions, "options")
@@ -364,14 +402,14 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("retries the final Slack reply after successful accounting releases its reservation", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:delivery-after-release"), async (instance, runtime) => {
+    await withOfflineSlack("delivery-after-release", async (instance, runtime) => {
       const f = await fixture(instance, runtime, true)
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       await f.delivery()
       const afterFailure = await f.store.get()
       expect(f.attempts()).toBe(1)
       expect(afterFailure.budgetReservation).toBeUndefined()
-      const usage = await (await env.SETTINGS.getByName("global").fetch("https://settings/usage/today")).json() as { costUSD: number; reservedUSD: number }
+      const usage = await (await env.SETTINGS.getByName("tenant:default:agent:default").fetch("https://settings/usage/today")).json() as { costUSD: number; reservedUSD: number }
       expect(usage.costUSD).toBeCloseTo(0.01)
       expect(usage.reservedUSD).toBe(0)
       // The independent job owns delivery after the old budget fence is gone.
@@ -385,7 +423,7 @@ describe("final Slack response acknowledgement", () => {
     })
   })
   it("keeps the frozen target across a new session and reconstructs its delivery wake from durable rows", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:frozen-old-turn"), async (instance, runtime) => {
+    await withOfflineSlack("frozen-old-turn", async (instance, runtime) => {
       const f = await fixture(instance, runtime, true)
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       await f.delivery()
@@ -403,7 +441,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("does not repeat acknowledged chunks when a later Slack chunk fails", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:chunk-progress"), async (instance, runtime) => {
+    await withOfflineSlack("chunk-progress", async (instance, runtime) => {
       const text = "A".repeat(3900) + "\n" + "B".repeat(3000)
       const f = await fixture(instance, runtime, false, { text }), accepted: string[] = [], sentFormats: ("markdown" | "text" | undefined)[] = []
       let attempts = 0
@@ -430,7 +468,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("resumes a partially acknowledged schema 1 row with its original plain-text chunk cursor", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:legacy-partial-cursor"), async (instance, runtime) => {
+    await withOfflineSlack("legacy-partial-cursor", async (instance, runtime) => {
       const text = "A".repeat(3900) + "\n" + "B".repeat(3100)
       const f = await fixture(instance, runtime, false, { text })
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
@@ -449,7 +487,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("keeps schema 1's original oversized fallback choice when replaying preparation", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:legacy-fallback-choice"), async (instance, runtime) => {
+    await withOfflineSlack("legacy-fallback-choice", async (instance, runtime) => {
       const source = "A".repeat(96 * 1024 + 1)
       const f = await fixture(instance, runtime, false)
       const state = await f.store.get()
@@ -466,7 +504,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("retains at-least-once semantics when Slack accepted a chunk but its acknowledgement was lost", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:ack-loss"), async (instance, runtime) => {
+    await withOfflineSlack("ack-loss", async (instance, runtime) => {
       const f = await fixture(instance, runtime, false), accepted: string[] = []
       f.replyOptions.send = async (_target: unknown, text: string) => {
         accepted.push(text)
@@ -482,7 +520,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("sends an honest fallback when successful terminal content contains no public text", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:no-public-text"), async (instance, runtime) => {
+    await withOfflineSlack("no-public-text", async (instance, runtime) => {
       const f = await fixture(instance, runtime, false, { text: null })
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       await f.delivery()
@@ -494,7 +532,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("preserves pending replies through sealed startup and republishes them with the resumed epoch", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:sealed-recovery"), async (instance, runtime) => {
+    await withOfflineSlack("sealed-recovery", async (instance, runtime) => {
       const f = await fixture(instance, runtime, true)
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       await f.delivery()
@@ -512,7 +550,7 @@ describe("final Slack response acknowledgement", () => {
   })
 
   it("bounds a delivery wake to four attempted chunks even when every pending reply fails", async () => {
-    await runInDurableObject(env.CONVERSATION.getByName("CREPLYTEST:outage-attempt-bound"), async (instance, runtime) => {
+    await withOfflineSlack("outage-attempt-bound", async (instance, runtime) => {
       const f = await fixture(instance, runtime, false)
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       for (let index = 1; index <= 4; index++) {

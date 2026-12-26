@@ -24,6 +24,7 @@ pub const AM_PREVIEW_PATH: str = "/workspace/automation/preview"
 pub const AM_REVIEW_PREVIEW_PATH: str = "/workspace/automation/github/preview"
 pub const AM_DESTINATION_VERIFY_PATH: str = "/workspace/automation/slack-destination/verify"
 pub const AM_MANUAL_RUN_PATH: str = "/workspace/automation/run"
+priv const AM_MANUAL_LOOKUP_PATH: str = "/automation/manual-lookup"
 
 // ---------------------------------------------------------------------------
 // Small JSON helpers
@@ -160,7 +161,8 @@ pub fn automations_constants_value() -> std.json.Value {
 pub fn automations_is_control_value(document: std.json.Value) -> Option<bool> {
     let method = match ca_field_string(document, "method") { .Some(v) => v, .None => { return .None } }
     let path = match ca_field_string(document, "path") { .Some(v) => v, .None => { return .None } }
-    if path == AM_WEBHOOK_INGEST_PATH || path == AM_WEBHOOK_SETTINGS_PATH {
+    // Receipt lookup validates the method and body before any lifecycle or wake restoration.
+    if path == AM_MANUAL_LOOKUP_PATH || path == AM_WEBHOOK_INGEST_PATH || path == AM_WEBHOOK_SETTINGS_PATH {
         return .Some(true)
     }
     if method == "GET" && (path == AM_AUTOMATION_PATH || path == AM_INDEX_PATH) {

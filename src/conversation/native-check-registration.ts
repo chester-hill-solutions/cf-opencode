@@ -13,6 +13,8 @@ import { backend } from "../blood/backend"
 import type { NativeCheckMaintenanceProbe } from "../blood/api-native-check-registration"
 
 export function createOperatorNativeCheckGrants(input: {
+  env: Env
+  generation(): string | undefined
   embedded?: EmbeddedSessionHost
   conversationID: string
   storage: DurableObjectStorage
@@ -23,7 +25,7 @@ export function createOperatorNativeCheckGrants(input: {
   const source = host?.source
   const plan = backend.nativeCheckRegistrationPlan({ hasSource: Boolean(source), hasWriter: Boolean(host?.writer) })
   if (plan.action !== "register" || !source) return undefined
-  const grants = new OperatorNativeCheckGrants({ ...input, source, writeAvailable: plan.writeAvailable })
+  const grants = new OperatorNativeCheckGrants({ ...input, source, config: () => checkCollectorConfig(input.env), writeAvailable: plan.writeAvailable })
   grantAuthorities.set(input.store, grants)
   return grants
 }

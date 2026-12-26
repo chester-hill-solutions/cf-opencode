@@ -16,12 +16,12 @@ namespace aboiteau.backend
 // - Unknown provider fields are preserved in input order, needsAuth is removed from
 //   each info object, and connections is appended after the remaining info keys.
 
-pub const PROVIDER_CATALOG_SLOT_PREFIX: str = "catalog:2.4.2:v1:"
+pub const PROVIDER_CATALOG_SLOT_PREFIX: str = "catalog:2.6.4:v1:"
 pub const PROVIDER_CATALOG_CACHE_TTL_MS: f64 = 300_000.0
 pub const PROVIDER_CATALOG_MEMORY_RETENTION_BYTES: f64 = 1_000_000.0
 pub const PROVIDER_CATALOG_STORAGE_RETENTION_BYTES: f64 = 96_000.0
 
-/// Cache slot key: "catalog:2.4.2:v1:" + operation.
+/// Cache slot key: "catalog:2.6.4:v1:" + operation.
 pub fn provider_catalog_slot_text(operation: str) -> str {
     "${PROVIDER_CATALOG_SLOT_PREFIX}${operation}"
 }

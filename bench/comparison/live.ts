@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile, chmod, rm } from "node:fs/promises"
 import { resolve, join } from "node:path"
 import { homedir } from "node:os"
-import { artifactManifest, protocolDigest } from "./prepare"
+import { artifactManifest, protocolDigest, selfcheck } from "./prepare"
 import { taskAttemptID } from "./baseline/task-request"
 import { SMOKE_SCOPE as scope } from "./baseline/smoke-scope"
 import { QUALIFICATION_ARTIFACT } from "../../scripts/native-storage-qualification/artifact"
@@ -16,6 +16,7 @@ const evidencePath = resolve(root, "docs/evidence/r0-23-live-2026-11-15-08.json"
 const action = process.argv[2] ?? "all"
 if(!["all","native","smoke","cleanup"].includes(action))throw new Error("unknown live action")
 if(action!=="cleanup" && FROZEN_PROTOCOL_SHA256!==protocolDigest())throw new Error("Preflight generated source is stale; rebuild before live execution")
+const qualification = action === "all" || action === "smoke" ? await selfcheck(true) : undefined
 type State = { worker: string; bucket: string; token: string; vault: string; url?: string; deployed?: boolean; deploymentAttempted?: boolean; bucketCreated?: boolean; bucketAttempted?: boolean; cleaned?: boolean }
 let state: State
 let report: Record<string, unknown> = { schemaVersion: 1, scope, startedAt: new Date().toISOString(), protocolSHA256: protocolDigest(), native: [], attempts: [], cleanup: {} }
@@ -282,6 +283,7 @@ for(const container of config.containers)container.images.evented.image=QUALIFIC
 config.vars.BENCH_TASK_CONFIG=JSON.stringify({enabled:true,protocolSHA256:protocolDigest(),spendBudgetUSD:scope.providerBudgetUSD,deadlineMs:scope.taskDeadlineMs,model:{model:scope.model,baseURL:scope.baseURL,temperature:scope.temperature,maxOutputTokens:scope.maxOutputTokens,contextTokens:scope.contextTokens,maxModelCalls:scope.maxCallsPerAttempt,requestTimeoutMs:scope.requestTimeoutMs}})
 if(action!=="cleanup") {
   await writeFile(configPath,JSON.stringify(config,null,2));await save()
+  if (qualification) report.graderQualification = qualification
   report.manifest=await artifactManifest();await save()
 }
 try {
@@ -289,7 +291,7 @@ try {
   else {
     if(!state.deployed)await deploy()
     if(action==="all" || action==="native"){await qualify();await qualifySmokeSeams()}
-    if(action==="all" || action==="smoke")await smoke()
+    if(qualification)await smoke()
   }
 } catch(error) {report.error=error instanceof Error?error.message:"live run failed";process.exitCode=1;await save();console.error(report.error)}
 finally {if(action==="all")await cleanup().catch(error=>{process.exitCode=1;console.error(error.message)})}

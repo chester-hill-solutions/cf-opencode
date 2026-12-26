@@ -54,6 +54,9 @@ test "automations constants, control detection and route precedence are exact" {
     assert am_test_bool(automations_is_control_value(am_test_doc("{\"method\":\"POST\",\"path\":\"/automation-webhook-ingest\"}"))) == "true"
     assert am_test_bool(automations_is_control_value(am_test_doc("{\"method\":\"GET\",\"path\":\"/automation-webhook-settings\"}"))) == "true"
     assert am_test_bool(automations_is_control_value(am_test_doc("{\"method\":\"POST\",\"path\":\"/workspace/automation/run\"}"))) == "false"
+    assert am_test_bool(automations_is_control_value(am_test_doc(r#"{"method":"POST","path":"/automation/manual-lookup"}"#))) == "true"
+    assert am_test_bool(automations_is_control_value(am_test_doc(r#"{"method":"GET","path":"/automation/manual-lookup"}"#))) == "true"
+    assert am_test_bool(automations_is_control_value(am_test_doc(r#"{"method":"POST","path":"/automation/manual-lookup/extra"}"#))) == "false"
 
     assert am_test_opt(automations_route_value(am_test_doc("{\"method\":\"GET\",\"path\":\"/workspace/automation\"}"))) ==
         r#"{"kind":"read","status":0,"message":"","allow":""}"#

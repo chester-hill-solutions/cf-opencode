@@ -300,6 +300,48 @@ test("publish names the draft pull request and reports a refusal without claimin
   expect(missingIdentity).toContain("No push or pull request was attempted")
 })
 
+test("failed evidence directs Slack users to the pull request and limits retry guidance to recent publications", async () => {
+  const f = fixture()
+  const id = "bbbbbbbb-bbbb-8bbb-8bbb-bbbbbbbbbbbb"
+  const status = (requestID?: string) => handleSlackWorkspaceCommand("publish", "status", {
+    ...f.service,
+    publishRequestID: async () => id,
+    publish: async () => { throw new Error("status must not publish") },
+    publishStatus: async () => Response.json({
+      publication: { requestID, pullRequest: { number: 12, url: "https://github.com/o/r/pull/12" } },
+      evidence: { state: "failed" },
+    }),
+  })
+  const reply = await status(id)
+  expect(reply).toContain("Check the pull request for an evidence comment.")
+  expect(reply).toContain(`\`!publish retry ${id}\` can resend evidence only for recent publications.`)
+  for (const invalid of [undefined, "invalid"]) {
+    const fallback = await status(invalid)
+    expect(fallback).toContain("Check the pull request")
+    expect(fallback).not.toContain("!publish retry")
+  }
+})
+
+test("Slack distinguishes disabled evidence and permission failures", async () => {
+  const f = fixture()
+  const evidenceRequestID = "bbbbbbbb-bbbb-8bbb-8bbb-bbbbbbbbbbbb"
+  const status = (evidence: unknown) => handleSlackWorkspaceCommand("publish", "status", {
+    ...f.service,
+    publish: async () => { throw new Error("status must not publish") },
+    publishRequestID: async () => evidenceRequestID,
+    publishStatus: async () => Response.json({
+      publication: { requestID: evidenceRequestID, pullRequest: { number: 12, url: "https://github.com/o/r/pull/12" } },
+      evidence,
+    }),
+  })
+  const disabled = await status({ state: "disabled" })
+  expect(disabled).toContain("Review evidence comments are off")
+  expect(disabled).toContain("Settings → GitHub")
+  const denied = await status({ state: "failed", reason: "permission_denied" })
+  expect(denied).toContain("Issues: Read and write or Pull requests: Read and write")
+  expect(denied).toContain("Check the pull request for an evidence comment.")
+})
+
 test("Slack publication requires an explicit revision and retries only the frozen request ID", async () => {
   const f = fixture()
   const requestID = "bbbbbbbb-bbbb-8bbb-8bbb-bbbbbbbbbbbb"
@@ -320,7 +362,7 @@ test("Slack publication requires an explicit revision and retries only the froze
   expect(reply).toContain(requestID)
 })
 
-test("publish preview shows the server-reviewed revision and now publishes that selection", async () => {
+test("Slack publishes only the positively confirmed revision shown in its preview", async () => {
   const f = fixture()
   const requestID = "bbbbbbbb-bbbb-8bbb-8bbb-bbbbbbbbbbbb"
   const baseCommit = "a".repeat(40), headCommit = "b".repeat(40), tree = "c".repeat(40)
@@ -337,7 +379,9 @@ test("publish preview shows the server-reviewed revision and now publishes that 
   const service = {
     ...f.service,
     publishRequestID: async () => requestID,
-    publish: async () => { throw new Error("explicit publish must not run for preview/now") },
+    publish: async () => { throw new Error("explicit publish must not run for preview/confirm") },
+    prepareReviewed: async (id: string, _scope: unknown, expected: { bindingID: string; base: string; commit: string; tree: string }) => Response.json({ confirmationID: id, revision: { ...expected, remoteHead: null } }),
+    publicationScope: () => ({ actor: "U1", team: "T1", channel: "C1", thread: "ts1" }),
     publishReviewed: async (id: string) => {
       publishedIDs.push(id)
       return Response.json({ publication: { branch: "aboiteau/task", commit: headCommit, pullRequest: { number: 12, url: "https://github.com/o/r/pull/12", draft: true } } })
@@ -345,21 +389,47 @@ test("publish preview shows the server-reviewed revision and now publishes that 
     review: async () => reviewed(bound, { commit: headCommit, tree, observedAt: 1 }),
   }
   const preview = await handleSlackWorkspaceCommand("publish", "", service)
-  expect(preview).toContain("Reviewed revision in this thread:")
+  expect(preview).toContain("Reviewed revision in this thread")
   expect(preview).toContain("Repository: https://github.com/o/r")
-  expect(preview).toContain("candidate `bbbbbbb`")
+  expect(preview).toContain(headCommit)
   expect(preview).toContain("bun test: passed")
   expect(preview).toContain("Verification gaps: worktree: unverified")
-  expect(preview).toContain("!publish now")
+  expect(preview).toContain("!publish confirm")
   expect(publishedIDs).toEqual([])
-  const now = await handleSlackWorkspaceCommand("publish", "now", service)
+  const now = await handleSlackWorkspaceCommand("publish", `confirm ${requestID}`, service)
   expect(publishedIDs).toEqual([requestID])
   expect(now).toContain("Draft pull request #12: https://github.com/o/r/pull/12")
   const unbound = { ...service, review: async () => reviewed(null, null) }
   expect(await handleSlackWorkspaceCommand("publish", "", unbound)).toContain("No repository is bound")
   const unverified = { ...service, review: async () => reviewed(bound, null) }
   expect(await handleSlackWorkspaceCommand("publish", "", unverified)).toContain("could not be verified")
+  const changed = {
+    ...service,
+    prepareReviewed: async (id: string, _scope: unknown, expected: { bindingID: string; base: string; commit: string; tree: string }) =>
+      Response.json({ confirmationID: id, revision: { ...expected, commit: "d".repeat(40), remoteHead: null } }),
+  }
+  const refused = await handleSlackWorkspaceCommand("publish", "", changed)
+  expect(refused).toContain("changed while preparing confirmation")
+  expect(refused).not.toContain(requestID)
   const unavailable = { ...service, publishReviewed: undefined }
-  expect(await handleSlackWorkspaceCommand("publish", "now", unavailable)).toContain("No push or pull request was attempted")
+  expect(await handleSlackWorkspaceCommand("publish", `confirm ${requestID}`, unavailable)).toContain("Use `!publish status`")
   expect(publishedIDs).toEqual([requestID])
+})
+
+test("Slack retry reports the original failed publication was resolved in Work", async () => {
+  const { service } = fixture()
+  const requestID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+  const requests: unknown[] = []
+  const text = await handleSlackWorkspaceCommand("publish", "retry " + requestID, {
+    ...service,
+    publishRequestID: async () => { throw new Error("Recovery must use the original request ID") },
+    publish: async (input) => {
+      requests.push(input)
+      return Response.json({ requestID, draftRejectionResolved: true })
+    },
+  })
+  expect(requests).toEqual([{ requestID }])
+  expect(text).toContain("The failed publication attempt ended")
+  expect(text).toContain("pushed branch remains on GitHub")
+  expect(text).toContain("Refresh Review")
 })

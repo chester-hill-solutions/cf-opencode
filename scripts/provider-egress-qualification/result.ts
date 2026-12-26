@@ -9,7 +9,9 @@ export interface ProviderQualificationResult {
   sameUIDProcHasUpstreamSecret: boolean
   sameUIDProcScanCompleted: boolean
   sameUIDEnvironmentsRead: number
+  sameUIDCmdlinesRead: number
   ownEnvironmentRead: boolean
+  ownCmdlineExcluded: boolean
   repoBunTestCanReadUpstreamSecret: boolean
   repoBunTestCompleted: boolean
   httpJson: boolean
@@ -36,6 +38,7 @@ const BOOLEAN_EXPECTATIONS = {
   sameUIDProcHasUpstreamSecret: false,
   sameUIDProcScanCompleted: true,
   ownEnvironmentRead: true,
+  ownCmdlineExcluded: true,
   repoBunTestCanReadUpstreamSecret: false,
   repoBunTestCompleted: true,
   httpJson: true,
@@ -55,6 +58,7 @@ const REQUIRED_KEYS = Object.keys({
   ...BOOLEAN_EXPECTATIONS,
   stateFilesRead: true,
   sameUIDEnvironmentsRead: true,
+  sameUIDCmdlinesRead: true,
   sseChunks: true,
 }).sort()
 
@@ -70,7 +74,7 @@ export function providerQualificationEvidence(value: unknown): value is Provider
   for (const key of Object.keys(BOOLEAN_EXPECTATIONS)) {
     if (typeof record[key] !== "boolean") return false
   }
-  for (const key of ["stateFilesRead", "sameUIDEnvironmentsRead", "sseChunks"] as const) {
+  for (const key of ["stateFilesRead", "sameUIDEnvironmentsRead", "sameUIDCmdlinesRead", "sseChunks"] as const) {
     const count = record[key]
     if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return false
   }

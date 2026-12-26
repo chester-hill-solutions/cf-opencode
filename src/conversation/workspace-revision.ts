@@ -1,9 +1,9 @@
 import type { ConversationState, ConversationStore } from "../state"
 import { backend } from "../blood/backend"
-import { newTurn, turnDigest } from "../turns"
+import { newTurn, turnDigest, waitingKey } from "../turns"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import { readWorkspaceRemoteHead } from "../workspace-publication"
-import { WorkspaceRevisionBlocked, type WorkspaceRevisionTurn } from "../workspace-revision"
+import { type WorkspaceRevisionSelection, WorkspaceRevisionBlocked, type WorkspaceRevisionTurn } from "../workspace-revision"
 import type { ConversationAdmissions, QueueAdmissionOutcome } from "./admissions"
 import type { MessageRequest } from "./requests"
 import { queueAcceptedReceipt, queueRefusalReceipt, refusedTurnReceipt } from "./turn-replies"
@@ -32,32 +32,50 @@ function revisionReceipt(store: ConversationStore, result: QueueAdmissionOutcome
   return queueRefusalReceipt(result as Exclude<QueueAdmissionOutcome, EnqueuedOutcome>)
 }
 
-export async function submitWorkspaceRevision(
-  deps: { store: ConversationStore; admissions: ConversationAdmissions },
-  input: MessageRequest,
-  text: string,
-  key: string | undefined,
-): Promise<Response> {
+export interface RevisionSubmission {
+  key: string
+  review: WorkspaceRevisionSelection
+  prompt: string
+  digest: string
+}
+
+/** Both submission and read-only lookup use the original ordered, parsed selection. */
+export async function describeRevision(input: MessageRequest, prompt: string, key?: string): Promise<RevisionSubmission | Response> {
+  // The caller already supplied the formatted prompt, including any user prefix.
   const plan = backend.workspaceRevisionSubmitPlan({
-    text,
-    key: key ?? null,
-    replaceQueue: input.replaceQueue ?? null,
-    delivery: input.delivery ?? null,
-    user: input.user ?? null,
-    revision: input.revision ?? null,
+    text: prompt, key: key ?? null, replaceQueue: input.replaceQueue ?? null,
+    delivery: input.delivery === undefined ? "queue" : input.delivery ?? "",
+    user: null, revision: input.revision ?? null,
   })
   if (plan.action === "reply") return revisionError(plan)
+  const digest = await turnDigest({ text: plan.digestText, delivery: "revision" })
+  return { key: plan.key as string, review: plan.review, prompt, digest }
+}
 
+function revisionConflict() {
+  return revisionError({ error: "idempotency_conflict", status: 409, code: "WORKSPACE_REVISION_KEY_CONFLICT", cacheControl: "no-store" })
+}
+
+/** Legacy waiting entries can predate the turn key index. Never adopt an unproven one. */
+export function waitingRevisionReceipt(store: ConversationStore, state: ConversationState, revision: RevisionSubmission) {
+  const prior = waitingKey(state, revision.key, state.queue?.length ?? 0, revision.digest)
+  if (!prior) return undefined
+  return prior.kind === "enqueued" ? revisionConflict() : refusedTurnReceipt(store, prior)
+}
+
+export async function submitWorkspaceRevision(
+  deps: { store: ConversationStore; admissions: ConversationAdmissions },
+  { key, review, prompt, digest }: RevisionSubmission,
+): Promise<Response> {
   const state = await deps.store.get()
   const session = backend.workspaceRevisionSessionPlan({ sessionID: state.sessionID ?? null })
   if (session.action === "reply") return revisionError(session)
-  const digest = await turnDigest({ text: plan.digestText, delivery: "revision" })
   const turn = {
     ...newTurn({ delivery: "queue", digest, state: "queued" }),
-    revision: { ...plan.review, sessionID: session.sessionID },
+    revision: { ...review, sessionID: session.sessionID },
   }
-  const result = await deps.admissions.enqueue(plan.prompt, undefined, {
-    idempotencyKey: plan.key as string,
+  const result = await deps.admissions.enqueue(prompt, undefined, {
+    idempotencyKey: key,
     turn,
   })
   return revisionReceipt(deps.store, result, turn)
@@ -76,7 +94,7 @@ export async function verifyWorkspaceRevision(
   revision: WorkspaceRevisionTurn,
   store: Pick<ConversationStore, "get">,
   checks: Pick<ConversationWorkspaceChecks, "reviewHead">,
-  credential: () => Promise<string | undefined>,
+  credential: (repository: string) => Promise<string | undefined>,
 ): Promise<void> {
   const binding = revisionBinding(await store.get(), revision)
   const head = await checks.reviewHead(binding, revision.remoteHead ?? undefined)
@@ -84,7 +102,7 @@ export async function verifyWorkspaceRevision(
   if (checkout.action !== "continue") throw new WorkspaceRevisionBlocked(checkout.code)
   let remote: string | null | undefined
   try {
-    remote = await readWorkspaceRemoteHead({ repository: binding.repository, branch: binding.workingBranch, token: await credential() })
+    remote = await readWorkspaceRemoteHead({ repository: binding.repository, branch: binding.workingBranch, token: await credential(binding.repository) })
   } catch { throw new WorkspaceRevisionBlocked("WORKSPACE_REVISION_REMOTE_UNVERIFIED") }
   const remoteGate = backend.workspaceRevisionRemoteGate({
     remote: remote === undefined ? null : remote,

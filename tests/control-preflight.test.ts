@@ -19,9 +19,30 @@ function stageController(app: string) {
     if (!sources || !destination) throw new Error("missing controller COPY operands")
     if (sources.startsWith("--") || sources.startsWith("runtime/") || sources.startsWith("vendor/")) continue
     for (const source of sources.split(" ")) {
-      const target = destination.endsWith("/") ? destination + source : destination
+      const target = destination.endsWith("/") ? destination + source.split("/").pop() : destination
       cpSync(join(sourceRoot, source), join(app, target), { recursive: true })
     }
+  }
+}
+
+function stopInspector(root: string) {
+  if (existsSync(join(root, "inspector.pid"))) {
+    const pid = Number(readFileSync(join(root, "inspector.pid"), "utf8"))
+    if (Number.isSafeInteger(pid) && pid > 0) { try { process.kill(-pid, "SIGKILL") } catch { /* Already stopped. */ } }
+  }
+}
+
+function fixtureEnvironment(root: string, state: string, workspace: string) {
+  return {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    CONTROL_PORT: "4001",
+    CONTROL_TOKEN: token,
+    WORKSPACE: workspace,
+    WORKSPACE_REPO: "https://invalid.example/never-clone",
+    ABOITEAU_STATE_DIR: state,
+    ABOITEAU_RUN_DIR: join(root, "run"),
+    AGENT_UID: String(process.getuid?.() ?? 1001),
+    AGENT_GID: String(process.getgid?.() ?? 1001),
   }
 }
 
@@ -61,20 +82,10 @@ async function controlFixture(inspector?: string) {
   `)
   const child = Bun.spawn([process.execPath, "--no-install", `--preload=${preload}`, join(app, "control-server.ts")], {
     cwd: app,
-    env: {
-      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-      CONTROL_PORT: "4001",
-      CONTROL_TOKEN: token,
-      WORKSPACE: workspace,
-      WORKSPACE_REPO: "https://invalid.example/never-clone",
-      ABOITEAU_STATE_DIR: state,
-      ABOITEAU_RUN_DIR: join(root, "run"),
-      AGENT_UID: String(process.getuid?.() ?? 1001),
-      AGENT_GID: String(process.getgid?.() ?? 1001),
-    },
+    env: fixtureEnvironment(root, state, workspace),
     stdin: "pipe",
     stdout: "pipe",
-    stderr: "ignore",
+    stderr: "pipe",
   })
   let ready = false
   let sequence = 0
@@ -100,10 +111,7 @@ async function controlFixture(inspector?: string) {
     }
   })()
   const close = async () => {
-    if (existsSync(join(root, "inspector.pid"))) {
-      const pid = Number(readFileSync(join(root, "inspector.pid"), "utf8"))
-      if (Number.isSafeInteger(pid) && pid > 0) { try { process.kill(-pid, "SIGKILL") } catch {} }
-    }
+    stopInspector(root)
     if (child.exitCode === null) child.kill("SIGKILL")
     await Promise.race([child.exited, Bun.sleep(2_000)])
     await output
@@ -112,7 +120,7 @@ async function controlFixture(inspector?: string) {
   try {
     const deadline = performance.now() + 5_000
     for (;;) {
-      if (child.exitCode !== null) throw new Error("control fixture exited")
+      if (child.exitCode !== null) throw new Error("control fixture exited: " + await new Response(child.stderr).text())
       if (ready) break
       if (performance.now() > deadline) throw new Error("control fixture readiness timed out")
       await Bun.sleep(20)
@@ -139,6 +147,8 @@ test("controller Wasm ships without compiler state and participates in image qua
   const excluded = read(".dockerignore").split("\n").filter(Boolean)
   expect(excluded).toContain("blood/backend/.blood")
   for (const pattern of excluded) {
+    // Docker negations re-include paths; Bun.Glob would match their complement.
+    if (pattern.startsWith("!")) continue
     const glob = new Bun.Glob(pattern)
     expect(["blood", "blood/backend", binary].some(path => glob.match(path))).toBe(false)
   }
@@ -174,7 +184,7 @@ describe("control workspace preflight", () => {
   test("requires the versioned reviewed publication endpoint and refuses unprepared checkouts", async () => {
     const fixture = await controlFixture()
     const revision = { bindingID: "12345678-1234-4123-8123-123456789abc", base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40), remoteHead: null }
-    const input = { revision, token: `gho_${"a".repeat(36)}` }
+    const input = { revision, token: `gpx_${"a".repeat(64)}` }
     const route = "/workspace/publish-reviewed"
     try {
       expect((await fixture.request(route, "POST", false, input)).status).toBe(401)
@@ -276,7 +286,7 @@ describe("control workspace preflight", () => {
       const next = await fixture.request("/workspace/preflight")
       expect(next.status).toBe(503)
     } finally {
-      if (pid) { try { process.kill(pid, "SIGKILL") } catch {} }
+      if (pid) { try { process.kill(pid, "SIGKILL") } catch { /* Already stopped. */ } }
       await fixture.close()
     }
   }, 15_000)
