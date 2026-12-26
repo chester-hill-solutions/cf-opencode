@@ -1,4 +1,4 @@
-import { callJson, wasm } from "./runtime.js"
+import { bool, callJson, callOut, wasm, writePair, writeText } from "./runtime.js"
 
 export interface WorkspaceRevisionReviewJson {
   bindingID: string
@@ -71,7 +71,56 @@ export type WorkspaceRevisionGateJson =
   | { action: "continue"; code: "" }
   | { action: "block"; code: WorkspaceRevisionGateCodeJson }
 
+export interface RevisionSnapshotIdentity {
+  algorithm: "SHA-1" | "SHA-256"
+  prefix: string
+  suffix: string
+  schemaVersion: 1
+  mode: "committed_only"
+  worktreeChanges: "unverified"
+  fields: string[]
+}
+
+export interface RevisionSnapshotNode {
+  files: number[]
+  directories: number[]
+  entries: { header: string; directory: boolean; slot: number }[]
+}
+
 export const workspaceRevisionBackend = {
+  revisionSnapshotPath(path: string): boolean {
+    const { pointer, length } = writeText(path)
+    return bool(wasm.revision_snapshot_path(pointer, length))
+  },
+  revisionSnapshotMode(mode: number): boolean {
+    return bool(wasm.revision_snapshot_mode(mode))
+  },
+  revisionSnapshotSize(size: number, total: number): boolean {
+    return bool(wasm.revision_snapshot_size(size, total))
+  },
+  revisionSnapshotCount(count: number): boolean {
+    return bool(wasm.revision_snapshot_count(count))
+  },
+  revisionSnapshotOrder(ids: string[]): string[] {
+    return callJson(ids, wasm.revision_snapshot_order)
+  },
+  revisionSnapshotObject(size: number, present: boolean, same: boolean): boolean {
+    return bool(wasm.revision_snapshot_object(size, present ? (same ? 1 : -1) : 0))
+  },
+  revisionSnapshotIdentity(parent: string, width: number, revision: string): RevisionSnapshotIdentity | null {
+    const text = `${parent}`
+    if (typeof parent !== "string" || typeof revision !== "string") {
+      const { pointer, length } = writeText(text)
+      if (!wasm.revision_snapshot_parent(pointer, length, width) || parent.length !== width) return null
+    }
+    const pair = writePair(text, `${revision}`)
+    return JSON.parse(callOut((o, l) => wasm.revision_snapshot_identity(
+      pair.firstPointer, pair.firstLength, width, pair.secondPointer, pair.secondLength, o, l,
+    ))) as RevisionSnapshotIdentity | null
+  },
+  revisionSnapshotTree(files: { path: string; mode: number }[]): RevisionSnapshotNode[] | null {
+    return callJson(files, wasm.revision_snapshot_tree)
+  },
   workspaceRevisionSubmitPlan(input: {
     text: string
     key?: unknown

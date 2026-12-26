@@ -1,0 +1,156 @@
+namespace aboiteau.backend
+
+// Scalar gates keep JS property reads in order. File content stays on the host.
+@export("revision_snapshot_path")
+pub fn wasm_revision_snapshot_path(input: [u8]) -> bool {
+    native_check_grant_valid_path_text(read_text(input) ?? "")
+}
+
+@export("revision_snapshot_mode")
+pub fn wasm_revision_snapshot_mode(mode: f64) -> bool {
+    revision_snapshot_mode(mode)
+}
+
+priv fn revision_snapshot_mode(mode: f64) -> bool {
+    mode == 420.0 || mode == 493.0
+}
+
+@export("revision_snapshot_count")
+pub fn wasm_revision_snapshot_count(count: f64) -> bool { count <= 64.0 }
+
+pub fn revision_snapshot_size(size: f64, total: f64) -> bool {
+    size <= 262144.0 && total <= 1048576.0
+}
+
+@export("revision_snapshot_size")
+pub fn wasm_revision_snapshot_size(size: f64, total: f64) -> bool { revision_snapshot_size(size, total) }
+
+@export("revision_snapshot_object")
+pub fn wasm_revision_snapshot_object(size: f64, prior: i32) -> bool {
+    if prior == 0 { size < WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECTS.to_f64() } else { prior == 1 }
+}
+
+@derive(std.Json)
+pub struct RevisionSnapshotIdentity {
+    algorithm: str
+    prefix: str
+    suffix: str
+    schemaVersion: u64 = 1
+    mode: str = "committed_only"
+    worktreeChanges: str = "unverified"
+    fields: Vec<str>
+}
+
+pub fn revision_snapshot_identity(parent: str, width: u64, revision: str) -> Option<RevisionSnapshotIdentity> {
+    if width == 0 || !workspace_check_snapshot_oid_text(parent, width) || !workspace_check_uuid_text(revision) { return .None }
+    let author = "Aboiteau Workspace <workspace@aboiteau.invalid> 0 +0000"
+    .Some(RevisionSnapshotIdentity {
+        algorithm: if parent.len() == 40 { "SHA-1" } else { "SHA-256" },
+        prefix: "tree ",
+        suffix: "\nparent $parent\nauthor $author\ncommitter $author\n\nWorkspace revision $revision\n",
+        fields: ["path", "mode", "data"],
+    })
+}
+
+// Check the parent before any JS coercion of a non-string revision ID.
+@export("revision_snapshot_parent")
+pub fn wasm_revision_snapshot_parent(parent: [u8], width: f64) -> bool {
+    workspace_check_snapshot_oid_text(read_text(parent) ?? "", width.to_u64())
+}
+
+@export("revision_snapshot_identity")
+pub fn wasm_revision_snapshot_identity(parent: [u8], width: f64, revision: [u8], mut out: [u8]) -> i32 {
+    let plan = revision_snapshot_identity(read_text(parent) ?? "", width.to_u64(), read_text(revision) ?? "")
+    write_text(std.json.encode<Option<RevisionSnapshotIdentity>>(plan), mut out)
+}
+
+@derive(std.Json)
+pub struct RevisionSnapshotFile {
+    path: str
+    mode: f64
+}
+
+@derive(std.Json)
+pub struct RevisionSnapshotEntry {
+    header: str
+    directory: bool
+    slot: u64
+}
+
+@derive(std.Json)
+pub struct RevisionSnapshotNode {
+    files: Vec<u64>
+    directories: Vec<u64>
+    entries: Vec<RevisionSnapshotEntry>
+}
+
+priv struct RevisionSnapshotPath {
+    parts: Vec<str>
+    mode: str
+}
+
+priv struct RevisionSnapshotChild {
+    key: str
+    entry: RevisionSnapshotEntry
+}
+
+// One case-insensitive namespace per directory. Only identically spelled
+// directories may share a slot. Recursion is bounded by the grant path gate.
+priv fn revision_snapshot_node(paths: Vec<RevisionSnapshotPath>, indices: Vec<u64>, depth: u64, mut nodes: Vec<RevisionSnapshotNode>) -> Option<u64> {
+    let names: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<u64>> = []
+    let children: Vec<RevisionSnapshotChild> = []
+    let node = RevisionSnapshotNode { files: [], directories: [], entries: [] }
+    for index in indices {
+        let name = paths[index].parts[depth].clone()
+        let folded = std.text.ascii_lower_str(name)
+        let directory = depth + 1 < paths[index].parts.len()
+        let key = if directory { "$name/" } else { name.clone() }
+        if names.lookup(folded) is .Some(prior) {
+            if !directory || children[prior].key != key { return .None }
+            groups[children[prior].entry.slot].push(index)
+            continue
+        }
+        names.insert(folded, children.len())
+        let slot = if directory { groups.len() } else { node.files.len() }
+        if directory { groups.push([index]) } else { node.files.push(index) }
+        let mode = if directory { "40000" } else { paths[index].mode.clone() }
+        let entry = RevisionSnapshotEntry { header: "$mode $name\u{0}", directory, slot }
+        children.push(RevisionSnapshotChild { key, entry })
+    }
+    for group in groups {
+        let .Some(child) = revision_snapshot_node(paths, group, depth + 1, mut nodes) else { return .None }
+        node.directories.push(child)
+    }
+    // ASCII file names sort as if NUL terminated; directories end in '/'.
+    children.sort_by { a, b => objective_evidence_compare(a.key, b.key) }
+    for child in children { node.entries.push(child.entry.clone()) }
+    nodes.push(node)
+    .Some(nodes.len() - 1)
+}
+
+pub fn revision_snapshot_tree(files: Vec<RevisionSnapshotFile>) -> Option<Vec<RevisionSnapshotNode>> {
+    let paths: Vec<RevisionSnapshotPath> = []
+    let indices: Vec<u64> = []
+    for file in files {
+        if !native_check_grant_valid_path_text(file.path) || !revision_snapshot_mode(file.mode) { return .None }
+        indices.push(paths.len())
+        paths.push(RevisionSnapshotPath { parts: file.path.split("/"), mode: if file.mode == 420.0 { "100644" } else { "100755" } })
+    }
+    let nodes: Vec<RevisionSnapshotNode> = []
+    if revision_snapshot_node(paths, indices, 0, mut nodes).is_none() { return .None }
+    .Some(nodes)
+}
+
+@export("revision_snapshot_tree")
+pub fn wasm_revision_snapshot_tree(input: [u8], mut out: [u8]) -> i32 {
+    let files = try { std.json.decode_bytes<Vec<RevisionSnapshotFile>>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<Option<Vec<RevisionSnapshotNode>>>(revision_snapshot_tree(files)), mut out)
+}
+
+@export("revision_snapshot_order")
+pub fn wasm_revision_snapshot_order(input: [u8], mut out: [u8]) -> i32 {
+    let ids = try { std.json.decode_bytes<Vec<str>>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    ids.sort_by { a, b => objective_evidence_compare(a, b) }
+    write_text(std.json.encode<Vec<str>>(ids), mut out)
+}
