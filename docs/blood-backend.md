@@ -8172,3 +8172,37 @@ propagated error identity. A fixed-clock Bun benchmark including fixture setup
 measured 0.68 µs before and 0.95 µs after per call (equal shares of the four
 paths, median of nine alternating 8,000-call batches after two warmups).
 The rebuilt Wasm is 19,454,336 bytes with zero imports.
+
+### Settings request validation and writes (2026-12-26)
+
+`settings_validation.blood` supplies page and recovery patterns, ordered
+guards, owner effects, proof and secret gates, combined permission limits,
+errors and write fields. The dedicated ABI takes flags and counts only.
+The host retains cursor text, IDs, proposals, proof bytes, vault keys and
+values. Existing collector, proposal, settings and bounds helpers retain
+their own contracts.
+
+The host captures cutover fields before checking them, hashes only parsed
+proposals, and checks vault availability before reading the body. Settings
+PUT starts both reads together and bumps the version after checking merged
+rules. Onboarding reads the patch first, merges it and keeps the version.
+
+Against `d8758ff3`, 1,124 mocked handler comparisons matched responses,
+errors and effect traces with a fixed clock. Successful cutover validation
+in Bun took 0.227 µs before and 0.293 µs after (median of seven 30,000-call
+batches after warmup, excluding JSON parsing and storage). The Wasm grew
+2,957 bytes to 19,460,555 bytes and has zero imports.
+
+### Settings daily totals and counters
+
+Daily usage reuses the Blood legacy-owner and positive-amount helpers and
+preserves input/output reads, conversation deduplication, field order and
+the warning-count shortcut. The budget ABI supplies counter defaults, lease
+and warning keys, validation errors and the mark-before-receipt alert plan.
+The host retains JS addition, date bucketing and storage access.
+
+Against `c9282e13`, 4,000 mocked traces matched across eight actions including
+storage failures and non-finite counters. Median time was 3.86 → 4.10 µs
+across thirteen alternating batches of 1,000. Four native tests, 57 Settings
+Bun tests and 25 Workers tests passed. Build, check, lint, typecheck and
+quality passed with `.board/rb-diff.ts` excluded in scratch configuration.

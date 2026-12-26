@@ -1,4 +1,8 @@
 import {
+  cancelInput, conversationPage, conversationResult, cutoverInput, invalid, needsProof, onboardingWrite, ownerEffect,
+  settingsWrite, snapshotScope, validation, validSecret, verifiedProof,
+} from "./blood/api-settings-validation.js"
+import {
   operatorAggregate, operatorBlockers, operatorConflict, operatorOwns, operatorPolicy as policy,
   operatorPreview, projectedDay, replayOperator,
 } from "./blood/api-settings-operator.js"
@@ -8,11 +12,11 @@ import {
   type Cancellation, type Cutover,
 } from "./blood/api-settings-cutover.js"
 import { dayScans, oauthDeadline, retention, validOAuthExpiry } from "./blood/api-settings-retention.js"
-import { activeLease, currentBudget, leaseLimits } from "./blood/api-settings-budget.js"
+import { activeLease, counterDelta, currentBudget, daily, dailyUsage, leaseLimits, missingField } from "./blood/api-settings-budget.js"
 import { operatorInventory } from "./blood/api-settings-sources.js"
 import { providerAlarm, providerSettingsRoute } from "./provider-channel/jobs"
 import { DurableObject } from "cloudflare:workers"
-import { defaultSettings, MAX_PERMISSION_PATTERNS, normalizeSettings, validateSettings, type HarnessSettings, type OnboardingState } from "./settings"
+import { defaultSettings, normalizeSettings, validateSettings, type HarnessSettings, type OnboardingState } from "./settings"
 import { settingsAgent, settingsVaultWorkspace } from "./vault"
 import { updateInternetBounds } from "./agent-internet-route"
 import { withAgentBounds, withOperatorBounds } from "./agent-policy"
@@ -27,8 +31,6 @@ import { prepareVaultRecords } from "./vault-records"
 import { credentialUse, readNamedSecret } from "./settings-credentials"
 import {
   isStoredUsageDate as validStoredDate,
-  legacyUsageReservationOwner as legacyReservationOwner,
-  positiveUsageAmount as finiteAmount,
   reservationRetirementKey as retiredReservationKey,
   settingsReservationStorage,
   settingsReservationTransaction,
@@ -69,7 +71,7 @@ import {
 } from "./operator-reconciliation"
 
 const agentRoutes = { internet: updateInternetBounds, providers: providerStoreRoute, quota: agentNameQuota }
-const LEASE_PREFIX = "lease:"
+const LEASE_PREFIX = daily.lease
 
 /** Singleton Durable Object holding the harness-wide settings and secrets. */
 export class Settings extends DurableObject<Env> {
@@ -112,26 +114,21 @@ export class Settings extends DurableObject<Env> {
     if (action === "credential") return credentialUse(request, this.vaultOrError(), settingsVaultWorkspace(this.ctx.id.name), this.ctx)
     if (action === "canary") return canaryThreadRoute(this.ctx.storage, request)
     if (action === "checkConversations") {
-      const cursor = url.searchParams.get("cursor") ?? ""
-      if (cursor && !/^[A-Za-z0-9:.\\_-]{1,256}$/.test(cursor)) return Response.json({ error: "invalid cursor" }, { status: 400 })
-      const rows = await this.ctx.storage.list<{ key: string }>({ prefix: "conversation:", limit: 10,
-        ...(cursor ? { startAfter: `conversation:${cursor}` } : {}) })
-      const conversations = [...rows.values()]
-      return Response.json({ conversations, nextCursor: rows.size === 10 ? conversations.at(-1)!.key : null })
+      const page = conversationPage(url.searchParams.get("cursor") ?? "")
+      if (page instanceof Response) return page
+      return Response.json(conversationResult(await this.ctx.storage.list<{ key: string }>(page)))
     }
-    if (action === "owner") return Response.json({ owner: await this.ctx.storage.get("checkCollectorOwner") ?? null })
+    if (action === "owner") return Response.json({ owner: await this.ctx.storage.get(validation.owner) ?? null })
     if (action === "acquireOwner" || action === "releaseOwner") {
       let candidate: CheckCollectorOwner
-      try { candidate = parseCheckCollectorOwner(await request.json()) } catch { return Response.json({ error: "invalid owner" }, { status: 400 }) }
-      const owner = await this.ctx.storage.get<CheckCollectorOwner>("checkCollectorOwner")
-      if (action === "acquireOwner") {
-        if (owner && !sameCheckCollectorOwner(owner, candidate)) return Response.json({ error: "collector owner unresolved" }, { status: 409 })
-        if (!owner) await this.ctx.storage.put("checkCollectorOwner", candidate)
-        return Response.json({ owner: owner ?? candidate })
-      }
-      // An old completion can never release another attempt's slot.
-      if (owner && sameCheckCollectorOwner(owner, candidate)) await this.ctx.storage.delete("checkCollectorOwner")
-      return Response.json({ ok: true })
+      try { candidate = parseCheckCollectorOwner(await request.json()) } catch { return invalid(validation.errors.owner) }
+      const owner = await this.ctx.storage.get<CheckCollectorOwner>(validation.owner)
+      const effect = ownerEffect(action === "acquireOwner", Boolean(owner), Boolean(owner && sameCheckCollectorOwner(owner, candidate)))
+      if (effect === "conflict") return invalid(validation.errors.busy, validation.conflict)
+      if (effect === "put") await this.ctx.storage.put(validation.owner, candidate)
+      if (effect === "put" || effect === "existing") return Response.json({ owner: owner ?? candidate })
+      if (effect === "delete") await this.ctx.storage.delete(validation.owner)
+      return Response.json({ ok: validation.ok })
     }
     if (action === "access") return agentAccessStore(request, this.ctx, this.env)
     if (action === "internet" || action === "providers" || action === "quota") return agentRoutes[action](request, this.ctx, await this.current())
@@ -140,77 +137,28 @@ export class Settings extends DurableObject<Env> {
     if (action === "put") return this.putSettings(request)
     if (action === "onboarding") return this.patchOnboarding((await request.json()) as Partial<OnboardingState>)
 
-    // Internal service route only: no public Worker route forwards here.
-    if (action === "cutover") {
-      let body: unknown
-      try {
-        body = await request.json()
-      } catch {
-        return Response.json({ error: "valid JSON is required" }, { status: 400 })
-      }
-      if (!body || typeof body !== "object" || Array.isArray(body)) {
-        return Response.json({ error: "cutover request must be a JSON object" }, { status: 400 })
-      }
-      const requestBody = body as Record<string, unknown>
-      const { conversationID, cutoverID, expectedSnapshotID, sessionID, throughSeq } = requestBody
-      if (
-        !boundedID(conversationID) || !boundedID(cutoverID) || !boundedID(sessionID) ||
-        typeof expectedSnapshotID !== "string" || !/^[a-f0-9]{64}$/.test(expectedSnapshotID) ||
-        typeof throughSeq !== "number" || !Number.isSafeInteger(throughSeq) || throughSeq < 0
-      ) {
-        return Response.json({
-          error: "conversationID, cutoverID, sessionID, SHA-256 expectedSnapshotID, and safe nonnegative throughSeq are required",
-        }, { status: 400 })
-      }
-      return this.applyUsageCutover({ conversationID, cutoverID, expectedSnapshotID, sessionID, throughSeq })
-    }
-
+    // Internal service routes only. Never start a transaction on malformed input.
     if (action === "snapshot") {
-      const conversationID = url.searchParams.get("conversationID")
-      const sessionID = url.searchParams.get("sessionID")
-      const reservationID = url.searchParams.get("reservationID")
-      if (!boundedID(conversationID) || !boundedID(sessionID) || !boundedID(reservationID)) {
-        return Response.json({ error: "conversationID, sessionID, and reservationID are required" }, { status: 400 })
-      }
-      return Response.json(await this.operatorReconciliationSnapshot(conversationID, sessionID, reservationID))
+      const scope = snapshotScope(url.searchParams)
+      if (scope instanceof Response) return scope
+      return Response.json(await this.operatorReconciliationSnapshot(...scope))
     }
-
-    if (action === "reconcile") {
+    if (action === "cutover" || action === "cancel" || action === "reconcile") {
       let body: unknown
-      try {
-        body = await request.json()
-      } catch {
-        return Response.json({ error: "valid JSON is required" }, { status: 400 })
+      try { body = await request.json() } catch { return invalid(validation.errors.json) }
+      if (action === "cutover") {
+        const input = cutoverInput(body)
+        return input instanceof Response ? input : this.applyUsageCutover(input)
+      }
+      if (action === "cancel") {
+        const input = cancelInput(body)
+        return input instanceof Response ? input : this.cancelUsageReservation(input)
       }
       const parsed = parseOperatorReconciliationProposal(body)
-      if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-      if (await hashOperatorQuiescence(parsed.value.quiescence) !== parsed.value.quiescenceDigest) {
-        return Response.json({ error: "quiescenceDigest does not match the supplied proof" }, { status: 400 })
-      }
+      if (!needsProof(parsed)) return invalid(parsed.error)
+      const verified = await hashOperatorQuiescence(parsed.value.quiescence) === parsed.value.quiescenceDigest
+      if (!verifiedProof(verified)) return invalid(validation.errors.proof)
       return this.applyOperatorReconciliation(parsed.value)
-    }
-
-    // Internal recovery route: cancel only the captured reservation identity.
-    if (action === "cancel") {
-      let body: unknown
-      try {
-        body = await request.json()
-      } catch {
-        return Response.json({ error: "valid JSON is required" }, { status: 400 })
-      }
-      if (!body || typeof body !== "object" || Array.isArray(body)) {
-        return Response.json({ error: "cancellation request must be a JSON object" }, { status: 400 })
-      }
-      const { conversationID, reservationID, expectedSnapshotID } = body as Record<string, unknown>
-      if (
-        !boundedID(conversationID) || !boundedID(reservationID) ||
-        typeof expectedSnapshotID !== "string" || !/^[a-f0-9]{64}$/.test(expectedSnapshotID)
-      ) {
-        return Response.json({
-          error: "conversationID, reservationID, and SHA-256 expectedSnapshotID are required",
-        }, { status: 400 })
-      }
-      return this.cancelUsageReservation({ conversationID, reservationID, expectedSnapshotID })
     }
 
     if (action === "today") {
@@ -222,36 +170,18 @@ export class Settings extends DurableObject<Env> {
         prefix: `usage:${date}:`,
       })
       const operatorReceipts = await this.ctx.storage.list<OperatorReconciliationReceipt>({
-        prefix: "operator-reconciliation:receipt:",
+        prefix: operatorReceiptKey(""),
       })
       const operatorWarnings = await this.ctx.storage.list<boolean>({
-        prefix: "operator-reconciliation:overlap:",
+        prefix: daily.warnings,
       })
-      let input = 0
-      let output = 0
-      const conversations = new Set<string>()
-      let historicalUsageUnreconciled = false
-      for (const [key, entry] of entries) {
-        if (legacyReservationOwner(key) !== undefined || entry.reserved === true) continue
-        input += finiteAmount(entry.input)
-        output += finiteAmount(entry.output)
-        if (entry.legacyOpening !== undefined) historicalUsageUnreconciled = true
-        conversations.add(key.slice(`usage:${date}:`.length))
-      }
-      const unknownReconciliationCount = [...operatorReceipts.values()].filter(
-        (receipt) => receipt.kind === "acknowledged_unknown",
-      ).length
-      if (unknownReconciliationCount > 0 || operatorWarnings.size > 0) historicalUsageUnreconciled = true
+      const totals = dailyUsage(`usage:${date}:`, entries, operatorReceipts, operatorWarnings)
       return Response.json({
         date,
         costUSD: currentBasis.actualUSD,
         reservedUSD: currentBasis.reservedUSD,
         admittedUSD: currentBasis.admittedUSD,
-        input,
-        output,
-        conversations: conversations.size,
-        historicalUsageUnreconciled,
-        unknownReconciliationCount,
+        ...totals,
       })
     }
 
@@ -259,11 +189,11 @@ export class Settings extends DurableObject<Env> {
     // for a dashboard or an external scrape.
     if (action === "increment") {
       const body = (await request.json()) as { name?: string; value?: number }
-      if (!body.name) return Response.json({ error: "name is required" }, { status: 400 })
+      if (!body.name) return missingField("name")
       const date = new Date().toISOString().slice(0, 10)
       const key = `metric:${date}:${body.name}`
       const current = (await this.ctx.storage.get<number>(key)) ?? 0
-      await this.ctx.storage.put(key, current + (Number(body.value ?? 1) || 1))
+      await this.ctx.storage.put(key, current + counterDelta(body.value))
       return Response.json({ ok: true })
     }
 
@@ -281,13 +211,13 @@ export class Settings extends DurableObject<Env> {
     // durable_object scheduling policy does not support.
     if (action === "acquireLease") {
       const body = (await request.json()) as { id?: string; ttlMs?: number }
-      if (!body.id) return Response.json({ error: "id is required" }, { status: 400 })
+      if (!body.id) return missingField("id")
       return this.acquireLease(body.id, body.ttlMs)
     }
 
     if (action === "releaseLease") {
       const body = (await request.json()) as { id?: string }
-      if (!body.id) return Response.json({ error: "id is required" }, { status: 400 })
+      if (!body.id) return missingField("id")
       await this.ctx.storage.delete(`${LEASE_PREFIX}${body.id}`)
       return Response.json({ ok: true })
     }
@@ -321,8 +251,11 @@ export class Settings extends DurableObject<Env> {
         marks,
       })
       for (const alert of alerts) {
-        await this.ctx.storage.put(`alertMark:${date}:${alert.name}`, alert.value)
-        await this.ctx.storage.put(`alert:${date}:${alert.name}`, { ...alert, at: Date.now() })
+        for (const write of daily.alertWrites) {
+          await (write === "mark"
+            ? this.ctx.storage.put(`alertMark:${date}:${alert.name}`, alert.value)
+            : this.ctx.storage.put(`alert:${date}:${alert.name}`, { ...alert, at: Date.now() }))
+        }
       }
       return Response.json({ date, alerts, pruned })
     }
@@ -356,27 +289,18 @@ export class Settings extends DurableObject<Env> {
       return vaultKeysResponse(vault, settingsVaultWorkspace(this.ctx.id.name))
     }
 
-    if (action === "putSecret") {
+    if (action === "putSecret" || action === "deleteSecret") {
       const vault = this.vaultOrError()
       if (vault instanceof Response) return vault
-      const body = (await request.json()) as { key?: string; value?: string }
-      if (!body.key || typeof body.value !== "string") {
-        return Response.json({ error: "key and value are required" }, { status: 400 })
-      }
-      await vault.setSecret(settingsVaultWorkspace(this.ctx.id.name), body.key, body.value)
-      return Response.json({ ok: true })
+      const body = await request.json<{ key: string; value: string }>()
+      if (!validSecret(action, body)) return invalid(validation.errors[action])
+      const workspace = settingsVaultWorkspace(this.ctx.id.name)
+      if (action === "putSecret") await vault.setSecret(workspace, body.key, body.value)
+      else await vault.deleteSecret(workspace, body.key)
+      return Response.json({ ok: validation.ok })
     }
 
     if (action === "readSecret") return readNamedSecret(request, settingsVaultWorkspace(this.ctx.id.name), () => this.vaultOrError())
-
-    if (action === "deleteSecret") {
-      const vault = this.vaultOrError()
-      if (vault instanceof Response) return vault
-      const body = (await request.json()) as { key?: string }
-      if (!body.key) return Response.json({ error: "key is required" }, { status: 400 })
-      await vault.deleteSecret(settingsVaultWorkspace(this.ctx.id.name), body.key)
-      return Response.json({ ok: true })
-    }
 
     if (action === "oauth") {
       const body = (await request.json()) as { state?: string }
@@ -406,21 +330,17 @@ export class Settings extends DurableObject<Env> {
   private async putSettings(request: Request): Promise<Response> {
     const [current, body] = await Promise.all([this.current(), request.json<Record<string, unknown>>()])
     const result = validateSettings(body, current)
-    if (!result.ok) return Response.json({ error: result.error }, { status: 400 })
-    const settings = withOperatorBounds(result.value, current, body)
-    if (Object.values(settings.permissions).some(list => list.length > MAX_PERMISSION_PATTERNS)) {
-      return Response.json({ error: `Combined rules exceed ${MAX_PERMISSION_PATTERNS} patterns per list` }, { status: 400 })
-    }
-    const next = { ...settings, version: current.version + 1, updatedAt: Date.now() }
-    await this.ctx.storage.put("settings", next)
+    if (!result.ok) return invalid(result.error)
+    const next = settingsWrite(withOperatorBounds(result.value, current, body), current)
+    if (next instanceof Response) return next
+    await this.ctx.storage.put(validation.settings, next)
     return Response.json(next)
   }
 
   private async patchOnboarding(patch: Partial<OnboardingState>): Promise<Response> {
     const current = await this.current()
-    const onboarding: OnboardingState = { ...current.onboarding, ...patch }
-    const next: HarnessSettings = { ...current, onboarding, updatedAt: Date.now() }
-    await this.ctx.storage.put("settings", next)
+    const next = onboardingWrite(current, patch)
+    await this.ctx.storage.put(validation.settings, next)
     return Response.json(next)
   }
 
@@ -784,8 +704,4 @@ type CurrentBudgetBasis = {
   admittedUSD: number
   remainingUSD: number | null
   blockers: string[]
-}
-
-function boundedID(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0 && value.length <= 256
 }

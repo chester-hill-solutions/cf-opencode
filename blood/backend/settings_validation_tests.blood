@@ -1,0 +1,31 @@
+namespace aboiteau.backend
+
+test "settings_validation owner acquisition and stale completion" {
+    assert wasm_settings_owner(true, false, false) == 1
+    assert wasm_settings_owner(true, true, true) == 2
+    assert wasm_settings_owner(true, true, false) == 3
+    assert wasm_settings_owner(false, true, false) == 0
+    assert wasm_settings_owner(false, true, true) == 4
+    assert wasm_settings_owner(false, false, false) == 0
+}
+
+test "settings_validation request and merged rule boundaries" {
+    assert wasm_settings_id(256.0, true)
+    assert !wasm_settings_id(257.0, true)
+    assert !wasm_settings_id(1.0, false)
+    assert wasm_settings_secret(true, true, true)
+    assert !wasm_settings_secret(true, true, false)
+    assert wasm_settings_secret(false, true, false)
+    assert !wasm_settings_secret(false, false, true)
+    assert !wasm_settings_combined_rules(max_permission_patterns_value())
+    assert wasm_settings_combined_rules(max_permission_patterns_value() + 1.0)
+}
+
+test "settings_validation recovery order" {
+    assert !wasm_settings_sequence(true, true)
+    assert !wasm_settings_sequence(false, false)
+    assert wasm_settings_sequence(true, false)
+    assert wasm_settings_reconcile(false, true) == 0
+    assert wasm_settings_reconcile(true, false) == 1
+    assert wasm_settings_reconcile(true, true) == 2
+}

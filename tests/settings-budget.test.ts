@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { activeLease, currentBudget, leaseLimits } from "../src/blood/api-settings-budget.js"
+import { activeLease, counterDelta, dailyUsage, currentBudget, leaseLimits } from "../src/blood/api-settings-budget.js"
 
 const date = "2026-12-26"
 const usage = `usage:${date}:`
@@ -72,4 +72,27 @@ test("budget preserves native conversion failures and stops before subsequent en
   const malformed = { dailyBudgetUSD: 0 }
   Reflect.set(malformed, "dailyBudgetUSD", 1n)
   expect(() => currentBudget(date, { ...entries, reservations: new Map() }, malformed)).toThrow(TypeError)
+})
+
+test("daily usage preserves skip order and the unknown receipt shortcut", () => {
+  const bad = { get input(): never { throw new Error("skipped") } }
+  const rows = new Map<string, { input?: number; output?: number; reserved?: boolean }>([
+    [legacy, bad],
+    [usage + "reserved", { reserved: true, get input(): never { throw new Error("skipped") } }],
+    [usage + "a", { input: 5, output: -1 }],
+    [usage + "b", { input: NaN, output: 3 }],
+  ])
+  const warnings = new Map<string, boolean>()
+  Object.defineProperty(warnings, "size", { get() { throw new Error("unreachable") } })
+  expect(dailyUsage(usage, rows, new Map([["r", { kind: "acknowledged_unknown" }]]), warnings)).toEqual({
+    input: 5, output: 3, conversations: 2, historicalUsageUnreconciled: true, unknownReconciliationCount: 1,
+  })
+  expect(() => dailyUsage(usage, rows, new Map(), warnings)).toThrow("unreachable")
+})
+
+test("daily counters preserve defaulting and JS conversion", () => {
+  for (const value of [0, -0, undefined, null, "invalid", false]) expect(counterDelta(value)).toBe(1)
+  expect(counterDelta("-2.5")).toBe(-2.5)
+  expect(counterDelta(Infinity)).toBe(Infinity)
+  expect(() => counterDelta(Symbol())).toThrow(TypeError)
 })

@@ -68,3 +68,42 @@ export function leaseLimits(maxContainers?: number, ttlMs?: number) {
   const ttl = wasm.settings_lease_duration(Number(ttlMs))
   return { cap, ttl }
 }
+
+interface DailyPlan {
+  unknown: string
+  warnings: string
+  lease: string
+  errors: { name: string; id: string }
+  status: 400
+  alertWrites: ["mark", "receipt"]
+}
+export const daily: DailyPlan = JSON.parse(callOut(wasm.settings_daily_plan))
+
+export function missingField(field: keyof DailyPlan["errors"]) {
+  return Response.json({ error: daily.errors[field] }, { status: daily.status })
+}
+
+export function counterDelta(value: unknown) {
+  return wasm.settings_counter_delta(Number(value ?? 1))
+}
+
+interface DailyRow extends Entry { input?: unknown; output?: unknown; legacyOpening?: unknown }
+
+export function dailyUsage(prefix: string, entries: ReadonlyMap<string, DailyRow>,
+  receipts: ReadonlyMap<string, { kind: string }>, warnings: ReadonlyMap<string, boolean>) {
+  let input = 0
+  let output = 0
+  const conversations = new Set<string>()
+  let opening = false
+  for (const [key, entry] of entries) {
+    if (callJson<string | null>(key, wasm.settings_legacy_usage_owner) !== null || entry.reserved === true) continue
+    input += callJson<number>(entry.input, wasm.settings_positive_usage_amount)
+    output += callJson<number>(entry.output, wasm.settings_positive_usage_amount)
+    if (entry.legacyOpening !== undefined) opening = true
+    conversations.add(key.slice(prefix.length))
+  }
+  const unknownReconciliationCount = [...receipts.values()].filter(receipt => receipt.kind === daily.unknown).length
+  const history = wasm.settings_usage_history(Number(opening), unknownReconciliationCount)
+  const historicalUsageUnreconciled = history === 1 || warnings.size > 0 || history === 3
+  return { input, output, conversations: conversations.size, historicalUsageUnreconciled, unknownReconciliationCount }
+}
