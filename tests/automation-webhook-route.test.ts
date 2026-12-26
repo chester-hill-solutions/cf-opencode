@@ -1,4 +1,4 @@
-import { workerDestination } from "../src/blood/api-worker-routes"
+import { conversationEffects, workerDestination } from "../src/blood/api-worker-routes"
 import { wasm } from "../src/blood/runtime"
 import { expect, test } from "bun:test"
 import { backend } from "../src/blood/backend"
@@ -49,4 +49,22 @@ test("Worker dispatch respects exact paths, prefix order and credential boundari
   expect(workerDestination("/v10")).toBe("slack")
   expect(workerDestination("/mcp/branches")).toBe("branches")
   expect(workerDestination("/mcp/branches/")).toBe("slack")
+})
+
+test("workspace forwarding only records successful automation PUTs and queries reviews", () => {
+  expect(conversationEffects(["workspace", "automation"]).workspace).toEqual({ query: false, recordOnSuccess: "PUT" })
+  expect(conversationEffects(["workspace", "review"]).workspace).toEqual({ query: true })
+  for (const route of ["checks", "publish", "sync"]) expect(conversationEffects(["workspace", route]).workspace).toEqual({ query: false })
+  expect(conversationEffects(["workspace", "profile"]).workspace).toBeUndefined()
+})
+
+test("conversation effects match exact methods and segment counts", () => {
+  expect(conversationEffects(["workspace", "__proto__"]).workspace).toBeUndefined()
+  expect(conversationEffects(["permissions", "id"]).permission("POST")).toBe(true)
+  expect(conversationEffects(["permissions"]).permission("POST")).toBe(false)
+  expect(conversationEffects(["events"]).events("GET")).toMatchObject({ cursor: "last-event-id" })
+  expect(conversationEffects(["events", ""]).events("GET")).toBe(false)
+  expect(conversationEffects([]).deletion("DELETE")).toMatchObject({ cleanup: "/conversations/delete" })
+  expect(conversationEffects([""]).deletion("DELETE")).toBe(false)
+  expect(conversationEffects(["messages"]).message("post")).toBe(false)
 })

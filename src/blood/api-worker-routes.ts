@@ -35,6 +35,16 @@ interface WorkerSteps {
   scoped: ({ action: "refuse" } & MethodRefusal) | { action: "replay" } |
     { action: "revoke" | "migrate"; method: "POST"; url: string } | null
   revokeBody: Failure | null
+  forwarding: {
+    intake: Segment
+    workspace: string
+    operations: Record<string, { query: boolean; recordOnSuccess?: string }>
+    message: Segment & { method: string }
+    events: Segment & { method: string; url: string; accept: string; cursor: string }
+    deletion: { method: string; length: number; url: string; cleanup: string }
+    permission: Segment & { method: string }
+    missing: { error: string; status: 404 }
+  }
   readRoute: { record: boolean; url: string } | null
   writeRoute: { method: "POST"; query: boolean; url: string } | null
   workspaceProxy: MethodRefusal | { url: string; body: boolean } | null
@@ -99,4 +109,22 @@ export function workerDestination(pathname: string): Destination {
     if (pathname.startsWith(prefix)) return destination
   }
   return table.fallback
+}
+
+type Segment = { length: number; name: string }
+const forwarding = workerRoutesBackend.workerRouteStep("forwarding")
+const operations = new Map(Object.entries(forwarding.operations))
+
+export function conversationEffects(suffix: string[]) {
+  const matches = (rule: Segment) => suffix.length === rule.length && suffix[0] === rule.name
+  const { intake, workspace, message, events, deletion, permission, missing } = forwarding
+  return {
+    intake: matches(intake),
+    workspace: suffix[0] === workspace ? operations.get(String(suffix[1])) : undefined,
+    message: (method: string) => method === message.method && matches(message),
+    events: (method: string) => method === events.method && matches(events) && events,
+    deletion: (method: string) => method === deletion.method && suffix.length === deletion.length && deletion,
+    permission: (method: string) => method === permission.method && matches(permission),
+    missing,
+  }
 }

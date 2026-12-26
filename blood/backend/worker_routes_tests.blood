@@ -99,3 +99,10 @@ test "worker readiness excludes optional GitHub and guards administrative reques
     assert worker_step("apiResource", "conversations", 2).contains("fetch")
     assert worker_step("apiResource", "conversations", 1) == "null"
 }
+
+test "worker forwarding plan includes event cursors and success-only recording" {
+    let plan = worker_step("forwarding", "", 0)
+    assert plan.contains(r#""cursor":"last-event-id""#)
+    assert plan.contains(r#""recordOnSuccess":"PUT""#)
+    assert plan.contains(r#""cleanup":"/conversations/delete""#)
+}

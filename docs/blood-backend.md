@@ -7955,3 +7955,15 @@ measurements exclude Durable Object storage latency.
 Focused runs passed 18 native Blood tests, 27 Bun tests and 18 Workers
 tests with one worker. The rebuilt Wasm has zero imports. The migration
 removed the freshness helper's complexity allowance.
+
+### Worker conversation forwarding
+
+Blood supplies a cached forwarding table for intake, workspace operations,
+messages, event streams, deletion, permissions and unmatched requests. The
+host applies the ordered rules locally so these checks never send path
+segments or event cursors to Wasm. Against `66710e9b`, 1,764 mocked traces
+matched including method getter order, empty and absent cursors, response
+status, recording and deletion cleanup. Median mocked GET time was 2.30 →
+2.49 µs across thirteen alternating batches of 1,000. Ten native, six Bun
+and 57 Workers tests passed. Typecheck and quality passed with the existing
+`.board/rb-diff.ts` excluded from the scratch lint scope.
