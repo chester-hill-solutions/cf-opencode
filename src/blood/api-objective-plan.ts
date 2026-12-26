@@ -3,7 +3,7 @@ import type { ObjectivePlan } from "../objective-plan"
 import { callJson, scalarText, wasm } from "./runtime.js"
 
 type Projection = { input: ObjectivePlan; contract: BranchTarget; consumer: BranchTarget }
-type Shape = { [key: string]: Shape | null }
+type Shape = { [key: string]: Shape | "boolean" | null }
 const order = { goal: null, acceptanceCriteria: null, context: null, constraints: null }
 const shape = {
   runID: null, tenantID: null, agentID: null, repository: null, baseBranch: null, expectedBaseCommit: null,
@@ -11,23 +11,28 @@ const shape = {
   orders: { contract: order, consumer: order },
 } satisfies Record<keyof ObjectivePlan, Shape | null>
 
-function scalar(value: unknown) {
+function scalar(value: unknown, boolean: boolean) {
+  if (boolean) return typeof value === "boolean" ? value : null
   return typeof value === "string" || typeof value === "number" ? value : null
+}
+
+function markExtras(value: object, fields: Shape, result: Record<string, unknown>) {
+  for (const key in value) if (!Object.hasOwn(fields, key)) Object.defineProperty(result, key, { value: null, enumerable: true })
 }
 
 // Read known properties in schema order, including inherited/non-enumerable
 // ones. Keep enumerable extras visible without invoking getters or toJSON.
-function snapshot(value: unknown, fields: Shape): Record<string, unknown> | null {
+export function snapshot(value: unknown, fields: Shape): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null
-  const result: Record<string, unknown> = Object.create(null)
+  const result: Record<string, unknown> = {}
   for (const [key, nested] of Object.entries(fields)) {
     const item: unknown = Reflect.get(value, key)
-    if (nested) result[key] = snapshot(item, nested)
-    else if (item === undefined) {
+    if (nested && nested !== "boolean") result[key] = snapshot(item, nested)
+    else if (item === undefined && !nested) {
       if (key in value) result[key] = true
-    } else result[key] = scalar(item)
+    } else result[key] = scalar(item, nested === "boolean")
   }
-  for (const key in value) if (!Object.hasOwn(fields, key)) result[key] = null
+  markExtras(value, fields, result)
   return result
 }
 

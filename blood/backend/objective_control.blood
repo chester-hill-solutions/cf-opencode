@@ -1,0 +1,88 @@
+namespace aboiteau.backend
+
+// One pure step per storage transaction. A lookup always requires a second
+// authorized transaction; only a new uncertain claim schedules an enqueue.
+priv fn oc_valid_turn(id: str) -> bool {
+    id.starts_with("turn_") && id.len() > 5 && id.len() <= 125 && is_work_turn_id(id)
+}
+
+// The portal serializes unique keys. Every required field is validated by
+// name, so a count rejects extras without allocating a second key list.
+priv fn oc_valid_claim(claim: std.json.Cursor) -> bool {
+    let status = cursor_string(claim, "status") ?? ""
+    if status == "ready" { return cursor_field_count(claim) == 1 }
+    if !branch_token_sha256_text(cursor_string(claim, "decision") ?? "") { return false }
+    if status == "uncertain" {
+        return cursor_field_count(claim) == 2
+    }
+    status == "recorded" &&
+        cursor_field_count(claim) == 4 &&
+        branch_uuid_text(cursor_string(claim, "bindingID") ?? "") &&
+        oc_valid_turn(cursor_string(claim, "turnID") ?? "")
+}
+
+priv fn oc_step(input: std.json.Cursor, state: std.json.Cursor, contract: std.json.Cursor, consumer: std.json.Cursor) -> str {
+    let op = cursor_string(input, "op") ?? ""
+    if op == "admit" { return "keep" }
+    if op == "stop" { return "cancel" }
+    let cancelled = cursor_bool(state, "cancelled") ?? true
+    if cancelled && (op == "queue" || op == "review") { return "objective_cancelled" }
+    if op == "review" {
+        if !cursor_field_equals(contract, "status", "recorded") || !cursor_field_equals(consumer, "status", "recorded") ||
+            cursor_string(contract, "turnID") == cursor_string(consumer, "turnID") ||
+            cursor_string(contract, "bindingID") == cursor_string(consumer, "bindingID") { return "objective_incomplete" }
+        return "review"
+    }
+    let slot = cursor_string(input, "slot") ?? ""
+    if slot != "contract" && slot != "consumer" { return "objective_unknown_slot" }
+    let claim = if slot == "contract" { contract } else { consumer }
+    let ready = cursor_field_equals(claim, "status", "ready")
+    if op == "queue" { return if ready { "enqueue" } else { "keep" } }
+    if op == "recover" { return if ready { "keep" } else { "lookup" } }
+    if op != "settle" || ready || cursor_string(claim, "decision") != cursor_string(input, "decision") {
+        return "objective_claim_changed"
+    }
+    if cursor_field_equals(claim, "status", "recorded") {
+        if cursor_string(input, "turnID") != cursor_string(claim, "turnID") ||
+            cursor_string(input, "bindingID") != cursor_string(claim, "bindingID") { return "objective_receipt_conflict" }
+        return "keep"
+    }
+    if !branch_uuid_text(cursor_string(input, "bindingID") ?? "") ||
+        !oc_valid_turn(cursor_string(input, "turnID") ?? "") { return "invalid_receipt" }
+    "record"
+}
+
+pub fn objective_control_step(input: std.json.Cursor) -> str {
+    let .Some(state) = cursor_field(input, "state") else {
+        if cursor_field_equals(input, "op", "admit") { return "create" }
+        return "objective_unavailable"
+    }
+    if cursor_field_count(state) != 5 ||
+        cursor_number(state, "version") != .Some(1.0) || cursor_bool(state, "cancelled").is_none() {
+        return "objective_unavailable"
+    }
+    let .Some(contract) = cursor_field(state, "contract") else { return "objective_unavailable" }
+    let .Some(consumer) = cursor_field(state, "consumer") else { return "objective_unavailable" }
+    let digest = cursor_string(state, "fingerprint") ?? ""
+    if !branch_token_sha256_text(digest) || !oc_valid_claim(contract) || !oc_valid_claim(consumer) {
+        return "objective_unavailable"
+    }
+    if !cursor_field_equals(input, "fingerprint", digest) { return "objective_plan_conflict" }
+    oc_step(input, state, contract, consumer)
+}
+
+@export("objective_control_step")
+pub fn wasm_objective_control_step(input: [u8], mut out: [u8]) -> i32 {
+    write_text(objective_control_step(std.json.Cursor.new(input)), mut out)
+}
+
+@export("objective_control_authorized")
+pub fn objective_control_authorized(digest: [u8]) -> bool {
+    let .Some(text) = read_text(digest) else { return false }
+    branch_token_sha256_text(text)
+}
+
+@export("objective_control_layout")
+pub fn objective_control_layout(mut out: [u8]) -> i32 {
+    write_text(r#"{"key":"objective:v1","slots":["contract","consumer"],"denied":"objective_denied","unknown":"objective_unknown_slot","unconfirmed":"objective_unconfirmed_order","conflict":"objective_branch_conflict","version":1,"initial":"ready","pending":"uncertain","settled":"recorded"}"#, mut out)
+}

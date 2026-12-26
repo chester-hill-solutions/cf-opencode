@@ -298,6 +298,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-objective-plan.ts` | Manifest validation and branch projection (typed portal) |
 | `src/blood/api-request-body.ts` | JSON object results and response limits (typed portal) |
 | `src/blood/api-objective-authority.ts` | Live budget, availability and refusal precedence (typed portal) |
+| `src/blood/api-objective-integration.ts` | Checker identity, candidate freshness and receipt dependencies (typed portal) |
+| `src/blood/api-objective-control.ts` | Stored claims, cancellation, recovery and review (typed portal) |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -636,6 +638,8 @@ listed decisions are resolved inside Blood.
 | `src/objective-plan.ts` | `objective_plan.blood` | Manifest validation and branch projection | Property snapshots, hashing and turn digest |
 | `src/http-json.ts` | `request_body.blood` | JSON object results and response limits | Native parsing, decoding, streams and cancellation |
 | `src/objective-authority-check.ts` | `objective_authority.blood` | Live budget, availability and refusal precedence | Owner and grant resolution, Settings reads and UTC date |
+| `src/objective-integration.ts` | `objective_integration.blood` | Checker identity, candidate freshness and receipt dependencies | Ordered field reads, projection and native errors |
+| `src/objective.ts` | `objective_control.blood` | Stored claims, cancellation, recovery and review | Authorization, storage transactions, lookup and enqueue |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -7386,3 +7390,19 @@ receipt variants. Bun 1.4.4 median µs/call over five 500-call batches after
 100 warmups, including the Wasm boundary: one pass 38.99 → 7.15; four
 alternating contradictory and failed checks 64.74 → 17.52; empty history
 5.35 → 2.01.
+
+### Objective claim and recovery
+
+Blood checks both stored claims before selecting the next action. The host
+authorizes and reads inside each transaction, submits only after committing
+an uncertain claim, and rechecks authorization and claim identity after a
+branch lookup. Cancellation blocks submissions and review while preserving
+recovery. The host reconstructs the nested Zod error for malformed receipts.
+
+All 1,246 comparisons against the previous implementation matched, including
+transaction traces, changed claims and conflicting receipts. Median time
+over 11 alternating batches of 500 mocked calls increased from 4.38 to
+7.82 µs for queueing and 1.93 to 6.76 µs for review. Checking the field
+count alongside required fields reduced the first implementation's overhead.
+Verification passed 1,658 Blood tests, 101 objective Bun tests, five Workers
+tests, typecheck and the quality gates without baseline growth.

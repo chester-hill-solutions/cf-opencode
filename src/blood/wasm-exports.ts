@@ -261,6 +261,9 @@ export interface BloodExports extends ProviderEgressWasmExports, CredentialBroke
   workspace_sync_control_plan(input: number, length: number, out: number, outLength: number): number
   workspace_sync_after_control(input: number, length: number, out: number, outLength: number): number
   workspace_sync_response_outcome(input: number, length: number, out: number, outLength: number): number
+  objective_control_layout(out: number, length: number): number
+  objective_control_authorized(pointer: number, length: number): number
+  objective_control_step(pointer: number, length: number, out: number, size: number): number
   objective_plan(input: number, length: number, out: number, outLength: number): number
   github_onboarding_step(stage: number, fact: number, length: number): number
   github_onboarding_layout(out: number, length: number): number

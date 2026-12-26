@@ -128,3 +128,18 @@ it("denies before effect, rechecks during recovery and stops only future claims"
   expect(await operate(c => c.recover("contract", async () => snapshot))).toMatchObject({ status: "recorded" })
   expect(send).toHaveBeenCalledTimes(1)
 })
+
+it("returns ordinary claim objects and refuses extra stored fields before enqueue", async () => {
+  const plan = manifest()
+  const { operate } = host(plan)
+  await operate(c => c.admit())
+  const stored = await operate(c => c.admit())
+  expect(Object.getPrototypeOf(stored)).toBe(Object.prototype)
+  expect(Object.getPrototypeOf(stored.contract)).toBe(Object.prototype)
+  await runInDurableObject(env.CONVERSATION.getByName("objective:" + plan.runID), async (_instance, state) => {
+    await state.storage.put("objective:v1", { ...stored, contract: { status: "ready", decision: undefined } })
+  })
+  const send = vi.fn(async () => {})
+  await expect(operate(c => c.queueOnce("contract", send))).rejects.toThrow("objective_unavailable")
+  expect(send).not.toHaveBeenCalled()
+})

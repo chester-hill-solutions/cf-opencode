@@ -1,0 +1,30 @@
+namespace aboiteau.backend
+
+priv fn oc_fixture(op: str, cancelled: bool, first: str) -> str {
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let text = "{\"op\":\"${op}\",\"slot\":\"contract\",\"fingerprint\":\"${digest}\",\"decision\":\"${digest}\",\"state\":{\"version\":1,\"fingerprint\":\"${digest}\",\"cancelled\":${cancelled},\"contract\":${first},\"consumer\":{\"status\":\"ready\"}}}"
+    objective_control_step(std.json.Cursor.new(std.bytes.of_str(text)))
+}
+
+test "objective claims are single-use and cancellation still permits recovery" {
+    let ready = r#"{"status":"ready"}"#
+    let pending = r#"{"status":"uncertain","decision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#
+    assert oc_fixture("queue", false, ready) == "enqueue"
+    assert oc_fixture("queue", false, pending) == "keep"
+    assert oc_fixture("queue", true, pending) == "objective_cancelled"
+    assert oc_fixture("recover", false, ready) == "keep"
+    assert oc_fixture("recover", true, pending) == "lookup"
+    assert oc_fixture("settle", true, pending) == "invalid_receipt"
+    assert oc_fixture("settle", false, ready) == "objective_claim_changed"
+    assert oc_fixture("review", false, pending) == "objective_incomplete"
+    assert oc_fixture("stop", true, pending) == "cancel"
+}
+
+test "objective records require exact fields and a valid receipt" {
+    assert oc_fixture("admit", false, r#"{"status":"ready","decision":null}"#) == "objective_unavailable"
+    assert oc_fixture("admit", false, r#"{"status":"uncertain","decision":"bad"}"#) == "objective_unavailable"
+    let recorded = r#"{"status":"recorded","decision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","bindingID":"00000000-0000-0000-0000-000000000000","turnID":"turn_1"}"#
+    assert oc_fixture("admit", false, recorded) == "keep"
+    assert oc_fixture("admit", false, recorded.replace("turn_1", "turn_")) == "objective_unavailable"
+    assert oc_fixture("settle", false, recorded) == "objective_receipt_conflict"
+}
