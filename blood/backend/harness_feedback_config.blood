@@ -1,0 +1,85 @@
+namespace aboiteau.backend
+
+// Slug syntax precedes the base branch read and stricter workspace parser.
+@export("feedback_slug")
+priv fn feedback_slug(input: [u8]) -> bool {
+    let .Some(slug) = read_text(input) else { return false }
+    let slash = slug.find("/") ?? 0
+    if slash == 0 || slash + 1 >= slug.len() { return false }
+    for i in 0..slug.len() {
+        if i == slash { continue }
+        let c = slug.byte(i)
+        if c == '-' || (i > slash && c == '.') { continue }
+        if !is_ascii_word_char(c) || (i < slash && c == '_') { return false }
+    }
+    !std.text.ascii_lower_str(slug).ends_with(".git")
+}
+
+@export("feedback_token")
+priv fn feedback_token(length: i32, alphabet: bool, collision: bool) -> bool {
+    length >= 32 && length <= 256 && alphabet && !collision
+}
+
+@export("feedback_verification")
+priv fn feedback_verification(authenticated: bool, public_read: bool) -> bool {
+    authenticated || public_read
+}
+
+@export("feedback_origin")
+priv fn feedback_origin(https: bool, root: bool) -> bool {
+    https && root
+}
+
+priv fn feedback_id(value: str) -> bool {
+    if value.is_empty() || value.byte(0) == '0' { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+@export("feedback_agent")
+priv fn feedback_agent(input: [u8]) -> bool {
+    let .Some(key) = read_text(input) else { return false }
+    if !key.starts_with(HW_WORK_PREFIX) { return false }
+    let parts = key.split(":")
+    parts.len() == 3 && feedback_id(parts[1]) && feedback_id(parts[2])
+}
+
+@export("feedback_reporter")
+priv fn feedback_reporter(input: [u8]) -> bool {
+    let .Some(key) = read_text(input) else { return false }
+    is_conversation_key(key) && !is_branch_conversation_text(true, key) &&
+        key != "harness-feedback-intake" && !key.starts_with(HW_WORK_PREFIX)
+}
+
+@export("feedback_listed")
+priv fn feedback_listed(input: [u8], csv: [u8]) -> bool {
+    let .Some(key) = read_text(input) else { return false }
+    let .Some(entries) = read_text(csv) else { return false }
+    for entry in entries.split(",") {
+        if trim_js(entry) == key { return true }
+    }
+    false
+}
+
+@export("feedback_missing")
+priv fn feedback_missing(repository: bool, github: bool, report: bool, origin: bool, mut out: [u8]) -> i32 {
+    let missing: Vec<str> = []
+    if !repository { missing.push("HARNESS_FEEDBACK_REPOSITORY") }
+    if !github { missing.push("HARNESS_FEEDBACK_GITHUB_TOKEN") }
+    if !report { missing.push("HARNESS_FEEDBACK_REPORT_TOKEN") }
+    if !origin { missing.push("HARNESS_FEEDBACK_ORIGIN") }
+    write_text(std.json.encode(missing), mut out)
+}
+
+@export("feedback_not_opted_in")
+priv fn feedback_not_opted_in(opted_in: bool, complete: bool) -> bool {
+    !opted_in && complete
+}
+
+@export("feedback_ready")
+priv fn feedback_ready(repository: bool, github: bool, report: bool, tool: bool, origin: bool) -> bool {
+    repository && github && report && (!tool || origin)
+}

@@ -1,0 +1,40 @@
+namespace aboiteau.backend
+
+test "feedback config: slug syntax precedes workspace validation" {
+    assert feedback_slug(std.bytes.of_str("-a/X.y_z"))
+    for slug in ["a_/b", "/b", "a/", "a/b/c", "a/b.GiT", "a/b\n"] {
+        assert !feedback_slug(std.bytes.of_str(slug))
+    }
+}
+
+test "feedback config: scalar credential and origin gates" {
+    assert feedback_token(32, true, false)
+    assert feedback_token(256, true, false)
+    assert !feedback_token(31, true, false)
+    assert !feedback_token(257, true, false)
+    assert !feedback_token(32, false, false)
+    assert !feedback_token(32, true, true)
+    assert feedback_ready(true, true, true, false, false)
+    assert !feedback_ready(true, true, true, true, false)
+    assert !feedback_ready(false, true, true, false, true)
+    assert feedback_verification(false, true)
+    assert !feedback_verification(false, false)
+    assert feedback_origin(true, true)
+    assert !feedback_origin(true, false)
+    assert !feedback_origin(false, true)
+}
+
+test "feedback config: reserved reporters and unbounded positive decimal work ids" {
+    assert feedback_agent(std.bytes.of_str("harness-feedback:999999999999999999999999:1"))
+    for key in ["harness-feedback:0:1", "harness-feedback:1:01", "harness-feedback:1:2:", "harness-feedback-intake", "Tenant:t:agent:a:branch:b"] {
+        assert !feedback_agent(std.bytes.of_str(key))
+        assert !feedback_reporter(std.bytes.of_str(key))
+    }
+    assert feedback_reporter(std.bytes.of_str("a\\b"))
+    assert feedback_listed(std.bytes.of_str("one"), std.bytes.of_str("two,﻿one "))
+    assert feedback_not_opted_in(false, true)
+    assert !feedback_not_opted_in(false, false)
+    let out: [u8; 2] = [0; 2]
+    assert feedback_missing(true, true, true, true, mut out) == 2
+    assert feedback_missing(false, true, true, true, mut out) == -1
+}

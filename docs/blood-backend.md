@@ -5915,3 +5915,25 @@ receipt variants. Bun 1.4.4 median µs/call over five 500-call batches after
 100 warmups, including the Wasm boundary: one pass 38.99 → 7.15; four
 alternating contradictory and failed checks 64.74 → 17.52; empty history
 5.35 → 2.01.
+
+### Harness feedback configuration
+
+`blood/backend/harness_feedback_config.blood` checks repository slug syntax
+before the workspace selection parser, classifies work and reporter keys,
+matches comma-separated reporters with JavaScript trimming, and decides
+verification, tool and supervisor eligibility, missing names and opt-in reason.
+`src/blood/wasm-feedback-config.ts` declares the dedicated ABI.
+
+`src/harness-feedback-config.ts` reads individual bindings in order, including
+repeat reads for unavailable preflight and all five collision peers after a
+valid token shape. Only length, alphabet validity, collision and presence flags
+describe credentials to Blood. The host keeps credential values, WHATWG URL
+parsing (passing HTTPS and canonical-root flags), malformed binding coercion
+and exceptions, and assembly of the returned objects and startup environment.
+Supervisor reporting can work without an origin.
+
+Against 783041d6, 22,176 local comparisons across all six exports matched
+return values, field access order and thrown error names/messages. Bun 1.4.4
+median µs/call over five 3,000-call batches after one warmup batch, including
+Wasm: enabled runtime 3.20 → 3.76, unlisted preflight 6.34 → 7.51, valid
+report token 0.037 → 0.066.
