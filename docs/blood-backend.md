@@ -5493,3 +5493,27 @@ bytes, exceptions and ordered mock calls including request bodies. Median
 µs/request before → after (three warmups, eleven alternating batches of
 3,000): invalid POST 1.32 → 1.60, GET 5.85 → 6.13, successful POST
 21.54 → 21.73. No live provider or Settings latency was measured.
+
+### Agent browser access grants
+
+`agent_access_grant.blood` selects admin forwarding, internal reads, identity
+checks, invalidation and revision-guarded writes. The store checks the pinned
+identity before reading a body or returning mappings. Missing or changed
+identity triggers invalidation; failed lookups propagate without a write.
+POST compares all three recipient fields. A stale revision takes precedence
+over overwrite and shape errors, and revoking an empty grant keeps its revision.
+
+`api-agent-access-grant.ts` passes method, scalar facts and four candidate ID
+strings. Blood reuses the branch grant parser's `cursor_string` helper and
+tenancy validators. Its ordered field lists select the fingerprint inputs,
+grant, recipient, browser access, receipt and log event. The host retains
+email, headers, credential material, SQL, digests, UUIDs, clocks and Settings
+I/O. One storage put writes state and audit together. Only after success does
+the host log action, revision and previous revision.
+
+A temporary differential against `744c03b2` matched 1,398 cases on response
+bytes, headers, status, body consumption, exceptions and ordered mock effects
+including SQL, bindings, storage, logs and Settings calls. Bun 1.4.4 median
+µs/request before → after, three warmups then eleven alternating batches of
+1,500 with mocked storage and D1: empty GET 3.99 → 4.27, successful PUT
+31.28 → 32.49, authorized POST 22.83 → 24.01.
