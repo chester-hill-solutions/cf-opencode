@@ -37,3 +37,19 @@ test "objective_authority formats allow, review and deny decisions" {
     assert objective_decision_value(.Null, "publish", "fp", "v1") == r#"{"decision":"require_approval","reason":"review_required","fingerprint":"fp","policyRevision":"v1"}"#
     assert objective_decision_value(.Str { value: "task_mismatch" }, "publish", "fp", "v1") == r#"{"decision":"deny","reason":"task_mismatch","fingerprint":"fp","policyRevision":"v1"}"#
 }
+
+test "objective live headroom preserves zero recovery, precedence and daily rounding" {
+    assert objective_live_gate(1, 503.0)
+    assert !objective_live_gate(1, 403.0)
+    assert !objective_live_gate(2, 0.0)
+    assert objective_live_gate(2, 0.1)
+    assert !objective_live_gate(3, -1.0)
+    assert objective_live_gate(3, 0.0)
+    assert !objective_live_gate(4, 1.0)
+    assert objective_live_headroom(0.3, 0.1, 0.2, 1, 1) == 0
+    assert objective_live_headroom(0.3, 0.2, 0.2, 1, 1) == 2
+    assert objective_live_headroom(0.0, 100.0, 1.0, 1, 1) == 0
+    assert objective_live_headroom(1.0, 2.0, 1.0, 0, 1) == 1
+    assert objective_live_headroom(1.0, 2.0, 1.0, 1, 0) == 1
+    assert objective_live_headroom(1.0, -1.0, 1.0, 1, 1) == 1
+}

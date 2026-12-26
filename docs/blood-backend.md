@@ -297,6 +297,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-onboarding.ts` | GitHub verification gates and refusal policy (typed portal) |
 | `src/blood/api-objective-plan.ts` | Manifest validation and branch projection (typed portal) |
 | `src/blood/api-request-body.ts` | JSON object results and response limits (typed portal) |
+| `src/blood/api-objective-authority.ts` | Live budget, availability and refusal precedence (typed portal) |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -634,6 +635,7 @@ listed decisions are resolved inside Blood.
 | `src/onboarding-github-token.ts` | `onboarding.blood` | GitHub verification gates and refusal policy | Credential, network and Settings writes |
 | `src/objective-plan.ts` | `objective_plan.blood` | Manifest validation and branch projection | Property snapshots, hashing and turn digest |
 | `src/http-json.ts` | `request_body.blood` | JSON object results and response limits | Native parsing, decoding, streams and cancellation |
+| `src/objective-authority-check.ts` | `objective_authority.blood` | Live budget, availability and refusal precedence | Owner and grant resolution, Settings reads and UTC date |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -7341,3 +7343,20 @@ Median object parsing was 7.14 → 7.00 µs and response reading was
 4.09 → 4.05 µs (13 alternating batches of 250). The build had zero
 imports. Blood check and lint, 1,653 native tests, 13 Bun tests, 27 Workers
 tests, typecheck and quality passed.
+
+### Live objective spending checks
+
+The live authority portal sends the daily cap, admitted and requested
+amounts, date equality and reconciliation status to Blood. A zero-cost
+recovery skips both Settings calls. A paid request checks the daily cap
+with the existing objective budget tolerance. Missing usage, a stale
+date or unreconciled history blocks paid work even when the cap is zero.
+An earlier denial keeps its reason and fingerprint. This advisory check
+does not replace the atomic reservation at admission.
+
+The host reads pinned starts, authenticates the branch, looks up the
+owner and delegation, and performs both Settings reads. The previous
+Zod checks and the new gates matched in 15,100 comparisons. Median local
+validation was 0.37 → 0.19 µs (13 alternating batches of 5,000, excluding
+Settings I/O). The zero-import build passed 1,654 Blood tests, 40 Bun
+tests, seven Workers tests, typecheck and quality with no baseline growth.

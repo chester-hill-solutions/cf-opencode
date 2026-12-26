@@ -132,3 +132,18 @@ it("S9 unresolved daily usage blocks spend while scoped recovery stays available
   snapshot.budget.requestedUSD = 0
   expect((await check(request, runtime, intent, load)).decision).toBe("allow")
 })
+
+it("keeps an existing owner denial when the daily budget is unavailable", async () => {
+  const { request, runtime, load, snapshot } = await fixture()
+  snapshot.parent.revoked = true
+  snapshot.budget.requestedUSD = 0.1
+  const getByName = vi.fn(() => { throw new Error("Settings unavailable") })
+  const unavailable = { ...runtime, SETTINGS: { getByName } as unknown as typeof runtime.SETTINGS }
+  const result = await check(request, unavailable, intent, load)
+  expect(result).toMatchObject({ decision: "deny", reason: "parent_revoked", policyRevision: "v1" })
+  expect(getByName).toHaveBeenCalledTimes(1)
+  snapshot.budget.requestedUSD = 0
+  snapshot.parent.revoked = false
+  expect((await check(request, unavailable, intent, load)).decision).toBe("allow")
+  expect(getByName).toHaveBeenCalledTimes(1)
+})

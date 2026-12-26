@@ -263,3 +263,28 @@ pub fn wasm_objective_decision(input: [u8], mut out: [u8]) -> i32 {
 pub fn wasm_exceeds_objective_budget(admitted: f64, limit: f64) -> bool {
     exceeds_objective_budget_value(admitted, limit)
 }
+
+// The preflight reads the owner's current daily totals, never reserves spend.
+// Index 0 continues; the other indices select a refusal from the layout.
+@export("objective_live_layout")
+pub fn objective_live_layout(mut out: [u8]) -> i32 {
+    write_text(r#"{"pinned":"true","settings":"https://settings/get","usage":"https://settings/usage/today","branch":"branch_denied","unavailable":"authority_unavailable","slot":"slot_denied","owner":"subject_mismatch","budget":[null,"budget_unavailable","budget_exhausted"]}"#, mut out)
+}
+
+@export("objective_live_gate")
+pub fn objective_live_gate(stage: i32, fact: f64) -> bool {
+    match stage {
+        1 => fact == 503.0, // authority service unavailable
+        2 => fact != 0.0, // zero-cost recovery skips Settings
+        3 => std.f64.is_finite(fact) && fact >= 0.0, // daily cap
+        4 => fact == 0.0, // budget refusal cannot replace an existing denial
+        _ => false,
+    }
+}
+
+@export("objective_live_headroom")
+pub fn objective_live_headroom(limit: f64, admitted: f64, requested: f64, current: i32, reconciled: i32) -> i32 {
+    if current != 1 || reconciled != 1 || !std.f64.is_finite(admitted) || admitted < 0.0 { return 1 }
+    if limit > 0.0 && exceeds_objective_budget_value(admitted + requested, limit) { return 2 }
+    0
+}

@@ -588,6 +588,9 @@ export interface BloodExports extends ProviderEgressWasmExports, CredentialBroke
   provider_agent_prompt(input: number, length: number, out: number, outLength: number): number
   valid_objective_timeline(input: number, length: number, out: number, outLength: number): number
   objective_message_digest(input: number, length: number, out: number, outLength: number): number
+  objective_live_layout(out: number, length: number): number
+  objective_live_gate(stage: number, fact: number): number
+  objective_live_headroom(limit: number, admitted: number, requested: number, current: number, reconciled: number): number
   objective_authority_reason(input: number, length: number, out: number, outLength: number): number
   objective_budget_reason(input: number, length: number, out: number, outLength: number): number
   objective_decision(input: number, length: number, out: number, outLength: number): number

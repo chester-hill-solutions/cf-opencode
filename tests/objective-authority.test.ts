@@ -1,3 +1,4 @@
+import { dailyHeadroom } from "../src/blood/api-objective-authority"
 import { describe, expect, test } from "bun:test"
 import { branchScope } from "../src/branch-grant"
 import { decideObjectiveAuthority as decide, type ObjectiveAuthorityInput, type ObjectiveGrant } from "../src/objective-authority"
@@ -124,5 +125,25 @@ describe("objective authority", () => {
     x.intent.operation = "cancel"
     x.budget = { spentUSD: 1, reservedUSD: 1, requestedUSD: 0 }
     expect((await decide(x)).decision).toBe("allow")
+  })
+})
+
+describe("live objective spending limits", () => {
+  const today = new Date().toISOString().slice(0, 10)
+  const totals = { date: today, admittedUSD: 0.1, historicalUsageUnreconciled: false }
+  test("matches reservation rounding and checks reconciliation even without a cap", () => {
+    expect(dailyHeadroom({ dailyBudgetUSD: 0.3 }, totals, 0.2)).toBeUndefined()
+    expect(dailyHeadroom({ dailyBudgetUSD: 0.3 }, totals, 0.201)).toBe("budget_exhausted")
+    expect(dailyHeadroom({ dailyBudgetUSD: 0 }, totals, 100)).toBeUndefined()
+    for (const change of [{ date: "yesterday" }, { admittedUSD: Infinity }, { admittedUSD: -1 },
+      { historicalUsageUnreconciled: true }, { historicalUsageUnreconciled: undefined }]) {
+      expect(dailyHeadroom({ dailyBudgetUSD: 0 }, { ...totals, ...change }, 1)).toBe("budget_unavailable")
+    }
+  })
+  test("invalid daily caps short-circuit usage getters", () => {
+    const trap = { get date() { throw new Error("unexpected usage read") } }
+    for (const dailyBudgetUSD of [NaN, Infinity, -1, "1", true, null, undefined]) {
+      expect(dailyHeadroom({ dailyBudgetUSD }, trap, 1)).toBe("budget_unavailable")
+    }
   })
 })
