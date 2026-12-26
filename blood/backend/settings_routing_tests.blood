@@ -1,0 +1,11 @@
+namespace aboiteau.backend
+
+test "settings dispatch bypass and probes precede gated routes and fallback" {
+    let rules = settings_dispatch()
+    assert rules.contains(r#"["exact", "/slack/intake", null, "intake"]"#)
+    assert rules.contains(r#"["exact", "/credentials/use", "POST", "credential"]"#)
+    assert (rules.find("\"credential\"") ?? 9999) < (rules.find("\"provider\"") ?? 0)
+    assert (rules.find("\"provider\"") ?? 9999) < (rules.find("\"accounting\"") ?? 0)
+    assert (rules.find("\"accounting\"") ?? 9999) < (rules.find("\"cutover\"") ?? 0)
+    assert rules.ends_with("[\"fallback\", \"auth\"]\n]")
+}

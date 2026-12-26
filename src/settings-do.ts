@@ -1,3 +1,4 @@
+import { dispatchSettings, settingsSteps, type SettingsAction } from "./blood/api-settings-routing.js"
 import {
   cancellation, conflictResponse, cutoverReceipt, openingBalance, previewConflict, replayCutover, sourced,
   type Cancellation, type Cutover,
@@ -47,7 +48,7 @@ import {
 } from "./settings-usage-ledger"
 import { memoryRoute } from "./memory"
 import { canaryThreadRoute } from "./slack-thread-ownership"
-import { drainSlackIntake, handleSlackIntake, SLACK_INTAKE_PATH } from "./slack-intake"
+import { drainSlackIntake, handleSlackIntake } from "./slack-intake"
 import { evaluateAlerts } from "./alerts"
 import { WorkspaceCredentialVault, type WorkspaceCredentialOwner } from "./workspace-credential-vault"
 import { decideContainerLease } from "./leases"
@@ -65,8 +66,8 @@ import {
   type OperatorReconciliationReceipt, type OperatorReconciliationSource,
 } from "./operator-reconciliation"
 
+const agentRoutes = { internet: updateInternetBounds, providers: providerStoreRoute, quota: agentNameQuota }
 const LEASE_PREFIX = "lease:"
-const agentRoutes = new Map([["/agent-internet", updateInternetBounds], ["/agent-providers", providerStoreRoute], ["/agent-name-quota", agentNameQuota]])
 
 /** Singleton Durable Object holding the harness-wide settings and secrets. */
 export class Settings extends DurableObject<Env> {
@@ -87,14 +88,16 @@ export class Settings extends DurableObject<Env> {
     ctx.blockConcurrencyWhile(() => prepareVaultRecords(ctx.storage))
   }
 
-  async fetch(request: Request): Promise<Response> {
-    if (new URL(request.url).pathname === SLACK_INTAKE_PATH) return handleSlackIntake(request, this.ctx.storage)
-    if (new URL(request.url).pathname === "/credentials/use" && request.method === "POST") {
-      const run = this.tail.then(() => credentialUse(request, this.vaultOrError(), settingsVaultWorkspace(this.ctx.id.name), this.ctx))
-      this.tail = run.then(() => undefined, () => undefined)
-      return run
-    }
-    const run = this.tail.then(() => providerSettingsRoute(request, this.ctx, this.env) ?? this.handle(request))
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url)
+    const steps = settingsSteps(url.pathname, request)
+    const first = steps.next().value
+    if (first === "intake") return handleSlackIntake(request, this.ctx.storage)
+    const run = this.tail.then(() => dispatchSettings(steps, first, {
+      provider: () => providerSettingsRoute(request, this.ctx, this.env),
+      accounting: () => handleSettingsAccountingRequest(request, settingsReservationStorage(this.ctx.storage), this.env),
+      handle: action => this.handle(request, url, action),
+    }))
     this.tail = run.then(() => undefined, () => undefined)
     return run
   }
@@ -103,12 +106,10 @@ export class Settings extends DurableObject<Env> {
     if (!await providerAlarm(this.ctx.storage, this.env)) await drainSlackIntake(this.ctx.storage, this.env)
   }
 
-  private async handle(request: Request): Promise<Response> {
-    const url = new URL(request.url)
-    const accountingResponse = await handleSettingsAccountingRequest(request, settingsReservationStorage(this.ctx.storage), this.env)
-    if (accountingResponse) return accountingResponse
-    if (url.pathname === "/slack/canary-thread" && request.method === "POST") return canaryThreadRoute(this.ctx.storage, request)
-    if (url.pathname === "/check-conversations" && request.method === "GET") {
+  private async handle(request: Request, url: URL, action: SettingsAction): Promise<Response> {
+    if (action === "credential") return credentialUse(request, this.vaultOrError(), settingsVaultWorkspace(this.ctx.id.name), this.ctx)
+    if (action === "canary") return canaryThreadRoute(this.ctx.storage, request)
+    if (action === "checkConversations") {
       const cursor = url.searchParams.get("cursor") ?? ""
       if (cursor && !/^[A-Za-z0-9:.\\_-]{1,256}$/.test(cursor)) return Response.json({ error: "invalid cursor" }, { status: 400 })
       const rows = await this.ctx.storage.list<{ key: string }>({ prefix: "conversation:", limit: 10,
@@ -116,14 +117,12 @@ export class Settings extends DurableObject<Env> {
       const conversations = [...rows.values()]
       return Response.json({ conversations, nextCursor: rows.size === 10 ? conversations.at(-1)!.key : null })
     }
-    if (url.pathname === "/check-collector-owner" && request.method === "GET") {
-      return Response.json({ owner: await this.ctx.storage.get("checkCollectorOwner") ?? null })
-    }
-    if ((url.pathname === "/check-collector-owner/acquire" || url.pathname === "/check-collector-owner/release") && request.method === "POST") {
+    if (action === "owner") return Response.json({ owner: await this.ctx.storage.get("checkCollectorOwner") ?? null })
+    if (action === "acquireOwner" || action === "releaseOwner") {
       let candidate: CheckCollectorOwner
       try { candidate = parseCheckCollectorOwner(await request.json()) } catch { return Response.json({ error: "invalid owner" }, { status: 400 }) }
       const owner = await this.ctx.storage.get<CheckCollectorOwner>("checkCollectorOwner")
-      if (url.pathname.endsWith("/acquire")) {
+      if (action === "acquireOwner") {
         if (owner && !sameCheckCollectorOwner(owner, candidate)) return Response.json({ error: "collector owner unresolved" }, { status: 409 })
         if (!owner) await this.ctx.storage.put("checkCollectorOwner", candidate)
         return Response.json({ owner: owner ?? candidate })
@@ -132,18 +131,15 @@ export class Settings extends DurableObject<Env> {
       if (owner && sameCheckCollectorOwner(owner, candidate)) await this.ctx.storage.delete("checkCollectorOwner")
       return Response.json({ ok: true })
     }
-    if (url.pathname.startsWith("/agent-access/")) return agentAccessStore(request, this.ctx, this.env)
-    const agentRoute = agentRoutes.get(url.pathname)
-    if (agentRoute) return agentRoute(request, this.ctx, await this.current())
-    if (url.pathname === "/get") return Response.json(await this.current())
-    if (url.pathname === "/preferences") return agentPreferencesRoute(request, this.ctx.id.name, await this.current(), next => this.ctx.storage.put("settings", next))
-    if (`${request.method} ${url.pathname}` === "POST /put") return this.putSettings(request)
-    if (url.pathname === "/onboarding" && request.method === "POST") {
-      return this.patchOnboarding((await request.json()) as Partial<OnboardingState>)
-    }
+    if (action === "access") return agentAccessStore(request, this.ctx, this.env)
+    if (action === "internet" || action === "providers" || action === "quota") return agentRoutes[action](request, this.ctx, await this.current())
+    if (action === "get") return Response.json(await this.current())
+    if (action === "preferences") return agentPreferencesRoute(request, this.ctx.id.name, await this.current(), next => this.ctx.storage.put("settings", next))
+    if (action === "put") return this.putSettings(request)
+    if (action === "onboarding") return this.patchOnboarding((await request.json()) as Partial<OnboardingState>)
 
     // Internal service route only: no public Worker route forwards here.
-    if (url.pathname === "/usage/cutover" && request.method === "POST") {
+    if (action === "cutover") {
       let body: unknown
       try {
         body = await request.json()
@@ -167,7 +163,7 @@ export class Settings extends DurableObject<Env> {
       return this.applyUsageCutover({ conversationID, cutoverID, expectedSnapshotID, sessionID, throughSeq })
     }
 
-    if (url.pathname === "/usage/reconciliation" && request.method === "GET") {
+    if (action === "snapshot") {
       const conversationID = url.searchParams.get("conversationID")
       const sessionID = url.searchParams.get("sessionID")
       const reservationID = url.searchParams.get("reservationID")
@@ -177,7 +173,7 @@ export class Settings extends DurableObject<Env> {
       return Response.json(await this.operatorReconciliationSnapshot(conversationID, sessionID, reservationID))
     }
 
-    if (url.pathname === "/usage/reconciliation" && request.method === "POST") {
+    if (action === "reconcile") {
       let body: unknown
       try {
         body = await request.json()
@@ -193,7 +189,7 @@ export class Settings extends DurableObject<Env> {
     }
 
     // Internal recovery route: cancel only the captured reservation identity.
-    if (url.pathname === "/usage/cancel" && request.method === "POST") {
+    if (action === "cancel") {
       let body: unknown
       try {
         body = await request.json()
@@ -215,7 +211,7 @@ export class Settings extends DurableObject<Env> {
       return this.cancelUsageReservation({ conversationID, reservationID, expectedSnapshotID })
     }
 
-    if (url.pathname === "/usage/today" && request.method === "GET") {
+    if (action === "today") {
       const currentBasis = await this.currentBudgetBasis()
       const date = currentBasis.date
       const entries = await this.ctx.storage.list<{
@@ -259,7 +255,7 @@ export class Settings extends DurableObject<Env> {
 
     // Lightweight counters, bucketed by UTC day. `GET /api/metrics` exposes them
     // for a dashboard or an external scrape.
-    if (url.pathname === "/metrics" && request.method === "POST") {
+    if (action === "increment") {
       const body = (await request.json()) as { name?: string; value?: number }
       if (!body.name) return Response.json({ error: "name is required" }, { status: 400 })
       const date = new Date().toISOString().slice(0, 10)
@@ -269,7 +265,7 @@ export class Settings extends DurableObject<Env> {
       return Response.json({ ok: true })
     }
 
-    if (url.pathname === "/metrics" && request.method === "GET") {
+    if (action === "metrics") {
       const date = url.searchParams.get("date") ?? new Date().toISOString().slice(0, 10)
       const prefix = `metric:${date}:`
       const entries = await this.ctx.storage.list<number>({ prefix })
@@ -281,27 +277,27 @@ export class Settings extends DurableObject<Env> {
     // Container leases: a small, TTL-based cap on concurrent conversation
     // containers, replacing the per-application max_instances the
     // durable_object scheduling policy does not support.
-    if (url.pathname === "/leases/acquire" && request.method === "POST") {
+    if (action === "acquireLease") {
       const body = (await request.json()) as { id?: string; ttlMs?: number }
       if (!body.id) return Response.json({ error: "id is required" }, { status: 400 })
       return this.acquireLease(body.id, body.ttlMs)
     }
 
-    if (url.pathname === "/leases/release" && request.method === "POST") {
+    if (action === "releaseLease") {
       const body = (await request.json()) as { id?: string }
       if (!body.id) return Response.json({ error: "id is required" }, { status: 400 })
       await this.ctx.storage.delete(`${LEASE_PREFIX}${body.id}`)
       return Response.json({ ok: true })
     }
 
-    if (url.pathname === "/leases" && request.method === "GET") {
+    if (action === "leases") {
       const [cap, active] = await Promise.all([this.current(), this.activeLeases()])
       return Response.json({ cap: cap.maxContainers, active })
     }
 
     // Alert evaluation: the cron passes today's counters and spend; the DO
     // remembers the high-water mark so each new value is reported once.
-    if (url.pathname === "/alerts/check" && request.method === "POST") {
+    if (action === "checkAlerts") {
       const body = (await request.json()) as {
         metrics?: Record<string, number>
         spendUSD?: number
@@ -329,7 +325,7 @@ export class Settings extends DurableObject<Env> {
       return Response.json({ date, alerts, pruned })
     }
 
-    if (url.pathname === "/alerts" && request.method === "GET") {
+    if (action === "alerts") {
       const date = url.searchParams.get("date") ?? new Date().toISOString().slice(0, 10)
       const prefix = `alert:${date}:`
       const stored = await this.ctx.storage.list<{ name: string; message: string; at: number }>({
@@ -338,7 +334,7 @@ export class Settings extends DurableObject<Env> {
       return Response.json({ date, alerts: [...stored.values()] })
     }
 
-    if (url.pathname === "/alerts" && request.method === "DELETE") {
+    if (action === "clearAlerts") {
       const date = url.searchParams.get("date") ?? new Date().toISOString().slice(0, 10)
       const prefix = `alert:${date}:`
       const stored = await this.ctx.storage.list({ prefix })
@@ -346,21 +342,19 @@ export class Settings extends DurableObject<Env> {
       return Response.json({ ok: true })
     }
 
-    if (url.pathname === "/automation-sources") return automationSources(this.ctx.storage, request, url)
-    if (["/conversations", "/conversations/delete"].includes(url.pathname)) {
-      return conversationRegistry(this.ctx.storage, request, url)
-    }
+    if (action === "sources") return automationSources(this.ctx.storage, request, url)
+    if (action === "registry") return conversationRegistry(this.ctx.storage, request, url)
 
     // Secrets are encrypted with the CHS vault. Values never leave the DO
     // unless a trusted caller asks for a specific key by name.
-    if (url.pathname === "/memory") return memoryRoute(this.ctx.storage, request)
-    if (url.pathname === "/secrets" && request.method === "GET") {
+    if (action === "memory") return memoryRoute(this.ctx.storage, request)
+    if (action === "keys") {
       const vault = this.vaultOrError()
       if (vault instanceof Response) return vault
       return vaultKeysResponse(vault, settingsVaultWorkspace(this.ctx.id.name))
     }
 
-    if (url.pathname === "/secrets/put" && request.method === "POST") {
+    if (action === "putSecret") {
       const vault = this.vaultOrError()
       if (vault instanceof Response) return vault
       const body = (await request.json()) as { key?: string; value?: string }
@@ -371,11 +365,9 @@ export class Settings extends DurableObject<Env> {
       return Response.json({ ok: true })
     }
 
-    if (url.pathname === "/secrets/get" && request.method === "POST") {
-      return readNamedSecret(request, settingsVaultWorkspace(this.ctx.id.name), () => this.vaultOrError())
-    }
+    if (action === "readSecret") return readNamedSecret(request, settingsVaultWorkspace(this.ctx.id.name), () => this.vaultOrError())
 
-    if (url.pathname === "/secrets/delete" && request.method === "POST") {
+    if (action === "deleteSecret") {
       const vault = this.vaultOrError()
       if (vault instanceof Response) return vault
       const body = (await request.json()) as { key?: string }
@@ -384,14 +376,14 @@ export class Settings extends DurableObject<Env> {
       return Response.json({ ok: true })
     }
 
-    if (url.pathname === "/oauth-state" && request.method === "POST") {
+    if (action === "oauth") {
       const body = (await request.json()) as { state?: string }
       if (!body.state) return Response.json({ error: "state is required" }, { status: 400 })
       await this.ctx.storage.put(`oauth:${body.state}`, oauthDeadline(Date.now()))
       return Response.json({ ok: true })
     }
 
-    if (url.pathname === "/oauth-state/consume" && request.method === "POST") {
+    if (action === "consume") {
       const body = (await request.json()) as { state?: string }
       if (!body.state) return Response.json({ error: "state is required" }, { status: 400 })
       const key = `oauth:${body.state}`
@@ -400,8 +392,6 @@ export class Settings extends DurableObject<Env> {
       return Response.json({ valid: validOAuthExpiry(expires) })
     }
 
-    // Prefix route: the exact-path table above never claims this surface, so
-    // it runs last; the helper supplies the 404 without another branch.
     return authBindingRouteOrDefault(this.ctx.storage, request, url, new Response("not found", { status: 404 }))
   }
 

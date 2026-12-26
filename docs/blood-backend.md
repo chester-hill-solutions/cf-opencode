@@ -7932,3 +7932,20 @@ TypeScript presets on Blood 0.0.19 and 0.0.22. Median cached lookup time was
 100,000. These timings exclude module initialization. The branch passed
 1,695 Blood tests, 21 Bun tests across both hosts, 20 Workers tests,
 typecheck, quality and Blood lint. The Wasm has zero imports.
+
+### Settings Durable Object dispatch
+
+Blood exports one ordered plan at initialization. The host matches paths
+locally and checks methods exactly, only after a path match. The routing ABI
+takes no request input. Intake bypasses the promise tail; credential POSTs
+join it directly. Other requests probe provider jobs, then accounting, before
+the remaining handlers and the auth/404 fallback. A successful probe or
+exception stops evaluation. Domain handlers retain their own verb checks.
+
+Against `c0fcdaf8`, 46 paths × 9 method strings matched on status, headers,
+body or thrown error, body consumption and ordered storage calls with empty
+mock storage and `{}` bodies. Median time per fetch was 4.35 µs before and
+3.89 µs after across six GET paths, one warmup and nine alternating batches
+of 1,200 per version in Bun. This excludes startup and real I/O. One focused
+native test, 45 Bun tests, 42 Workers tests, typecheck, quality and Blood
+build/check/lint passed. The rebuilt Wasm has zero imports.
