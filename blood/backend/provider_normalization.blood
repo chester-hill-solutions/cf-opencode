@@ -16,13 +16,45 @@ const PN_OUTPUT_LIMIT: f64 = 4096.0
 // Zod projects the wire format. Check lengths and token choices before
 // reading the target grant, even when its alias would also be rejected.
 @export("provider_request_options")
-pub fn wasm_provider_request_options(model_units: f64, supplied: i32, tokens: f64) -> bool {
-    provider_request_options(model_units, supplied, tokens)
+pub fn wasm_provider_request_options(model_points: f64, supplied: i32, tokens: f64) -> bool {
+    provider_request_options(model_points, supplied, tokens)
 }
 
-pub fn provider_request_options(model_units: f64, supplied: i32, tokens: f64) -> bool {
-    if model_units < 1.0 || model_units > 256.0 { return false }
+pub fn provider_request_options(model_points: f64, supplied: i32, tokens: f64) -> bool {
+    if model_points < 1.0 || model_points > 256.0 { return false }
     supplied == 0 || (supplied == 1 && tokens >= 1.0 && tokens <= PN_OUTPUT_LIMIT && std.f64.floor(tokens) == tokens)
+}
+
+// Public wire constants only. Zod applies them in place, preserving its
+// native issues, union traversal and string length semantics.
+@export("provider_message_policy")
+pub fn wasm_provider_message_policy(mut out: [u8]) -> i32 {
+    provider_message_policy(mut out)
+}
+
+pub fn provider_message_policy(mut out: [u8]) -> i32 {
+    write_text(r#"{
+        "name":"^[a-zA-Z0-9_-]{1,64}$","callID":"^[a-zA-Z0-9_-]{1,128}$",
+        "roles":["developer","system","assistant","user"],"chatRoles":["developer","system","user"],
+        "choices":["none","auto","required"],"statuses":["completed","incomplete"],
+        "formats":["text","json_object"],"assistant":"assistant","tool":"tool",
+        "parameters":"object","function":"function","message":"message",
+        "call":"function_call","result":"function_call_output",
+        "chatText":"text","inputText":"input_text","outputText":"output_text",
+        "textMax":65536,"idMin":1,"idMax":256,"partsMin":1,"partsMax":128,
+        "messagesMin":1,"messagesMax":512,"toolsMax":128,"callsMax":128,
+        "stream":false,"background":false,"chatStore":false,"responseStore":true,
+        "completions":1,"include":"reasoning.encrypted_content","includeMax":1,"truncation":"disabled"
+    }"#, mut out)
+}
+
+@export("provider_assistant_valid")
+pub fn wasm_provider_assistant_valid(content: i32, calls: i32) -> bool {
+    provider_assistant_valid(content, calls)
+}
+
+pub fn provider_assistant_valid(content: i32, calls: i32) -> bool {
+    content != 0 || calls != 0
 }
 
 @export("provider_request_refusals")

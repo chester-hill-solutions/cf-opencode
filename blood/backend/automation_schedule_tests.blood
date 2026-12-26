@@ -56,3 +56,19 @@ test "schedule validation checks cadence presence, text facts and policy before 
     assert !schedule_zone(std.bytes.of_str("+05"))
     assert !schedule_zone(std.bytes.of_str("UTC."))
 }
+
+test "schedule offsets bound each pass and skip duplicate probes in descending order" {
+    let top = schedule_offset(-5.0, -4.0, -5.0, -3.0, -4.0, std.f64.INFINITY, false)
+    assert top == -3.0
+    assert schedule_offset(-5.0, -4.0, -5.0, -3.0, -4.0, std.f64.INFINITY, true) == -5.0
+    assert schedule_offset(-5.0, -4.0, -5.0, -3.0, -4.0, top, false) == -4.0
+    assert schedule_offset(-5.0, -4.0, -5.0, -3.0, -4.0, -4.0, false) == -5.0
+    assert !std.f64.is_finite(schedule_offset(-5.0, -4.0, -5.0, -3.0, -4.0, -5.0, false))
+    assert schedule_offset(0.0, 0.0, 0.0, 0.0, 0.0, std.f64.INFINITY, false) == 0.0
+}
+
+test "schedule retries gaps but stops at the first matching fold even before activation" {
+    assert schedule_round_trip(1.0, 2.0, 5.0, 6.0, 7.0, false, false) == -1
+    assert schedule_round_trip(1.0, 1.0, 5.0, 6.0, 7.0, false, false) == 0
+    assert schedule_round_trip(1.0, 1.0, 5.0, 5.0, 7.0, false, false) == 2
+}

@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { channelRoutes, requestOptions, requestRefusals } from "../blood/api-channel-routes"
+import { channelRoutes, messagePolicy as policy, requestOptions, requestRefusals } from "../blood/api-channel-routes"
 import { backend } from "../blood/backend"
 import { providerError, type ProviderInput, type ProviderKind, type ProviderTarget } from "./types"
 import {
@@ -11,27 +11,27 @@ export { serializeProviderReply } from "./protocol-replies"
 const outputLimit = z.number()
 const shared = {
   model: z.string(),
-  stream: z.boolean().default(false),
+  stream: z.boolean().default(policy.stream),
   parallel_tool_calls: z.boolean().optional(),
 }
 const chat = z.strictObject({
   ...shared, messages: chatMessages,
   tools: chatTools.optional(), tool_choice: chatChoice.optional(),
-  n: z.literal(1).optional(), store: z.literal(false).default(false),
+  n: z.literal(policy.completions).optional(), store: z.literal(policy.chatStore).default(policy.chatStore),
   max_completion_tokens: outputLimit.optional(), max_tokens: outputLimit.optional(),
   stream_options: z.strictObject({ include_usage: z.boolean().optional() }).optional(),
-  response_format: z.strictObject({ type: z.enum(["text", "json_object"]) }).optional(),
+  response_format: z.strictObject({ type: z.enum(policy.formats) }).optional(),
 }).refine(input => requestOptions(input.model, input.max_tokens, input.max_completion_tokens))
 const responses = z.strictObject({
   ...shared, input: responseInput, instructions: z.string().nullish(),
   tools: responseTools.optional(), tool_choice: responseChoice.optional(),
-  background: z.boolean().default(false), store: z.boolean().default(true),
+  background: z.boolean().default(policy.background), store: z.boolean().default(policy.responseStore),
   max_output_tokens: outputLimit.optional(),
   previous_response_id: z.null().optional(),
   // OpenCode requests encrypted reasoning by default. This route disables reasoning.
-  include: z.array(z.literal("reasoning.encrypted_content")).max(1).optional(),
+  include: z.array(z.literal(policy.include)).max(policy.includeMax).optional(),
   text: z.strictObject({ format: chat.shape.response_format }).optional(),
-  truncation: z.literal("disabled").optional(),
+  truncation: z.literal(policy.truncation).optional(),
 }).refine(input => requestOptions(input.model, input.max_output_tokens))
 
 type NormalizedProvider =

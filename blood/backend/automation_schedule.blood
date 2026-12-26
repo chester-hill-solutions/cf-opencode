@@ -143,3 +143,31 @@ priv fn schedule_disposition(candidate: f64, active: f64, now: f64, future: bool
     if now - candidate <= 300000.0 { return 2 }
     if catch_up { 3 } else { 4 }
 }
+
+// RegExp.test retains native JS coercions. The host compiles this once.
+@export("schedule_contract")
+priv fn schedule_contract(mut out: [u8]) -> i32 {
+    write_text(r#"{"invalidRule":"Invalid daily schedule rule","invalidZone":"Invalid daily schedule time zone","invalidTime":"Invalid schedule evaluation time","invalidCursor":"Invalid processed schedule date","shape":"^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2})?$","dayWidth":10,"minuteWidth":16,"minuteSuffix":":00Z","samples":[-172800000,-86400000,0,86400000,172800000]}"#, mut out)
+}
+
+// Strict upper bound skips duplicates and orders folds earliest first.
+// The forward pass needs the minimum offset as its permissive bound.
+@export("schedule_offset")
+priv fn schedule_offset(a: f64, b: f64, c: f64, d: f64, e: f64, ceiling: f64, minimum: bool) -> f64 {
+    let samples: [f64; 5] = [a, b, c, d, e]
+    let best = std.f64.NAN
+    for i in 0..samples.len() {
+        let offset = samples[i]
+        if offset >= ceiling { continue }
+        let better = if minimum { offset < best } else { offset > best }
+        if !std.f64.is_finite(best) || better { best = offset }
+    }
+    best
+}
+
+// Only a mismatch may try the next offset. A rejected first fold consumes the minute.
+@export("schedule_round_trip")
+priv fn schedule_round_trip(local: f64, observed: f64, candidate: f64, active: f64, now: f64, future: bool, catch_up: bool) -> i32 {
+    if observed != local { return -1 }
+    schedule_disposition(candidate, active, now, future, catch_up)
+}

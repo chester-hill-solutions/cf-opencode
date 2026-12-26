@@ -2,12 +2,13 @@ import { describe, expect, test } from "bun:test"
 import { backend } from "../src/blood/backend"
 import { wasm } from "../src/blood/runtime"
 import { normalizeProviderRequest, serializeProviderReply } from "../src/provider-channel/protocol"
+import { chatMessages, chatTools, responseInput, responseTools } from "../src/provider-channel/protocol-messages"
 import type { ProviderKind, ProviderRecord, ProviderTarget } from "../src/provider-channel/types"
 
 const model = "aboiteau-model-12345"
 const target = { alias: model, mode: "model" } as const
 const agent = { alias: "aboiteau-agent-other", mode: "agent" } as const
-const messages = [{ role: "user", content: "Hello" }]
+const messages: [{ role: string; content: string }] = [{ role: "user", content: "Hello" }]
 const fn = { name: "status", parameters: { type: "object", properties: {} }, strict: false }
 const tool = { type: "function", ...fn }
 const call = { id: "call_1", type: "function" as const, function: { name: "status", arguments: "{}" } }
@@ -181,4 +182,70 @@ test("provider prompts, tool arguments and replies stay out of reusable Wasm mem
     kind: "chat", id: "r", alias: model, created: 1, status: "completed", background: false, store: false,
     result: { content: value, finishReason: "stop", usage },
   }, streaming))
+})
+
+describe("provider wire projection", () => {
+  test("keeps Zod issues and projected assistant fields at the content/call boundary", () => {
+    const base = { role: "assistant", parsed: null }
+    expect(chatMessages.parse([{ ...base, content: "" }])).toEqual([{ role: "assistant", content: "" }])
+    expect(chatMessages.parse([{ ...base, tool_calls: [call] }])).toEqual([{ role: "assistant", tool_calls: [call] }])
+    for (const content of [null, undefined]) {
+      const issue = chatMessages.safeParse([{ ...base, content, tool_calls: [] }]).error?.issues[0]
+      expect(issue).toMatchObject({ code: "invalid_union", path: [0], message: "Invalid input" })
+      if (issue?.code === "invalid_union") {
+        expect(issue.errors[0]).toEqual([{ code: "custom", path: [], message: "Invalid input" }])
+      }
+    }
+    const issue = responseTools.safeParse([{ ...tool, name: "bad name" }]).error?.issues[0]
+    expect(issue).toMatchObject({
+      code: "invalid_format", path: [0, "name"], pattern: "/^[a-zA-Z0-9_-]{1,64}$/",
+      message: "Invalid string: must match pattern /^[a-zA-Z0-9_-]{1,64}$/",
+    })
+  })
+
+  test("applies matching Chat and Responses bounds before normalization", () => {
+    for (const extra of [0, 1]) {
+      const ok = extra === 0
+      const name = "_".repeat(64 + extra)
+      const id = "-".repeat(128 + extra)
+      expect(chatTools.safeParse([{ type: "function", function: { name } }]).success).toBe(ok)
+      expect(responseTools.safeParse([{ ...tool, name }]).success).toBe(ok)
+      expect(chatMessages.safeParse([{ role: "tool", tool_call_id: id, content: "" }]).success).toBe(ok)
+      expect(responseInput.safeParse([{ type: "function_call", call_id: id, ...call.function }]).success).toBe(ok)
+      expect(responseInput.safeParse([{ ...messages[0], id: "a".repeat(256 + extra) }]).success).toBe(ok)
+      const text = "a".repeat(65536 + extra)
+      expect(chatMessages.safeParse([{ role: "user", content: text }]).success).toBe(ok)
+      expect(responseInput.safeParse(text).success).toBe(ok)
+      const history = Array(512 + extra).fill(messages[0])
+      expect(chatMessages.safeParse(history).success).toBe(ok)
+      expect(responseInput.safeParse(history).success).toBe(ok)
+      expect(responseTools.safeParse(Array(128 + extra).fill(tool)).success).toBe(ok)
+      expect(chatMessages.safeParse([{ role: "assistant", tool_calls: Array(128 + extra).fill(call) }]).success).toBe(ok)
+      for (const type of ["text", "input_text"]) {
+        const content = Array(128 + extra).fill({ type, text: "" })
+        const schema = type === "text" ? chatMessages : responseInput
+        expect(schema.safeParse([{ role: "user", content }]).success).toBe(ok)
+      }
+    }
+  })
+
+  test("visits union fields in order and rejects invalid input before reading the grant", async () => {
+    const reads: PropertyKey[] = []
+    const message = new Proxy(messages[0], {
+      get(object, key) {
+        reads.push(key)
+        return Reflect.get(object, key)
+      },
+    })
+    chatMessages.parse([message])
+    expect(reads).toEqual(["role", "content", "name", "tool_calls", "refusal", "parsed", "role", "content", "name"])
+    const grant = new Proxy(target, { get() { throw new Error("unexpected target read") } })
+    const invalid = normalizeProviderRequest("chat", { model, messages: [{ role: "assistant" }] }, grant)
+    if (!(invalid instanceof Response)) throw new Error("Expected invalid request")
+    expect(invalid.status).toBe(400)
+    expect(await invalid.json()).toEqual({ error: {
+      code: "invalid_request", type: "invalid_request_error", param: null,
+      message: "Expected text input, optional function tools and a maximum of 4096 output tokens. Unsupported fields are rejected.",
+    } })
+  })
 })

@@ -62,7 +62,7 @@ test "provider_normalization enforces protocol errors without echoing values" {
     assert pn_str_field(agent_prompt, "message") == "Agent runs accept text history ending in a user message."
 }
 
-test "provider request options reject duplicate ceilings and count model code units" {
+test "provider request options reject duplicate ceilings and count model code points" {
     assert provider_request_options(256.0, 0, 0.0)
     assert provider_request_options(1.0, 1, 1.0)
     assert provider_request_options(1.0, 1, 4096.0)
@@ -74,4 +74,13 @@ test "provider request options reject duplicate ceilings and count model code un
     }
     let tiny: [u8; 1] = [0; 1]
     assert provider_request_refusals(mut tiny) == -1
+}
+
+test "provider message policy exports public constants and accepts content or calls" {
+    let tiny: [u8; 1] = [0; 1]
+    assert provider_message_policy(mut tiny) == -1
+    assert !provider_assistant_valid(0, 0)
+    assert provider_assistant_valid(1, 0)
+    assert provider_assistant_valid(0, 1)
+    assert provider_assistant_valid(1, 1)
 }

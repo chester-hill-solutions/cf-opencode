@@ -484,7 +484,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/github-review-journal.ts` | `github_review_journal.blood` (reusing `github_review_trigger.blood` `match_review`, `abi.blood` JSON/UTF helpers and `slack_forms.blood` JS number formatting; turn creation reuses `turns.blood` through the TS `newTurn` wrapper) | journal constants/defaults, scope equality and rule delivery ownership, receipt seeding with event field projection and explicit undefined markers, save revision strict gate, enqueue decision precedence (occurrence dedupe, paused vs match-reason skip, queue cap 25), skip receipt dedupe and 80-entry recent truncation, queue plan (runID/occurrence key, ordered pending entry/receipt/turn, beginTurn held flag, schedule signal), update plan (ownership error, ordered patch/receipt merge with turnID preservation, undefined clearing and running-transition descriptor), finish plan (ownership no-op, status→turn state mapping, reason inclusion/retention, unconfirmed marker, recent truncation/pending shift and report append descriptor), retire plan (unresolved gates, rule revision increment, ordered queued cancellations and reverse recent prepends), head/resolution/wake gates | storage/DO transactions and reads/writes, UUIDs, `turnDigest` SHA-256, clocks (`Date.now`), store begin/transition/append effects, scheduling, error class/throw mapping and orchestration |
 | `src/conversation/github-review-automation.ts` | `github_review_automation.blood` (reusing `github_review_journal.blood` `same_scope`, `automations.blood` review scope/binding gates, `branch_grant.blood` UUID validation, `agent_policy.blood` Cc check, `conversation_admissions.blood` ordered object/strict-equality helpers, `provider_catalog_cache.blood` integer JSON numbers and `abi.blood` JSON/UTF helpers) | rule-input validation/normalisation (reviewer/branch/labels/task bounds, UUID, trims and field order), path/read predicates, route/method precedence, read receipt projection with undefined markers, availability credential/config gates, connection precheck/scope/master/secret gates and success body, revision match, rule basis/existing selection, repository gate, rule-settings assembly with field order, save outcome, delivery status and exact error strings/status/cache-control | storage/DO reads/writes and transactions, GitHub/provider network I/O and bounded body reading, WebCrypto webhook-secret derivation, UUIDs, clocks, Response/header construction, error throwing and orchestration |
 | `src/settings-reservations.ts` | `settings_reservations.blood` | reservation input parsing, retirement keys, ledger/hold/retirement validation, prior/row/final reserve decisions and release retirement | storage transactions, list caps, Response mapping, settings normalization |
-| `src/provider-channel/protocol-messages.ts` | `provider_protocol.blood` | response item/message conversion, tool-call history validation and agent prompt history assembly | zod request schemas, provider protocol normalization and Responses |
+| `src/provider-channel/protocol-messages.ts` | `provider_protocol.blood`, `provider_normalization.blood` | message bounds, assistant validity, discriminants, conversion, tool history and agent prompts | Zod projection and native issues |
 | `src/objective-context-message.ts` | `objective_context_message.blood` | delivery timeline validation and canonical mailbox SHA-256 digest | zod schemas, deadline/current-time gate and mailbox storage |
 | `src/objective-authority.ts` | `objective_authority.blood` | identity/grant/narrowing reason ordering, budget headroom and final decision projection | zod validation, live branch slot recomputation and contract fingerprint hashing |
 | `src/agent-name-quota.ts` | `agent_name_quota.blood` | quota view/reset projection and mutation decisions (version, approval/outage, daily limit, next state) | zod schemas, Request parsing, DO transaction/storage and Responses |
@@ -580,7 +580,7 @@ listed decisions are resolved inside Blood.
 | `src/slack-automation-destination.ts` | `slack_destination.blood` | Destination validation, scope matching and thread URLs | Credentials, JSON parsing, signals and Slack I/O |
 | `src/slack-policy-store.ts` | `slack_policy_store.blood` | Policy validation, operator views, direct message rules and freshness | Database reads, storage, ordered JSON and hashing |
 | `src/automation-index.ts` | `automation_index.blood` | Owner checks, paging, expiry and legacy archival | Settings storage and HTTP responses |
-| `src/automation-schedule.ts` | `automation_schedule.blood` | Calendar search, occurrence and catch-up decisions | Zod, native dates, Intl timezone probes and errors |
+| `src/automation-schedule.ts` | `automation_schedule.blood` | Daily rule validation, cursor contract, calendar search, offset ordering, fold and catch-up decisions | Native dates, Intl timezone observations and error construction |
 | `src/agent-automations.ts` | `agent_automations.blood` | Cursor, registry, summary and provisional cleanup gates | Settings and conversation fetches, cancellation and response serialization |
 | `src/workspace-peer.ts` | `workspace_peer.blood` | Private route, origin, authorization requirement and body limits | Bearer verification, bounded body reads and forwarding |
 | `src/workspace-access-slack.ts` | `workspace_access_ingress.blood` | Ephemeral reply plans and acknowledgement | Slack credentials, body serialization, bounded reads and native errors |
@@ -684,8 +684,7 @@ listed decisions are resolved inside Blood.
   classification is implemented in Blood (`repository_inspection.is_control_or_format`)
   and reused by objective-evidence, workspace-review-summary and
   workspace-review-evidence.
-- **Host-dependent pure modules not yet ported**: `src/automation-schedule.ts`
-  (Intl time-zone planning), `src/archive-crypto.ts` (WebCrypto), the HTML
+- **Other host-dependent modules**: `src/archive-crypto.ts` (WebCrypto), the HTML
   template in `src/branch-status-document.ts`, and root-level control-server /
   runtime/opencode route modules.
 - **Container-side servers** (`control-server.ts`, `runtime/`): they run in the
@@ -859,6 +858,16 @@ the reusable ABI. Small delivery-capacity probes increased from 2.5 µs to
 1.52 ms and settings application from 10.3 µs to 1.31 ms. This is a per-call
 cost, including wiping parser memory. The focused webhook suite passed
 11 Bun tests and 35 Workers tests across four files.
+
+The calendar and provider policy follow-up matched 576 schedule comparisons
+(including the sequence of Intl observations), 2,184 message-schema results
+and 408 provider requests. Cases included the skipped day in Apia, the
+half-hour transition on Lord Howe Island and the Toronto fold. Alternating
+50 batches of ten local calls gave medians of 448.8 → 457.9 µs on an ordinary
+Toronto date and 422.7 → 431.4 µs across the autumn fold. Blood chooses
+which offset to try and when to stop. JavaScript retains native timezone
+observations, Date round trips and RegExp coercion. Provider schemas use
+a cached descriptor so the controller never imports Zod to load the portal.
 
 ### Public contract follow-up
 

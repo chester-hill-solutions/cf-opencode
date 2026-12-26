@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { parseDailyScheduleRule, planDailySchedule, type DailyScheduleRule } from "../src/automation-schedule"
+import { occurrenceCursor, parseDailyScheduleRule, planDailySchedule, type DailyScheduleRule } from "../src/automation-schedule"
 
 function rule(overrides: Partial<DailyScheduleRule> = {}): DailyScheduleRule {
   return {
@@ -250,4 +250,39 @@ test("daily validation rejects unsafe primitives without invoking serialization 
   for (const now of [NaN, Infinity, 0.5, 253402300800000]) {
     expect(() => planDailySchedule(paused, { now })).toThrow("Invalid schedule evaluation time")
   }
+})
+
+test("cursor projection reads only the chosen fields and preserves native failures", () => {
+  const seen: string[] = []
+  const occurrence = {
+    get localDate() { seen.push("date"); return "unchanged" },
+    get dueAt() { seen.push("instant"); return instant("2026-11-01T06:30:59Z") },
+  }
+  const input = {
+    get cron() { seen.push("cron"); return "* * * * *" },
+    get timeZone() { seen.push("zone"); return "America/Toronto" },
+  }
+  expect(occurrenceCursor({ cron: null, get timeZone(): string { throw Error() } }, occurrence)).toBe("unchanged")
+  expect(occurrenceCursor(input, occurrence)).toBe("2026-11-01T01:30")
+  expect(seen).toEqual(["date", "cron", "zone", "instant"])
+  expect(() => occurrenceCursor({ cron: "*", timeZone: "Mars/Test" }, occurrence)).toThrow(RangeError)
+  expect(seen).toEqual(["date", "cron", "zone", "instant"])
+  expect(() => occurrenceCursor(input, { localDate: "", dueAt: NaN })).toThrow(RangeError)
+})
+
+test("processed cursor keeps native coercions and ISO round trips before pause", () => {
+  const paused = rule({ enabled: false })
+  const plan = (processedThrough: unknown) => planDailySchedule(paused, { now: 0, processedThrough: processedThrough as string })
+  for (const value of ["0000-02-29", "2000-02-29T23:59"]) expect(plan(value)).toEqual({ next: null, due: null })
+  for (const value of ["1900-02-29", "2000-02-29T24:00", "2000-02-29T23:59Z", "2000-02-29\n", "２０００-02-29"]) {
+    expect(() => plan(value)).toThrow("Invalid processed schedule date")
+  }
+  expect(() => plan(Symbol())).toThrow(TypeError)
+  const seen: string[] = []
+  const cursor = {
+    [Symbol.toPrimitive](hint: string) { seen.push(hint); return "2000-02-29T12:00" },
+    get length() { seen.push("length"); return 16 },
+  }
+  expect(() => plan(cursor)).toThrow("Invalid processed schedule date")
+  expect(seen).toEqual(["string", "length", "default", "length"])
 })

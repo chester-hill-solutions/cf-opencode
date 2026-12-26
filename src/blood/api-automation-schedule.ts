@@ -1,4 +1,4 @@
-import { bool, codePointLength, callText, wasm, writeTriple } from "./runtime.js"
+import { bool, codePointLength, callOut, callText, wasm, writeTriple } from "./runtime.js"
 
 export type MissedRunPolicy = "skip" | "catch-up-once"
 export type DailyScheduleRule = {
@@ -98,9 +98,49 @@ export interface ScheduleSearch {
   catchUp: boolean
 }
 
+interface ScheduleContract {
+  invalidRule: string
+  invalidZone: string
+  invalidTime: string
+  invalidCursor: string
+  shape: string
+  dayWidth: number
+  minuteWidth: number
+  minuteSuffix: string
+  samples: [number, number, number, number, number]
+}
+
+let contract: (ScheduleContract & { cursor: RegExp }) | undefined
+function scheduleContract() {
+  if (!contract) {
+    const plan = JSON.parse(callOut(wasm.schedule_contract)) as ScheduleContract
+    contract = { ...plan, cursor: new RegExp(plan.shape) }
+  }
+  return contract
+}
+
 const decisions = ["reject", "next", "due", "catch-up", "missed"] as const
 
 export const automationScheduleBackend = {
+  scheduleContract,
+  scheduleOffsets(day: number, future: boolean, observe: (instant: number) => number) {
+    const [a, b, c, d, e] = scheduleContract().samples.map(delta => {
+      const instant = day + delta
+      return observe(instant) - instant
+    }) as ScheduleContract["samples"]
+    const offsets: number[] = []
+    let ceiling = Infinity
+    for (;;) {
+      ceiling = wasm.schedule_offset(a, b, c, d, e, ceiling, 0)
+      if (!Number.isFinite(ceiling)) break
+      offsets.push(ceiling)
+    }
+    return { offsets, offset: wasm.schedule_offset(a, b, c, d, e, Infinity, +future) }
+  },
+  scheduleRoundTrip(search: ScheduleSearch, probe: { local: number; observed: number; dueAt: number }, future: boolean) {
+    const result = wasm.schedule_round_trip(probe.local, probe.observed, probe.dueAt, search.active, search.now, +future, +search.catchUp)
+    return result === -1 ? "retry" : decisions[result]
+  },
   dailyScheduleRule(input: unknown): DailyScheduleRule | undefined {
     if (!input || typeof input !== "object" || Array.isArray(input)) return
     const rule = snapshot(input)

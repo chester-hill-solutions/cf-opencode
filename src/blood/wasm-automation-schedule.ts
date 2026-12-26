@@ -1,4 +1,8 @@
 export interface AutomationScheduleWasmExports {
+  schedule_contract(out: number, outLength: number): number
+  schedule_offset(a: number, b: number, c: number, d: number, e: number, ceiling: number, minimum: number): number
+  schedule_round_trip(local: number, observed: number, candidate: number, active: number, now: number,
+    future: number, catchUp: number): -1 | 0 | 1 | 2 | 3 | 4
   schedule_instant(value: number): number
   schedule_rule(version: number, cronLength: number, scheduled: number, idLength: number, trimmed: number,
     control: number, taskLength: number, revision: number, effective: number, hasPolicy: number,
