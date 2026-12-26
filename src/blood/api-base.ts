@@ -25,6 +25,17 @@ import {
   writeText,
 } from "./runtime.js"
 
+// These two exports borrow the byte slices directly, without decoding or
+// copying them. Clear both contiguous inputs even on a refusal or trap.
+function comparePrivate(a: string, b: string, compare: typeof wasm.constant_time_equal) {
+  const pair = writePair(a, b)
+  try {
+    return bool(compare(pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength))
+  } finally {
+    new Uint8Array(wasm.memory.buffer, pair.firstPointer, pair.firstLength + pair.secondLength).fill(0)
+  }
+}
+
 export const baseBackend = {
   projectTurnObservation<T>(state: unknown, now: number, timeout: unknown): T {
     const raw = callText((pointer, length, out, outLength) =>
@@ -94,12 +105,10 @@ export const baseBackend = {
     return wasm.decide_secret_read(encoded.pointer, encoded.length)
   },
   constantTimeEqual(a: string, b: string): boolean {
-    const pair = writePair(a, b)
-    return bool(wasm.constant_time_equal(pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength))
+    return comparePrivate(a, b, wasm.constant_time_equal)
   },
   bearerAuthorized(header: string, token: string): boolean {
-    const pair = writePair(header, token)
-    return bool(wasm.bearer_authorized(pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength))
+    return comparePrivate(header, token, wasm.bearer_authorized)
   },
   bytesToHex(input: Uint8Array): string {
     const source = writeBytes(input)

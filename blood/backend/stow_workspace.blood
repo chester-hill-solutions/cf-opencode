@@ -4,9 +4,14 @@ namespace aboiteau.backend
 // after success; neither a readiness object nor its credentials enter Wasm.
 @export("stow_workspace_id")
 pub fn stow_workspace_id(input: [u8]) -> bool {
-    if input.len() == 0 || input.len() > 128 || input[0] == '_' { return false }
+    let .Some(text) = read_text(input) else { return false }
+    workspace_reference(text)
+}
+
+pub fn workspace_reference(input: str) -> bool {
+    if input.len() == 0 || input.len() > 128 || input.byte(0) == '_' { return false }
     for i in 0..input.len() {
-        let c = input[i]
+        let c = input.byte(i)
         if !is_ascii_word_char(c) && (i == 0 || (c != '.' && c != '-')) { return false }
     }
     true

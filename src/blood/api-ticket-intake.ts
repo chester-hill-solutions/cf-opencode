@@ -1,5 +1,5 @@
 import type { TicketIntake } from "../ticket-intake.js"
-import { callText, wasm } from "./runtime.js"
+import { callOut, callText, wasm } from "./runtime.js"
 
 // The deepest wire object is value.issue.labels[i]. Ignore descendants of
 // opaque fields so unrelated nested metadata can't exhaust the JSON decoder.
@@ -43,6 +43,12 @@ function parseWire(wire: string): string {
 }
 
 export const ticketIntakeBackend = {
+  ticketWebhookPolicy(): {
+    method: string; event: string; limit: number; minMaster: number; masterError: string; domain: string
+    unavailable: number; ignored: number; invalid: number; unauthorized: number; badMethod: number
+  } {
+    return JSON.parse(callOut(wasm.ticket_webhook_policy))
+  },
   ticketIntakeReceiptKey(number: number): string {
     return callText(wasm.ticket_intake_receipt_key, String(number))
   },

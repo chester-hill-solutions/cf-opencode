@@ -7073,3 +7073,39 @@ warmups then 21 alternating batches of 1,000): prepare 0.47 → 0.61,
 confirm 0.61 → 1.12, request 1.69 → 2.16. Zero-import Wasm: 18,437,952
 bytes, SHA-256
 `e733421c9b3a5d25f4fde498d5e32e520d6d38a56c5c9a1ebe087ee86bcdf05c`.
+
+### Webhook credentials and shared identifiers
+
+The review webhook and automation portals project bounded master byte counts,
+signature shape and credential presence. TypeScript restores host-only reply
+fields, including the old scalar decoding of isolated UTF-16 surrogates.
+Runtime header assembly appends the original token on the host after Blood
+selects the authorization scheme. Control comparisons still use Blood's
+direct byte-slice functions. The host clears both slices in a finally block.
+This clears the reusable Wasm input, with no guarantee of erasing JS strings.
+The webhook and control memory regressions both failed before the changes.
+
+Synthetic comparisons matched across 4,323 review webhook checks (including
+memory checks), 6,772 automation outcomes, 4,698 conversation token cases and
+5,760 control comparisons. Median warm control authorization was 0.173 →
+0.197 µs and runtime header assembly 1.00 → 0.77 µs (eleven batches of
+5,000 and 2,000 respectively).
+
+Ticket ingress shares review MIME, signature shape, read deadline and
+forwarding decisions. The ticket HMAC domain and 2 MiB cap are distinct.
+The host signs and verifies original bytes. Browser conversation names now
+share the 128-byte Stow workspace grammar; image references retain their
+own punctuation and length rules. All 3,096 browser boundary cases matched.
+Workspace turn suffixes, broker executions and native collectors share the
+same 36-byte lowercase hex and dash predicate without UUID grouping.
+
+All 1,024 ticket comparisons matched, including synthetic signed forwards
+and failure ordering. Missing-signature rejection measured 0.71 → 0.64 µs
+(13 batches of 500). Review request planning measured 3.27 → 3.49 µs
+(13 batches of 1,000).
+
+Verification and reset emails use Blood templates with an empty token slot.
+The host inserts the encoded token in the final link and escapes apostrophes
+in HTML. A synthetic memory regression failed before the change and passed
+afterward. All 1,728 template and link comparisons matched; median verification
+rendering was 6.04 → 5.28 µs (11 batches of 1,000).

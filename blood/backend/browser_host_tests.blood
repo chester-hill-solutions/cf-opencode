@@ -33,3 +33,15 @@ test "browser identity and URL policy" {
     assert browser_error("proxy", "socks4:", 0.0, true) == ""
     assert browser_error("proxy", "http:", 0.0, false) == "browser proxy must not contain inline credentials"
 }
+
+test "browser image names and conversation names have distinct boundaries" {
+    let image = "ghcr.io/a@sha256:0"
+    assert browser_error("conversation", image, 0.0, false) != ""
+    assert browser_error("image", image, 0.0, false) == ""
+    let name = "a"
+    for _ in 0..127 { name.push("0") }
+    assert browser_error("conversation", name, 0.0, false) == ""
+    name.push("x")
+    assert browser_error("conversation", name, 0.0, false) != ""
+    assert browser_error("image", name, 0.0, false) == ""
+}

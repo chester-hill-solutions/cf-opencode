@@ -112,7 +112,9 @@ export const conversationInternetBackend = {
     handlerIsFunction: boolean
     interceptOutboundHttp: boolean
   }): ConversationInternetBrokerGateJson {
-    return callJson({ ...input, token: input.token === undefined ? null : input.token },
+    const facts = { ...input, token: input.token === undefined ? null : input.token }
+    if (typeof facts.token === "string") facts.token = Boolean(facts.token)
+    return callJson(facts,
       (p, l, o, ol) => wasm.conversation_internet_broker_gate(p, l, o, ol))
   },
   conversationInternetBrokerVerifyGate(input: { policyCount: number }): ConversationInternetErrorJson {

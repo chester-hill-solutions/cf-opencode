@@ -51,15 +51,6 @@ priv fn tnw_same_optional_string(left: Option<str>, right: Option<str>) -> bool 
     }
 }
 
-priv fn tnw_lower_hex_or_dash(text: str) -> bool {
-    if text.len() != 36 { return false }
-    for i in 0..36u64 {
-        let c = text.byte(i)
-        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == '-') { return false }
-    }
-    true
-}
-
 pub fn turn_native_writer_nonce_text(text: str) -> bool {
     if text.len() < 24 || text.len() > 96 { return false }
     for i in 0..text.len() {
@@ -74,7 +65,7 @@ priv fn tnw_valid_handoff_identity(value: std.json.Value) -> bool {
     if !value.is_object() { return false }
     let collector = match tnw_string(value, "collectorID") { .Some(v) => v, .None => { return false } }
     let nonce = match tnw_string(value, "claimNonce") { .Some(v) => v, .None => { return false } }
-    tnw_lower_hex_or_dash(collector) && turn_native_writer_nonce_text(nonce)
+    lower_hex_or_dash_36(collector) && turn_native_writer_nonce_text(nonce)
 }
 
 priv fn tnw_same_handoff(left: std.json.Value, right: std.json.Value) -> bool {

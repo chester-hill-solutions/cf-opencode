@@ -89,6 +89,12 @@ export function writeBytes(source: Uint8Array): { pointer: number; length: numbe
   return { pointer, length: source.byteLength }
 }
 
+/** Preserve the Wasm JSON decoder's treatment of lone UTF-16 surrogates
+ * when restoring a host-only field to an otherwise decoded result. */
+export function scalarText(value: string): string {
+  return value.replace(/\p{Surrogate}/gu, "\uFFFD")
+}
+
 export function writeText(text: string): { pointer: number; length: number } {
   return writeBytes(encoder.encode(text))
 }

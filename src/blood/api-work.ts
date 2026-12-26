@@ -1,12 +1,10 @@
+import { transactionalEmail } from "./api-auth-email.js"
 import type {
   AllowedFromJson,
   CheckedTextJson,
   CompareRetainedJson,
   ComparisonProfileJson,
   DecisionResultJson,
-  EmailFromJson,
-  EmailLinkJson,
-  EmailMessageJson,
   FeedbackReportJson,
   ImageModelCheckJson,
   JobDescriptorJson,
@@ -170,24 +168,7 @@ export const workBackend = {
       throw error
     }
   },
-  emailFrom(input: unknown): EmailFromJson {
-    const raw = callText((p, l, o, ol) => wasm.email_from(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as EmailFromJson
-  },
-  emailLink(from: unknown, path: string, token: string): EmailLinkJson {
-    const raw = callText((p, l, o, ol) => wasm.email_link(p, l, o, ol), jsonForBlood({ from, path, token }))
-    return JSON.parse(raw) as EmailLinkJson
-  },
-  verificationEmail(from: unknown, to: string, token: string, name: string | undefined): EmailMessageJson {
-    const raw = callText((p, l, o, ol) => wasm.verification_email(p, l, o, ol),
-      jsonForBlood({ from, to, token, name }))
-    return JSON.parse(raw) as EmailMessageJson
-  },
-  passwordResetEmail(from: unknown, to: string, token: string, name: string | undefined): EmailMessageJson {
-    const raw = callText((p, l, o, ol) => wasm.password_reset_email(p, l, o, ol),
-      jsonForBlood({ from, to, token, name }))
-    return JSON.parse(raw) as EmailMessageJson
-  },
+  ...transactionalEmail,
   parseSystemOne(body: unknown): DecisionResultJson {
     const raw = callText((p, l, o, ol) => wasm.parse_system_one(p, l, o, ol), jsonForBlood(body))
     return JSON.parse(raw) as DecisionResultJson

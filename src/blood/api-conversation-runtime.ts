@@ -1,4 +1,4 @@
-import { callJson, wasm } from "./runtime.js"
+import { callJson, scalarText, wasm } from "./runtime.js"
 
 export interface ConversationRuntimeConstantsJson {
   opencodePort: number
@@ -286,10 +286,15 @@ export const conversationRuntimeBackend = {
     return callJson(input, (p, l, o, ol) => wasm.conversation_runtime_network_plan(p, l, o, ol))
   },
   conversationRuntimeAuthorizationHeader(input: ConversationRuntimeAuthorizationHeaderInputJson): ConversationRuntimeAuthorizationHeaderJson {
-    return callJson(input, (p, l, o, ol) => wasm.conversation_runtime_authorization_header(p, l, o, ol))
+    const { token } = input
+    const header = callJson<ConversationRuntimeAuthorizationHeaderJson>(
+      { token: typeof token === "string" ? "" : token }, wasm.conversation_runtime_authorization_header)
+    if (typeof token === "string") header.value += scalarText(token)
+    return header
   },
   conversationRuntimeWarmTokenGate(input: ConversationRuntimeWarmTokenGateInputJson): ConversationRuntimeGateJson {
-    return callJson(input, (p, l, o, ol) => wasm.conversation_runtime_warm_token_gate(p, l, o, ol))
+    const { token } = input
+    return callJson({ token: typeof token === "string" && token ? "x" : token }, wasm.conversation_runtime_warm_token_gate)
   },
   conversationRuntimeWarmContainerGate(input: ConversationRuntimeWarmContainerGateInputJson): ConversationRuntimeWarmContainerGateJson {
     return callJson(input, (p, l, o, ol) => wasm.conversation_runtime_warm_container_gate(p, l, o, ol))

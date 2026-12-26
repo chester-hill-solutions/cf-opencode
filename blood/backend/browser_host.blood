@@ -4,14 +4,14 @@ priv fn browser_digit(c: u8) -> bool {
     c >= '0' && c <= '9'
 }
 
-priv fn browser_reference(s: str, image: bool) -> bool {
-    if s.is_empty() || (!image && s.len() > 128) { return false }
+priv fn browser_image_reference(s: str) -> bool {
+    if s.is_empty() { return false }
     for i in 0..s.len() {
         let c = s.byte(i)
         if is_ascii_word_char(c) && (i > 0 || c != '_') { continue }
         if i == 0 { return false }
         if c == '.' || c == '-' { continue }
-        if image && (c == '/' || c == ':' || c == '@') { continue }
+        if c == '/' || c == ':' || c == '@' { continue }
         return false
     }
     true
@@ -52,9 +52,9 @@ priv fn browser_tag(s: str, zone: bool) -> bool {
 pub fn browser_error(field: str, text: str, number: f64, flag: bool) -> str {
     let http = text == "http:" || text == "https:"
     match field {
-        "conversation" if !browser_reference(text, false) => "conversation key is invalid",
+        "conversation" if !workspace_reference(text) => "conversation key is invalid",
         "root" if !flag => "browser host root must be an absolute path",
-        "image" if !browser_reference(text, true) => "browser image reference is invalid",
+        "image" if !browser_image_reference(text) => "browser image reference is invalid",
         "mode" if text != "headless" && text != "headed" => "browser mode must be headless or headed",
         "uid" | "gid" if !flag || number < 1.0 || number > 2147483647.0 => "browser $field is invalid",
         "memory" if !browser_resource(text, true) => "browser memory must be a Docker size such as 4g",

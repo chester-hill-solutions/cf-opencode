@@ -52,3 +52,13 @@ test "ticket render selects ordered JSON with exact escaping and buffer retry" {
     assert text.contains("publish_issue_triage")
     assert text.ends_with(r#"{"number":3,"title":"x\n","body":"b","author":"a","labels":[],"url":"u","repository":"r"}"#)
 }
+
+test "ticket delivery policy keeps a separate HMAC domain and 2 MiB limit" {
+    let out: [u8; 512] = [0; 512]
+    let size = ticket_webhook_policy(mut out)
+    assert size > 0
+    let view = std.json.Cursor.new(out[0..size.to_u64()])
+    assert cursor_string(view, "domain") == .Some("aboiteau:ticket-intake:v1")
+    assert cursor_number(view, "limit") == .Some(2097152.0)
+    assert cursor_number(view, "minMaster") == .Some(32.0)
+}

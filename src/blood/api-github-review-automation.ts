@@ -1,4 +1,4 @@
-import { callJson, wasm } from "./runtime.js"
+import { callJson, scalarText, wasm } from "./runtime.js"
 import { callDecodedJson } from "./stored-json.js"
 
 export interface GitHubReviewAutomationConstantsJson {
@@ -54,6 +54,12 @@ export interface GitHubReviewAutomationConnectionReplyJson {
   event: "pull_request"
 }
 
+// Only string presence affects these gates. Preserve JSON behavior for
+// non-string inputs, including the existing undefined marker.
+function presence(value: unknown) {
+  return typeof value === "string" ? Boolean(value) : value ?? null
+}
+
 export const githubReviewAutomationBackend = {
   githubReviewAutomationConstants(): GitHubReviewAutomationConstantsJson {
     return callJson({}, (p, l, o, ol) => wasm.github_review_automation_constants(p, l, o, ol))
@@ -81,7 +87,7 @@ export const githubReviewAutomationBackend = {
       wasm.github_review_automation_read_view(p, l, o, ol))
   },
   githubReviewAutomationAvailableCredentials(master: unknown, key: unknown, provider: unknown): boolean {
-    return callJson({ master: master ?? null, key: key ?? null, provider: provider ?? null }, (p, l, o, ol) =>
+    return callJson({ master: presence(master), key: key ?? null, provider: presence(provider) }, (p, l, o, ol) =>
       wasm.github_review_automation_available_credentials(p, l, o, ol))
   },
   githubReviewAutomationAvailableConfig(providerConfig: unknown): boolean {
@@ -96,16 +102,18 @@ export const githubReviewAutomationBackend = {
     rule: unknown; key: unknown; scope: unknown; master: unknown
   }): "rule_unavailable" | "webhooks_unconfigured" | "derive" {
     return callJson({
-      rule: input.rule ?? null, key: input.key ?? null, scope: input.scope ?? null, master: input.master ?? null,
+      rule: input.rule ?? null, key: input.key ?? null, scope: input.scope ?? null, master: presence(input.master),
     }, (p, l, o, ol) => wasm.github_review_automation_connection_gate(p, l, o, ol))
   },
   githubReviewAutomationConnectionSecretGate(secret: unknown): boolean {
-    return callJson({ secret: secret ?? null }, (p, l, o, ol) =>
+    return callJson({ secret: presence(secret) }, (p, l, o, ol) =>
       wasm.github_review_automation_connection_secret_gate(p, l, o, ol))
   },
   githubReviewAutomationConnectionReply(path: string, secret: string): GitHubReviewAutomationConnectionReplyJson {
-    return callJson({ path, secret }, (p, l, o, ol) =>
-      wasm.github_review_automation_connection_reply(p, l, o, ol))
+    const reply = callJson<GitHubReviewAutomationConnectionReplyJson>(
+      { path, secret: typeof secret === "string" ? "" : secret }, wasm.github_review_automation_connection_reply)
+    reply.secret = scalarText(secret)
+    return reply
   },
   githubReviewAutomationRevisionMatches(previous: unknown, expectedRevision: unknown): boolean {
     return callJson({ previous: previous ?? null, expectedRevision: expectedRevision ?? null }, (p, l, o, ol) =>

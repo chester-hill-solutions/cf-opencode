@@ -78,6 +78,6 @@ pub fn channel_broker_id(suffix: [u8]) -> i32 {
     let end = start + 64
     if suffix.len() != end + 37 || suffix[end] != '.' || !channel_digest(suffix[start..end]) { return 0 }
     // The historical contract accepts 36 hex/dash bytes without UUID grouping.
-    if !tnw_lower_hex_or_dash(text[end + 1..text.len()]) { return 0 }
+    if !lower_hex_or_dash_36(text[end + 1..text.len()]) { return 0 }
     end.to_i32()
 }

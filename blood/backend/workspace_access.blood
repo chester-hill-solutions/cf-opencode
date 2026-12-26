@@ -529,13 +529,7 @@ pub fn valid_workspace_access_actor(text: str) -> bool {
 }
 
 pub fn valid_workspace_access_turn_id(text: str) -> bool {
-    if text.len() != 41 { return false }
-    if !text.starts_with("turn_") { return false }
-    for i in 5..41 {
-        let c = text.byte(i)
-        if !((c >= 'a' && c <= 'f') || (c >= '0' && c <= '9') || c == '-') { return false }
-    }
-    true
+    text.starts_with("turn_") && lower_hex_or_dash_36(text[5..text.len()])
 }
 
 pub fn valid_workspace_access_capability(text: str) -> bool {
