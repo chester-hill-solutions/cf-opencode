@@ -2,7 +2,7 @@ import { EventReplay } from "../src/conversation/event-replay"
 import { isEmbeddedSessionOwnerMetadata, SESSION_OWNER_KEY } from "../src/conversation/session-owner"
 import { cancelTurn, turnListReceipt, turnReplyReceipt, turnStatusReceipt } from "../src/conversation/turn-replies"
 import type { ConversationEvent } from "../src/events"
-import { ConversationStore } from "../src/state"
+import { ConversationStore, type ConversationState, type KeyValueStorage } from "../src/state"
 import { openHostScope } from "./standalone-host-storage"
 import { previewTurnDeadline } from "../src/turn-deadline"
 import { currentClock, stateBinding } from "../src/conversation/turn-deadline-clock"
@@ -14,21 +14,22 @@ export type SessionBinding = Omit<StandaloneSessionAdmissionOptions, "conversati
 /** Idle comment cadence for open event streams; listeners must keep sockets alive longer than this. */
 export const sseHeartbeatIntervalMs = 15_000
 
+/** Read the dispatch clock in the same SQLite transaction as the turn receipt. */
+function deadlineFor(tx: KeyValueStorage) {
+  return async (state: ConversationState) => {
+    const binding = stateBinding(state)
+    if (!binding) return undefined
+    const now = Date.now()
+    const current = await currentClock(tx, binding)
+    return previewTurnDeadline(state, now, current?.clock)
+  }
+}
+
 /** Only the admission owner dispatches. The reader shares its SQLite scope, never a second wake loop. */
 export async function openFetchHost(binding: SessionBinding, conversationID: string,
   settings: StandaloneSessionAdmissionOptions["settings"]) {
   const handle = await openHostScope(binding.stateDirectory, conversationID, binding.hostStorage)
   const store = new ConversationStore(handle.storage)
-  /** The same bounded, non-enforcing preview as the Worker; never the private clock. */
-  async function deadline() {
-    return handle.transaction(async tx => {
-      const state = await new ConversationStore(tx).get()
-      const binding = stateBinding(state)
-      if (!binding) return undefined
-      const current = await currentClock(tx, binding)
-      return current ? previewTurnDeadline(current.state, Date.now(), current.clock) : undefined
-    }).catch(() => undefined)
-  }
   let timer: ReturnType<typeof setInterval> | undefined
   let closed = false
   function stop() {
@@ -91,15 +92,10 @@ export async function openFetchHost(binding: SessionBinding, conversationID: str
     replay: owner.replay,
     approveOnce: owner.approveOnce,
     cancel: (id: string) => cancelTurn(owner, id),
-    turns: () => read(async () => {
-      const preview = await deadline()
-      return handle.transaction(tx => turnListReceipt(new ConversationStore(tx), undefined, preview))
-    }),
+    turns: () => read(() => handle.transaction(tx => turnListReceipt(new ConversationStore(tx), undefined, deadlineFor(tx)))),
     reply: (id: string) => read(() => handle.transaction(tx => turnReplyReceipt(new ConversationStore(tx), id))),
-    status: (id: string) => read(async () => {
-      const preview = await deadline()
-      return handle.transaction(tx => turnStatusReceipt(new ConversationStore(tx), id, { deadline: async () => preview }))
-    }),
+    status: (id: string) => read(() => handle.transaction(tx =>
+      turnStatusReceipt(new ConversationStore(tx), id, { deadline: deadlineFor(tx) }))),
     events: (headers: Headers) => serial(() => read(() => stream.open(new Request("http://localhost/events", { headers })))),
     event,
     async close(failedStartup = false) {

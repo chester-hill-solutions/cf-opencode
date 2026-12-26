@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import type { Conversation } from "../src/conversation"
 import type { ConversationAdmissions, ConversationAdmissionsOptions } from "../src/conversation/admissions"
@@ -10,9 +10,10 @@ import { TURN_TIMEOUT_MS } from "../src/lifecycle"
 import { defaultSettings, type HarnessSettings } from "../src/settings"
 import { ConversationStore, type ConversationState } from "../src/state"
 import { conversationKey, type AgentRef } from "../src/tenancy"
-import { resolveTurnDeadline } from "../src/turn-deadline"
-import { newTurn, type TurnRecord } from "../src/turns"
+import { resolveTurnDeadline, type TurnDeadlinePreview } from "../src/turn-deadline"
+import { dispatchConversationTurn, newTurn, type TurnRecord } from "../src/turns"
 import { agentSettingsName } from "../src/vault"
+import { expectReceiptPreview } from "./helpers/deadline-receipt"
 
 const minute = 60_000
 const admin = { enabled: true, maxActiveMs: 60 * minute, maxWallMs: 90 * minute }
@@ -77,6 +78,120 @@ function failSettingsGet(instance: Conversation) {
   } })
   return () => failures
 }
+
+async function deadlineReceipts(instance: Conversation, storage: DurableObjectStorage, tracked = true) {
+  const now = Date.now()
+  const hold = { reservationID: "hold-a", date: new Date(now).toISOString().slice(0, 10), dispatched: true }
+  const prior = { ...newTurn({ delivery: "queue", state: "completed", digest: "prior" }), finishedAt: now }
+  const active = { ...newTurn({ delivery: "queue", state: "running", digest: "active" }),
+    startedAt: now, reservationID: hold.reservationID }
+  const queued = newTurn({ delivery: "queue", state: "queued", digest: "waiting", queueID: "next" })
+  const state: ConversationState = {
+    phase: "running", sessionID: "ses_deadline", runStartedAt: now, budgetReservation: hold, pending: {}, seen: [],
+    turns: tracked ? [prior, active, queued] : [prior, queued], turnID: tracked ? active.id : undefined,
+    queue: [{ id: "next", turnID: queued.id, source: "http", text: "waiting", enqueuedAt: now, attempts: 0 }],
+  }
+  const transaction = storage.transaction.bind(storage)
+  function save(snapshot: ConversationState, wallAfterMs: number) {
+    return transaction(async tx => {
+      await bindTurnDeadlineClock(tx, { ...snapshot, phase: "admitting" }, resolveTurnDeadline({ ...admin, wallAfterMs }))
+      await tx.put("state", { ...snapshot, phase: "running" })
+    })
+  }
+  await save(state, 90 * minute)
+  async function turnover() {
+    const completed: TurnRecord = { ...active, state: "completed", finishedAt: Date.now() }
+    const next = dispatchConversationTurn({ ...state, turns: [prior, completed, queued] },
+      { ...hold, reservationID: "hold-b" }, undefined, { queueID: queued.queueID })
+    await save(next, 80 * minute)
+  }
+  async function read(id?: string) {
+    const response = await instance.fetch(new Request("https://conversation/turns" + (id ? "/" + id : "")))
+    expect(response.status).toBe(200)
+    return response.json<{ activeTurnID?: string | null; turn?: { id: string }; deadline?: TurnDeadlinePreview }>()
+  }
+  return { prior, active, queued, read, turnover }
+}
+
+function wallLimit({ deadline }: { deadline?: TurnDeadlinePreview }) {
+  if (deadline === undefined) return null
+  expect(deadline.enforced).toBe(false)
+  return deadline.wallElapsedMs + deadline.remainingWallMs
+}
+
+describe("Worker turn deadline receipts", () => {
+  it.each([true, false])("keeps the list preview off unrelated turn details (tracked=%s)", async tracked => {
+    await runInDurableObject(conversation("scope-" + crypto.randomUUID()), async (instance, { storage }) => {
+      const { prior, active, queued, read } = await deadlineReceipts(instance, storage, tracked)
+      const before = await storage.list()
+      const alarm = await storage.getAlarm()
+      const list = await read()
+      expect(list.activeTurnID).toBe(tracked ? active.id : null)
+      expectReceiptPreview("turns", list.activeTurnID ?? undefined, JSON.stringify(list))
+      expect(wallLimit(list)).toBe(90 * minute)
+      if (tracked) {
+        const owner = await read(active.id)
+        expect(owner.turn?.id).toBe(active.id)
+        expectReceiptPreview("turns/" + active.id, active.id, JSON.stringify(owner))
+        expect(wallLimit(owner)).toBe(90 * minute)
+      }
+      const past = await read(prior.id)
+      const waiting = await read(queued.id)
+      expect(past.turn).toMatchObject({ id: prior.id, state: "completed" })
+      expect(waiting.turn).toMatchObject({ id: queued.id, state: "queued" })
+      expect([past.deadline, waiting.deadline]).toEqual([undefined, undefined])
+      expect(await storage.list()).toEqual(before)
+      expect(await storage.getAlarm()).toBe(alarm)
+    })
+  })
+
+  it("keeps the list coherent when the next turn starts after the clock read", async () => {
+    await runInDurableObject(conversation("list-" + crypto.randomUUID()), async (instance, { storage }) => {
+      const { active, queued, read, turnover } = await deadlineReceipts(instance, storage)
+      const transaction = storage.transaction.bind(storage)
+      const clockRead = vi.spyOn(storage, "transaction").mockImplementationOnce(async run => {
+        const result = await transaction(run)
+        await turnover()
+        return result
+      })
+      try {
+        const list = await read()
+        expect(clockRead).toHaveBeenCalledOnce()
+        expect([[active.id, 90 * minute], [queued.id, 80 * minute], [active.id, null], [queued.id, null]])
+          .toContainEqual([list.activeTurnID, wallLimit(list)])
+      } finally {
+        clockRead.mockRestore()
+      }
+      const current = await read()
+      expect(current.activeTurnID).toBe(queued.id)
+      expect(wallLimit(current)).toBe(80 * minute)
+    })
+  })
+
+  it("never attaches the successor deadline to the previous turn snapshot", async () => {
+    await runInDurableObject(conversation("detail-" + crypto.randomUUID()), async (instance, { storage }) => {
+      const { active, queued, read, turnover } = await deadlineReceipts(instance, storage)
+      const store = Reflect.get(instance, "store") as ConversationStore
+      const output = store.readTurnOutput.bind(store)
+      const snapshot = vi.spyOn(store, "readTurnOutput").mockImplementationOnce(async (...args) => {
+        const result = await output(...args)
+        await turnover()
+        return result
+      })
+      try {
+        const detail = await read(active.id)
+        expect(snapshot).toHaveBeenCalledOnce()
+        expect(detail.turn).toMatchObject({ id: active.id, state: "running" })
+        expect([null, 90 * minute]).toContain(wallLimit(detail))
+      } finally {
+        snapshot.mockRestore()
+      }
+      const current = await read(queued.id)
+      expect(current.turn?.id).toBe(queued.id)
+      expect(wallLimit(current)).toBe(80 * minute)
+    })
+  })
+})
 
 describe("turn deadline policy production wiring", () => {
   it("validates persisted policy and agent bounds through the existing settings routes", async () => {

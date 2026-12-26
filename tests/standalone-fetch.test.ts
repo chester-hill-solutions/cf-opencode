@@ -5,13 +5,17 @@ import { tmpdir } from "node:os"
 import { openStandaloneFetch } from "../scripts/standalone-fetch"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import { standaloneSessionJobs } from "../scripts/standalone-session-jobs"
+import { setStandaloneLedgerBarrierHooksForTests } from "../scripts/standalone-workspace-ledger"
+import { bindTurnDeadlineClock } from "../src/conversation/turn-deadline-clock"
 import { routeFetch, type RequestTrace } from "../src/fetch-router"
 import { usageLogResponse } from "../test/helpers/usage-log"
 import { makeClient } from "../src/opencode"
 import { RATE_LIMIT_MAX } from "../src/rate-limit"
 import { handleSettingsAccountingRequest } from "../src/settings-usage-ledger"
-import { ConversationStore } from "../src/state"
+import { ConversationStore, type ConversationState } from "../src/state"
 import { conversationKey } from "../src/tenancy"
+import type { TurnDeadlinePreview } from "../src/turn-deadline"
+import { newTurn, type TurnRecord } from "../src/turns"
 import { agentSettingsName, type SettingsHandle } from "../src/vault"
 import { input, localName, origin, responseReader, sessionRequest } from "./fixtures/fetch-session"
 
@@ -86,7 +90,7 @@ async function fixture(controlToken?: string, maintenance = pending, permission?
   const options = { origin, bindings, settings, trace: (entry: RequestTrace) => { traces.push(entry) } }
   let host = await openStandaloneFetch(options)
   return {
-    prompts, traces, options, secondPrompt: second.promise,
+    directory, prompts, traces, options, secondPrompt: second.promise,
     store(name: string) {
       const store = stores.get(name)
       if (!store) throw new Error("Missing test scope")
@@ -452,6 +456,147 @@ test("cancelled admission wakes follow the next queued owner and disappear with 
 })
 
 type Fixture = Awaited<ReturnType<typeof fixture>>
+
+interface DeadlineReceipt {
+  activeTurnID?: string | null
+  queueDepth?: number
+  turn?: { id: string; state: string }
+  deadline?: TurnDeadlinePreview
+}
+
+async function deadlineFixture(host: Fixture) {
+  const handle = host.store(address("default"))
+  const settings = host.store(agentSettingsName(agent("default")))
+  const submit = async (body: typeof input, status: number) => {
+    const response = await host.fetch(sessionRequest("default", writer("default"), "messages", { body }))
+    expect(response.status).toBe(status)
+    return (await response.json() as { turn: { id: string } }).turn.id
+  }
+  const active = await submit(input, 200)
+  const queued = await submit({ text: "successor", idempotencyKey: "successor" }, 202)
+  const original = await handle.storage.get<ConversationState>("state")
+  if (original?.turnID !== active || !original.budgetReservation?.dispatched) throw new Error("Missing dispatch")
+  const past = { ...newTurn({ delivery: "queue", state: "completed", digest: "past" }), finishedAt: Date.now() }
+  const turns = [past, ...(original.turns ?? [])]
+  const seed = (state: ConversationState, wallAfterMs: number) => handle.transaction(async tx => {
+    await tx.put("state", state)
+    await bindTurnDeadlineClock(tx, { ...state, phase: "admitting" }, {
+      warnAfterMs: null, steerAfterMs: null, stopAfterMs: wallAfterMs / 2, wallAfterMs,
+    })
+  })
+  const untracked: ConversationState = { ...original, turns: turns.filter(turn => turn.id !== active) }
+  delete untracked.turnID
+  const hold = { ...original.budgetReservation, reservationID: "successor-hold" }
+  const now = Date.now()
+  const successor: ConversationState = {
+    ...original, turnID: queued, budgetReservation: hold, runStartedAt: now, queue: [],
+    turns: turns.map((turn): TurnRecord => {
+      if (turn.id === active) return { ...turn, state: "completed", finishedAt: now }
+      if (turn.id === queued) return { ...turn, state: "running", reservationID: hold.reservationID, startedAt: now }
+      return turn
+    }),
+  }
+  return {
+    active, queued, past: past.id,
+    start: () => seed({ ...original, turns }, 120_000),
+    legacy: () => seed(untracked, 180_000),
+    advance: () => seed(successor, 240_000),
+    snapshot: async () => ({
+      local: await handle.transaction(tx => tx.list()),
+      central: await settings.transaction(tx => tx.list()),
+      prompts: [...host.prompts],
+    }),
+    async read(id?: string): Promise<DeadlineReceipt> {
+      const path = id ? "turns/" + id : "turns"
+      const response = await host.fetch(sessionRequest("default", reader("default"), path))
+      expect(response.status).toBe(200)
+      return await response.json() as DeadlineReceipt
+    },
+  }
+}
+
+function expectPreview(receipt: DeadlineReceipt, wall: number): void {
+  const clock = receipt.deadline
+  if (!clock) throw new Error("Expected a deadline preview")
+  expect(clock.enforced).toBe(false)
+  expect(clock.wallElapsedMs + clock.remainingWallMs).toBe(wall)
+}
+
+function expectHandoffReceipt(route: string, receipt: DeadlineReceipt, ids: { active: string; queued: string }): void {
+  if (route === "list") {
+    const previous = receipt.activeTurnID === ids.active
+    expect(receipt).toMatchObject({ activeTurnID: previous ? ids.active : ids.queued, queueDepth: previous ? 1 : 0 })
+    expectPreview(receipt, previous ? 120_000 : 240_000)
+    return
+  }
+  if (!receipt.turn) throw new Error("Expected a turn status")
+  const waiting = receipt.turn.state === "queued"
+  expect(receipt.turn).toMatchObject({ id: ids.queued, state: waiting ? "queued" : "running" })
+  if (waiting) expect(receipt).not.toHaveProperty("deadline")
+  else expectPreview(receipt, 240_000)
+}
+
+test("deadline preview belongs to the active turn and stays list-only for untracked work", async () => {
+  const host = await fixture()
+  try {
+    const f = await deadlineFixture(host)
+    await f.start()
+    const before = await f.snapshot()
+    const list = await f.read()
+    expect(list.activeTurnID).toBe(f.active)
+    expectPreview(list, 120_000)
+    const owner = await f.read(f.active)
+    expect(owner.turn?.id).toBe(f.active)
+    expectPreview(owner, 120_000)
+    const past = await f.read(f.past)
+    const waiting = await f.read(f.queued)
+    expect(past.turn).toMatchObject({ id: f.past, state: "completed" })
+    expect(waiting.turn).toMatchObject({ id: f.queued, state: "queued" })
+    expect(await f.snapshot()).toEqual(before)
+    await f.legacy()
+    const untracked = await f.snapshot()
+    const legacy = await f.read()
+    expect(legacy.activeTurnID).toBeNull()
+    expectPreview(legacy, 180_000)
+    const historical = await f.read(f.past)
+    expect(historical.turn?.id).toBe(f.past)
+    expect(await f.snapshot()).toEqual(untracked)
+    expect([past, waiting, historical].map(row => "deadline" in row)).toEqual([false, false, false])
+  } finally { await host.close() }
+})
+
+test.each(["list", "detail"])("deadline preview and %s use the same SQLite dispatch snapshot", async route => {
+  const host = await fixture()
+  try {
+    const f = await deadlineFixture(host)
+    const read = () => f.read(route === "list" ? undefined : f.queued)
+    await f.advance()
+    const after = await f.snapshot()
+    expectPreview(await read(), 240_000)
+    // Queue the handoff behind each possible read transaction, including the last one.
+    // A single-snapshot implementation may return either side of the handoff.
+    for (let boundary = 1; ; boundary++) {
+      await f.start()
+      let commits = 0
+      let advanced: Promise<void> | undefined
+      setStandaloneLedgerBarrierHooksForTests({
+        beforeCommit({ directory }) {
+          if (directory === host.directory && ++commits === boundary) advanced = f.advance()
+        },
+      })
+      const receipt = await read().finally(async () => {
+        setStandaloneLedgerBarrierHooksForTests(undefined)
+        await advanced
+      })
+      if (!advanced) {
+        expect(commits).toBeGreaterThan(0)
+        break
+      }
+      expect(await f.snapshot()).toEqual(after)
+      expectHandoffReceipt(route, receipt, f)
+    }
+  } finally { await host.close() }
+})
 
 async function observeOnRestart(host: Fixture) {
   const kind = "turn:observe"
