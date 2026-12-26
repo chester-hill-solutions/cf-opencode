@@ -1,0 +1,20 @@
+namespace aboiteau.backend
+
+test "private peer accepts only exact loopback port spellings" {
+    assert workspace_loopback("http://127.0.0.1:00001/", true)
+    assert !workspace_loopback("http://127.0.0.1:00001", false)
+    assert !workspace_loopback("http://127.0.0.1:1/", false)
+    assert workspace_loopback("http://127.0.0.1:65535", false)
+    for port in ["", "0", "00000", "65536", "000001", "+1", "1//", "1?x", "1\n"] {
+        assert !workspace_loopback("http://127.0.0.1:${port}", true)
+    }
+}
+
+test "private import asks for authorization even when origin is unavailable" {
+    let out: [u8; 256] = [0; 256]
+    let request = r#"{"method":"POST","path":"/workspace/repository/import","query":false,"origin":"","configured":false,"fileLimit":106496}"#
+    let n = wasm_workspace_peer_plan(std.bytes.of_str(request), mut out)
+    assert n > 0
+    assert (std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "invalid") ==
+        r#"{"status":503,"authFailure":401,"limit":8192,"timeout":5000,"bodyFailure":413}"#
+}

@@ -136,6 +136,11 @@ function callPairJson<T>(firstRaw: string, second: unknown, kind: "read" | "edit
 }
 
 export const workspaceFileToolsBackend = {
+  workspacePeerPlan(input: {
+    method: string; path: string; query: boolean; origin: string; configured: boolean; fileLimit: number
+  }): { status: 404; authFailure?: never } | { status: 0 | 503; authFailure: 0 | 401; limit: number; timeout: number; bodyFailure: 413 } {
+    return callJson(input, wasm.workspace_peer_plan)
+  },
   workspaceFileToolNames(): WorkspaceFileToolNamesJson {
     return JSON.parse(callOut((out, outLength) => wasm.workspace_file_tool_names(out, outLength))) as WorkspaceFileToolNamesJson
   },

@@ -92,7 +92,42 @@ function invoke<T>(input: unknown, fn: (p: number, l: number, o: number, ol: num
   return callJson<T>(input, fn)
 }
 
+interface AutomationIndexConfig {
+  page: 12
+  batch: number
+  pinned: string
+  legacy: string
+  recent: string
+  started: string
+  path: string
+  error: string
+  invalid: number
+  saved: number
+}
+
 export const automationsBackend = {
+  automationIndexConfig(): AutomationIndexConfig {
+    return invoke({ op: "config" }, wasm.automation_index)
+  },
+  automationSource(key: string, agent?: { tenantID: string; agentID: string }): boolean {
+    return typeof key === "string" && invoke<boolean>({ op: "source", key, agent }, wasm.automation_index)
+  },
+  automationIndexRoute(method: string, prefix: string | null): "delete" | "pin" | "read" | "invalid" {
+    return invoke({ op: "route", method, prefix }, wasm.automation_index)
+  },
+  automationIndexScan(started: boolean): { namespace: string; archive: boolean } {
+    return invoke({ op: "scan", started }, wasm.automation_index)
+  },
+  automationIndexPage(current: string[], candidates: string[], started: boolean) {
+    return invoke<{ sources: string[]; provisional: string[]; nextCursor: string | null }>(
+      { op: "page", current, candidates, started }, wasm.automation_index)
+  },
+  automationIndexPreserve(current: string[]): string[] {
+    return invoke({ op: "preserve", current }, wasm.automation_index)
+  },
+  automationIndexExpired(seen: number, cutoff: number): boolean {
+    return wasm.automation_index_expired(seen, cutoff) !== 0
+  },
   automationsConstants(): AutomationsConstants {
     return invoke({}, (p, l, o, ol) => wasm.automations_constants(p, l, o, ol))
   },

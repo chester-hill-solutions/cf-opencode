@@ -5486,3 +5486,50 @@ network latency.
 
 Wasm: 18,074,799 bytes (+17,084), zero imports, SHA-256
 `f71f2012b1c5396988a2444b03b219918972312ad5501f787332e89c921e5935`.
+
+### Automation source index
+
+`src/automation-index.ts` uses `src/blood/api-automations.ts` to call
+`automation_index` for owner checks, routing, scan selection, archival and
+page composition. `automation_index_expired` compares timestamps as doubles.
+The host retains storage calls, request parsing and response construction.
+A failed archive leaves the start marker unset. Cleanup uses the provisional
+namespace so a concurrent pin survives. Valid ASCII keys use native sorting;
+unexpected legacy keys use the shared UTF-16 comparator.
+
+Against `28d24101`, 1,208 Bun comparisons matched, including malformed
+agents, missing timestamps, page overlap, storage failures and 100-row batch
+boundaries. In seven warmed rounds of 200 calls, median time in µs changed
+from 1.56 to 1.19 for ownership, 7.14 to 20.12 for a mocked page and 155.29
+to 61.30 for archiving and pruning 101 rows. These exclude network latency.
+### Private workspace forwarding
+
+`src/workspace-peer.ts` obtains the route, bearer requirement, body limit,
+timeout and failure statuses from `workspace_peer.blood` via the file-tools
+portal. Only a configured flag crosses this planning boundary. The existing
+bearer check runs before an unavailable-origin response. The registry and
+peer share a loopback parser; only peers accept padded ports or a final slash.
+
+All 1,260 comparisons against `28d24101` matched for status, body consumption
+and forwarded requests, including the 8,192 and 106,496 byte limits. Timings
+were noisy: alternating 16 warmed rounds of 80 mock forwards with collection
+before each round gave medians of 20.6 µs before and 28.6 µs after.
+### Private Slack workspace replies
+
+`workspace_access_ingress.blood` supplies the ephemeral reply plan, missing
+credential error, unfurl flags and strict acknowledgement verdict. The host
+retains the token, message and actor fields, and the literal response read
+arguments because Bun includes the expression in its TypeError for JSON null.
+All 216 mocked comparisons against `28d24101` matched, including request body
+order, lone surrogates, transport failures and malformed acknowledgements.
+Seven warmed rounds of 100 mock deliveries measured 7.46 → 8.79 µs median.
+### Project setup collector policy
+
+`src/workspace-project-setup-policy.ts` uses the setup routes portal and
+`workspace_check_collector.blood` to validate token length, alias and character
+facts, collector UUID, approval byte limit and runner platform. The binding
+values for API and MCP tokens stay on the host. The existing approval parser
+runs before the platform decision. All 652 comparisons against `28d24101`
+matched, including the 8,192-byte boundary, Unicode whitespace and omitted
+runner. Seven warmed rounds of 200 valid approvals measured 34.12 → 34.90 µs
+median including the existing digest calculation.

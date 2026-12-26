@@ -1,5 +1,6 @@
 /** Wasm export signatures for workspace-file-tool decisions. */
 export interface WorkspaceFileToolsWasmExports {
+  workspace_peer_plan(input: number, length: number, out: number, outLength: number): number
   workspace_file_tool_names(out: number, outLength: number): number
   workspace_file_plugin_gate(input: number, length: number, out: number, outLength: number): number
   workspace_file_granted_paths(input: number, length: number, out: number, outLength: number): number

@@ -445,3 +445,13 @@ test "workspace access ingress payload plans keep exact field order" {
     assert wai_tiny("submit_payload", submit_input) == -1
     assert wai_tiny("link_payload", link_input) == -1
 }
+test "private reply requires a credential and both acknowledgements" {
+    let out: [u8; 512] = [0; 512]
+    let n = wasm_workspace_private_reply(false, mut out)
+    assert n > 0
+    assert (std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "invalid") == r#"{"error":"Slack delivery is unavailable"}"#
+    assert wasm_workspace_private_reply(true, mut out) > n
+    assert wasm_workspace_private_reply_ack(std.bytes.of_str(r#"{"httpOK":false,"acknowledged":true}"#)) == 0
+    assert wasm_workspace_private_reply_ack(std.bytes.of_str(r#"{"httpOK":true,"acknowledged":1}"#)) == 0
+    assert wasm_workspace_private_reply_ack(std.bytes.of_str(r#"{"httpOK":true,"acknowledged":true}"#)) == 1
+}

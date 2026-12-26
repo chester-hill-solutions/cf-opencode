@@ -367,3 +367,16 @@ test "workspace check collector ABI refuses malformed JSON, invalid UTF-8 and sm
     assert workspace_check_collector_api_route_abi(std.bytes.of_str("{\"pathname\":\"/api/check-collector/pending\",\"method\":\"GET\"}"), mut tiny) == -1
     assert workspace_check_collector_catch_reply_abi(std.bytes.of_str("{\"kind\":\"operation\"}"), mut tiny) == -1
 }
+
+test "project setup policy rejects invalid collector and approval facts" {
+    let good = r#"{"units":32,"alias":false,"invalidChar":false,"collectorID":"33333333-3333-4333-8333-333333333333","bytes":8192}"#
+    assert workspace_setup_policy(std.bytes.of_str(good)) == 1
+    for bad in [good.replace("32,", "31,"), good.replace("false", "true"), good.replace("-4333", "-0333"), good.replace("8192", "8193"), good.replace("8192", "0")] {
+        assert workspace_setup_policy(std.bytes.of_str(bad)) == 0
+    }
+    assert workspace_collector_invalid_char(0xfeff)
+    assert workspace_collector_invalid_char(127)
+    assert !workspace_collector_invalid_char(0x200b)
+    assert workspace_setup_platform(std.bytes.of_str(r#"{"checker":"linux/amd64"}"#)) == 1
+    assert workspace_setup_platform(std.bytes.of_str(r#"{"checker":"linux/amd64","runner":""}"#)) == 0
+}

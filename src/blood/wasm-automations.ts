@@ -1,5 +1,7 @@
 /** Wasm export signatures for conversation-automation decisions. */
 export interface AutomationsWasmExports {
+  automation_index(input: number, length: number, out: number, outLength: number): number
+  automation_index_expired(seen: number, cutoff: number): number
   automations_constants(input: number, length: number, out: number, outLength: number): number
   automations_is_control(input: number, length: number, out: number, outLength: number): number
   automations_route(input: number, length: number, out: number, outLength: number): number

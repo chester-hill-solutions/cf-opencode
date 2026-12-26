@@ -1,5 +1,5 @@
 import { callFlag } from "./stored-json.js"
-import { callJson, callText, jsonForBlood, wasm } from "./runtime.js"
+import { callOut, callJson, callText, jsonForBlood, wasm } from "./runtime.js"
 
 export interface WorkspaceAccessIngressTarget {
   key: string
@@ -62,7 +62,18 @@ export interface WorkspaceAccessIngressLinkPayload {
   turnID: string
 }
 
+type PrivateReplyPlan = { error: string } | {
+  error: null; url: string; timeout: number
+  flags: { unfurl_links: false; unfurl_media: false }; failure: string
+}
+
 export const workspaceAccessIngressBackend = {
+  workspacePrivateReply(configured: boolean): PrivateReplyPlan {
+    return JSON.parse(callOut((out, length) => wasm.workspace_private_reply(Number(configured), out, length))) as PrivateReplyPlan
+  },
+  workspacePrivateReplyAck(httpOK: boolean, acknowledged: unknown): boolean {
+    return callFlag({ httpOK, acknowledged: typeof acknowledged === "boolean" ? acknowledged : null }, wasm.workspace_private_reply_ack)
+  },
   workspaceAccessIngressIsAction(input: { payload: unknown }): boolean {
     return callFlag(input, wasm.workspace_access_ingress_is_action)
   },

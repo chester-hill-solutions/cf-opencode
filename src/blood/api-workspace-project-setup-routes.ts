@@ -41,6 +41,13 @@ export interface WorkspaceProjectSetupRoutesIntentInputJson {
 }
 
 export const workspaceProjectSetupRoutesBackend = {
+  workspaceSetupPolicy(token: string, alias: boolean, collectorID: string, bytes: number): boolean {
+    const invalidChar = [...token].some(c => wasm.workspace_collector_invalid_char(c.charCodeAt(0)) !== 0)
+    return callFlag({ units: token.length, alias, invalidChar, collectorID, bytes }, wasm.workspace_setup_policy)
+  },
+  workspaceSetupPlatform(checker: string, runner?: string): boolean {
+    return callFlag({ checker, runner }, wasm.workspace_setup_platform)
+  },
   workspaceProjectSetupMethod(input: { method: string }): WorkspaceProjectSetupRoutesMethodJson {
     return callJson(input, (p, l, o, ol) => wasm.workspace_project_setup_routes_method(p, l, o, ol))
   },

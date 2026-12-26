@@ -281,7 +281,7 @@ pub fn wcc_valid_collector_token(token: Option<str>, api_token: Option<str>) -> 
     if text.len() == 0u64 { return false }
     if utf16_length(text) < 32u64 { return false }
     for c in text.chars() {
-        if is_js_whitespace(c) || c <= 0x1f || c == 0x7f { return false }
+        if workspace_collector_invalid_char(c) { return false }
     }
     !wcc_option_str_equal(.Some(text), api_token)
 }
@@ -1003,4 +1003,41 @@ pub fn wasm_workspace_check_collector_release_gate(input: [u8], mut out: [u8]) -
 @export("workspace_check_collector_release_owner_matches")
 pub fn wasm_workspace_check_collector_release_owner_matches(input: [u8]) -> i32 {
     workspace_check_collector_release_owner_matches_abi(input)
+}
+
+@export("workspace_collector_invalid_char")
+pub fn wasm_workspace_collector_invalid_char(c: u32) -> bool {
+    workspace_collector_invalid_char(c)
+}
+
+priv fn workspace_collector_invalid_char(c: u32) -> bool {
+    is_js_whitespace(c) || c <= 0x1f || c == 0x7f
+}
+
+// Pass token facts only. Approval parsing and platform checks are separate
+// so the host does not touch the runner binding until parsing succeeds.
+@derive(std.Json)
+priv struct SetupPolicyFacts {
+    units: u64
+    alias: bool
+    invalidChar: bool
+    collectorID: str
+    bytes: u64
+}
+
+@export("workspace_setup_policy")
+pub fn workspace_setup_policy(input: [u8]) -> i32 {
+    let facts = try { std.json.decode_bytes<SetupPolicyFacts>(input)? } catch {
+        std.json.Bad { .. } => { return 0 }
+    }
+    if facts.units < 32 || facts.alias || facts.invalidChar { return 0 }
+    if facts.bytes == 0 || facts.bytes > 8192 { return 0 }
+    if workspace_check_uuid_text(facts.collectorID) { 1 } else { 0 }
+}
+
+@export("workspace_setup_platform")
+pub fn workspace_setup_platform(input: [u8]) -> i32 {
+    let .Some(doc) = read_json(input) else { return 0 }
+    let runner = ca_field_string(doc, "runner") ?? "linux/amd64"
+    if ca_field_string(doc, "checker") == .Some(runner) { 1 } else { 0 }
 }

@@ -1,5 +1,7 @@
 /** Wasm export signatures for workspace access ingress decisions. */
 export interface WorkspaceAccessIngressWasmExports {
+  workspace_private_reply(configured: number, out: number, length: number): number
+  workspace_private_reply_ack(input: number, length: number): number
   workspace_access_ingress_is_action(input: number, length: number): number
   workspace_access_ingress_action_plan(input: number, length: number, out: number, outLength: number): number
   workspace_access_ingress_channel_owns(input: number, length: number): number

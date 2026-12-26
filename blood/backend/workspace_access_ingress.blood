@@ -754,3 +754,16 @@ pub fn wasm_workspace_access_ingress_submit_payload(input: [u8], mut out: [u8]) 
 pub fn wasm_workspace_access_ingress_link_payload(input: [u8], mut out: [u8]) -> i32 {
     workspace_access_ingress_link_payload_abi(input, mut out)
 }
+/// Private consent replies: the host supplies opaque text, thread and actor
+/// fields and performs the fetch. Never serialize a token into the plan.
+@export("workspace_private_reply")
+pub fn wasm_workspace_private_reply(configured: bool, mut out: [u8]) -> i32 {
+    if !configured { return write_text(r#"{"error":"Slack delivery is unavailable"}"#, mut out) }
+    write_text(r#"{"error":null,"url":"https://slack.com/api/chat.postEphemeral","timeout":5000,"flags":{"unfurl_links":false,"unfurl_media":false},"failure":"Slack did not acknowledge the private reply"}"#, mut out)
+}
+
+@export("workspace_private_reply_ack")
+pub fn wasm_workspace_private_reply_ack(input: [u8]) -> i32 {
+    let .Some(value) = read_json(input) else { return 0 }
+    if (ca_field_bool(value, "httpOK") ?? false) && (ca_field_bool(value, "acknowledged") ?? false) { 1 } else { 0 }
+}

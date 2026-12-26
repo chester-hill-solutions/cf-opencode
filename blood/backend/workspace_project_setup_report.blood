@@ -348,20 +348,7 @@ pub fn workspace_project_setup_report_json(value: WprReport) -> str {
 
 priv fn wpr_safe_registry(text: str) -> bool {
     if text == "https://registry.npmjs.org" { return true }
-    let prefix: str = "http://127.0.0.1:"
-    if !text.starts_with(prefix) { return false }
-    let start: u64 = prefix.len()
-    let digits: u64 = text.len() - start
-    if digits < 1u64 || digits > 5u64 { return false }
-    let first: u8 = text.byte(start)
-    if first < '1' || first > '9' { return false }
-    let port: i64 = 0
-    for i in start..text.len() {
-        let c: u8 = text.byte(i)
-        if c < '0' || c > '9' { return false }
-        port = port * 10 + (c - '0').to_i64()
-    }
-    port <= 65535
+    workspace_loopback(text, false)
 }
 
 priv fn wpr_repo_segment_text(text: str) -> bool {

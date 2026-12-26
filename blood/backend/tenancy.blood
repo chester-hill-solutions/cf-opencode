@@ -225,7 +225,7 @@ priv fn tenancy_object_truthy(value: std.json.Value, key: str) -> bool {
 
 /// Shape of an AgentRef object: both fields must be strings. No pattern check
 /// here because agentKeyPrefix() does not validate; callers validate separately.
-priv fn tenancy_agent_from_value(value: std.json.Value) -> Option<AgentRef> {
+pub fn tenancy_agent_from_value(value: std.json.Value) -> Option<AgentRef> {
     if !value.is_object() { return .None }
     let tenant_id = match tenancy_object_string(value, "tenantID") {
         .Some(v) => v,

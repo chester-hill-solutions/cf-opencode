@@ -1,0 +1,117 @@
+namespace aboiteau.backend
+
+// The pinned namespace is deliberately disjoint from provisional cleanup.
+const AI_PAGE: u64 = 12
+const AI_PINNED: str = "automation-source:"
+const AI_RECENT: str = "conversation:"
+const AI_LEGACY: str = "automation-legacy-source:"
+
+@derive(std.Json)
+priv struct IndexPage {
+    sources: Vec<str>
+    provisional: Vec<str>
+    nextCursor: Option<str>
+}
+
+@derive(std.Json)
+priv struct IndexCommand {
+    op: str
+    key: Option<str> = .None
+    agent: Option<std.json.Value> = .None
+    method: Option<str> = .None
+    prefix: Option<str> = .None
+    started: bool = false
+    current: Vec<str> = []
+    candidates: Vec<str> = []
+}
+
+pub fn automation_source_key(key: str, agent: Option<AgentRef>) -> bool {
+    if !is_conversation_key(key) { return false }
+    let owner = match agent {
+        .Some(value) => value,
+        .None => {
+            let .Some(parsed) = parse_conversation_key_text(.Some(key.clone())) else { return false }
+            parsed
+        }
+    }
+    let prefix = agent_key_prefix_text(owner)
+    key.len() > prefix.len() && key.starts_with(prefix)
+}
+
+priv fn index_page(input: IndexCommand) -> IndexPage {
+    // Storage returns at most page size + 1 rows for each prefix.
+    let keys: Vec<str> = []
+    for key in input.current { if !keys.contains(key) { keys.push(key.clone()) } }
+    for key in input.candidates { if !keys.contains(key) { keys.push(key.clone()) } }
+    // Conversation keys are ASCII. Unexpected legacy keys still need JS
+    // UTF-16 ordering, including astral characters adjacent to BMP values.
+    let ascii = for key in keys {
+        if !is_conversation_key(key) { break false }
+    } else { true }
+    if ascii { keys.sort() }
+    else { keys.sort_by { left, right => objective_evidence_compare(left, right) } }
+    let end = std.num.min(keys.len(), AI_PAGE)
+    let sources = keys.slice(0, end)
+    let provisional: Vec<str> = []
+    if input.started {
+        for key in input.candidates {
+            if sources.contains(key) { provisional.push(key.clone()) }
+        }
+    }
+    let next: Option<str> = if keys.len() > end { .Some(keys[end - 1].clone()) } else { .None }
+    IndexPage { sources, provisional, nextCursor: next }
+}
+
+priv fn index_plan(input: IndexCommand) -> str {
+    match input.op {
+        "config" => "{\"page\":${AI_PAGE},\"batch\":100,\"pinned\":\"${AI_PINNED}\",\"legacy\":\"${AI_LEGACY}\",\"recent\":\"${AI_RECENT}\",\"started\":\"automation-index-started\",\"path\":\"/automation-sources\",\"error\":\"Automation index unavailable\",\"invalid\":400,\"saved\":204}",
+        "route" => {
+            let method = input.method ?? ""
+            if method == "DELETE" { return "\"delete\"" }
+            if method == "POST" { return "\"pin\"" }
+            if method == "GET" && (input.prefix ?? "") != "" { return "\"read\"" }
+            "\"invalid\""
+        },
+        "source" => {
+            let key = input.key ?? ""
+            if input.agent is .Some(raw) {
+                if !turns_truthy(raw) || !is_conversation_key(key) { return "false" }
+                let .Some(owner) = tenancy_agent_from_value(raw) else { return "" }
+                return ca_bool_json(automation_source_key(key, .Some(owner)))
+            }
+            ca_bool_json(automation_source_key(key, .None))
+        },
+        "scan" => {
+            let space = if input.started { AI_LEGACY } else { AI_RECENT }
+            "{\"namespace\":\"${space}\",\"archive\":${ca_bool_json(!input.started)}}"
+        },
+        "page" => std.json.encode<IndexPage>(index_page(input)),
+        "preserve" => {
+            let ids: Vec<str> = []
+            for key in input.current {
+                if automation_source_key(key, .None) { ids.push("${AI_LEGACY}${key}") }
+            }
+            std.json.encode<Vec<str>>(ids)
+        },
+        _ => "",
+    }
+}
+
+pub fn automation_index_abi(input: [u8], mut out: [u8]) -> i32 {
+    let command = try { std.json.decode_bytes<IndexCommand>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = index_plan(command)
+    if result.is_empty() { return -2 }
+    write_text(result, mut out)
+}
+
+@export("automation_index")
+pub fn wasm_automation_index(input: [u8], mut out: [u8]) -> i32 {
+    automation_index_abi(input, mut out)
+}
+
+@export("automation_index_expired")
+pub fn wasm_automation_index_expired(seen: f64, cutoff: f64) -> bool {
+    seen < cutoff
+}
