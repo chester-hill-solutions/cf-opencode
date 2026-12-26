@@ -6,6 +6,7 @@ export interface CredentialBrokerWasmExports {
   credential_path_matches: Match
   credential_audit_limit(limit: number): number
   credential_audit_excess(count: number): number
+  credential_operations(out: number, length: number): number
   credential_defaults(out: number, length: number): number
   credential_auth(pointer: number, length: number): 0 | 1 | 2 | 3
   credential_redirect(status: number, upper: number): number
@@ -43,6 +44,15 @@ interface Defaults {
 function matches(rule: string, value: string, invoke: Match) {
   const p = writePair(rule, value)
   return bool(invoke(p.firstPointer, p.firstLength, p.secondPointer, p.secondLength))
+}
+
+export function credentialOperationTable() {
+  type Rule = { method: string; path: string }
+  type Rules = [Rule, ...Rule[]]
+  const table: Record<"resend" | "github" | "cloudflare", Rules> = JSON.parse(callOut(wasm.credential_operations))
+  // Restore the shared READ object from the public TypeScript table.
+  table.github[0] = table.cloudflare[0] = table.resend[0]
+  return table
 }
 
 const styles = ["unsupported", "bearer", "header", "oauth2"] as const

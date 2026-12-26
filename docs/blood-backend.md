@@ -7864,3 +7864,19 @@ Bun 1.4.4 median process CPU per call in µs (original → port): status
 handlers used in-memory settings, a recorded connection with an unavailable
 checkpoint and a successful mock GitHub profile. One warmup and seven
 alternating batches of 1,000 calls per version exclude real I/O latency.
+
+### Credential operation presets
+
+The Worker and standalone broker read one table at module initialization.
+Aboiteau requests only Resend, Cloudflare and GitHub from the CHS Blood
+catalog at `48a7b767d29befb5a08ac417ef97d556bb6cccb3`. Google Search Console
+remains disabled. The TypeScript portal restores the shared GET object,
+preserving reference equality and the exported table's property order.
+
+The complete table and ten lookups matched the previous module, including
+inherited keys and unknown providers. The CHS rules matched all four
+TypeScript presets on Blood 0.0.19 and 0.0.22. Median cached lookup time was
+10.83 ns before and 9.59 ns after over thirteen alternating batches of
+100,000. These timings exclude module initialization. The branch passed
+1,695 Blood tests, 21 Bun tests across both hosts, 20 Workers tests,
+typecheck, quality and Blood lint. The Wasm has zero imports.
