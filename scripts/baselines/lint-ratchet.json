@@ -241,7 +241,6 @@
       "tests/slack-forms.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",
       "tests/slack-forms.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#2",
       "tests/sse.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",
-      "tests/state.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",
       "tests/tenancy.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",
       "tests/tenancy.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#2",
       "tests/vault.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",

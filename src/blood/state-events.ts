@@ -2,6 +2,10 @@ import { bool, wasm, writeText } from "./runtime.js"
 
 type Command = 0 | 1 | 2
 export interface StateEventsWasmExports {
+  state_reply(stage: number, yes: boolean): number
+  state_archive(retained: boolean, workOrder: number): 0 | 1 | 2
+  state_workspace_event(command: Command, present: number, same: number): number
+  state_advance(same: boolean, allowed: number): number
   state_window(): number
   state_command(pointer: number, size: number): Command
   state_fields(row: number, pointer: number, size: number): number
@@ -85,4 +89,50 @@ export const eventPolicy = {
     return plan === 2 ? wasm.state_claim(false, command, Number(provenance())) : plan
   },
   mark: wasm.state_mark,
+  discard: (retained: boolean) => wasm.state_archive(retained, 0) === 1,
+  discardWorkOrder: (present: boolean) => wasm.state_archive(false, Number(present)) === 2,
+  workspace: (command: Command) => wasm.state_workspace_event(command, -1, -1) === 1,
+  replay(command: Command, present: boolean, matches: () => boolean) {
+    const step = wasm.state_workspace_event(command, Number(present), -1)
+    if (step !== 3) return false
+    if (wasm.state_workspace_event(command, 1, Number(matches())) === 5) throw new Error("Invalid workspace event identity")
+    return true
+  },
+  advance(same: boolean, allowed: () => boolean) {
+    const step = wasm.state_advance(same, -1)
+    return step === 3 ? wasm.state_advance(false, Number(allowed())) : step
+  },
+}
+
+// Structural observations keep the standalone runtime independent of Worker types.
+type Frame = { type: string; turnID?: string }
+type Entry = { event: Frame }
+type Assistant = Frame & { type: "assistant"; text: string }
+
+// Both outcomes depend only on the step and a boolean. Cache them once
+// so a full history miss never needs 200 host/Wasm crossings.
+function replyStep(stage: number) {
+  const no = wasm.state_reply(stage, false), yes = wasm.state_reply(stage, true)
+  return (fact: boolean) => fact ? yes : no
+}
+const evictKind = replyStep(0), liveTurn = replyStep(1)
+const evictTurn = replyStep(2), liveKind = replyStep(3)
+
+export function archiveCandidate(event: Frame): event is Assistant & { turnID: string } {
+  const step = evictKind(event.type === "assistant")
+  return step === 2 && evictTurn(Boolean(event.turnID)) === 1
+}
+
+// Keep find's second entry read and the caller's second kind read. Both
+// are observable on accessor-backed logs, as is the reversed output scan.
+export function latestReply(events: Entry[], id: string): Assistant | undefined {
+  const latest = events.reverse().find(({ event }) => {
+    const step = liveTurn(event.turnID === id)
+    return step === 3 && liveKind(event.type === "assistant") === 1
+  })?.event
+  return liveKind(latest?.type === "assistant") === 1 ? latest as Assistant : undefined
+}
+
+export function hasTurnOutput(reply: string | undefined, events: Entry[], id: string) {
+  return wasm.state_reply(4, reply !== undefined) === 1 || events.some(({ event }) => event.turnID === id)
 }

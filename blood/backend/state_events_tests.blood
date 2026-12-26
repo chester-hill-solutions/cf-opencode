@@ -37,3 +37,32 @@ test "state mark preserves legacy evidence" {
     assert state_mark(-1, false) == 1
     assert state_mark(-1, true) == 0
 }
+
+test "state reply scan and archive actions" {
+    assert state_window() == 200
+    assert state_reply(0, true) == 2
+    assert state_reply(1, true) == 3
+    for stage in 0..4 {
+        assert state_reply(stage.to_i32(), false) == 0
+    }
+    assert state_reply(2, true) == 1
+    assert state_reply(3, true) == 1
+    assert state_reply(4, true) == 1
+    assert state_reply(4, false) == 4
+    assert state_archive(true, 1) == 0
+    assert state_archive(false, 0) == 1
+    assert state_archive(false, 1) == 2
+}
+
+test "state workspace replay and phase writes" {
+    assert state_workspace_event(1, -1, -1) == 0
+    assert state_workspace_event(2, -1, -1) == 1
+    assert state_workspace_event(2, 0, -1) == 2
+    assert state_workspace_event(2, 1, -1) == 3
+    assert state_workspace_event(2, 1, 1) == 4
+    assert state_workspace_event(2, 1, 0) == 5
+    assert state_advance(true, -1) == 1
+    assert state_advance(false, -1) == 3
+    assert state_advance(false, 0) == 0
+    assert state_advance(false, 1) == 2
+}

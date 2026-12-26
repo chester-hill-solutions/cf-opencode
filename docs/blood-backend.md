@@ -8173,3 +8173,24 @@ injected failures. Thirteen alternating batches of 1,000 successful mocked
 calls measured 0.90 → 0.67 µs per call. Four native, 57 Settings Bun and six
 Workers tests passed. Build, check, lint, typecheck and quality passed with
 the pre-existing `.board/rb-diff.ts` excluded in scratch configuration.
+
+### Conversation reply archives and history
+
+`state_events.blood` shares the 200-entry window and selects archive
+deletions, reply candidates, workspace replay outcomes and phase no-ops.
+Changed phases still use `canTransition`; turn records still use `turnByID`.
+The new calls receive only command codes and scalar observations. The host
+keeps maps, sets, strict ID comparisons, text and ordered storage operations.
+Eviction reads kind first. Live history reads identity first, rechecks the
+selected kind and scans for other output only when the reply is undefined.
+The host caches the two Blood outcomes per scan step, never event data.
+
+Against `e788db49`, 526 differential cases matched, including injected
+getter and storage exceptions. In 13 alternating batches of 3,000 mocked
+reads of a 200-entry log, median time rose from 6.80 to 8.89 µs for the
+newest hit and from 9.30 to 9.81 µs for the oldest.
+
+Ten native, 85 Bun and 32 Workers tests passed. Build, check, lint,
+typecheck and quality passed with the pre-existing `.board/rb-diff.ts`
+excluded by a temporary ESLint config. The event window test no longer
+needs a non-null assertion, removing one lint allowance.
