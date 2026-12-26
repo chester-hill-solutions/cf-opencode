@@ -1,0 +1,44 @@
+namespace aboiteau.backend
+
+priv fn apr_test(method: str, path: str) -> AprPlan {
+    apr_route(AprRoute { method: method.clone(), path: path.clone(), refresh: true })
+}
+
+test "provider route raw browse, decoded ids, exact deletes and stream consumption" {
+    assert apr_test("GET", "models").refresh
+    assert apr_test("GET", "%6dodels").operation == "reject"
+    assert apr_test("DELETE", "%69ntegrations/a/connections/b%3A1").replace == "b:1"
+    assert apr_test("DELETE", "integrations/a/connect/oauth/id").operation == "cancel"
+    assert apr_test("DELETE", "integrations/a/connect/oauth/id/complete").operation == "reject"
+    assert apr_test("POST", "integrations/a/connect/key").operation == "key"
+    assert apr_test("POST", "integrations/opencode/connect/oauth").operation == "oauth"
+    assert apr_test("POST", "integrations/a/connect/oauth").operation == "discard"
+    assert apr_test("POST", "integrations/a/connect/oauth/x").operation == "status"
+    assert apr_test("POST", "integrations/a/connect/oauth/x/complete").operation == "complete"
+    assert apr_test("POST", "integrations/a/connect/oauth/x/other").operation == "discard"
+    assert apr_test("POST", "integrations/a/connect/oauth/x/").operation == "reject"
+    assert apr_test("POST", "integrations/a/connect/oauth/%2f").operation == "reject"
+    assert apr_test("POST", "integrations/a/connect/oauth/%").operation == "reject"
+}
+
+test "provider body accepts only the required fields and optional valid replacement" {
+    assert apr_accept(AprBody { operation: "key", fields: 1, keyLength: 8192 })
+    assert !apr_accept(AprBody { operation: "key", fields: 1, keyLength: 8193 })
+    assert !apr_accept(AprBody { operation: "key", fields: 2, keyLength: 1 })
+    assert apr_accept(AprBody { operation: "oauth", fields: 2, device: true, hasReplace: true, replace: "a._:-" })
+    assert !apr_accept(AprBody { operation: "oauth", fields: 2, device: true, hasReplace: true, replace: ".a" })
+    assert apr_accept(AprBody { operation: "status", fields: 0 })
+    assert !apr_accept(AprBody { operation: "status", fields: 1 })
+    assert apr_accept(AprBody { operation: "complete", fields: 1, codeLength: 1 })
+    assert !apr_accept(AprBody { operation: "complete", fields: 1, keyLength: 1 })
+}
+
+test "provider approval requires current changed valid model, live list preserves all enabled entries" {
+    assert apr_model(AprModel { stage: "save", current: true, valid: true, changed: true }) == "probe"
+    assert apr_model(AprModel { stage: "save", valid: true, changed: true }) == "put"
+    assert apr_model(AprModel { stage: "approval" }) == "unavailable"
+    assert apr_model(AprModel { stage: "list", ok: true }) == "empty"
+    assert wasm_agent_provider_select(1, 0, 0)
+    assert !wasm_agent_provider_select(1, 1, 0)
+    assert !wasm_agent_provider_select(0, 1, 1)
+}

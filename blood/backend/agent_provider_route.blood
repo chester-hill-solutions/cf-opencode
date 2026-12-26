@@ -1,0 +1,125 @@
+namespace aboiteau.backend
+
+// Provider command plans contain only public identifiers. Secrets are bound
+// after validation by the host, which also owns URL, headers and streams.
+@derive(std.Json)
+pub struct AprRoute {
+    method: str
+    path: str
+    refresh: bool = false
+}
+
+@derive(std.Json)
+pub struct AprPlan {
+    operation: str
+    integrationID: str = ""
+    attemptID: str = ""
+    replace: str = ""
+    refresh: bool = false
+}
+
+priv fn apr_id(text: str) -> bool {
+    text.len() <= 192 && segment_ok(text, true)
+}
+
+pub fn apr_route(request: AprRoute) -> AprPlan {
+    let reject = AprPlan { operation: "reject" }
+    if request.method == "GET" && (request.path == "models" || request.path == "integrations") {
+        return AprPlan { operation: request.path.clone(), refresh: request.refresh }
+    }
+    let parts: Vec<str> = []
+    for raw in request.path.split("/") {
+        let .Some(part) = safe_decode_text(raw) else { return reject }
+        if !apr_id(part) { return reject }
+        parts.push(move part)
+    }
+    if parts.len() < 4 || parts[0] != "integrations" { return reject }
+    let integration = parts[1]
+    if request.method == "DELETE" && parts.len() == 4 && parts[2] == "connections" {
+        return AprPlan { operation: "disconnect", integrationID: integration.clone(), replace: parts[3].clone() }
+    }
+    if parts[2] != "connect" { return reject }
+    if request.method == "DELETE" && parts.len() == 5 && parts[3] == "oauth" {
+        return AprPlan { operation: "cancel", integrationID: integration.clone(), attemptID: parts[4].clone() }
+    }
+    if request.method != "POST" { return reject }
+    // Even unsupported connect shapes consume the bounded stream.
+    let action = if parts.len() == 4 && parts[3] == "key" { "key" }
+        else if parts[3] != "oauth" { "discard" }
+        else if parts.len() == 4 && integration == "opencode" { "oauth" }
+        else if parts.len() == 5 { "status" }
+        else if parts.len() == 6 && parts[5] == "complete" { "complete" }
+        else { "discard" }
+    AprPlan { operation: action, integrationID: integration.clone(),
+        attemptID: if parts.len() >= 5 { parts[4].clone() } else { "" } }
+}
+
+@derive(std.Json)
+pub struct AprBody {
+    operation: str
+    fields: u64
+    hasReplace: bool = false
+    replace: str = ""
+    device: bool = false
+    keyLength: u64 = 0
+    codeLength: u64 = 0
+}
+
+pub fn apr_accept(body: AprBody) -> bool {
+    if body.operation == "status" { return body.fields == 0 }
+    if body.operation == "complete" {
+        return body.fields == 1 && body.codeLength > 0 && body.codeLength <= 8192
+    }
+    if body.hasReplace && !apr_id(body.replace) { return false }
+    if body.fields != (if body.hasReplace { 2 } else { 1 }) { return false }
+    if body.operation == "key" { return body.keyLength > 0 && body.keyLength <= 8192 }
+    body.operation == "oauth" && body.device
+}
+
+@export("agent_provider_route")
+pub fn wasm_agent_provider_route(input: [u8], mut out: [u8]) -> i32 {
+    let request = std.json.decode_bytes<AprRoute>(input) catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode(apr_route(request)), mut out)
+}
+
+@export("agent_provider_body")
+pub fn wasm_agent_provider_body(input: [u8], mut out: [u8]) -> i32 {
+    let body = std.json.decode_bytes<AprBody>(input) catch { std.json.Bad { .. } => { return -2 } }
+    write_text(if apr_accept(body) { "true" } else { "false" }, mut out)
+}
+
+@export("agent_provider_constants")
+pub fn wasm_agent_provider_constants(mut out: [u8]) -> i32 {
+    write_text("{\"path\":${ca_str_json(AP_PROVIDER_PATH)},\"revision\":\"x-aboiteau-provider-revision\",\"live\":\"x-aboiteau-live-model\",\"limit\":12288,\"timeout\":5000,\"unsupported\":{\"status\":400,\"body\":{\"error\":\"Unsupported provider request.\"}},\"unavailable\":{\"status\":503,\"body\":{\"error\":\"Refresh models and try again.\",\"field\":\"model\"}}}", mut out)
+}
+
+@derive(std.Json)
+pub struct AprModel {
+    stage: str
+    current: bool = false
+    valid: bool = false
+    changed: bool = false
+    ok: bool = false
+    matches: bool = false
+}
+
+pub fn apr_model(facts: AprModel) -> str {
+    if facts.stage == "save" {
+        return if facts.current && facts.valid && facts.changed { "probe" } else { "put" }
+    }
+    if facts.stage == "approval" {
+        return if facts.ok { "revision" } else { "unavailable" }
+    }
+    if facts.stage == "list" && facts.ok && facts.matches { "read" } else { "empty" }
+}
+
+@export("agent_provider_model")
+pub fn wasm_agent_provider_model(input: [u8], mut out: [u8]) -> i32 {
+    let facts = std.json.decode_bytes<AprModel>(input) catch { std.json.Bad { .. } => { return -2 } }
+    write_text(ca_str_json(apr_model(facts)), mut out)
+}
+
+@export("agent_provider_select")
+pub fn wasm_agent_provider_select(enabled: i32, approving: i32, matches: i32) -> bool {
+    enabled != 0 && (approving == 0 || matches != 0)
+}
