@@ -5,8 +5,8 @@
  */
 import assert from "node:assert/strict"
 import { createHash, randomUUID } from "node:crypto"
-import { builtinModules } from "node:module"
-import { appendFile, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
+import { workerModules } from "./lib/worker-modules"
+import { appendFile, mkdtemp, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -86,10 +86,8 @@ async function git(args: string[]): Promise<string> {
 
 try {
   const wranglerDirectory = dirname(Bun.resolveSync("wrangler", dirname(import.meta.dir)))
-  const { build } = await import(pathToFileURL(Bun.resolveSync("esbuild", wranglerDirectory)).href)
   const { Miniflare, convertV4MiniflareOptions, Response: MFResponse } = await import(pathToFileURL(Bun.resolveSync("miniflare", wranglerDirectory)).href)
-  const bundle = join(directory, "worker.mjs")
-  await build({ entryPoints: [join(import.meta.dir, "../src/index.ts")], outfile: bundle, bundle: true, format: "esm", platform: "neutral", target: "es2022", external: ["cloudflare:*", "node:*", ...builtinModules], mainFields: ["browser", "module", "main"], conditions: ["workerd", "worker", "browser"], logLevel: "silent" })
+  const modules = await workerModules()
   let imageID = "sha256:" + "b".repeat(64), platform = "linux/arm64"
   if (!probeOnly) {
     assert(process.env.AGENT_IMAGE && process.env.CHECK_IMAGE, "Set existing AGENT_IMAGE and CHECK_IMAGE; no build/pull occurs")
@@ -106,7 +104,7 @@ try {
     await waitFor("Source health", async () => { try { const response = await fetch(sourceBase + "/health", { signal: AbortSignal.timeout(1000) }); return response.ok ? true : undefined } catch { return undefined } }, 30000)
   }
   mf = new Miniflare(convertV4MiniflareOptions({ host: "127.0.0.1", port: 0, resourcePersistencePath: join(directory, "storage"), workers: [{ name: "aboiteau-slack-check-smoke",
-    rootPath: directory, scriptPath: bundle, modules: true,
+    rootPath: directory, modules,
     compatibilityDate: "2026-08-22", compatibilityFlags: ["nodejs_compat"],
     durableObjects: { CONVERSATION: { className: "Conversation", useSQLite: true }, SETTINGS: { className: "Settings", useSQLite: true } }, r2Buckets: ["CHECKPOINTS"], d1Databases: ["TENANCY"],
     bindings: { OPERATOR_TOKEN: operatorToken, VAULT_MASTER_KEY: "ab".repeat(32), WORKSPACE_REPO: "", OPENCODE_MODEL: "opencode/deepseek-v4.1-flash", POLL_SECONDS: "2", EVENTED_FRESH_CONVERSATIONS: "false",
@@ -153,7 +151,10 @@ try {
   await db.prepare("INSERT OR REPLACE INTO channel_bindings (slack_team_id, channel_id, agent_id, created_at) VALUES (?1, ?2, ?3, ?4)")
     .bind("TSMOKE", SLACK_CANARY_CHANNEL, smokeAgent.agentID, now).run()
   assert.equal((await fetch(workerBase + "/health")).status, 200)
-  summary.bundleSHA256 = createHash("sha256").update(await readFile(bundle)).digest("hex")
+  for (const module of modules) {
+    const field = module.type === "ESModule" ? "bundleSHA256" : "wasmSHA256"
+    summary[field] = createHash("sha256").update(module.contents).digest("hex")
+  }
   if (probeOnly) {
     summary.probeOnly = true; summary.passed = true
   } else {

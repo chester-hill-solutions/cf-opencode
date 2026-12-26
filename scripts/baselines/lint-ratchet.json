@@ -241,7 +241,6 @@
       "workspace-preflight.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#4"
     ],
     "@typescript-eslint/no-unused-vars": [
-      "scripts/smoke-slack-checks.ts:@typescript-eslint/no-unused-vars:'mkdir' is defined but never used. Allowed unused vars must match /^_/u.#1",
       "scripts/stow-s3-probe.ts:@typescript-eslint/no-unused-vars:'controlPort' is assigned a value but never used. Allowed unused vars must match /^_/u.#1",
       "test/lifecycle-idle-integration.test.ts:@typescript-eslint/no-unused-vars:'Conversation' is defined but never used. Allowed unused vars must match /^_/u.#1",
       "test/lifecycle-idle-integration.test.ts:@typescript-eslint/no-unused-vars:'running' is assigned a value but never used. Allowed unused vars must match /^_/u.#1",

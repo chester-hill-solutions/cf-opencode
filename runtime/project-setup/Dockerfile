@@ -4,8 +4,12 @@ ENV PATH=/usr/local/bin:/usr/bin:/bin BUN_OPTIONS=""
 WORKDIR /opt/aboiteau-project-setup
 COPY runtime/project-setup/bootstrap.ts ./runtime/project-setup/bootstrap.ts
 COPY src/workspace-project-setup.ts ./src/workspace-project-setup.ts
+COPY src/blood/api-workspace-project-setup.ts src/blood/runtime.ts src/blood/stored-json.ts ./src/blood/
+COPY blood/backend/aboiteau_backend.wasm ./blood/backend/aboiteau_backend.wasm
 RUN mkdir -p /workspace && chown 65532:65532 /workspace
 USER 65532:65532
+# Catch missing runtime dependencies before the host streams the sealed cache.
+RUN /usr/local/bin/bun --no-env-file --no-install -e 'import "./runtime/project-setup/bootstrap.ts"'
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/bun", "--no-env-file", "--no-install", "/opt/aboiteau-project-setup/runtime/project-setup/bootstrap.ts"]
 CMD []

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { backend } from "./blood/backend"
+import { workspaceProjectSetupBackend as backend } from "./blood/api-workspace-project-setup"
 
 export interface WorkspaceProjectSetupProfile {
   schemaVersion: 1
