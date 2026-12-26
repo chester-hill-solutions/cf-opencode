@@ -8211,3 +8211,18 @@ failures. Successful measured applies took 3.49 µs before and 3.82 µs after
 in Bun (median of nine alternating 10,000-call batches after two warmups;
 mock storage, snapshot, keys, digest and clock; no response body read).
 The committed Wasm grew by 396 bytes to 19,462,407 bytes.
+
+### Workspace publication access
+
+The publication access portal takes a detached credential snapshot, passes
+only a blank or nonblank string to Blood and restores the untrimmed value
+only on success. Malformed non-null token types use private memory to
+preserve decoder refusals. A synthetic marker was present immediately after
+a successful call before this change. Both idle and busy paths now pass
+the memory check. The module and public ABI are unchanged.
+
+Against `d355baca`, 6,486 comparisons matched including whitespace, lone
+surrogates, malformed input and getter failures. Thirteen alternating
+batches of 1,000 successful calls measured 1.01 → 1.26 µs per call.
+All 26 publication Bun tests, one Slack publish Workers test, typecheck
+and quality passed. Quality excluded the pre-existing `.board/rb-diff.ts`.

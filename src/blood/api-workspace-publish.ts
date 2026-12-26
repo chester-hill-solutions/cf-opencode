@@ -1,4 +1,5 @@
-import { callJson, wasm } from "./runtime.js"
+import { credentialSnapshot, fields } from "./device-credentials.js"
+import { callJson, isolatedJson, wasm } from "./runtime.js"
 import { callFlag } from "./stored-json.js"
 
 export interface WorkspacePublishReplyJson {
@@ -213,7 +214,19 @@ export const workspacePublishBackend = {
     return callFlag(input, wasm.workspace_publish_binding_equal)
   },
   workspacePublishPublicationAccess(input: unknown): WorkspacePublishAccessJson {
-    return callJson(input, (p, l, o, ol) => wasm.workspace_publish_publication_access(p, l, o, ol))
+    const facts = credentialSnapshot(input)
+    const row = fields(facts)
+    const token = row.token
+    if (typeof token !== "string") {
+      if (token !== undefined && token !== null) return isolatedJson(facts, local => local.workspace_publish_publication_access)
+      return callJson(facts, wasm.workspace_publish_publication_access)
+    }
+    // Keep only the whitespace class. Blood decides whether access is
+    // blocked and whether the untrimmed token belongs in the result.
+    row.token = token.trim() ? "x" : ""
+    const result = callJson<WorkspacePublishAccessJson>(facts, wasm.workspace_publish_publication_access)
+    if (result.token !== null) result.token = token
+    return result
   },
   workspacePublishSelectionPlan(input: unknown): WorkspacePublishSelectionPlanJson {
     return callJson(input, (p, l, o, ol) => wasm.workspace_publish_selection_plan(p, l, o, ol))
