@@ -7675,3 +7675,60 @@ three and async deletes were stubbed. Both versions reported 286 removals.
 Across two runs (20 warmups then 100 samples each), median / p95 milliseconds
 were 0.064 / 0.118 and 0.096 / 0.363 previously, 0.041 / 0.072 and
 0.071 / 0.086 after migration. These timings exclude storage I/O.
+
+### Slack control history and event deduplication
+
+`state_events.blood` shares `img_benign_command` and the image and workspace
+repository validators' ID, kind, window and timestamp rules. The dedicated
+`src/blood/state-events.ts` ABI takes scalar facts, bounded vocabulary and
+ID chunks of at most 256 UTF-16 units. Only ASCII controls are checked on
+encoded chunks. Original JS strings govern length, membership and equality,
+so lone surrogates remain distinct from U+FFFD. Only recognized commands
+and field lists are cached.
+
+`src/state-events.ts` observes live properties in short-circuit order,
+including repeated getter reads, enumerable undefined keys and sparse
+`every`. The store owns clocks, UTC buckets, workspace intake writes,
+serialization, coercion and state updates. Neither conversation snapshots
+nor credentials are serialized. Blood decides whether to reject a claim,
+request provenance or append it, protects unproven rows on benign marks,
+and blocks finite timestamps for ages in [0, 86,400,000) ms.
+
+Against `5bba14a5`, 7,380 synthetic Bun cases matched results, stored
+values, ordered getter/clock/storage traces and errors (excluding Bun's
+embedded source excerpts), including changing accessors, injected failures,
+malformed records and TTL edges. Zero-import Wasm: 18,451,085 bytes,
+SHA-256 `6d91f51f50b842399599bcb581c2e86e224d257a987b6e93d16b7e665d611ac4`.
+Median µs per history check (original → port; four warmups, 21 alternating
+batches): one row 0.33 → 0.77 (10,000 calls/batch), 200 rows 55.30 → 98.81
+(100 calls/batch). The extra per-row Wasm calls preserve lazy reads.
+
+### Conversation request dispatch
+
+`conversation_route` returns ordered effects or an HTTP reply descriptor for
+`Conversation.fetch` and `onRequest`. Only the stage, pathname, method and
+boolean probe results enter this ABI. The Worker keeps identities, headers,
+query values, Slack content, operator payloads, credentials, storage and
+debug data local. Existing recovery and reconciliation parsers retain their
+own contracts. `api-conversation-route.ts` freezes the four input-free plans
+once per isolate.
+
+Identity checks precede provider routing or protected dispatch. A synchronous
+decline advances the plan; a promise owns the route. The passive read is the
+exception: an empty result triggers legacy alarm migration before lifecycle
+dispatch. Method probes remain separate, including the second method read
+for operator POSTs. Only protected dispatch translates repository conflicts
+and pending idle closes. Slack checks workspace cleanup before provider repair;
+notice delivery remains best effort.
+
+Against `a201daab`, 7,797 synthetic Bun cases across 48 paths matched status,
+content type, body, errors and recorded effect order. Cases included changing
+method and plan-ID getters, malformed JSON, injected failures and rejected
+promises. With mocked collaborators, median µs per call (four warmups, 21
+alternating batches of 5,000; original → port) were 1.03 → 2.07 for passive
+workspace profile, 3.18 → 6.00 for lifecycle fallback, 2.70 → 3.55 for
+health and 2.50 → 3.89 for upgrade preview. These measure local dispatch
+overhead, excluding real storage and network latency.
+
+Zero-import Wasm: 18,468,792 bytes, SHA-256
+`ddb0aa87db27cc0505068a3846d58775322882c921addad42f4d52a6817fd0dc`.

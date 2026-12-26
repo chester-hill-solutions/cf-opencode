@@ -1,0 +1,164 @@
+namespace aboiteau.backend
+
+// Each probe may synchronously decline. A returned promise commits the route,
+// except for the explicit passive read, whose resolved value can decline.
+priv fn cv_workspace(path: str) -> str {
+    if path == "/workspace/preflight" { return "preflight" }
+    if path == "/workspace/profile" || path == "/workspace/discard" { return "workspace" }
+    if path == "/workspace/repository" { return "repository" }
+    ""
+}
+
+priv fn cv_passive(path: str) -> Vec<str> {
+    if source_checkpoint_is_path_value(ScPathIn { path: path.clone() }) { return ["checkpoint"] }
+    if path == WA_MIGRATE_PATH { return ["access", "read"] }
+    let plan: Vec<str> = []
+    if path == "/harness-feedback/report" { plan.push("feedback") }
+    plan.push("native")
+    let workspace = cv_workspace(path)
+    if workspace != "" { plan.push(workspace) } else { plan.push("automationMethod") }
+    plan
+}
+
+priv fn cv_active(path: str, doc: std.json.Value) -> Vec<str> {
+    if harness_feedback_issue_work_path_value(path) { return ["issue"] }
+    if github_review_automation_is_path_value(doc) ?? false { return ["github"] }
+    let workspace = cv_workspace(path)
+    if workspace != "" { return [workspace] }
+    if path == AM_AUTOMATION_PATH || path == AM_MANUAL_RUN_PATH { return ["automation"] }
+    if path.starts_with("/onboarding") { return ["onboarding"] }
+    match path {
+        "/workspace/sync" => ["sync"],
+        "/providers/repair" => ["repair"],
+        "/workspace/review/restore" => ["restore"],
+        "/message" => ["message"],
+        "/message/replay" => ["replay"],
+        "/slack" => ["slack"],
+        "/permission" => ["permission"],
+        "/events" => ["events"],
+        "/context" => ["context"],
+        "/state" => ["state"],
+        "/health" => ["ok"],
+        "/provider-credentials" => ["credentials"],
+        "/provider-status" => ["providerStatus"],
+        "/accounting/cutover" => ["getMethod"],
+        "/accounting/reconciliation" => ["getMethod"],
+        "/runtime/upgrade" => ["getMethod"],
+        "/recovery" => ["getMethod"],
+        "/debug" => ["getMethod"],
+        "/debug/messages" => ["getMethod"],
+        "/debug/providers" => ["getMethod"],
+        "/delete" => ["deleteMethod"],
+        "/form" => ["postMethod"],
+        "/reset" => ["postMethod"],
+        "/recycle" => ["postMethod"],
+        "/debug/snapshot/invalidate" => ["postMethod"],
+        _ => ["missing"]
+    }
+}
+
+priv fn cv_get(path: str, method: str) -> Vec<str> {
+    if path == "/debug" || path == "/debug/messages" || path == "/debug/providers" {
+        if method != "GET" { return ["missing"] }
+        if path == "/debug" { return ["debug"] }
+        if path == "/debug/messages" { return ["session"] }
+        return ["debugProviders"]
+    }
+    if method != "GET" { return ["postMethod"] }
+    match path {
+        "/accounting/cutover" => ["cutoverPreview"],
+        "/accounting/reconciliation" => ["kind"],
+        "/runtime/upgrade" => ["upgradePreview"],
+        "/recovery" => ["inspect"],
+        _ => ["missing"]
+    }
+}
+
+priv fn cv_post(path: str, method: str) -> Vec<str> {
+    if method != "POST" { return ["missing"] }
+    match path {
+        "/accounting/cutover" => ["cutover"],
+        "/accounting/reconciliation" => ["reconcile"],
+        "/runtime/upgrade" => ["upgrade"],
+        "/recovery" => ["recover"],
+        "/form" => ["form"],
+        "/reset" => ["reset"],
+        "/recycle" => ["restart"],
+        "/debug/snapshot/invalidate" => ["snapshot"],
+        _ => ["missing"]
+    }
+}
+
+priv fn cv_effects(stage: str, doc: std.json.Value) -> Vec<str> {
+    let path = ca_field_string(doc, "path") ?? ""
+    let method = ca_field_string(doc, "method") ?? ""
+    let yes = ca_field_bool(doc, "yes") ?? false
+    match stage {
+        "fetch" => ["identity", "account", "passive"],
+        "request" => ["identity", "protected"],
+        "protected" => ["access", "active"],
+        "passive" => cv_passive(path),
+        "automationMethod" => if automations_is_control_value(doc) ?? false { ["automation"] } else { ["reviewMethod"] },
+        "reviewMethod" => {
+            if github_review_automation_is_read_value(doc) ?? false { return ["github"] }
+            if path == "/workspace/publish" { return ["publish"] }
+            if path == "/providers/repair" { return ["repair"] }
+            ["read"]
+        },
+        "unhandled" => ["migrate", "lifecycle"],
+        "active" => cv_active(path, doc),
+        "getMethod" => cv_get(path, method),
+        "postMethod" => cv_post(path, method),
+        "deleteMethod" => if method == "DELETE" { ["delete"] } else { ["missing"] },
+        "workspacePending" => if yes { ["command"] } else { ["repairPending"] },
+        "command" => if yes { ["repairPending"] } else { ["discardBlocked"] },
+        "repairPending" => if yes { ["repairBlocked"] } else { ["event"] },
+        "session" => if yes { ["messages"] } else { ["empty"] },
+        "snapshot" => if yes { ["invalidate", "ok"] } else { ["noSnapshot"] },
+        "restart" => if yes { ["restartNow"] } else { ["recycle"] },
+        "kind" => if yes { ["preview"] } else { ["badKind"] },
+        "cutover" => if yes { ["checkPlan"] } else { ["badPlan"] },
+        "upgrade" => if yes { ["singleField"] } else { ["badPlan"] },
+        "singleField" => if yes { ["checkPlan"] } else { ["badPlan"] },
+        "checkPlan" => if yes { ["apply"] } else { ["badPlan"] },
+        "recover" => if yes { ["apply"] } else { ["badRecovery"] },
+        "reconcile" => if yes { ["apply"] } else { ["proposalError"] },
+        _ => []
+    }
+}
+
+priv fn cv_reply(stage: str) -> str {
+    match stage {
+        "missing" => r#"{"status":404,"text":"not found"}"#,
+        "ok" => r#"{"status":200,"body":{"ok":true}}"#,
+        "empty" => r#"{"status":200,"body":{"messages":[]}}"#,
+        "noSnapshot" => r#"{"status":404,"body":{"ok":false,"error":"no snapshot"}}"#,
+        "conflict" => r#"{"status":409,"body":{"error":"workspace repository conflicts with the selected task; use a new conversation","code":"WORKSPACE_REPOSITORY_CONFLICT"}}"#,
+        "closing" => r#"{"status":503,"body":{"error":"container close is pending; retry after stop recovery","retryable":true}}"#,
+        "discardBlocked" => r#"{"status":409,"notice":"Workspace cleanup is pending. Use !workspace to inspect or resume the same discard; no message was queued.","body":{"error":"workspace maintenance pending","code":"WORKSPACE_DISCARD_PENDING"}}"#,
+        "repairBlocked" => r#"{"status":409,"notice":"Provider credential repair is pending. No message was queued; an operator must finish the same repair first.","body":{"error":"provider repair pending","code":"PROVIDER_REPAIR_PENDING"}}"#,
+        "badKind" => r#"{"status":400,"body":{"error":"kind must be observed_actual or acknowledged_unknown"}}"#,
+        "badJson" => r#"{"status":400,"body":{"error":"valid JSON is required"}}"#,
+        "badPlan" => r#"{"status":400,"body":{"error":"expectedPlanID must be a SHA-256 plan id"}}"#,
+        "badRecovery" => r#"{"status":400,"body":{"error":"action and SHA-256 expectedSnapshotID are required"}}"#,
+        "proposalError" => r#"{"status":400}"#,
+        _ => ""
+    }
+}
+
+pub fn conversation_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = ca_input_object(input) else { return -2 }
+    let .Some(stage) = ca_field_string(doc, "stage") else { return -2 }
+    if ca_opt_field(doc, "path").is_some() && ca_field_string(doc, "path").is_none() { return -2 }
+    if ca_opt_field(doc, "method").is_some() && ca_field_string(doc, "method").is_none() { return -2 }
+    if ca_opt_field(doc, "yes").is_some() && ca_field_bool(doc, "yes").is_none() { return -2 }
+    let reply = cv_reply(stage)
+    if reply != "" { return write_text(reply, mut out) }
+    let effects = cv_effects(stage, doc)
+    if effects.is_empty() { return -2 }
+    write_text(std.json.encode<Vec<str>>(effects), mut out)
+}
+@export("conversation_route")
+pub fn wasm_conversation_route(input: [u8], mut out: [u8]) -> i32 {
+    conversation_route_abi(input, mut out)
+}

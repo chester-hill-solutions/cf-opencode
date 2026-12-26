@@ -273,14 +273,14 @@ pub fn img_has_benign_slack_control_history(state: std.json.Value) -> bool {
         _ => { return false }
     }
     match img_field(history, "kind") {
-        .Some(.Str { value }) => if value != "benign_only" { return false },
+        .Some(.Str { value }) => if !state_kind_matches(false, value) { return false },
         _ => { return false }
     }
     let events = match img_field(history, "events") {
         .Some(.List { items }) => items,
         _ => { return false }
     }
-    if events.len() < 1u64 || events.len() > 200u64 { return false }
+    if events.len() < 1u64 || events.len() > STATE_WINDOW { return false }
     let seen = match img_field(state, "seen") {
         .Some(.List { items }) => items,
         _ => { return false }
@@ -297,10 +297,7 @@ pub fn img_has_benign_slack_control_history(state: std.json.Value) -> bool {
             .Some(.Str { value }) => value,
             _ => { return false }
         }
-        if id.len() == 0 || utf16_length(id) > 256u64 { return false }
-        for c in id.chars() {
-            if c <= 0x20 || c == 0x7f { return false }
-        }
+        if !state_valid_id(id) { return false }
         let seen_id = match seen[index].clone() {
             .Str { value } => value,
             _ => { return false }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { canTransition, ConversationStore, hasBenignSlackControlHistory, type KeyValueStorage, type QueuedMessage } from "../src/state"
+import { benignSlackControlCommand, isBenignSlackControlTombstones, canTransition, ConversationStore, hasBenignSlackControlHistory, type KeyValueStorage, type QueuedMessage } from "../src/state"
 import { DEFAULT_QUEUE_CAPACITY, MAX_QUEUE_CAPACITY, queueCapacity } from "../src/queue"
 
 function fakeStorage(): KeyValueStorage & { map: Map<string, unknown> } {
@@ -20,6 +20,49 @@ describe("ConversationStore", () => {
   test("starts empty", async () => {
     const store = new ConversationStore(fakeStorage())
     expect(await store.get()).toEqual({ queue: [], seen: [], pending: {}, permissionNotifications: {} })
+  })
+
+  test("control history uses UTF-16 identity, sparse every and exact enumerable fields", async () => {
+    const store = new ConversationStore(fakeStorage())
+    const id = "😀".repeat(127) + "x\ud800"
+    await store.claimEvent(id, "checks")
+    const state = await store.get()
+    expect(hasBenignSlackControlHistory(state)).toBe(true)
+    expect(benignSlackControlCommand("checks\ud800")).toBeUndefined()
+    const row = { schemaVersion: 1, kind: "benign_slack_control", command: "help", at: 0 }
+    expect(isBenignSlackControlTombstones({ [id]: row }, state)).toBe(true)
+    expect(isBenignSlackControlTombstones({ [id + "x"]: row }, state)).toBe(false)
+    expect(isBenignSlackControlTombstones({ [id]: { ...row, extra: undefined } }, state)).toBe(false)
+    state.seen[0] = id.slice(0, -1) + "\ufffd"
+    expect(hasBenignSlackControlHistory(state)).toBe(false)
+    const events = state.slackControlHistory?.events
+    if (!events) throw new Error("missing history")
+    delete events[0]
+    expect(hasBenignSlackControlHistory(state)).toBe(true)
+    events[0] = { id: "wrong", get command(): "help" { throw new Error("late getter") } }
+    expect(hasBenignSlackControlHistory(state)).toBe(false)
+  })
+
+  test("expiry is exclusive and benign marks retain unproven rows", async () => {
+    const storage = fakeStorage()
+    const store = new ConversationStore(storage)
+    const now = Date.UTC(2026, 1, 1)
+    const key = "tombstones:2026-02-01"
+    const original = Date.now
+    try {
+      Date.now = () => now
+      const cutoff = now - 86_400_000
+      storage.map.set(key, { old: cutoff, live: cutoff + 1, future: now + 1 })
+      expect(await store.claimEvent("live")).toBe(false)
+      expect(await store.claimEvent("future")).toBe(true)
+      expect(await store.claimEvent("old")).toBe(true)
+      await store.markTombstone("old", "help")
+      expect(storage.map.get(key)).toMatchObject({ old: cutoff })
+      await store.markTombstone("other")
+      expect(storage.map.get(key)).toEqual({ live: cutoff + 1, future: now + 1, other: now })
+    } finally {
+      Date.now = original
+    }
   })
 
   test("typed harmless control tombstones retain dedupe beyond the bounded seen window", async () => {
