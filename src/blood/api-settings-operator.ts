@@ -7,7 +7,10 @@ import { callOut, wasm } from "./runtime.js"
 
 type Owner = ["conversationID", "reservationID"]
 type Scope = Pick<Proposal, Owner[number] | "sessionID">
-type Guard = "hold" | "expired" | "extra" | "epoch" | "foreign"
+type Ownership = "present" | "owner" | "cost"
+type Guard = Ownership | "stored" | "retained" | "single" | "reservation" | "sameID" | "noEpoch" | "local"
+type Stage = "hold" | "retirement" | "aggregate" | "source" | "coverage" | "overflow"
+type PreviewRule = ["changed" | "blocked" | "date" | "sources" | "invalid", string, ("blockers" | "observedActualBlockers")?]
 type Preview = { snapshotID: string; originDate: string | null; blockers: string[]; observedActualBlockers: string[] }
 type Conflict = { conflict: string; blockers?: string[] }
 interface Policy {
@@ -18,11 +21,15 @@ interface Policy {
   owner: Owner
   scope: (keyof Scope)[]
   holdKind: "reservation"
-  blockers: [Guard, string][]
-  preview: ["changed" | "blocked" | "date", string][]
-  measured: ["sources" | "invalid", string][]
+  owned: (Ownership | "origin")[]
+  rejectWhen: Record<Stage, boolean>
+  historical: ["sourced" | "positive", boolean][]
+  amounts: [["costUSD", "actualCostUSD"], ["input", "input"], ["output", "output"]]
+  blockers: [Guard[], string][]
+  preview: PreviewRule[]
+  measured: PreviewRule[]
   observed: "observed_actual"
-  conflicts: Record<"receipt" | "ownerReceipt" | "hold" | "retirement" | "aggregate" | "source" | "coverage" | "overflow", string>
+  conflicts: Record<"receipt" | "ownerReceipt" | Stage, string>
   prefix: string
   status: number
   invalidStatus: number
@@ -81,7 +88,11 @@ export function projectedDay(date: string | null) {
 }
 
 function matching(hold: UsageHoldRecord | undefined, scope: Pick<Scope, Owner[number]>) {
-  return hold && operatorPolicy.owner.every(field => hold[field] === scope[field])
+  return {
+    present: () => Boolean(hold),
+    owner: () => operatorPolicy.owner.every(field => hold?.[field] === scope[field]),
+    cost: () => valid(hold?.costUSD),
+  }
 }
 
 interface Inventory {
@@ -99,18 +110,20 @@ export function operatorBlockers(scope: Scope, inventory: Inventory) {
   const blockers = [...ledger.blockers.flatMap(row => row.invalidFields.map(field =>
     `${operatorPolicy.ledger}${row.date}:${field}`)), ...sourceBlockers, ...basisBlockers]
   for (const row of ledger.rows) {
-    if (row.sourced !== true && usageHasPositiveAmounts(row)) observedActualBlockers.push(`${operatorPolicy.legacy}${row.date}`)
+    if (historical(row, row.sourced)) observedActualBlockers.push(`${operatorPolicy.legacy}${row.date}`)
   }
   const checks = {
-    hold: () => !hold || !matching(hold, scope) || !isStoredUsageDate(hold.date) || !valid(hold.costUSD),
-    expired: () => originDate && !validUsageDate(originDate),
-    extra: () => ledger.holds.length !== 1 || ledger.holds[0]?.kind !== operatorPolicy.holdKind ||
-      ledger.holds[0]?.reservationID !== scope.reservationID,
-    epoch: () => ledger.receipt,
-    foreign: () => receipt && operatorPolicy.scope.some(field => receipt[field] !== scope[field]),
+    ...matching(hold, scope),
+    stored: () => isStoredUsageDate(hold?.date),
+    retained: () => !originDate || validUsageDate(originDate),
+    single: () => ledger.holds.length === 1,
+    reservation: () => ledger.holds[0]?.kind === operatorPolicy.holdKind,
+    sameID: () => ledger.holds[0]?.reservationID === scope.reservationID,
+    noEpoch: () => !ledger.receipt,
+    local: () => !receipt || operatorPolicy.scope.every(field => receipt[field] === scope[field]),
   }
-  for (const [guard, blocker] of operatorPolicy.blockers) {
-    if (checks[guard]()) blockers.push(blocker)
+  for (const [required, blocker] of operatorPolicy.blockers) {
+    if (!required.every(key => checks[key]())) blockers.push(blocker)
   }
   return blockers
 }
@@ -135,38 +148,45 @@ export function operatorPreview(snapshot: Preview, proposal: Proposal): Conflict
     sources: () => snapshot.observedActualBlockers.length > 0,
     invalid: () => !proposal.usageDate || !validUsageDate(proposal.usageDate),
   }
-  for (const [guard, conflict] of operatorPolicy.preview) {
-    if (checks[guard]()) return guard === "blocked" ? { conflict, blockers: snapshot.blockers } : { conflict }
+  function refusal(rules: PreviewRule[]) {
+    for (const [guard, conflict, evidence] of rules) {
+      if (checks[guard]()) return evidence ? { conflict, blockers: snapshot[evidence] } : { conflict }
+    }
+    return undefined
   }
-  if (proposal.kind !== operatorPolicy.observed) return
-  for (const [guard, conflict] of operatorPolicy.measured) {
-    if (checks[guard]()) return guard === "sources" ? { conflict, blockers: snapshot.observedActualBlockers } : { conflict }
-  }
+  const conflict = refusal(operatorPolicy.preview)
+  if (conflict || proposal.kind !== operatorPolicy.observed) return conflict
+  return refusal(operatorPolicy.measured)
+}
+
+export function operatorGuard(stage: Stage, fact: unknown) {
+  if (Boolean(fact) === operatorPolicy.rejectWhen[stage]) return { conflict: operatorPolicy.conflicts[stage] }
   return undefined
 }
 
 export function operatorOwns(hold: UsageHoldRecord | undefined, proposal: Proposal) {
-  return hold && matching(hold, proposal) && hold.date === proposal.originDate && valid(hold.costUSD)
+  const checks = { ...matching(hold, proposal), origin: () => hold?.date === proposal.originDate }
+  return operatorPolicy.owned.every(key => checks[key]())
+}
+
+function historical(row: UsageRow | undefined, sourced: boolean | undefined) {
+  const checks = { sourced: () => sourced === true, positive: () => usageHasPositiveAmounts(row) }
+  return operatorPolicy.historical.every(([key, expected]) => checks[key]() === expected)
 }
 
 function amounts(row: UsageRow | undefined) {
   return { costUSD: row?.costUSD ?? 0, input: row?.input ?? 0, output: row?.output ?? 0 }
 }
 
-function opening(row: UsageRow | undefined) {
-  if (row?.sourced === true) return row.legacyOpening
-  return usageHasPositiveAmounts(row) ? amounts(row) : row?.legacyOpening
-}
-
 export function operatorAggregate(row: UsageRow | undefined, proposal: Proposal) {
-  const next = {
-    ...row,
-    costUSD: (row?.costUSD ?? 0) + (proposal.actualCostUSD as number),
-    input: (row?.input ?? 0) + (proposal.input as number),
-    output: (row?.output ?? 0) + (proposal.output as number),
+  // Keep spread and each JS addition in order, including coercion and throws.
+  const [cost, input, output] = operatorPolicy.amounts
+  function add([field, increment]: Policy["amounts"][number]) {
+    return (row?.[field] ?? 0) + (proposal[increment] as number)
   }
+  const next = { ...row, [cost[0]]: add(cost), [input[0]]: add(input), [output[0]]: add(output) }
   if (!wasm.settings_operator_finite(amount(next.costUSD), amount(next.input), amount(next.output))) return
-  const legacyOpening = opening(row)
+  const legacyOpening = historical(row, row?.sourced) ? amounts(row) : row?.legacyOpening
   return { ...next, sourced: operatorPolicy.sourced, ...(legacyOpening ? { legacyOpening } : {}) }
 }
 

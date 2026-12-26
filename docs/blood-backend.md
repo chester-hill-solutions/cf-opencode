@@ -8194,3 +8194,20 @@ Ten native, 85 Bun and 32 Workers tests passed. Build, check, lint,
 typecheck and quality passed with the pre-existing `.board/rb-diff.ts`
 excluded by a temporary ESLint config. The event window test no longer
 needs a non-null assertion, removing one lint allowance.
+
+### Settings operator import and historical opening (2026-12-26)
+
+The existing `settings_operator_policy` export now specifies the live hold
+checks, rejection conditions for retirement and each measured import stage,
+amount field pairs, blocker requirements and preview evidence. Historical
+opening and observation blockers share the same ordered unsourced/positive
+test. The host keeps storage and clock reads lazy, preserves opening object
+identity, and performs spread and JS addition before the finite check.
+The policy requires no new Wasm parameters or private records.
+
+Against `93b9ff8e`, 874 comparisons over 23 scenarios matched getter, storage
+and clock traces, responses, blocker lists and errors, including injected
+failures. Successful measured applies took 3.49 µs before and 3.82 µs after
+in Bun (median of nine alternating 10,000-call batches after two warmups;
+mock storage, snapshot, keys, digest and clock; no response body read).
+The committed Wasm grew by 396 bytes to 19,462,407 bytes.

@@ -3,7 +3,7 @@ import {
   settingsWrite, snapshotScope, validation, validSecret, verifiedProof,
 } from "./blood/api-settings-validation.js"
 import {
-  operatorAggregate, operatorBlockers, operatorConflict, operatorOwns, operatorPolicy as policy,
+  operatorAggregate, operatorBlockers, operatorConflict, operatorGuard, operatorOwns, operatorPolicy as policy,
   operatorPreview, projectedDay, replayOperator,
 } from "./blood/api-settings-operator.js"
 import { dispatchSettings, settingsSteps, type SettingsAction } from "./blood/api-settings-routing.js"
@@ -477,10 +477,12 @@ export class Settings extends DurableObject<Env> {
 
       const holdKey = `reservation:${proposal.conversationID}`
       const hold = await this.ctx.storage.get<ReservationHold>(holdKey)
-      if (!operatorOwns(hold, proposal)) return { conflict: policy.conflicts.hold }
+      const holdConflict = operatorGuard("hold", operatorOwns(hold, proposal))
+      if (holdConflict) return holdConflict
       const retirementKey = retiredReservationKey(proposal.conversationID, proposal.reservationID)
       const priorRetirement = await this.ctx.storage.get<ReservationRetirement>(retirementKey)
-      if (priorRetirement) return { conflict: policy.conflicts.retirement }
+      const retirementConflict = operatorGuard("retirement", priorRetirement)
+      if (retirementConflict) return retirementConflict
 
       const receipt: OperatorReconciliationReceipt = {
         ...proposal,
@@ -527,18 +529,22 @@ export class Settings extends DurableObject<Env> {
     const usageDate = proposal.usageDate as string
     const aggregateKey = `usage:${usageDate}:${proposal.conversationID}`
     const aggregate = await this.ctx.storage.get<UsageRow>(aggregateKey)
-    if (aggregate?.reserved === true) return { conflict: policy.conflicts.aggregate }
+    const aggregateConflict = operatorGuard("aggregate", aggregate?.reserved === true)
+    if (aggregateConflict) return aggregateConflict
     const sourceID = `${policy.sourcePrefix}${proposal.receiptID}`
     const sourceKey = `usage-source:${JSON.stringify([proposal.conversationID, proposal.sessionID, sourceID])}`
-    if (await this.ctx.storage.get<UsageSource>(sourceKey)) return { conflict: policy.conflicts.source }
+    const sourceConflict = operatorGuard("source", await this.ctx.storage.get<UsageSource>(sourceKey))
+    if (sourceConflict) return sourceConflict
     const coverageKey = operatorCoverageKey(
       proposal.conversationID,
       proposal.sessionID,
       proposal.assistantMessageID as string,
     )
-    if (await this.ctx.storage.get<OperatorCoverage>(coverageKey)) return { conflict: policy.conflicts.coverage }
+    const coverageConflict = operatorGuard("coverage", await this.ctx.storage.get<OperatorCoverage>(coverageKey))
+    if (coverageConflict) return coverageConflict
     const next = operatorAggregate(aggregate, proposal)
-    if (!next) return { conflict: policy.conflicts.overflow }
+    const overflowConflict = operatorGuard("overflow", next)
+    if (overflowConflict) return overflowConflict
     const writes = {
       aggregate: () => this.ctx.storage.put(aggregateKey, { ...next, updatedAt: Date.now() }),
       source: () => this.ctx.storage.put(sourceKey, {
