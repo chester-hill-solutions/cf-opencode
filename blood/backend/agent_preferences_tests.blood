@@ -1,0 +1,33 @@
+namespace aboiteau.backend
+
+priv fn pref_test(input: str) -> str {
+    let out: [u8; 1024] = [0; 1024]
+    let n = agent_preferences_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "refused" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "agent preferences refuses malformed envelopes and gates before method" {
+    assert pref_test("{}") == "refused"
+    assert pref_test(r#"{"step":"gate","agent":false}"#) == r#"{"action":"reply","status":403,"body":null}"#
+    assert pref_test(r#"{"step":"gate","agent":true,"valid":false,"method":"POST"}"#).contains("503")
+    assert pref_test(r#"{"step":"gate","agent":true,"valid":true,"method":"PUT"}"#) == r#"{"action":"read"}"#
+    let tiny: [u8; 1] = [0; 1]
+    assert agent_preferences_abi(std.bytes.of_str(r#"{"step":"branch"}"#), mut tiny) == -1
+}
+
+test "agent preferences checks shape, stale version, model and polling in order" {
+    let input = r#"{"step":"select","version":2,"currentModel":"p/m","body":{"workspaceRepo":null,"workspaceBranch":null,"model":"p/m","streaming":true,"pollSeconds":2,"expectedVersion":2}}"#
+    assert pref_test(input) == r#"{"action":"select","model":"p/m","streaming":true,"pollSeconds":2}"#
+    assert pref_test(input.replace("workspaceRepo", "secret")).contains("five editable")
+    assert pref_test(input.replace("Version\":2", "Version\":1")).contains("409")
+    assert pref_test(input.replace("currentModel", "missing")).contains("catalogue")
+    assert pref_test(input.replace("Seconds\":2", "Seconds\":2.1")).contains("whole number")
+}
+
+test "agent preferences bumps once for any change" {
+    let fields = r#"{"workspaceRepo":"","workspaceBranch":"main","model":"p/m","streaming":true,"pollSeconds":2}"#
+    let input = "{\"step\":\"finish\",\"version\":2,\"current\":${fields},\"next\":${fields},\"sameNetwork\":true,\"policyChanged\":false}"
+    assert pref_test(input) == r#"{"action":"view"}"#
+    assert pref_test(input.replace("false", "true")) == r#"{"action":"save","version":3}"#
+}

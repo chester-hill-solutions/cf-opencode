@@ -1,4 +1,4 @@
-import { callJson, callText, jsonForBlood, wasm } from "./runtime.js"
+import { bool, callJson, callText, jsonForBlood, wasm, writeText } from "./runtime.js"
 import { callFlag } from "./stored-json.js"
 
 export interface AgentToolsTriageSectionJson {
@@ -181,6 +181,22 @@ export type AgentToolsPublishResultJson =
   | (AgentToolReplyJson & { action: "publish" })
 
 export const agentToolsBackend = {
+  agentToolRouteMatches(path: string): boolean {
+    if (typeof path !== "string") return false
+    const input = writeText(path)
+    return bool(wasm.agent_tool_route_matches(input.pointer, input.length))
+  },
+  agentToolRouteKey(raw: string): { key: string } | { status: 400; body: { error: string } } {
+    return JSON.parse(callText(wasm.agent_tool_route_key, raw))
+  },
+  agentToolRouteTarget(pathname: string): string {
+    return callText(wasm.agent_tool_route_target, pathname)
+  },
+  agentToolRouteOmitBody(method: string, second: boolean): boolean {
+    if (typeof method !== "string") return false
+    const input = writeText(method)
+    return bool(wasm.agent_tool_route_omit_body(input.pointer, input.length, Number(second)))
+  },
   agentToolsConstants(): AgentToolsConstantsJson {
     return callJson({}, (p, l, o, ol) => wasm.agent_tools_constants(p, l, o, ol))
   },

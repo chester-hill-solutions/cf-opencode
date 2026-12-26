@@ -1,0 +1,40 @@
+namespace aboiteau.backend
+
+@export("agent_tool_route_matches")
+pub fn agent_tool_route_matches(input: [u8]) -> bool {
+    let .Some(path) = read_text(input) else { return false }
+    if !path.starts_with("/api") { return false }
+    let suffix = path[4..path.len()]
+    agent_tools_path_value(suffix) || suffix == WA_STATUS_AGENT_PATH
+}
+
+priv fn agent_tool_route_key_plan(raw: str) -> str {
+    let invalid = r#"{"status":400,"body":{"error":"invalid conversation key"}}"#
+    let .Some(decoded) = safe_decode_text(raw) else { return invalid }
+    // The safeDecode portal's TextDecoder consumes one leading UTF-8 BOM.
+    let start: u64 = if decoded.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let key = decoded[start..decoded.len()]
+    if !is_conversation_key(key) { return invalid }
+    "{\"key\":${ca_str_json(key)}}"
+}
+
+@export("agent_tool_route_key")
+pub fn agent_tool_route_key(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(raw) = read_text(input) else { return -2 }
+    write_text(agent_tool_route_key_plan(raw), mut out)
+}
+
+// Direct callers bypass the public allowlist. Strip only the first prefix.
+@export("agent_tool_route_target")
+pub fn agent_tool_route_target(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(path) = read_text(input) else { return -2 }
+    let start: u64 = if path.starts_with("/api") { 4 } else { 0 }
+    write_text("https://conversation${path[start..path.len()]}", mut out)
+}
+
+// Separate probes preserve short-circuit access to the host method getter.
+@export("agent_tool_route_omit_body")
+pub fn agent_tool_route_omit_body(input: [u8], second: bool) -> bool {
+    let .Some(method) = read_text(input) else { return false }
+    if second { method == "HEAD" } else { method == "GET" }
+}

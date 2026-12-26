@@ -4,27 +4,22 @@
  * The master API token is never accepted here.
  */
 
-import { KEY_PATTERN, safeDecode } from "./conversation-key"
+import { backend } from "./blood/backend"
 import type { Env } from "./env"
 import { conversationStub } from "./worker-routes"
-import { WORKSPACE_STATUS_AGENT_PATH } from "./workspace-access"
-
-const AGENT_PATHS = new Set([
-  "/api/agent/triage", "/api/agent/publish", "/api/agent/code-chat", "/api/agent/commit",
-  "/api/agent/credential-use", `/api${WORKSPACE_STATUS_AGENT_PATH}`,
-])
 
 export function isAgentToolRoute(path: string): boolean {
-  return AGENT_PATHS.has(path)
+  return backend.agentToolRouteMatches(path)
 }
 
 export function agentToolRoute(request: Request, env: Env): Promise<Response> {
-  const key = safeDecode(request.headers.get("x-aboiteau-conversation") ?? "")
-  if (!key || !KEY_PATTERN.test(key)) return Promise.resolve(Response.json({ error: "invalid conversation key" }, { status: 400 }))
-  const path = new URL(request.url).pathname.replace(/^\/api/, "")
-  return conversationStub(env, key).fetch(`https://conversation${path}`, {
+  const plan = backend.agentToolRouteKey(request.headers.get("x-aboiteau-conversation") ?? "")
+  if ("status" in plan) return Promise.resolve(Response.json(plan.body, { status: plan.status }))
+  const target = backend.agentToolRouteTarget(new URL(request.url).pathname)
+  return conversationStub(env, plan.key).fetch(target, {
     method: request.method,
     headers: { authorization: request.headers.get("authorization") ?? "", "content-type": "application/json" },
-    ...(request.method === "GET" || request.method === "HEAD" ? {} : { body: request.body }),
+    ...(backend.agentToolRouteOmitBody(request.method, false) || backend.agentToolRouteOmitBody(request.method, true)
+      ? {} : { body: request.body }),
   })
 }

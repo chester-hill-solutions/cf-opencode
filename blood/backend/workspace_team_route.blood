@@ -1,0 +1,94 @@
+namespace aboiteau.backend
+
+// Only routing facts cross this boundary. The host retains opaque bodies,
+// user identities, directory responses and ordered D1 rows.
+priv fn wtr_action(method: str, suffix: str) -> str {
+    match "${method} ${suffix}" {
+        "GET members" => "people",
+        "POST invitations" => "invite",
+        "DELETE invitations" => "cancel",
+        "PATCH members" => "edit",
+        "DELETE members" => "remove",
+        "POST invitations/preview" => "preview",
+        "POST accept" => "accept",
+        _ => ""
+    }
+}
+
+priv fn wtr_start(doc: std.json.Value) -> std.json.Value {
+    let route = ca_field_string(doc, "route") ?? ""
+    let method = ca_field_string(doc, "method") ?? ""
+    if route == "slack" {
+        if method != "GET" && method != "PUT" { return wts_plan("reject", 405.0, "Invalid operation") }
+        let limit = if method == "PUT" { 16384.0 } else { 0.0 }
+        return ca_set(wts_proceed_plan("slack"), "limit", wts_num(limit))
+    }
+    let bootstrap = route == "bootstrap"
+    if bootstrap && !ca_truthy_field(doc, "settings") {
+        return wts_plan("reject", 503.0, "Workspace unavailable")
+    }
+    let action = wtr_action(method, ca_field_string(doc, "suffix") ?? "")
+    if bootstrap && !wts_bootstrap_action(action) { return wts_plan("reject", 405.0, "Unknown operation") }
+    if action == "" { return wts_plan("reject", 405.0, "Unknown workspace operation") }
+    let limit = if action == "people" { 0.0 } else { 4096.0 }
+    let plan = ca_set(wts_proceed_plan(action), "limit", wts_num(limit))
+    ca_set(plan, "fromBody", wts_bool(action == "accept" || action == "preview"))
+}
+
+priv fn wtr_body(doc: std.json.Value) -> std.json.Value {
+    if !ca_truthy_field(doc, "object") { return wts_plan("reject", 400.0, "Invalid request") }
+    if ca_truthy_field(doc, "bootstrap") {
+        if (ca_field_string(doc, "action") ?? "") == "invite" && (ca_field_string(doc, "role") ?? "") != "admin" {
+            return wts_plan("reject", 400.0, "Administrator role required")
+        }
+    } else if !valid_tenant_id_text(ca_field_string(doc, "tenant") ?? "") {
+        return wts_plan("reject", 400.0, "Invalid workspace")
+    }
+    wts_proceed_plan("send")
+}
+
+priv fn wtr_options(doc: std.json.Value) -> std.json.Value {
+    if ca_opt_field(doc, "selector").is_none() { return wts_proceed_plan("hints") }
+    let selector = ca_field_string(doc, "selector") ?? ""
+    if selector == "" { return wts_proceed_plan("empty") }
+    let tenant = if selector.starts_with("team:") {
+        let end = selector.find_from(":", 5) ?? selector.len()
+        selector[5..end].clone()
+    } else { ca_field_string(doc, "fallback") ?? "" }
+    if !valid_tenant_id_text(tenant) { return wts_proceed_plan("empty") }
+    ca_set(wts_proceed_plan("lookup"), "tenant", wts_str(tenant))
+}
+
+priv fn wtr_access(doc: std.json.Value) -> std.json.Value {
+    if ca_field_number(doc, "status") == .Some(403.0) { return wts_proceed_plan("empty") }
+    if !ca_truthy_field(doc, "ok") { return wts_plan("throw", 0.0, "Workspace unavailable") }
+    wts_proceed_plan("read")
+}
+
+priv fn wtr_membership(doc: std.json.Value) -> std.json.Value {
+    let role = ca_field_string(doc, "role") ?? ""
+    if (role != "member" && role != "admin") || !ca_truthy_field(doc, "incarnation") {
+        return wts_proceed_plan("empty")
+    }
+    let plan = ca_set(wts_proceed_plan("agents"), "role", wts_str(role))
+    let plan = ca_set(plan, "personal", wts_bool(false))
+    ca_set(plan, "prefix", wts_str("team"))
+}
+
+pub fn workspace_team_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = read_json(input) else { return -2 }
+    let plan = match ca_field_string(doc, "step") ?? "" {
+        "start" => wtr_start(doc),
+        "body" => wtr_body(doc),
+        "options" => wtr_options(doc),
+        "access" => wtr_access(doc),
+        "membership" => wtr_membership(doc),
+        _ => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(plan), mut out)
+}
+
+@export("workspace_team_request")
+pub fn wasm_workspace_team_request(input: [u8], mut out: [u8]) -> i32 {
+    workspace_team_request_abi(input, mut out)
+}

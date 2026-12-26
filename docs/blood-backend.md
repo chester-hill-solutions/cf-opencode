@@ -5856,3 +5856,144 @@ bytes, exceptions and ordered mock calls including request bodies. Median
 µs/request before → after (three warmups, eleven alternating batches of
 3,000): invalid POST 1.32 → 1.60, GET 5.85 → 6.13, successful POST
 21.54 → 21.73. No live provider or Settings latency was measured.
+
+### Wave added on 2026-12-25 (workspace team routes)
+
+`workspace_team_request` plans team, bootstrap and Slack operations before
+the host reads a body. Its second phase checks object shape before tenant
+or invitation role. Bootstrap shares the directory store's action allowlist.
+Only team routes validate the request tenant; bootstrap and Slack retain
+their caller-supplied scope. The portal passes ASCII control fields and
+presence flags. Request parsing, opaque JSON, Settings calls, D1 rows and
+selector assembly with JavaScript `join` stay in TypeScript.
+
+An omitted selector discovers hints, retaining duplicates and input order
+while isolating each lookup failure. Null and empty selectors return no
+options. Explicit selection bypasses hints and propagates lookup errors.
+A 403 suppresses options before JSON parsing. Only a live member or admin
+with a truthy incarnation reaches the ordered agent query.
+
+Against `git show c2d70706:src/workspace-team-route.ts`, 2,632 Bun cases
+matched with mocked Settings and D1. Comparisons included status, headers,
+body text and consumption, returned options, thrown names and messages,
+outbound payloads and ordered binding calls. Cases covered malformed JSON,
+4,096/16,384-byte limits, invalid UTF-16, tenant boundaries, roles,
+incarnations, rejected hints and duplicate tenants.
+
+Median microseconds per mocked call before → after (two warm-up and seven
+alternating measured batches of 300): members GET 5.19 → 10.03, bootstrap
+invite 15.30 → 19.75, selected options 3.72 → 8.99, six hints 25.81 → 45.61.
+The extra JSON calls add overhead per lookup. These timings exclude real
+binding latency.
+
+The 18,114,950-byte Wasm has zero imports and SHA-256
+`a534e733bc1649c526b9ff84986b34dcfc3f58392e47cb3e44a6181fba436f51`.
+Blood check and lint passed, as did 1,445 Blood tests (four new) and 25
+targeted Bun tests across four suites.
+
+### Workspace setup report forwarding
+
+`workspace_setup_report_forward.blood` supplies the cached POST plan, decides
+whether to read an upstream acknowledgement, and returns 503 on either
+mismatch or 200 on success. A zero result after comparing request IDs asks
+the portal to read the expected digest. The existing offline setup parser
+validates and orders the acknowledgement fields before comparison.
+TypeScript keeps binding lookup, path interpolation, opaque body serialization,
+native JSON errors and response construction. Non-OK responses pass through
+unread with their identity intact.
+
+Against `12043d6c`, 5,670 mocked Bun cases matched on binding arguments,
+getter order, response identity, body consumption, headers, status, text
+and errors. Cases included malformed replies, unpaired surrogates, cyclic
+bodies, BigInt and injected failures. Median microseconds per call before
+→ after (two warm-ups, seven alternating batches of 500): upstream 503
+0.38 → 0.44, matching acknowledgement 3.23 → 5.57, request ID mismatch
+2.89 → 3.08. These measurements exclude binding latency.
+
+The 18,117,007-byte Wasm has zero imports and SHA-256
+`a97107e604c2eddfbaefc4070c5d9cb30548262aa880b7e10eceb332ab3b4710`.
+Blood check, lint and 1,447 tests (two new), 18 targeted Bun tests,
+typecheck and quality checks passed.
+
+### Agent preferences route
+
+`agent_preferences` accepts UTF-8 JSON and returns a JSON plan (`-2` for
+an unreadable envelope or unknown step, `-1` for insufficient output).
+`gate` checks agent scope, snapshot validity and method in order. `revision`
+authorizes reading the live-model header. `select` checks the projected
+request keys, expected version, model, streaming and polling. `repository`
+and `branch` map validation failures to field errors. `finish` compares
+the five normalized preferences and the network and policy change flags,
+returning the current view or a single incremented version.
+
+The host keeps the explicit public projection, native exceptions, header
+and body reads, clock and serialized save. It calls the existing Blood
+repository, Internet and owner-policy validators in order, and uses
+`changedPolicy` before merging owner overrides. The new ABI never receives
+the full settings, onboarding record, raw repository input or arbitrary
+nested request values. The host preserves JSON property order and own
+`undefined` values in the save object.
+
+Against `f1b80234`, 3,369 mocked Bun cases matched on method, body and
+header reads, save keys and values, errors, response status, headers and
+text. Median microseconds per call before → after (two warm-ups, seven
+alternating batches of 500, no storage latency): GET 2.18 → 3.35, unchanged
+PUT 11.09 → 20.97, changed PUT 11.59 → 20.71, stale PUT 2.95 → 7.39.
+The extra JSON crossings cost up to about 10 µs in these measurements.
+
+The 18,131,589-byte Wasm has zero imports and SHA-256
+`19daaf726ab08907303b9353c8de4843673d673014796b5148897d39f978638f`.
+
+### Agent Internet bounds route
+
+`agent_internet_route` consumes UTF-8 JSON and returns a JSON action plan
+(`-2` for malformed envelopes or unknown steps, `-1` for short output).
+`operator` gates the tenant lookup, `access` checks membership before the
+settings binding, and `dispatch` selects GET or a 16,384-byte, 5,000-ms read.
+`forward` uses the host's JavaScript truthiness flag. The host reserializes
+truthy JSON, including arrays and primitives, for the private PUT.
+
+`gate` reuses the agent preferences scope and method checks. `validate`
+requires exactly two keys and a safe integer `expectedVersion`; `compare`
+checks the current version before the existing `parse_internet_policy`
+export runs. `policy` maps its errors to 400. `finish` consumes the host's
+ordered `JSON.stringify` equality flag, so a no-op avoids the clock and
+write. On change, `increment` reuses preferences version arithmetic after
+the host copies settings. Only scalar facts reach the route export.
+The host retains opaque settings, the ordered `version`, `internetBounds`,
+`internet` projection, HTTP, database access, clock and serialized storage.
+
+A Bun differential against `f2218d2e` matched 1,024 mocked cases, including
+response bytes, settings reads, binding access, forwarded bodies, writes and
+rejections. Median local microseconds per request (original → port, seven
+warm batches) were 1.78 → 3.79 for private GET, 3.14 → 9.78 for unchanged
+PUT, 3.40 → 12.52 for a save, 1.88 → 5.88 for operator GET and 13.69 →
+16.39 for operator PUT. These measurements include request construction
+and mock I/O. The 18,137,946-byte Wasm has zero imports and SHA-256
+`6997e1865c639c582a8e037d95b2658cf2c7f5ebd1bc4f24214a76039ec10afd`.
+
+### Public agent tool route
+
+`src/agent-tool-route.ts` calls four UTF-8 exports in `agent_tool_route.blood`
+through `api-agent-tools.ts`. `agent_tool_route_matches` requires `/api` plus
+one of the five `agent_tools_path_value` paths or `WA_STATUS_AGENT_PATH`.
+Direct calls skip this check. `agent_tool_route_key` runs `safe_decode_text`,
+consumes one leading BOM as the previous host decoder did, then applies
+`is_conversation_key`. It returns JSON containing `key` or the 400 status
+and error body. Invalid keys resolve before URL parsing or binding access.
+
+The host parses the URL and passes only its pathname to `agent_tool_route_target`,
+which strips one initial `/api` even in `/apiary` and prepends the conversation
+origin. `agent_tool_route_omit_body` checks GET on the first probe and HEAD
+on the second, preserving short-circuit getter order. The host keeps token
+and header access, the request stream, response construction and binding
+calls. Returning the fetch result directly preserves synchronous failures
+and promise identity.
+
+Against `55aa4094`, 5,040 mocked calls matched in Bun, including effect order,
+throws, rejections, forwarded headers and body identity. Median microseconds
+per call across seven warm 10,000-call batches with reused requests and mock
+bindings (original → port): path match 0.017 → 0.179, malformed `%` 8.411 →
+0.859, GET 3.849 → 2.038, POST 3.279 → 6.259. These local timings exclude
+network I/O. The zero-import Wasm was 18,143,014 bytes, SHA-256
+`6448a8dc18e41ecb40a5f1e1a377af9461d714d8fc56d7e786dcad23d3b7711f`.

@@ -84,16 +84,16 @@ priv fn wts_obj() -> std.json.Value {
     ca_empty_object()
 }
 
-priv fn wts_str(value: str) -> std.json.Value {
+pub fn wts_str(value: str) -> std.json.Value {
     .Str { value: value.clone() }
 }
 
-priv fn wts_num(value: f64) -> std.json.Value {
+pub fn wts_num(value: f64) -> std.json.Value {
     if !std.f64.is_finite(value) { return .Null }
     .Number { value: std.json.Number { text: js_number_to_string(value) } }
 }
 
-priv fn wts_bool(value: bool) -> std.json.Value {
+pub fn wts_bool(value: bool) -> std.json.Value {
     .Bool { value: value }
 }
 
@@ -529,7 +529,7 @@ priv fn wts_exact_vec(input: std.json.Value, required: Vec<str>) -> bool {
 // ---------------------------------------------------------------------------
 // Plan builders
 
-priv fn wts_plan(action: str, status: f64, error: str) -> std.json.Value {
+pub fn wts_plan(action: str, status: f64, error: str) -> std.json.Value {
     let out = wts_obj()
     let out = ca_set(out, "action", wts_str(action))
     ca_set(ca_set(out, "status", wts_num(status)), "error", wts_str(error))
@@ -547,7 +547,7 @@ priv fn wts_stale_plan() -> std.json.Value {
     wts_plan("stale", 409.0, WTS_STALE_ERROR)
 }
 
-priv fn wts_proceed_plan(action: str) -> std.json.Value {
+pub fn wts_proceed_plan(action: str) -> std.json.Value {
     wts_plan(action, 0.0, "")
 }
 
@@ -1162,11 +1162,14 @@ pub fn wts_serve_phase_value(document: std.json.Value) -> std.json.Value {
     ca_set(wts_obj(), "kind", wts_str(kind))
 }
 
+pub fn wts_bootstrap_action(action: str) -> bool {
+    action == "people" || action == "invite" || action == "cancel" || action == "remove"
+}
+
 pub fn wts_directory_gate_value(document: std.json.Value) -> std.json.Value {
     let action = match wts_field_str(document, "action") { .Some(text) => text, .None => "" }
     let user_is_null = match wts_field(document, "userID") { .Some(.Null) => true, _ => false }
-    let allowed_action = action == "people" || action == "invite" || action == "cancel" || action == "remove"
-    if user_is_null && !allowed_action {
+    if user_is_null && !wts_bootstrap_action(action) {
         let out = wts_obj()
         let out = ca_set(out, "allowed", wts_bool(false))
         let out = ca_set(out, "status", wts_num(403.0))
