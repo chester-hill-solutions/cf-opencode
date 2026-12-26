@@ -1,3 +1,4 @@
+import { backend } from "./blood/backend"
 import { Buffer } from "node:buffer"
 import { buildWorkspaceRevisionSnapshot } from "./workspace-revision-snapshot"
 import { verifyWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot } from "./workspace-check-snapshot"
@@ -29,28 +30,24 @@ export class StowWorkspaceCheckSource {
     const base = await this.options.base(binding)
     const [root, revisions] = await Promise.all([this.verifiedBase(base.snapshot, binding), this.lineage(revisionID, base.revisionID)])
     const original = revisions.shift()
-    if (!original) throw new Error("Invalid workspace import")
-    this.verifyOriginal(original, root.files)
+    backend.stowHistory("original", Boolean(original))
+    this.verifyOriginal(original as StowCheckRevision, root.files)
     return this.applyRevisions(binding, base.snapshot, revisions)
   }
 
   private async verifiedBase(snapshot: WorkspaceCheckSnapshot, binding: WorkspaceRepositoryReceipt) {
     const root = await verifyWorkspaceCheckSnapshot(snapshot)
-    if (JSON.stringify(root.workspaceRepository) !== JSON.stringify(binding) || root.commit !== binding.baseCommit) {
-      throw new Error("Workspace import does not match the bound Git commit")
-    }
+    backend.stowHistory("binding", JSON.stringify(root.workspaceRepository) === JSON.stringify(binding) && root.commit === binding.baseCommit)
     return root
   }
 
   private verifyOriginal(original: StowCheckRevision, baseFiles: Array<{ path: string; mode: "100644" | "100755"; contentBase64: string }>): void {
-    if (original.parentRevision !== null || original.files.length !== baseFiles.length) throw new Error("Invalid workspace import")
+    backend.stowHistory("original", original.parentRevision === null && original.files.length === baseFiles.length)
     const filesByPath = new Map(baseFiles.map(file => [file.path, file]))
     for (const file of original.files) {
       const tracked = filesByPath.get(file.path)
       const mode = Number.parseInt(tracked?.mode ?? "", 8) & 0o777
-      if (!tracked || mode !== file.mode || Buffer.from(file.data).toString("base64") !== tracked.contentBase64) {
-        throw new Error("Original Stow revision differs from the bound Git tree")
-      }
+      backend.stowHistory("file", Boolean(tracked && mode === file.mode && Buffer.from(file.data).toString("base64") === tracked.contentBase64))
       filesByPath.delete(file.path)
     }
   }
@@ -59,8 +56,8 @@ export class StowWorkspaceCheckSource {
     return revisions.reduce(async (pending, revision) => {
       const snapshot = await pending
       const next = await buildWorkspaceRevisionSnapshot(binding, snapshot.commit, revision.revisionID, revision.files)
-      if (!revision.checkSHA256) return next
-      if (next.tree !== snapshot.tree) throw new Error("Native check publication changed repository content")
+      if (backend.stowHistory("publication", Boolean(revision.checkSHA256)) === "apply") return next
+      backend.stowHistory("tree", next.tree === snapshot.tree)
       return snapshot
     }, Promise.resolve(base))
   }
@@ -70,13 +67,13 @@ export class StowWorkspaceCheckSource {
     return revisions.reverse()
   }
 
-  private async readLineage(id: string | null, baseRevision: string, limits: { seen: Set<string>; count: number; total: number }): Promise<StowCheckRevision[]> {
-    if (!id || limits.seen.has(id) || limits.count >= 64) throw new Error("Workspace check history does not reach its imported Git base within the limit")
+  private async readLineage(parent: string | null, baseRevision: string, limits: { seen: Set<string>; count: number; total: number }): Promise<StowCheckRevision[]> {
+    const id = parent ?? ""
+    backend.stowHistory("read", Boolean(id) && !limits.seen.has(id), limits.count)
     const revision: StowCheckRevision = await this.options.read(id)
-    if (revision.revisionID !== id) throw new Error("Stow returned a different revision")
+    backend.stowHistory("identity", revision.revisionID === id)
     limits.total += revision.files.reduce((sum, file) => sum + file.data.byteLength, 0)
-    if (limits.total > 4 * 1024 * 1024) throw new Error("Workspace check history exceeds its byte limit")
-    if (id === baseRevision) return [revision]
+    if (backend.stowHistory("bytes", id === baseRevision, limits.total) === "base") return [revision]
     limits.seen.add(id)
     limits.count++
     return [revision, ...await this.readLineage(revision.parentRevision, baseRevision, limits)]

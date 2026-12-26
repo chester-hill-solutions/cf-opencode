@@ -36,6 +36,8 @@ function comparePrivate(a: string, b: string, compare: typeof wasm.constant_time
   }
 }
 
+const historyStages = { read: 0, identity: 1, bytes: 2, binding: 3, original: 4, file: 5, publication: 6, tree: 7 } as const
+
 export const baseBackend = {
   projectTurnObservation<T>(state: unknown, now: number, timeout: unknown): T {
     const raw = callText((pointer, length, out, outLength) =>
@@ -297,6 +299,11 @@ export const baseBackend = {
   validatePublicationBoolean(value: unknown): number {
     const input = writeText(jsonForBlood(value))
     return wasm.validate_publication_boolean(input.pointer, input.length)
+  },
+  stowHistory(stage: keyof typeof historyStages, yes: boolean, size = 0) {
+    const result = wasm.stow_history_step(historyStages[stage], yes, size)
+    if (result < 0) throw new Error(callOut((out, length) => wasm.stow_history_error(result, out, length)))
+    return result === 1 ? "base" : result === 2 ? "apply" : "continue"
   },
   stowWorkspaceId(value: string): boolean {
     const { pointer, length } = writeText(value)

@@ -302,3 +302,21 @@ describe("bounded agent Git reader", () => {
     expect(f.run(["rev-parse", "HEAD"])).toBe(head)
   })
 })
+
+test("Stow rejects cycles before rereading and checks revision identity before files", async () => {
+  const snapshot = await graph([{ name: "base", content: "tracked" }])
+  const { workspaceRepository } = await verifyWorkspaceCheckSnapshot(snapshot)
+  const calls: string[] = []
+  const source = new StowWorkspaceCheckSource({
+    head: async () => "a",
+    base: async () => ({ revisionID: "base", snapshot }),
+    read: async id => {
+      calls.push(id)
+      if (id === "bad") return { revisionID: "other", parentRevision: null, get files(): never { throw Error("unexpected files") } }
+      return { revisionID: id, parentRevision: id === "a" ? "b" : "a", files: [] }
+    },
+  })
+  await expect(source.head(workspaceRepository)).rejects.toThrow("Workspace check history does not reach its imported Git base within the limit")
+  await expect(source.snapshot("bad", workspaceRepository)).rejects.toThrow("Stow returned a different revision")
+  expect(calls).toEqual(["a", "b", "bad"])
+})

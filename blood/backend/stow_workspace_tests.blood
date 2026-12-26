@@ -27,3 +27,23 @@ test "Stow readiness requires a literal loopback authority and explicit decimal 
     let bad: Vec<u8> = [255]
     assert !stow_workspace_endpoint(bad)
 }
+
+test "Stow history counts the base, charges its bytes and rejects cycles before reads" {
+    assert stow_history_step(0, true, 63.0) == 0
+    assert stow_history_step(0, true, 64.0) == -1
+    assert stow_history_step(0, false, 1.0) == -1
+    assert stow_history_step(1, false, 0.0) == -2
+    assert stow_history_step(2, true, 4194304.0) == 1
+    assert stow_history_step(2, false, 4194304.0) == 0
+    assert stow_history_step(2, true, 4194305.0) == -3
+    assert stow_history_step(2, false, 4294967296.0) == -3
+}
+
+test "Stow history separates imported files and native check publications" {
+    assert stow_history_step(3, false, 0.0) == -4
+    assert stow_history_step(4, false, 0.0) == -5
+    assert stow_history_step(5, false, 0.0) == -6
+    assert stow_history_step(6, false, 0.0) == 2
+    assert stow_history_step(6, true, 0.0) == 0
+    assert stow_history_step(7, false, 0.0) == -7
+}

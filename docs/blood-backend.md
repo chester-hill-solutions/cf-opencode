@@ -7867,3 +7867,20 @@ unchanged sync 0.624 → 1.361, rebuild 0.904 → 1.520, remember 0.701 → 1.02
 clear 0.775 → 1.215, update 0.687 → 0.894. Five warmups preceded 15
 alternating batches of 2,000 per version with a fixed one-row snapshot
 and no-op writes. These measurements exclude real storage latency.
+
+### Stow check history
+
+The Stow history steps enforce the 64-revision bound before each read, check
+the returned revision ID before inspecting files and charge the imported base
+against the 4 MiB total. Native check publications preserve their predecessor
+only if the Git tree matches. The host compares paths, original bytes, file
+modes and repository receipts in the original order. The history ABI receives
+only scalar observations and sizes.
+
+Against `f8740690`, 792 mocked histories matched, covering cycles, wrong IDs,
+missing parents, byte and depth boundaries, import errors, injected failures
+and check-only revisions. Median time for eight changes plus their base rose
+from 3.82 to 6.25 µs over thirteen alternating batches of 1,000, excluding
+real Git and Stow I/O. Four native, 70 Bun and 18 Workers tests passed, as did
+typecheck and quality. The branch lint scan excluded the pre-existing
+`.board/rb-diff.ts` via temporary configuration.
