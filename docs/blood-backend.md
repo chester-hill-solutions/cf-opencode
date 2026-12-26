@@ -7449,3 +7449,28 @@ ordinary status redaction measured 4.92 → 4.96 µs (nine alternating
 batches of 2,000 and 30 respectively). Private instantiation cost about
 2.23 ms per small response locally, so the common status path avoids it.
 All 17 control-auth Bun tests and seven workspace access Workers tests passed.
+
+### Harness feedback routes
+
+`harness_feedback_routes.blood` decides method, JSON media type, webhook
+dispatch, verification readiness, authorization and event outcomes, replay,
+conversation key and working branch, lookup disposition, selection failure
+and registration. It shares the GitHub webhook media parser and feedback
+work key formatter. `src/blood/wasm-harness-feedback-routes.ts` declares
+the ABI. Only length, presence and verification results represent secrets.
+The host uses `node:crypto` timing-safe comparison for the full bearer
+header because the shared control-auth helper copies tokens into Wasm.
+
+`src/harness-feedback-routes.ts` keeps report authorization before rate
+limiting and body reads. It checks signature syntax before reading the
+webhook, verifies raw bytes before event filtering and decodes JSON only for
+issues. It returns prior responses except 404, cancels that body before
+GitHub lookup, cancels successful workspace selection before admission or
+deferral, and schedules registration only for successful queue responses.
+Payloads, signatures, GitHub credentials and retry details stay in the host.
+
+Against `86f55944`, 220 local fixture comparisons matched status, headers,
+body consumption, binding reads, fetch arguments, cancellation and scheduling
+order. Bun 1.4.4 median µs/call across five 3,000-call batches after one
+warmup batch (reused requests, including Wasm): wrong method 0.49 → 0.49,
+missing media type 0.20 → 0.39, disabled report 0.42 → 0.95.

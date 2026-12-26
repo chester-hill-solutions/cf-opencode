@@ -1,0 +1,95 @@
+namespace aboiteau.backend
+
+// Zero status continues to the next host effect. Never accept credentials,
+// signatures, request bodies or GitHub issue text at this boundary.
+@export("feedback_method_status")
+priv fn feedback_method_status(method: [u8]) -> i32 {
+    if (read_text(method) ?? "") == "POST" { 0 } else { 405 }
+}
+
+@export("feedback_webhook_path")
+priv fn feedback_webhook_path(path: [u8]) -> bool {
+    (read_text(path) ?? "") == "/api/webhooks/harness-feedback"
+}
+
+@export("feedback_webhook_ready")
+priv fn feedback_webhook_ready(length: f64, configured: bool) -> bool {
+    length >= 32.0 && configured
+}
+
+@export("feedback_auth_status")
+priv fn feedback_auth_status(valid: bool) -> i32 {
+    if valid { 0 } else { 401 }
+}
+
+@export("feedback_media_status")
+priv fn feedback_media_status(media: [u8]) -> i32 {
+    if grw_content_type_valid_option(read_text(media)) { 0 } else { 415 }
+}
+
+@derive(Copy, std.Json)
+priv struct FeedbackRoutePolicy {
+    webhookBytes: u64
+    timeoutMs: u64
+    invalidBody: u64
+    disabled: u64
+    ignored: u64
+}
+
+@export("feedback_route_policy")
+priv fn feedback_route_policy(mut out: [u8]) -> i32 {
+    let policy = FeedbackRoutePolicy {
+        webhookBytes: 256000, timeoutMs: 5000, invalidBody: 400, disabled: 503, ignored: 204
+    }
+    write_text(std.json.encode<FeedbackRoutePolicy>(policy), mut out)
+}
+
+@export("feedback_event_status")
+priv fn feedback_event_status(event: [u8]) -> i32 {
+    if (read_text(event) ?? "") == "issues" { 0 } else { 204 }
+}
+
+@derive(std.Json)
+priv struct FeedbackTarget {
+    key: str
+    workingBranch: str
+}
+
+@export("feedback_target")
+priv fn feedback_target(repository: f64, issue: f64, mut out: [u8]) -> i32 {
+    let number = js_number_to_string(issue)
+    let target = FeedbackTarget {
+        key: feedback_work_key(js_number_to_string(repository), number),
+        workingBranch: "aboiteau/feedback-${number}"
+    }
+    write_text(std.json.encode<FeedbackTarget>(target), mut out)
+}
+
+@export("feedback_needs_lookup")
+priv fn feedback_needs_lookup(previous: i32) -> bool { previous == 404 }
+
+@derive(std.Json)
+priv struct FeedbackQueuePlan {
+    status: i32
+    path: str
+}
+
+@export("feedback_queue_plan")
+priv fn feedback_queue_plan(lookup: [u8], mut out: [u8]) -> i32 {
+    let plan = match read_text(lookup) ?? "" {
+        "stale" => FeedbackQueuePlan { status: 204, path: "" },
+        "unavailable" => FeedbackQueuePlan { status: 503, path: "" },
+        "active" => FeedbackQueuePlan { status: 0, path: HW_ADMISSION_PATH },
+        "retry" => FeedbackQueuePlan { status: 0, path: HW_DEFER_PATH },
+        _ => { return -2 }
+    }
+    write_text(std.json.encode<FeedbackQueuePlan>(plan), mut out)
+}
+
+@export("feedback_selection_status")
+priv fn feedback_selection_status(ok: bool, status: i32) -> i32 {
+    if ok { 0 } else if status == 409 { 409 } else { 503 }
+}
+
+@export("feedback_register")
+priv fn feedback_register(status: i32) -> bool { status >= 200 && status < 300 }

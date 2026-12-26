@@ -1,0 +1,32 @@
+namespace aboiteau.backend
+
+test "feedback routes: ingress and verification gates" {
+    assert feedback_method_status(std.bytes.of_str("POST")) == 0
+    assert feedback_method_status(std.bytes.of_str("post")) == 405
+    assert feedback_webhook_path(std.bytes.of_str("/api/webhooks/harness-feedback"))
+    assert !feedback_webhook_path(std.bytes.of_str("/api/harness-feedback/report"))
+    assert !feedback_webhook_ready(31.0, true)
+    assert !feedback_webhook_ready(32.0, false)
+    assert feedback_webhook_ready(32.0, true)
+    assert feedback_auth_status(false) == 401
+    assert feedback_media_status(std.bytes.of_str(" Application/JSON ; charset=utf-8")) == 0
+    assert feedback_media_status(std.bytes.of_str("text/plain")) == 415
+    assert feedback_event_status(std.bytes.of_str("issues")) == 0
+    assert feedback_event_status(std.bytes.of_str("Issues")) == 204
+}
+
+test "feedback routes: target, replay, lookup and registration" {
+    let out = Vec.filled<u8>(128, 0)
+    let n = feedback_target(42.0, 17.0, mut out)
+    assert (std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "") == r#"{"key":"harness-feedback:42:17","workingBranch":"aboiteau/feedback-17"}"#
+    assert feedback_needs_lookup(404)
+    assert !feedback_needs_lookup(503)
+    assert feedback_queue_plan(std.bytes.of_str("other"), mut out) == -2
+    assert feedback_selection_status(false, 409) == 409
+    assert feedback_selection_status(false, 400) == 503
+    assert feedback_selection_status(true, 204) == 0
+    assert !feedback_register(199)
+    assert feedback_register(200)
+    assert feedback_register(299)
+    assert !feedback_register(300)
+}

@@ -271,7 +271,11 @@ pub fn harness_feedback_feedback_key(delivery: std.json.Value) -> Option<str> {
     let issue_number: Option<std.json.Value> = if issue.is_object() { ca_opt_field(issue, "number") } else { .None }
     let repository_id = hfw_js_template_value(ca_opt_field(delivery, "repositoryID"))
     let number_text = hfw_js_template_value(issue_number)
-    .Some("${HW_WORK_PREFIX}${repository_id}:${number_text}")
+    .Some(feedback_work_key(repository_id, number_text))
+}
+
+priv fn feedback_work_key(repository_id: str, number_text: str) -> str {
+    "${HW_WORK_PREFIX}${repository_id}:${number_text}"
 }
 
 priv fn hfw_agent_prompt(issue: std.json.Value) -> str {
