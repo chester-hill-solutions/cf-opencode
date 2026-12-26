@@ -1,5 +1,6 @@
 /** Host effects for the shared Worker route decisions in worker_routes.blood. */
 import { backend } from "./blood/backend"
+import { interactionPlan } from "./blood/api-worker-routes"
 import { bearerAuthorized } from "./control-auth"
 import type { Env } from "./env"
 import { safeDecode } from "./conversation-key"
@@ -78,25 +79,6 @@ export function conversationStub(env: Pick<Env, "CONVERSATION">, key: string) {
       return stub.fetch(input, { ...init, headers })
     },
   }
-}
-
-function interactionPlan(method: string, suffix: string[]) {
-  const next = step("interaction", method)
-  if (!next) return null
-  if (next === "length") return step("questionLength", "", suffix.length) ? step("questionList", suffix[0]) : null
-  const [kind, rawID, action] = suffix
-  const id = safeDecode(rawID ?? "")
-  const length = step("post", kind, Number(Boolean(id)))
-  if (!length) return null
-  const shape = step(length, "", suffix.length)
-  const route = shape === "action" ? step("cancelAction", action) : shape
-  return route && step(route, id)
-}
-
-export function isConversationInteractionRequest(request: Request, url: URL): boolean {
-  const parts = url.pathname.split("/").filter(Boolean)
-  if (!step("prefix", parts.slice(0, 2).join("/"), Number(Boolean(parts[2])))) return false
-  return interactionPlan(request.method, parts.slice(3)) !== null
 }
 
 /** The shared API gate authorizes the tenant and checks CSRF before this handler runs. */

@@ -1,13 +1,5 @@
 namespace aboiteau.backend
 
-@export("agent_tool_route_matches")
-pub fn agent_tool_route_matches(input: [u8]) -> bool {
-    let .Some(path) = read_text(input) else { return false }
-    if !path.starts_with("/api") { return false }
-    let suffix = path[4..path.len()]
-    agent_tools_path_value(suffix) || suffix == WA_STATUS_AGENT_PATH
-}
-
 priv fn agent_tool_route_key_plan(raw: str) -> str {
     let invalid = r#"{"status":400,"body":{"error":"invalid conversation key"}}"#
     let .Some(decoded) = safe_decode_text(raw) else { return invalid }

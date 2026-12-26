@@ -595,7 +595,7 @@ listed decisions are resolved inside Blood.
 | `src/agent-preferences-route.ts` | `agent_preferences.blood` | Scope, snapshot, revision, patch, error and version plans | Public projection, headers, parsing, clock and serialized save |
 | `src/agent-name-route.ts` | `agent_name_route.blood` | Session, ownership, operation and rename gates | Binding reads, request parsing and atomic D1 update |
 | `src/agent-internet-route.ts` | `agent_internet_route.blood` | Operator method, tenant, revision and write plans | Binding calls, JSON comparison, clock and storage |
-| `src/agent-tool-route.ts` | `agent_tool_route.blood` | Route allowlist, conversation key, path rewrite and body selection | URL parsing, authorization header and conversation binding |
+| `src/agent-tool-route.ts` | `agent_tool_route.blood` | Conversation key, path rewrite and body selection | URL parsing, authorization header and conversation binding |
 | `src/agent-name-suggestion.ts` | `agent_name_suggestion.blood` | Suggestion availability, quota, completion and payload decisions | Provider credentials, requests, grants, quota storage and Unicode facts |
 | `src/agent-provider-route.ts` | `agent_provider_route.blood` | Provider command routing, submissions and live model approval | Session digest, credentials, headers and binding calls |
 | `src/agent-access-grant.ts` | `agent_access_grant.blood` | Browser grant validation, revision, invalidation and receipt plans | DB, mapping digest, UUID, clock, storage and telemetry |
@@ -659,7 +659,7 @@ listed decisions are resolved inside Blood.
 | `src/harness-feedback-github.ts` | `harness_feedback_github.blood` | Approval, issue creation and rate limits | GitHub I/O, credentials, clocks and hashing |
 | `src/auth-routes.ts` | `worker_routes.blood` | Auth provider dispatch and path boundaries | URL parsing and provider calls |
 | `src/provider-channel/repository-broker-calls.ts` | `repository_broker_calls.blood` | Claim, dispatch and recovery decisions | Transactions, clocks and provider I/O |
-| `src/index.ts` | `worker_routes.blood` | Ingress precedence, readiness, API resources, setup and permission gates | URL and header access, handler dispatch and streaming |
+| `src/index.ts` | `worker_routes.blood` | Ingress precedence, agent allowlist, access and session selection, readiness, API resources, permission gates | URL and header access, handler dispatch and streaming |
 | `src/state-events.ts` | `state_events.blood` | Slack control provenance, dedupe and expiry | Ordered reads, typed rows and tombstone updates |
 | `src/settings-do.ts` | `settings_sources.blood`, `settings_budget.blood`, `settings_retention.blood`, `settings_cutover.blood` | Reconciliation inventory, budget, leases, retention and cutover | Storage and locale collation |
 | `src/conversation/request-boundary.ts` | `conversation_route.blood` | Dispatch, preview and request decisions | Lazy reads, JSON parsing and HTTP responses |
@@ -6140,10 +6140,10 @@ and mock I/O. The 18,137,946-byte Wasm has zero imports and SHA-256
 
 ### Public agent tool route
 
-`src/agent-tool-route.ts` calls four UTF-8 exports in `agent_tool_route.blood`
-through `api-agent-tools.ts`. `agent_tool_route_matches` requires `/api` plus
-one of the five `agent_tools_path_value` paths or `WA_STATUS_AGENT_PATH`.
-Direct calls skip this check. `agent_tool_route_key` runs `safe_decode_text`,
+The Worker dispatch table matches `/api` plus one of the five shared
+`agent_tools_paths()` entries or `WA_STATUS_AGENT_PATH`. Direct calls to
+`src/agent-tool-route.ts` skip this check. The handler uses three UTF-8
+exports through `api-agent-tools.ts`. `agent_tool_route_key` runs `safe_decode_text`,
 consumes one leading BOM as the previous host decoder did, then applies
 `is_conversation_key`. It returns JSON containing `key` or the 400 status
 and error body. Invalid keys resolve before URL parsing or binding access.
@@ -6607,9 +6607,9 @@ input, even when serializing a present value produces undefined.
 Turn lists and replies fetch directly; a valid detail records before fetch.
 Interaction classification and forwarding share the same plan. Forwarding
 records before reading the method again, then either fetches directly or
-awaits `text()` before posting. IDs and proxy segments use `safeDecode` once,
-preserving malformed escape refusal, UTF-8 replacement and leading BOM removal.
-IDs use `encode_uri_component` for forwarding. Proxy segments reject decoded
+awaits `text()` before posting. Turn IDs and proxy segments use `safeDecode` once.
+The host decodes interaction IDs once, removes one leading BOM and applies
+`encodeURIComponent` when constructing the target. Proxy segments reject decoded
 dots and separators, retain empty strings and stop at the first refusal.
 
 ### Vault access
@@ -8206,3 +8206,24 @@ storage failures and non-finite counters. Median time was 3.86 → 4.10 µs
 across thirteen alternating batches of 1,000. Four native tests, 57 Settings
 Bun tests and 25 Workers tests passed. Build, check, lint, typecheck and
 quality passed with `.board/rb-diff.ts` excluded in scratch configuration.
+
+### Worker access and session selection
+
+The Worker caches Blood's `dispatch` and `access` tables. After the body
+limit, the host invokes each named handler in order. Account routes can
+decline synchronously; MCP and tenancy can decline after an await.
+Authentication failures and access denials return before cookie merging.
+The setup gate precedes MCP interaction checks. Automation DELETE still
+matches the suffix independently of the conversation prefix.
+
+The access matcher uses local path comparisons and the existing API, MCP
+or session classification. It sends no identity, URL segment, cookie or
+credential to Wasm. The interaction rules also supply forwarding targets.
+Only GET selects session context; agent selection delegates method checks
+to its handler. Other requests reach the browser boundary before the API.
+
+Against `f8a970f6`, 6,192 mocked traces matched for handler order, method
+reads, refusals, exceptions, authority flags and cookie merging. Median
+mocked MCP question denial took 3.79 → 1.25 µs over thirteen alternating
+batches of 1,000. Focused tests passed: 21 native, 12 Bun and 80 Workers
+with one worker. The rebuilt Wasm is 19,456,583 bytes.

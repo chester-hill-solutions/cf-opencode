@@ -1,4 +1,4 @@
-import { conversationEffects, workerDestination } from "../src/blood/api-worker-routes"
+import { beforeAuth, conversationEffects, interactionPlan, workerAccess, workerDestination } from "../src/blood/api-worker-routes"
 import { wasm } from "../src/blood/runtime"
 import { expect, test } from "bun:test"
 import { backend } from "../src/blood/backend"
@@ -67,4 +67,42 @@ test("conversation effects match exact methods and segment counts", () => {
   expect(conversationEffects([]).deletion("DELETE")).toMatchObject({ cleanup: "/conversations/delete" })
   expect(conversationEffects([""]).deletion("DELETE")).toBe(false)
   expect(conversationEffects(["messages"]).message("post")).toBe(false)
+})
+
+test("bounded routes preserve exact agent paths and pre-auth probe order", () => {
+  for (const name of ["triage", "publish", "code-chat", "commit", "credential-use", "workspace-status"]) {
+    expect(workerDestination("/api/agent/" + name)).toBe("agent")
+    expect(workerDestination("/api/agent/" + name + "/")).toBe("api")
+  }
+  expect(workerDestination("/api/agent/unknown")).toBe("api")
+  expect(beforeAuth.api).toEqual(["config", "auth", "transfer", "tenancy"])
+  expect(beforeAuth.mcp).toEqual(["config", "auth", "transfer", "mcp", "tenancy"])
+  for (const route of ["provider", "agent", "automation", "branches"] as const) expect(beforeAuth[route]).toEqual([route])
+})
+
+test("setup precedes MCP restrictions and exact session selection defers method reads", () => {
+  const unread = { get method(): string { throw Error("unexpected method read") } }
+  const setup = "/api//conversations/key/workspace/checks/project-setup/"
+  for (const actor of ["session", "mcp"] as const) {
+    expect(workerAccess(unread, setup, actor)).toMatchObject({ status: 403, error: "operator authorization required" })
+  }
+  expect(workerAccess(unread, setup, "api")).toMatchObject({ githubCI: true, browser: false })
+  expect(workerAccess(unread, "/api/session/agent", "session")).toBe("select")
+  expect(workerAccess({ method: "GET" }, "/api/session", "session")).toBe("context")
+  expect(workerAccess({ method: "POST" }, "/api/session", "session")).toMatchObject({ githubCI: true, browser: true })
+  expect(workerAccess(unread, "/api/session/", "api")).toMatchObject({ browser: false })
+})
+
+test("interaction and delete restrictions keep conversation keys and decoded IDs out of Wasm", () => {
+  const id = crypto.randomUUID()
+  const key = crypto.randomUUID()
+  const path = "/api/conversations/" + key
+  const denied = { status: 401, error: "unauthorized" }
+  expect(workerAccess({ method: "POST" }, path + "/questions/" + id, "mcp")).toMatchObject(denied)
+  expect(workerAccess({ method: "GET" }, path + "/questions", "mcp")).toMatchObject(denied)
+  expect(workerAccess({ method: "DELETE" }, "/api/other/x/workspace/automation", "mcp")).toMatchObject(denied)
+  expect(workerAccess({ method: "POST" }, path + "/questions/%FF", "mcp")).toMatchObject({ githubCI: false, browser: false })
+  expect(interactionPlan("POST", ["turns", "%EF%BB%BFa%2Fb", "cancel"])).toEqual({ url: "https://conversation/turns/a%2Fb/cancel" })
+  expect(interactionPlan("POST", ["questions", "%EF%BB%BF"])).toBeNull()
+  for (const value of [key, id]) expect(Buffer.from(wasm.memory.buffer).includes(value)).toBe(false)
 })

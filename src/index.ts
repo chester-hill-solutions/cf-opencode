@@ -5,7 +5,7 @@ import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
 import { providerChannel, providerIngressError } from "./provider-channel/routes"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
-import { conversationEffects, workerDestination } from "./blood/api-worker-routes"
+import { beforeAuth, conversationEffects, workerAccess, workerDestination } from "./blood/api-worker-routes"
 import { backend } from "./blood/backend"
 import { annotate, traceId } from "./telemetry"
 import { checkAlerts } from "./alert-scheduling"
@@ -26,14 +26,13 @@ import { browserWorkBoundary, indexBrowserBranch } from "./browser-work-scope"
 import {
   authenticateRequest,
   withSessionCookies,
-  type AuthActor,
 } from "./auth-session"
 import { enforceRateLimit } from "./rate-limit"
 import { encryptionRequired, plaintextArchivesAllowed } from "./archive-policy"
 import { parseObjectJson } from "./http-json"
 import { handleCheckCollectorRequest } from "./workspace-check-collector"
 import {
-  alertsRoute, conversationInteractionsRoute, conversationStub, decodePathSegments, isConversationInteractionRequest, safeDecode, settingsDo, turnReadRoute,
+  alertsRoute, conversationInteractionsRoute, conversationStub, decodePathSegments, safeDecode, settingsDo, turnReadRoute,
 } from "./worker-routes"
 import { mcpRoute } from "./mcp"
 import { branchMcpRoute } from "./branch-mcp"
@@ -41,7 +40,7 @@ import { onboardingRoute } from "./onboarding-github-token"
 import { webhookIngress } from "./automation-webhook-route"
 import { GITHUB_REVIEW_DELIVERY_PATH, handleGitHubReviewWebhook } from "./github-review-webhook"
 import { TICKET_INTAKE_ADMISSION_PATH } from "./ticket-intake"
-import { agentToolRoute, isAgentToolRoute } from "./agent-tool-route"
+import { agentToolRoute } from "./agent-tool-route"
 import { handleTicketWebhook } from "./ticket-intake-webhook"
 import { harnessFeedbackRoute } from "./harness-feedback-routes"
 import { workspaceConnectPage } from "./workspace-access-ingress"
@@ -105,67 +104,39 @@ function isManualAdmission(parts: string[]): boolean {
   return backend.workerRouteStep("manualAdmission", "/" + parts.slice(3).join("/"), Number(parts[1] === "conversations"))
 }
 
-function isProjectSetupOperatorPath(url: URL): boolean {
-  const parts = url.pathname.split("/").filter(Boolean)
-  const scoped = parts[0] === "api" && parts[1] === "conversations"
-  return backend.workerRouteStep("operatorPath", "/" + parts.slice(3).join("/"), Number(scoped))
+async function apiRoute(request: Request, env: Env, url: URL, { ctx, destination }: { ctx: ExecutionContext; destination: keyof typeof beforeAuth }): Promise<Response> {
+  const handlers = {
+    provider: () => providerChannel(request, env, url),
+    agent: () => agentToolRoute(request, env),
+    automation: () => webhookIngress(request, env, url),
+    branches: () => branchMcpRoute(request, env, ctx),
+    config: () => authConfigRoute(request, env, url),
+    auth: () => authRoute(request, env),
+    transfer: () => workRunTransferRoute(request, env, url.pathname),
+    mcp: () => mcpRoute(request, env, ctx),
+    tenancy: () => tenancyAdminRoute(request, env, url),
+  }
+  const probes = beforeAuth[destination]
+  async function next(index: number): Promise<Response> {
+    const probe = probes[index]
+    if (!probe) return authorizedApi(request, env, url, ctx)
+    // Only these two probes can decline asynchronously.
+    const response = probe === "mcp" || probe === "tenancy" ? await handlers[probe]() : handlers[probe]()
+    return response ?? next(index + 1)
+  }
+  return next(0)
 }
 
-async function apiRoute(request: Request, env: Env, url: URL, { ctx, destination }: { ctx: ExecutionContext; destination: ReturnType<typeof workerDestination> }): Promise<Response> {
-  if (destination === "provider") return providerChannel(request, env, url)
-  if (destination === "api" && isAgentToolRoute(url.pathname)) return agentToolRoute(request, env)
-  if (destination === "automation") return webhookIngress(request, env, url)
-  if (destination === "branches") return branchMcpRoute(request, env, ctx)
-  const account = accountRoute(request, env, url)
-  if (account) return account
-  const mcp = destination === "mcp" ? await mcpRoute(request, env, ctx) : undefined
-  if (mcp) return mcp
-  const tenancy = await tenancyAdminRoute(request, env, url)
-  if (tenancy) return tenancy
-  return authorizedApi(request, env, url, ctx)
-}
-
-/** Public sign-in configuration, then endpoints that apply their own authorization. */
-function accountRoute(request: Request, env: Env, url: URL) {
-  return authConfigRoute(request, env, url) ?? authRoute(request, env) ?? workRunTransferRoute(request, env, url.pathname)
-}
-
-/**
- * Session-aware entry to the main API table: bearer (CLI, MCP, admin) and
- * browser-session requests both arrive here, and the session's refreshed
- * cookies are merged into whatever the table returns.
- */
 async function authorizedApi(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   const auth = await authenticateRequest(request, env, { tenantID: homeTenantConstraint(url) })
   if (!auth.ok) return auth.response
-  if (isProjectSetupOperatorPath(url)) {
-    const denied = backend.workerRouteStep("setupAuthority", "", Number(auth.actor.kind === "bearer" && auth.actor.token === "api"))
-    if (denied) return Response.json({ error: denied.error }, { status: denied.status })
-  }
-  if (auth.actor.kind === "bearer" && auth.actor.token === "mcp") {
-    const denied = backend.workerRouteStep("interactionAuthority", "", Number(restrictedInteraction(request, url)))
-    if (denied) return Response.json({ error: denied.error }, { status: denied.status })
-  }
-  const response = url.pathname === "/api/session" && request.method === "GET"
-    ? await browserSessionContext(env, auth.actor)
-    : await handleScopedApi(request, env, url, { ctx, actor: auth.actor })
-  return withSessionCookies(response, auth.actor)
-}
-
-function restrictedInteraction(request: Request, url: URL) {
-  return isConversationInteractionRequest(request, url) ||
-    (request.method === "DELETE" && backend.workerRouteStep("restrictedDelete", "/" + url.pathname.split("/").filter(Boolean).slice(3).join("/")))
-}
-
-async function handleScopedApi(request: Request, env: Env, url: URL, { ctx, actor }: { ctx: ExecutionContext; actor: AuthActor }): Promise<Response> {
-  if (url.pathname === "/api/session/agent") return selectBrowserAgent(request, env, actor)
-  const scoped = await browserWorkBoundary(request, env, url, actor)
-  return scoped ?? handleApi(request, env, url, { ctx, githubCI: workReviewAuthority(actor), browser: actor.kind === "session" })
-}
-
-function workReviewAuthority(actor: AuthActor): boolean {
-  const kind = actor.kind
-  return backend.workerRouteStep("reviewAuthority", kind, Number(kind === "bearer" && actor.token === "api"))
+  const { actor } = auth
+  const plan = workerAccess(request, url.pathname, actor.kind === "bearer" ? actor.token : actor.kind)
+  if (typeof plan === "object" && "status" in plan) return Response.json({ error: plan.error }, { status: plan.status })
+  const response = plan === "context" ? await browserSessionContext(env, actor)
+    : plan === "select" ? await selectBrowserAgent(request, env, actor)
+    : await browserWorkBoundary(request, env, url, actor) ?? await handleApi(request, env, url, { ctx, ...plan })
+  return withSessionCookies(response, actor)
 }
 
 function workspaceForwardHeaders(method: string, kind: string | undefined, githubCI: boolean): Record<string, string> {

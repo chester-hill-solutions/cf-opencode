@@ -12,6 +12,11 @@ priv fn worker_dispatch_table() -> str {
     ] {
         exact.push(pair[0], .Str { value: pair[1].clone() })
     }
+    let tools = agent_tools_paths()
+    tools.push(WA_STATUS_AGENT_PATH.clone())
+    for path in tools {
+        exact.push("/api$path", .Str { value: "agent" })
+    }
     let prefixes = std.json.object()
     for pair in [
         ["/api/check-collector/", "collector"], ["/api/webhooks/github/", "github"],
@@ -40,13 +45,31 @@ priv fn worker_step(op: str, value: str, count: u32) -> str {
             "statusPrefix":"status ",
             "ready":200,"unavailable":503,"headers":{"cache-control":"no-store"}
         }"#,
-        "setupAuthority" => if count == 1 { "null" } else {
-            r#"{"status":403,"error":"operator authorization required"}"#
+        "access" => {
+            let plan = r#"{
+                "beforeAuth":{
+                    "provider":["provider"], "agent":["agent"], "automation":["automation"], "branches":["branches"],
+                    "api":["config","auth","transfer","tenancy"],
+                    "mcp":["config","auth","transfer","mcp","tenancy"]
+                },
+                "actors":{
+                    "api":{"githubCI":true,"browser":false,"gates":[]},
+                    "session":{"githubCI":true,"browser":true,"gates":["setup"]},
+                    "mcp":{"githubCI":false,"browser":false,"gates":["setup","restricted"]}
+                },
+                "conversation":"api/conversations",
+                "setup":{"suffix":"@setup","status":403,"error":"operator authorization required"},
+                "restricted":{"method":"DELETE","suffix":"@delete","status":401,"error":"unauthorized"},
+                "session":{"path":"/api/session","method":"GET"},
+                "select":"/api/session/agent",
+                "interactions":[
+                    {"method":"GET","kind":"questions","length":1,"url":"https://conversation/questions"},
+                    {"method":"POST","kind":"questions","length":2,"url":"https://conversation/questions/"},
+                    {"method":"POST","kind":"turns","length":3,"action":"cancel","url":"https://conversation/turns/"}
+                ]
+            }"#
+            plan.replace("@setup", WORKSPACE_PROJECT_SETUP_INTENT_PATH).replace("@delete", AM_AUTOMATION_PATH)
         },
-        "interactionAuthority" => if count == 1 {
-            r#"{"status":401,"error":"unauthorized"}"#
-        } else { "null" },
-        "restrictedDelete" => if value == AM_AUTOMATION_PATH { "true" } else { "false" },
         "apiResource" => match value {
             "health" | "usage" | "models" => "{\"action\":\"$value\",\"method\":\"GET\"}",
             "metrics" => r#"{"action":"fetch","path":"/metrics","query":true,"method":"GET"}"#,
@@ -136,14 +159,12 @@ priv fn worker_step(op: str, value: str, count: u32) -> str {
         "manualAdmission" => if count == 1 && (value == "/messages" || value.starts_with("/messages/") ||
             value == AM_MANUAL_RUN_PATH || value == WR_RESTORE_PATH ||
             value == WORKSPACE_PROJECT_SETUP_INTENT_PATH || value == WR_GITHUB_CI_PATH) { "true" } else { "false" },
-        "operatorPath" => if count == 1 && value == WORKSPACE_PROJECT_SETUP_INTENT_PATH { "true" } else { "false" },
         "workspaceHeaders" => {
             let headers = std.json.object()
             if value != "GET" && value != "HEAD" { headers.push("content-type", .Str { value: "application/json" }) }
             if count == 3 { headers.push(WR_GITHUB_CI_AUTHORITY_HEADER, .Str { value: "1" }) }
             std.json.encode<std.json.Value>(headers.finish())
         },
-        "reviewAuthority" => if value == "session" || count == 1 { "true" } else { "false" },
         "authProvider" => {
             if value == "/api/auth/slack" || value.starts_with("/api/auth/slack/") { return r#""slack""# }
             if value == "/api/auth" || value.starts_with("/api/auth/") { return r#""email""# }
@@ -189,25 +210,6 @@ priv fn worker_step(op: str, value: str, count: u32) -> str {
             } else {
                 "{\"effect\":\"recordFetch\",\"url\":\"https://conversation/turns/$id\"}"
             }
-        },
-        "prefix" => if value == "api/conversations" && count == 1 { "true" } else { "false" },
-        "interaction" => if value == "POST" { r#""decode""# }
-            else if value == "GET" { r#""length""# } else { "null" },
-        "questionLength" => if count == 1 { r#""kind""# } else { "null" },
-        "questionList" => if value == "questions" {
-            r#"{"effect":"recordForward","url":"https://conversation/questions"}"#
-        } else { "null" },
-        "post" => if count == 0 { "null" }
-            else if value == "questions" { r#""questionSize""# }
-            else if value == "turns" { r#""cancelSize""# } else { "null" },
-        "questionSize" => if count == 2 { r#""answer""# } else { "null" },
-        "cancelSize" => if count == 3 { r#""action""# } else { "null" },
-        "cancelAction" => if value == "cancel" { r#""cancel""# } else { "null" },
-        "answer" | "cancel" => {
-            if value.is_empty() { return "null" }
-            let id = encode_uri_component(value)
-            let path = if op == "answer" { "questions/$id" } else { "turns/$id/cancel" }
-            "{\"effect\":\"recordForward\",\"url\":\"https://conversation/$path\"}"
         },
         "forward" => if value == "GET" { r#""fetch""# }
             else { r#"{"effect":"textFetch","method":"POST","headers":{"content-type":"application/json"}}"# },

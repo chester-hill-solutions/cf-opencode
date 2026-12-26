@@ -213,9 +213,12 @@ pub fn agent_tools_constants_value() -> std.json.Value {
     ca_set(out, "commitUrl", at_str(AT_COMMIT_URL))
 }
 
+pub fn agent_tools_paths() -> Vec<str> {
+    [AT_TRIAGE_PATH, AT_PUBLISH_PATH, AT_CODE_CHAT_PATH, AT_COMMIT_PATH, AT_CREDENTIAL_USE_PATH]
+}
+
 pub fn agent_tools_path_value(path: str) -> bool {
-    path == AT_TRIAGE_PATH || path == AT_PUBLISH_PATH || path == AT_CODE_CHAT_PATH ||
-        path == AT_COMMIT_PATH || path == AT_CREDENTIAL_USE_PATH
+    agent_tools_paths().contains(path)
 }
 
 pub fn agent_tools_dispatch_value(method: str, path: str, authorized: bool) -> std.json.Value {

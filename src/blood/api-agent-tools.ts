@@ -182,11 +182,6 @@ export type AgentToolsPublishResultJson =
   | (AgentToolReplyJson & { action: "publish" })
 
 export const agentToolsBackend = {
-  agentToolRouteMatches(path: string): boolean {
-    if (typeof path !== "string") return false
-    const input = writeText(path)
-    return bool(wasm.agent_tool_route_matches(input.pointer, input.length))
-  },
   agentToolRouteKey(raw: string): { key: string } | { status: 400; body: { error: string } } {
     return JSON.parse(callText(wasm.agent_tool_route_key, raw))
   },

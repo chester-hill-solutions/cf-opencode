@@ -1,14 +1,5 @@
 namespace aboiteau.backend
 
-test "public agent tools require an exact API path" {
-    for name in ["triage", "publish", "code-chat", "commit", "credential-use", "workspace-status"] {
-        assert agent_tool_route_matches(std.bytes.of_str("/api/agent/$name"))
-        assert !agent_tool_route_matches(std.bytes.of_str("/agent/$name"))
-        assert !agent_tool_route_matches(std.bytes.of_str("/api/agent/$name/"))
-    }
-    assert !agent_tool_route_matches(std.bytes.of_str("/api/agent/unknown"))
-}
-
 test "agent tool keys decode once and validate after BOM handling" {
     assert agent_tool_route_key_plan("%EF%BB%BFa%3Ab%5C") == r#"{"key":"a:b\\"}"#
     for raw in ["", "%", "%GG", "%FF", "a/b", "%252E", "%00", "%EF%BB%BF%EF%BB%BFa"] {
