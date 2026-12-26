@@ -5407,3 +5407,22 @@ non-string IDs, fractional and non-finite dates, and safe-integer boundaries.
 Bun 1.4.4 median microseconds per call (two warmups, nine measured batches
 of 1,000, alternating order, mock D1 and real WebCrypto): missing row
 0.160 → 0.509; valid owner 1.809 → 2.865. These timings exclude D1 latency.
+
+### Workspace project setup report ingress
+
+`workspace_project_setup_ingress.blood` matches the collector path, checks
+access and configuration in order, decodes the key with `wcc_setup_key`,
+and selects collector replies or the actor forwarding plan. The new ABI
+takes raw path, method and key text plus flags. The host retains bearer
+verification, configuration lookup, bounded reads, fatal UTF-8 and JSON
+decoding, report parsing, digest computation, HTTP and exception handling.
+It compares the collector ID before reading the approval digest and passes
+only equality flags. A route miss still returns `undefined` synchronously.
+
+A temporary Bun differential against `bbfe9782` matched 480 cases across
+24 paths and 20 scenarios, checking synchronous misses, status, headers,
+body, call order, forwarding arguments and exceptions. It mocked config,
+stream reads, report parsing, hashing and forwarding. Bun 1.4.4 median
+microseconds per call (two warmups, nine measured batches of 1,000,
+alternating order): route miss 0.035 → 0.892, unauthorized 0.836 → 2.113,
+mocked success 2.206 → 3.195. These timings exclude actor latency.

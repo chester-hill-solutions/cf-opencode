@@ -1,0 +1,37 @@
+namespace aboiteau.backend
+
+test "project setup ingress matches one raw segment before decoding" {
+    let prefix = "/api/check-collector/conversations/"
+    let suffix = "/project-setup-receipts"
+    for raw in ["a", "%2F", "%", "🔥", "\n", "A%3A1"] {
+        assert wpsi_route("$prefix$raw$suffix") == raw
+    }
+    for path in ["$prefix$suffix", "${prefix}a/b$suffix", "${prefix}a$suffix/", "${prefix}a$suffix\n", "${prefix}a/offline-setup-receipts"] {
+        assert wpsi_route(path) == ""
+    }
+}
+
+test "project setup ingress denies access before method and configuration before key" {
+    assert wpsi_access(false, "GET") == .Some(wcc_unauthorized_reply())
+    assert wpsi_access(true, "post") == .Some(wcc_method_reply("POST"))
+    assert wpsi_access(true, "POST") == .None
+    assert wpsi_key(false, "%") == wpsi_error(503.0, "project setup reporting is not configured")
+    for raw in ["%", "%2F", "%FF", "❤", "a".repeat(257)] {
+        assert wpsi_key(true, raw) == wpsi_error(400.0, "invalid conversation key")
+    }
+    assert wpsi_key(true, "%41".repeat(256)) == std.json.encode<str>("A".repeat(256))
+    assert wpsi_key(true, "Z%5C%3A-._") == std.json.encode<str>("Z\\:-._")
+}
+
+test "project setup ingress requires a parsed report and both pins" {
+    assert wpsi_report(false, false, false) == wpsi_error(400.0, "invalid project setup report")
+    for collector in [true, false] {
+        for approval in [true, false] {
+            if collector && approval {
+                assert wpsi_report(true, collector, approval) == r#"{"path":"/workspace/check-collector/project-setup-receipts","mismatch":"project setup acknowledgement unavailable"}"#
+            } else {
+                assert wpsi_report(true, collector, approval) == wpsi_error(403.0, "project setup approval mismatch")
+            }
+        }
+    }
+}
