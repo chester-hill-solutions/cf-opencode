@@ -5848,3 +5848,30 @@ Median warm spec time with paired Access credentials across 11 alternating
 batches of 10,000 was 0.31 µs for both versions (Bun, no I/O). No live
 tunnels. Zero-import Wasm: 18,349,543 bytes, SHA-256
 `dcaca153ee9fe4ef3cd8c1875d00d177b52c1347daef7058d15ea9e06c21d863`.
+
+### Provider channel jobs
+
+`channel_jobs.blood` returns ordered effects through `channel_job_plan` and
+`src/blood/api-channel-jobs.ts`. Inputs are lifecycle tags, elapsed time and
+predicates such as grant ownership, digest conflict and report presence.
+`src/provider-channel/jobs.ts` retains the objects behind those predicates:
+credentials, hashes, prompts, upstream bodies, results, charges and holds.
+It runs the effects, reads clocks, constructs responses, handles native
+exceptions and writes each job and its alarm in one storage transaction.
+
+The watchdog precedes advancement. Agent replay uses the original execution
+identity and retains input until turn acceptance. A model dispatch first
+persists the hold and drops the input. A reported charge or rejection is
+checkpointed before settlement, which precedes the final cancellation read.
+Recovery can settle that checkpoint without dispatching again. Unconfirmed
+usage retains the reservation. Cleanup arms a bounded retry before attempting
+to delete the workspace.
+
+Against `0b270b82`, 1,012 synthetic command and alarm traces matched, including
+ordered mock calls, persisted fields, replies, exceptions, transaction rollback,
+revocation, cancellation and settlement failures. Median warm Bun times in µs
+(original → port, nine alternating batches of 500 after warmup) were 9.56 →
+14.03 for a stored GET, 20.11 → 37.31 for a pending agent poll, and 39.12 →
+75.41 for a reported model run. These include mock tracing and cloning, with
+no live I/O. Zero-import Wasm: 18,413,210 bytes, SHA-256
+`b1b0891b9910f9fa00a2b95453af4b2b472d6b12bdaaf035aaef52625dceabaf`.
