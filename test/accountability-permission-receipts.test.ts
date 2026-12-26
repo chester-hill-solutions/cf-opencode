@@ -1,11 +1,16 @@
+import { isDeepStrictEqual } from "node:util"
 import { describe, expect, it, onTestFinished, vi } from "vitest"
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import { ConversationControlPlane } from "../src/conversation/control-plane"
 import { ConversationStore } from "../src/state"
 import type { makeClient } from "../src/opencode"
 import { defaultSettings } from "../src/settings"
+import { Settings } from "../src/settings-do"
 import { exportAccountabilityBundle } from "../src/accountability/export"
-import { readConversationAccountabilitySource, readSettingsAccountabilitySource } from "../src/accountability/sources"
+import {
+  readConversationAccountabilitySource, readSettingsAccountabilitySource,
+  type AccountabilityExportInput, type AccountabilityReadStorage,
+} from "../src/accountability/sources"
 import { verifyAccountabilityBundle } from "../src/accountability/verify"
 import {
   permissionDecisionReceiptSchema, recordPermissionDecision, type PermissionDecisionReceipt,
@@ -24,6 +29,27 @@ import {
 } from "../src/repository-inspection"
 
 type Client = ReturnType<typeof makeClient>
+
+function readOnly<T extends AccountabilityReadStorage>(storage: T, reject: () => never) {
+  return new Proxy(storage, {
+    get(target, key) {
+      if (key === "get") return target.get.bind(target)
+      if (key === "list") return target.list.bind(target)
+      return reject()
+    },
+  })
+}
+
+async function verifiedMetadata(input: AccountabilityExportInput, unresolvedHoldCount: 0 | 1) {
+  const envelope = await exportAccountabilityBundle(input)
+  const verified = await verifyAccountabilityBundle(envelope, {
+    expected: input.scope, canaries: ["CANARY_", "Lost permission acknowledgement"],
+  })
+  expect(verified.ok).toBe(true)
+  expect(envelope.bundle.complete).toBe(true)
+  expect(envelope.bundle.unknowns).toEqual({ unknownCostCount: 0, unresolvedHoldCount, unreconciledFlag: false })
+  return envelope
+}
 
 const controlRoutes: Record<string, unknown> = {
   "/status": { initialized: true }, "/configure": { ok: true }, "/start": accountingPolicyStart,
@@ -377,13 +403,27 @@ describe("permission decision receipts", () => {
     const text = "CANARY_PRIVATE_PROMPT"
     const permission = { id: "req_export", sessionID: "ses_1", action: "CANARY_ACTION", resources: ["CANARY_PRIVATE_PATH"] }
     const replies: unknown[] = []
-    const sdk = accountingRuntime(id => [{ id, type: "user", content: [{ type: "text", text }] }], undefined, {
+    const finalAnswer = {
+      id: "answer", type: "assistant", finish: "stop", cost: 0.01, tokens: { input: 2, output: 1 },
+      content: [{ type: "text", text: "CANARY_PRIVATE_FINAL" }],
+    }
+    let terminal = false
+    const sdk = accountingRuntime(id => [
+      { id, type: "user", content: [{ type: "text", text }] },
+      ...(terminal ? [finalAnswer] : []),
+    ], undefined, {
       ...permission, approved: () => replies.includes("once"),
       expired: () => replies.includes("reject") || (lost && replies.includes("once")),
       onReply: decision => replies.push(decision), loseReply: () => lost,
     })
     const ledger = () => runInDurableObject(settings(), async (_, { storage }) =>
       scopedAccountingRows(await storage.list({ limit: 1000 }), conversationID))
+    async function restart() {
+      await expect(runInDurableObject(stub, (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+      stub = env.CONVERSATION.getByName(key)
+      await evictDurableObject(settings())
+    }
+    const unexpectedRuntime = vi.fn(() => { throw new Error("Unexpected runtime access during export") })
     const outbound = vi.spyOn(globalThis, "fetch").mockImplementation(() => { throw new Error("Unexpected outbound request") })
     try {
       await runInDurableObject(settings(), (_, { storage }) => storage.put("settings", policy))
@@ -404,7 +444,16 @@ describe("permission decision receipts", () => {
       if (!date) throw new Error("Missing hold date")
       expect(date).toBe(timestamp.slice(0, 10))
       const before = await ledger()
-      qualificationLedger(before, { conversationID, reservationID, date }, "held")
+      const owner = { conversationID, reservationID, date }
+      qualificationLedger(before, owner, "held")
+      const assertNoReplay = () => {
+        expect(sdk.prompts).toEqual(["msg_" + reservationID])
+        expect(sdk.liveGets()).toBe(lost ? 2 : 1)
+        expect(sdk.replies()).toBe(1)
+        expect(replies).toEqual([reply])
+        expect(unexpectedRuntime).not.toHaveBeenCalled()
+        expect(outbound).not.toHaveBeenCalled()
+      }
 
       const receipt = await runInDurableObject(stub, async (instance, runtime) => {
         instance.transport = sdk.transport
@@ -446,10 +495,7 @@ describe("permission decision receipts", () => {
       expect(receipt).toMatchObject({ ...decision, actor, conversationID, action: permission.action, decidedAt: now })
 
       // Restart the active Conversation without waiting for the turn to settle.
-      await expect(runInDurableObject(stub, (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
-      stub = env.CONVERSATION.getByName(key)
-      await evictDurableObject(settings())
-      const unexpectedRuntime = vi.fn(() => { throw new Error("Unexpected runtime access during export") })
+      await restart()
       const conversation = await runInDurableObject(stub, async (instance, { storage }) => {
         instance.transport = unexpectedRuntime
         const state = await new ConversationStore(storage).get()
@@ -460,18 +506,12 @@ describe("permission decision receipts", () => {
       expect(conversation.decisionReceipts).toEqual([receipt])
       const central = await runInDurableObject(settings(), (_, { storage }) => storage.transaction(tx =>
         readSettingsAccountabilitySource(tx, { conversationID, now })))
-      const envelope = await exportAccountabilityBundle({
+      const envelope = await verifiedMetadata({
         scope, conversation, settings: central, now, exportID: ACCOUNTABILITY_EXPORT_ID,
-      })
-      const verified = await verifyAccountabilityBundle(envelope, {
-        expected: scope, canaries: ["CANARY_", "Lost permission acknowledgement"],
-      })
-      expect(verified.ok).toBe(true)
-      expect(envelope.bundle.complete).toBe(true)
-      expect(envelope.bundle.unknowns).toEqual({ unknownCostCount: 0, unresolvedHoldCount: 1, unreconciledFlag: false })
+      }, 1)
       const records = (kind: string) => envelope.records.filter(record => record.kind === kind)
       expect(records("decision.permission")).toMatchObject([{
-        actor, occurredAt: timestamp, payload: { ...decision, receiptID: receipt.receiptID, action: null },
+        actor, occurredAt: timestamp, recordedAt: timestamp, payload: { ...decision, receiptID: receipt.receiptID, action: null },
         redactions: [{ field: "payload.action", class: "decision", omitted: true, rule: "mode_metadata_omits_decision_fields" }],
       }])
       expect(records("policy.snapshot")).toMatchObject([{ payload: { settingsVersion: policy.version, updatedAt: timestamp } }])
@@ -486,11 +526,80 @@ describe("permission decision receipts", () => {
         expect(await storedReceipts(runtime)).toEqual([receipt])
         expect((await new ConversationStore(runtime.storage).get()).budgetReservation).toEqual(reservation)
       })
-      expect(sdk.prompts).toEqual(["msg_" + reservationID])
-      expect(sdk.liveGets()).toBe(lost ? 2 : 1)
-      expect(sdk.replies()).toBe(1)
-      expect(unexpectedRuntime).not.toHaveBeenCalled()
-      expect(outbound.mock.calls.length).toBe(0)
+      assertNoReplay()
+      if (reply !== "reject") return
+
+      // Only the later terminal observation can account for the charge and release the hold.
+      const prior = structuredClone(envelope)
+      terminal = true
+      const settled = await runInDurableObject(stub, async (instance, runtime) => {
+        instance.transport = sdk.transport
+        await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+        const state = await new ConversationStore(runtime.storage).get()
+        expect(state.pending).toEqual({})
+        expect(state.budgetReservation).toBeUndefined()
+        expect(state.settlementError).toBeUndefined()
+        expect(state.turns).toMatchObject([{ id: turnID, sessionID: permission.sessionID, reservationID, state: "completed" }])
+        expect(await storedReceipts(runtime)).toEqual([receipt])
+        return state
+      })
+      const paid = await ledger()
+      expect(paid.size).toBe(3)
+      expect(qualificationLedger(paid, owner, "settled", permission.sessionID)).toEqual({
+        phase: "settled", date, heldUSD: 0, costUSD: 0.01,
+      })
+
+      await restart()
+      const rejectWrite = vi.fn((): never => { throw new Error("Unexpected write or prompt during settled export") })
+      const block = vi.spyOn(Settings.prototype, "fetch").mockImplementation(rejectWrite)
+      try {
+        const fresh = await runInDurableObject(stub, async (instance, { storage }) => {
+          instance.transport = unexpectedRuntime
+          const host = Reflect.get(instance, "host") as { submit(): Promise<void> }
+          const submit = vi.spyOn(host, "submit").mockImplementation(rejectWrite)
+          try {
+            const reader = readOnly(storage, rejectWrite)
+            const state = await new ConversationStore(reader).get()
+            expect(isDeepStrictEqual(state, settled)).toBe(true)
+            return await readConversationAccountabilitySource(reader, state, { accountingConversationID: conversationID, now })
+          } finally {
+            submit.mockRestore()
+          }
+        })
+        expect(fresh.decisionReceipts).toEqual([receipt])
+        const reread = await runInDurableObject(settings(), (_, { storage }) => storage.transaction(tx =>
+          readSettingsAccountabilitySource(readOnly(tx, rejectWrite), { conversationID, now })))
+        const after = await verifiedMetadata({
+          scope, conversation: fresh, settings: reread, now, exportID: "11111111-2222-4333-8444-555555555555",
+        }, 0)
+        const rows = (kind: string) => after.records.filter(record => record.kind === kind)
+        expect(after.records).toHaveLength(6)
+        expect(rows("decision.permission")).toEqual(records("decision.permission"))
+        expect(rows("policy.snapshot")).toEqual(records("policy.snapshot"))
+        expect(rows("turn.lifecycle")).toMatchObject([{
+          payload: { turnID, sessionID: permission.sessionID, reservationID, state: "completed" },
+        }])
+        expect(rows("usage.retirement")).toMatchObject([{ payload: { ...owner, released: true, reason: "released" } }])
+        // Source usage identifies the session and event. The aggregate covers the conversation day.
+        const amounts = { costUSD: 0.01, input: 2, output: 1 }
+        expect(rows("usage.model_call")).toMatchObject([{ payload: {
+          conversationID, date, sessionID: permission.sessionID, assistantMessageID: "answer",
+          sourceID: "evt_answer", sourceKind: "native", ...amounts,
+        } }])
+        expect(rows("usage.aggregate")).toMatchObject([{ payload: { conversationID, date, sourced: true, ...amounts } }])
+        expect(rows("usage.hold")).toEqual([])
+        expect(rows("usage.settlement")).toEqual([])
+        expect(isDeepStrictEqual(envelope, prior)).toBe(true)
+        assertNoAccountingWrite(paid, await ledger())
+        await runInDurableObject(stub, async (_, runtime) => {
+          expect(await storedReceipts(runtime)).toEqual([receipt])
+          expect(isDeepStrictEqual(await new ConversationStore(runtime.storage).get(), settled)).toBe(true)
+        })
+        assertNoReplay()
+        expect(rejectWrite).not.toHaveBeenCalled()
+      } finally {
+        block.mockRestore()
+      }
     } finally {
       outbound.mockRestore()
     }
