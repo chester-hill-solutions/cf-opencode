@@ -5545,3 +5545,25 @@ of 1,000 (original → port): PUT 4.44 → 1.35, save 6.00 → 6.98, reconcile
 load and exclude real crypto, storage and network latency. Zero-import Wasm:
 18,250,251 bytes, SHA-256
 `d72ab6f2b5632bc1b364a536938a437404b11723a99f6fbed3aff353107576c6`.
+
+### Browser agent access
+
+`browser_agent_access.blood` gates session admission, session freshness before
+lookup, and scope freshness after lookup. It selects the full home binding
+only for an exact active tenant/agent match and reuses the tenancy parser to
+defer namespaced conversations. The typed portal reads header names, cache
+policy and error responses once. The host extracts the exact URL segment,
+uses `safeDecode` and falls back to `requestTenantID`. Only that decoded
+candidate and boolean facts cross the ABI. Session IDs, scope values, user
+data, agent records, CSRF and HTTP stay on the host. Returning the original
+selection preserves optional fields; switching still forwards the original
+response and maps only promise rejection to unavailable.
+
+Against `4e558b90`, 10,572 mocked Bun comparisons matched across all five
+exports, including header and lookup order, missing and empty values, URL
+escapes, response bytes and exceptions. Median µs/call (seven alternating
+warm batches of 1,000, original → port): namespaced URL 4.17 → 0.78,
+active 0.25 → 0.27, context 0.82 → 0.91, personal 0.28 → 0.34, switch
+0.55 → 0.41. These exclude real I/O and CSRF generation. Zero-import Wasm:
+18,252,043 bytes, SHA-256
+`47233d593c2ba27d0795208a155183bd035fdbde7c039d6352782900fd9b367b`.

@@ -1,30 +1,40 @@
 import { getActiveAccess, getAgentAccess, switchAgent } from "./agent-access"
 import { requestTenantID, sessionCSRFTokenFor, type AuthActor } from "./auth-session"
+import { browserAccess as access } from "./blood/api-browser-agent-access"
 import { safeDecode } from "./conversation-key"
 import type { Env } from "./env"
-import { parseConversationKey } from "./tenancy"
+import type { AgentRef } from "./tenancy"
 
-const headers = { "cache-control": "private, no-store" }
-const error = (message: string, status: number) => Response.json({ error: message }, { status, headers })
-const unavailable = () => error("Agent access is unavailable.", 503)
+type Browser = Extract<AuthActor, { kind: "session" }>
+const controls = access.controls
+const { headers } = controls
+const error = ({ body, status }: typeof controls.required) => Response.json(body, { status, headers })
+const unavailable = () => error(controls.unavailable)
+
+function admitted(actor: AuthActor, personal: boolean): actor is Browser {
+  const session = actor.kind === "session"
+  return access.allowed(session, personal, personal && session && Boolean(actor.binding))
+}
+
+function home(active: AgentRef | null, actor: Browser) {
+  const binding = active && actor.binding
+  const tenant = active && active.tenantID === binding?.tenantID
+  return access.home(Boolean(active), Boolean(tenant), Boolean(tenant && active.agentID === binding.agentID))
+}
 
 /** The auth binding always belongs to the personal tenant. Defer only the
  * namespaced conversation to the exact Work key check. */
 export function homeTenantConstraint(url: URL) {
   const path = url.pathname.match(/^\/api\/conversations\/([^/]+)/)?.[1]
-  const destination = path && parseConversationKey(safeDecode(path))
-  if (destination) {
-    return undefined
-  }
+  if (path && access.deferTenant(safeDecode(path) ?? "")) return undefined
   return requestTenantID(url)
 }
 
 export async function browserSessionContext(env: Env, actor: AuthActor) {
-  if (actor.kind !== "session") return error("Browser session required.", 400)
+  if (!admitted(actor, false)) return error(controls.required)
   try {
     const { active, agentScope, agents } = await getAgentAccess(env, actor)
-    const binding = active && (active.tenantID === actor.binding?.tenantID && active.agentID === actor.binding.agentID
-      ? actor.binding : active)
+    const binding = home(active, actor) ? actor.binding : active
     return Response.json({
       user: { id: actor.userID, email: actor.email }, session: { id: actor.sessionID },
       binding, agents, agentScope,
@@ -33,24 +43,21 @@ export async function browserSessionContext(env: Env, actor: AuthActor) {
   } catch { return unavailable() }
 }
 
-export async function activeBrowserAgent(request: Request, env: Env, actor: Extract<AuthActor, { kind: "session" }>) {
+export async function activeBrowserAgent(request: Request, env: Env, actor: Browser) {
   try {
-    const sessionID = request.headers.get("x-aboiteau-session-id")
-    if (sessionID !== null && sessionID !== actor.sessionID) return error("Sign in again.", 401)
+    const sessionID = request.headers.get(controls.sessionHeader)
+    if (!access.current(sessionID !== null, sessionID !== null && sessionID === actor.sessionID)) return error(controls.signin)
     const selection = await getActiveAccess(env, actor)
-    const expected = request.headers.get("x-aboiteau-agent-scope") ?? "initial"
-    if (expected !== selection.agentScope || (expected !== "initial" && !sessionID)) {
-      return Response.json({ error: "Reload the active agent.", code: "agent_scope_changed" }, { status: 409, headers })
-    }
+    const expected = request.headers.get(controls.scopeHeader) ?? controls.initial
+    if (!access.scope(expected === selection.agentScope, expected === controls.initial, Boolean(sessionID))) return error(controls.reload)
     return selection
   } catch { return unavailable() }
 }
 
 export async function personalResultsAllowed(request: Request, env: Env, actor: AuthActor) {
-  if (actor.kind !== "session" || !actor.binding) return false
+  if (!admitted(actor, true)) return false
   const selected = await activeBrowserAgent(request, env, actor)
-  return !(selected instanceof Response) && selected.active?.tenantID === actor.binding.tenantID &&
-    selected.active.agentID === actor.binding.agentID
+  return !(selected instanceof Response) && home(selected.active, actor)
 }
 
 export function selectBrowserAgent(request: Request, env: Env, actor: AuthActor) {
