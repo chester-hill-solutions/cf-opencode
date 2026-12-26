@@ -1,0 +1,44 @@
+namespace aboiteau.backend
+
+priv fn interaction_action(id: str) -> str {
+    let .Some(doc) = ca_input_object(std.bytes.of_str(interaction_config())) else { return "" }
+    let .Some(buttons) = ca_opt_field(doc, "buttons") else { return "" }
+    ca_raw_json(ca_opt_field(buttons, id) ?? .Null)
+}
+
+test "Slack interaction accepts only exact button IDs" {
+    for id in ["", "constructor", "__proto__", "oc_perm_once ", "form_submit"] {
+        assert interaction_action(id) == "null"
+    }
+    assert interaction_action("oc_perm_once").contains("✓ Approved once.")
+    assert interaction_action("oc_perm_always").contains("✓ Always allow recorded.")
+    assert interaction_action("oc_perm_reject").contains("✓ Denied; the turn continues without it.")
+}
+
+test "Slack interaction scoped decisions and answers use the host label" {
+    assert interaction_action("oc_perm_inspect") == r#"{"path":"/permission","decision":"allow_repository_inspection"}"#
+    assert interaction_action("oc_perm_tools") == r#"{"path":"/permission","decision":"use_repository_tools"}"#
+    assert interaction_action("form_answer") == r#"{"path":"/form","cancel":false}"#
+    assert interaction_action("form_cancel") == r#"{"path":"/form","cancel":true,"confirmation":"✓ Question skipped."}"#
+}
+
+test "Slack interaction membership failures precede form details" {
+    assert interaction_gate("wrong_channel", true, false, false).contains("another channel")
+    assert interaction_gate("deny", true, false, false).contains("Only members")
+    assert interaction_gate("unverifiable", true, false, false).contains("Slack app scopes")
+    assert interaction_gate("", false, true, true).contains("Slack app scopes")
+}
+
+test "Slack interaction session details required only for allowed forms" {
+    assert interaction_gate("allow", true, true, false).contains("missing its session")
+    assert interaction_gate("allow", true, false, true).contains("\"log\":false")
+    assert interaction_gate("allow", true, true, true) == "null"
+    assert interaction_gate("allow", false, false, false) == "null"
+}
+
+test "Slack interaction config exposes only three known rejection reasons" {
+    let .Some(doc) = ca_input_object(std.bytes.of_str(interaction_config())) else { assert false; return }
+    let .Some(.Object { keys, values }) = ca_opt_field(doc, "errors") else { assert false; return }
+    assert keys.len() == 3 && values.len() == 3
+    assert keys[0] == CP_SLACK_STALE && keys[1] == CP_UNKNOWN_REQUEST && keys[2] == CP_UPGRADE_PENDING_ERROR
+}

@@ -5435,3 +5435,29 @@ Wasm: 18,057,715 bytes (+782), zero imports, SHA-256
 `d76e6debfca509bef29a93eda482e5ec03a4180d1e50da5c5338c0ab0a5f189b`.
 Blood check and lint passed, as did 1,427 Blood tests, 38 targeted Bun tests,
 typecheck and quality checks with unchanged baselines.
+
+### Slack interactivity
+
+`slack_interactivity.blood` supplies the button routes, confirmation templates,
+timeout, private feedback and exact rejection allowlist once at startup. It
+reuses the control-plane decision and error constants. The per-request gate
+receives only the existing Slack approval verdict and three booleans. Ownership
+and actor checks still precede membership lookup; membership failures precede
+form validation. The host retains credentials, opaque fields (including owned
+`undefined` answer fields), native parsing, coercion and UTF-16 slices, Slack
+escaping, HTTP, exceptions and telemetry. Only confirmed responses retire controls.
+
+A temporary Bun 1.4.4 harness compared `git show a7f01101:src/slack-interactivity.ts`
+against the migration with mocked ownership, access, fetch, dispatch and logging.
+All 896 ordered traces matched, including native errors, malformed actions,
+scoped decisions, missing fields, wrong channels, private rejection messages,
+update failures and block truncation. Median microseconds per form interaction
+(before → after, two warm-ups then seven alternating batches of 500, including
+fixture creation): accepted 22.48 → 25.99, ownership denied 2.21 → 2.65, unknown
+upstream error 16.72 → 26.18. These local timings exclude network latency.
+
+`build:blood` produced 18,064,967 bytes with zero imports, SHA-256
+`2a6b770b4ddd529c79808f16e9fcdb8f0d510e61a28107d1dca92c76515fdc71`.
+`check:blood` passed with zero lint findings; `test:blood` passed 1,429 tests
+(five new). Seven targeted Bun suites passed 60 tests. Typecheck and
+`check:quality` passed without baseline changes.

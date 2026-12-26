@@ -1,0 +1,35 @@
+namespace aboiteau.backend
+
+// Only presence flags and membership verdict cross the ABI.
+// Match upstream errors against this allowlist locally, without serializing them.
+priv fn interaction_config() -> str {
+    let errors = "{\"${CP_SLACK_STALE}\":\"This is a stale question or the channel changed. Use !answer to see the current question.\",\"${CP_UNKNOWN_REQUEST}\":\"This approval is no longer pending. Use !status to check the current run.\",\"${CP_UPGRADE_PENDING_ERROR}\":\"A runtime upgrade is pending. Resume it before answering this request.\"}"
+    let feedback = r#""unconfirmed":"Your response could not be confirmed. Use !status or !answer to check the current request before trying again.","tenant":"This response belongs to another agent.","updateFailed":"Your response was recorded, but I couldn't remove the old buttons. Don't submit it again.","unacknowledged":"Slack feedback was not acknowledged""#
+    let blocks = r#""timeout":5000,"answerPrefix":"✓ Answered: ","context":{"type":"context","elements":[{"type":"mrkdwn","text":""}]},"section":{"type":"section","text":{"type":"mrkdwn","text":""}}"#
+    let permissions = r#""oc_perm_once":{"path":"/permission","decision":"once","confirmation":"✓ Approved once."},"oc_perm_always":{"path":"/permission","decision":"always","confirmation":"✓ Always allow recorded."},"oc_perm_reject":{"path":"/permission","decision":"reject","confirmation":"✓ Denied; the turn continues without it."}"#
+    let scoped = "\"oc_perm_inspect\":{\"path\":\"/permission\",\"decision\":\"${CP_ALLOW_REPOSITORY_INSPECTION}\"},\"oc_perm_tools\":{\"path\":\"/permission\",\"decision\":\"${CP_USE_REPOSITORY_TOOLS}\"}"
+    let forms = r#""form_answer":{"path":"/form","cancel":false},"form_cancel":{"path":"/form","cancel":true,"confirmation":"✓ Question skipped."}"#
+    "{${blocks},${feedback},\"errors\":${errors},\"buttons\":{${permissions},${scoped},${forms}}}"
+}
+
+priv fn interaction_gate(verdict: str, form: bool, session: bool, channel: bool) -> str {
+    match verdict {
+        "wrong_channel" => r#"{"log":true,"text":"This response belongs to another channel."}"#,
+        "deny" => r#"{"log":true,"text":"Only members of this channel can answer this request."}"#,
+        "allow" if form && (!session || !channel) => r#"{"log":false,"text":"This question is missing its session details. Use !answer to see the current question."}"#,
+        "allow" => "null",
+        _ => r#"{"log":true,"text":"Couldn't verify channel membership; check the Slack app scopes."}"#,
+    }
+}
+
+@export("slack_interaction_plan")
+pub fn wasm_slack_interaction_plan(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(doc) = ca_input_object(input) else { return -2 }
+    let plan = match ca_field_string(doc, "step") ?? "" {
+        "config" => interaction_config(),
+        "gate" => interaction_gate(ca_field_string(doc, "verdict") ?? "", ca_truthy_field(doc, "form"),
+            ca_truthy_field(doc, "session"), ca_truthy_field(doc, "channel")),
+        _ => { return -2 }
+    }
+    write_text(plan, mut out)
+}
