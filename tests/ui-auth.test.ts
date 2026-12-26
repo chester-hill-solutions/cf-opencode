@@ -14,6 +14,7 @@ import {
   verifyEmail,
   type SessionState,
 } from "../web/shared/session"
+import { localDevelopmentOrigin } from "../src/auth-origins"
 import { authConfigRoute } from "../src/auth-config"
 import { homeSessionLink, readHomeSession } from "../web/home-session"
 
@@ -271,6 +272,15 @@ describe("public auth config", () => {
     for (const units of [31, 32]) {
       const secret = "🔑".repeat(15) + "x".repeat(units - 30)
       expect(await config({ ...ready, BETTER_AUTH_SECRET: secret })?.json()).toEqual({ slack: false, signup: units === 32 })
+    }
+  })
+
+  test("opts in only for canonical HTTP loopback hosts", () => {
+    for (const host of ["LOCALHOST", "127.1", "0x7f000001", "[::1]"]) {
+      expect(localDevelopmentOrigin(`http://${host}:3000`)).toBe(true)
+    }
+    for (const origin of ["https://localhost", "http://localhost.", "http://localhost@remote.test", "http://127.0.0.2", "invalid"]) {
+      expect(localDevelopmentOrigin(origin)).toBe(false)
     }
   })
 

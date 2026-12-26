@@ -6545,3 +6545,14 @@ Median
 µs per mocked call across 11 alternating warm batches of 200: original 411.87,
 Blood 413.92. No live provider or storage calls. Zero-import Wasm: 18,340,831
 bytes, SHA-256 `4d27f1c80de5de5a3bd709026e73ae27508a13fb711af9238b54fa6443fe8375`.
+
+### Authentication development origins
+
+`auth_local_origin` gates the HTTP development exception on the canonical
+hostname. The host retains WHATWG URL parsing, JS whitespace handling,
+explicit origin order and CHS strict validation. No raw URL, credentials,
+path or query cross the ABI.
+
+Against `3dcd1133`, 3,377 mock configurations matched on the local flag,
+environment reads, returned origins and exceptions. Seven warmed rounds of
+10,000 localhost checks in isolation measured 0.11 → 0.30 µs per call.

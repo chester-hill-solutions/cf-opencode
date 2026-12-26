@@ -11,3 +11,11 @@ pub fn auth_config_plans(mut out: [u8]) -> i32 {
 pub fn auth_config_length(units: f64) -> bool {
     !(units < 32.0)
 }
+
+/// WHATWG URL canonicalization happens before the host passes the hostname.
+@export("auth_local_origin")
+pub fn auth_local_origin(http: bool, hostname: [u8]) -> bool {
+    if !http { return false }
+    let .Some(host) = read_text(hostname) else { return false }
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1"
+}

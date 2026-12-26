@@ -184,6 +184,7 @@ export interface BloodExports extends ConversationTurnObservationWasmExports, Bu
   linear_retry_step(attempt: number, attempts: number): number
   linear_retry_delay(attempt: number, delayMs: number, useDefault: number): number
   auth_config_plans(out: number, length: number): number
+  auth_local_origin(http: number, hostname: number, length: number): number
   auth_config_length(units: number): number
   turn_retry_delay(attempt: number): number
   turn_retry_reason(message: number, messageLength: number, out: number, outLength: number): number
