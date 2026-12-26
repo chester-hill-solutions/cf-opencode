@@ -5445,3 +5445,24 @@ every single code point, every UTF-16 unit between text, 20,000 mixed strings,
 long inputs and non-strings. Median µs/call (three warmups, eleven alternating
 batches of 20,000): decomposed accented label with spaces 0.526 → 0.727,
 64 tree pictographs 1.604 → 2.547, lone surrogate rejection 0.022 → 0.024.
+
+### Agent name route
+
+`agent_name_route.blood` takes binding and ownership facts, the method and
+pathname, body shape and the changed-row count via `api-agent-name-route.ts`.
+Home selection takes precedence even when it matches the default. A separate
+unowned default allows only a read without suggestion discovery. The browser
+caller still checks delegated roles and the selection epoch. Session IDs,
+credentials, suggestion payloads and the previous label stay in the host.
+
+The host reuses tenancy validation and name normalization. It queries verified
+ownership before reading a body (4096 bytes, 5 seconds) and preserves the one
+conditional D1 update checking the previous name, owner and verified email.
+Blood selects errors including conflicts for any count other than one.
+
+A temporary Bun 1.4.4 differential against `47d15f2f` matched 3,852 cases
+(status, headers, response bytes, body consumption, SQL/binds and suggestion
+calls with mocked effects). Median µs/request before → after, three warmups
+then eleven alternating batches of 3,000: personal GET 2.28 → 2.33,
+rename 15.35 → 14.65, default GET 2.25 → 2.36, missing binding 2.15 → 2.32.
+These timings exclude live D1 and provider latency.
