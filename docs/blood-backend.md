@@ -5564,3 +5564,16 @@ and ordered SQL and Settings calls. Bun 1.4.4 median µs/call before → after
 session with three workspaces 57.52 → 43.94, team switch 110.15 → 140.02.
 These timings include mock construction and recording. They varied across
 runs under local load and exclude network and database latency.
+
+### Identity health
+
+`identity_step(step, yes)` consumes one boolean at a time. Start at 1
+(secret present). Positive results request the next observation in
+`IdentityStep`; 0 succeeds and negative codes select a public error through
+`identity_detail`. Each request keeps its own step across awaits.
+
+The host reads bindings lazily and uses `tenancyMode`, `authConfigured` and
+`signupEnabled`. An explicitly disabled signup still requires accounts.
+Blood requests the routing schema first and only requests the account schema
+after routing succeeds on an account deployment. SQL, secrets and exceptions
+stay on the host. The readiness endpoint retains its aggregate 200/503 status.
