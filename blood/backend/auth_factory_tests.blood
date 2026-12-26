@@ -1,0 +1,39 @@
+namespace aboiteau.backend
+
+test "auth factory first refusal and exact configuration messages" {
+    let out: [u8; 128] = [0; 128]
+    let n = wasm_auth_factory_required(0, 0, 0, mut out)
+    assert auth_result(out, n) == "TENANCY D1 binding is required for auth"
+    n = wasm_auth_factory_required(1, 0, 0, mut out)
+    assert auth_result(out, n) == "APP_ORIGIN is required for auth (https origin)"
+    n = wasm_auth_factory_required(1, 1, 0, mut out)
+    assert auth_result(out, n) == "BETTER_AUTH_SECRET is required for auth (at least 32 characters)"
+    assert wasm_auth_factory_required(1, 1, 1, mut out) == 0
+}
+
+test "auth factory recognizes both session names and defaults to limiting and closed signup" {
+    assert wasm_auth_factory_cookie(1, 0)
+    assert wasm_auth_factory_cookie(0, 1)
+    assert !wasm_auth_factory_cookie(0, 0)
+    assert wasm_auth_factory_limiter(0)
+    assert !wasm_auth_factory_limiter(1)
+    assert wasm_auth_factory_disable_signup(0)
+    assert !wasm_auth_factory_disable_signup(1)
+}
+
+test "auth factory static security options" {
+    try {
+        let out: [u8; 2048] = [0; 2048]
+        let n = wasm_auth_factory_defaults(mut out)
+        let config = std.json.Cursor.new(out[0..n.to_u64()])
+        let password = config.field("password")?
+        assert password.field("minPasswordLength")?.as_u64()? == 12
+        assert password.field("requireEmailVerification")?.as_bool()?
+        assert !password.field("autoSignIn")?.as_bool()?
+        assert password.field("revokeSessionsOnPasswordReset")?.as_bool()?
+        assert !config.field("session")?.field("cookieCache")?.field("enabled")?.as_bool()?
+        assert !config.field("production")?.field("allowInsecureLocalhostDevFallback")?.as_bool()?
+        assert config.field("ipHeader")?.as_str()? == "cf-connecting-ip"
+        assert config.field("limiter")?.field("customRules")?.field("/reset-password")?.field("max")?.as_u64()? == 5
+    } catch { std.json.Bad { .. } => { assert false } }
+}

@@ -1,0 +1,50 @@
+namespace aboiteau.backend
+
+test "Slack sign-in validation and redirect restrictions" {
+    assert signin_redirect(0, 1, 0, 0)
+    assert !signin_redirect(1, 1, 0, 0)
+    assert signin_redirect(0, 0, 1, 1)
+    assert !signin_redirect(0, 0, 1, 0)
+    assert !signin_config(1, 1, 0, 1)
+    assert !signin_profile(1, 1, 0, 1)
+    assert signin_status(std.bytes.of_str("exchange_failed")) == 502
+}
+
+test "Slack sign-in checks before and after irreversible consume" {
+    let out: [u8; 32] = [0; 32]
+    let n = signin_state(4097.0, -1, -1, -1, -1, mut out)
+    assert auth_result(out, n) == "state_malformed"
+    n = signin_state(4096.0, 1, 0, 0, 1, mut out)
+    assert auth_result(out, n) == "state_invalid"
+    n = signin_callback(1, 0, 0, mut out)
+    assert auth_result(out, n) == "redirect_mismatch"
+    n = signin_callback(1, 1, 1, mut out)
+    assert auth_result(out, n) == "consume"
+    n = signin_spent(0, 1, 0, -1, mut out)
+    assert auth_result(out, n) == "state_replayed"
+    n = signin_spent(1, 1, 0, -1, mut out)
+    assert auth_result(out, n) == "provider_error"
+    n = signin_user(1, 0, mut out)
+    assert auth_result(out, n) == "email_unverified"
+    n = signin_binding(1, 0, mut out)
+    assert auth_result(out, n) == "bindingFailed"
+}
+
+test "Slack sign-in route, setup, reservation and identity boundaries" {
+    let out: [u8; 32] = [0; 32]
+    let n = signin_route(0, 0, 0, 0, mut out)
+    assert auth_result(out, n) == "missing"
+    n = signin_setup(1, 0, 0, mut out)
+    assert auth_result(out, n) == "inert"
+    n = signin_start(1, 0, mut out)
+    assert auth_result(out, n) == "state_unavailable"
+    n = signin_start(1, 1, mut out)
+    assert auth_result(out, n) == "signAuthorize"
+    assert signin_selection(0, 0) == 0
+    assert signin_selection(1, 0) == 2
+    assert signin_identifier(0, 64.0, 1)
+    assert !signin_identifier(0, 65.0, 1)
+    assert !signin_identifier(1, 31.0, 1)
+    assert signin_identifier(1, 32.0, 1)
+    assert !signin_identifier(1, 129.0, 1)
+}

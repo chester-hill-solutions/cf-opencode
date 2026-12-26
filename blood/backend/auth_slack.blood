@@ -1,0 +1,135 @@
+namespace aboiteau.backend
+
+// Only structural facts enter the planner. In staged checks -1 means pending.
+@export("signin_route")
+pub fn signin_route(root: i32, start: i32, callback: i32, get: i32, mut out: [u8]) -> i32 {
+    let action = if root != 1 && start != 1 && callback != 1 { "missing" }
+        else if get != 1 { "method" }
+        else if callback == 1 { "callback" }
+        else { "start" }
+    write_text(action, mut out)
+}
+
+@export("signin_redirect")
+pub fn signin_redirect(fragment: i32, https: i32, http: i32, local: i32) -> bool {
+    fragment == 0 && (https == 1 || (http == 1 && local == 1))
+}
+
+@export("signin_config")
+pub fn signin_config(client: i32, redirect: i32, listed: i32, safe: i32) -> bool {
+    client == 1 && redirect == 1 && listed == 1 && safe == 1
+}
+
+@export("signin_setup")
+pub fn signin_setup(config: i32, client: i32, secret: i32, mut out: [u8]) -> i32 {
+    let action = if config != 1 || client == 0 { "inert" }
+        else if client == -1 { "vault" }
+        else if secret != 1 { "auth_unavailable" }
+        else { "ready" }
+    write_text(action, mut out)
+}
+
+@export("signin_identifier")
+pub fn signin_identifier(nonce: i32, length: f64, alphabet: i32) -> bool {
+    if alphabet != 1 { return false }
+    if nonce == 1 { return length >= 32.0 && length <= 128.0 }
+    length >= 1.0 && length <= 64.0
+}
+
+@export("signin_selection")
+pub fn signin_selection(requested: i32, listed: i32) -> i32 {
+    if requested == 0 { return 0 }
+    if listed == 1 { return 1 }
+    2
+}
+
+@export("signin_profile")
+pub fn signin_profile(team: i32, user: i32, email: i32, name: i32) -> bool {
+    team == 1 && user == 1 && email == 1 && name == 1
+}
+
+@export("signin_state")
+pub fn signin_state(length: f64, parts: i32, verified: i32, parsed: i32, expired: i32, mut out: [u8]) -> i32 {
+    let action = if length == 0.0 { "state_missing" }
+        else if length > 4096.0 || parts == 0 { "state_malformed" }
+        else if parts == -1 { "split" }
+        else if verified == -1 { "verify" }
+        else if verified != 1 { "state_invalid" }
+        else if parsed == -1 { "parse" }
+        else if parsed != 1 { "state_malformed" }
+        else if expired == 1 { "state_expired" }
+        else { "valid" }
+    write_text(action, mut out)
+}
+
+@export("signin_start")
+pub fn signin_start(allowed: i32, reserved: i32, mut out: [u8]) -> i32 {
+    let action = if allowed != 1 { "redirect_not_allowed" }
+        else if reserved == -1 { "reserve" }
+        else if reserved != 1 { "state_unavailable" }
+        else { "signAuthorize" }
+    write_text(action, mut out)
+}
+
+@export("signin_callback")
+pub fn signin_callback(allowed: i32, echoed: i32, bound: i32, mut out: [u8]) -> i32 {
+    let action = if allowed != 1 { "redirect_not_allowed" }
+        else if echoed != 1 { "redirect_mismatch" }
+        else if bound == -1 { "cookie" }
+        else if bound != 1 { "state_mismatch" }
+        else { "consume" }
+    write_text(action, mut out)
+}
+
+// 0 replay, 1 spent, 2 storage exception. Even provider refusal spends state.
+@export("signin_spent")
+pub fn signin_spent(consumed: i32, provider_error: i32, code: i32, exchanged: i32, mut out: [u8]) -> i32 {
+    let action = if consumed == 0 { "state_replayed" }
+        else if consumed != 1 { "state_unavailable" }
+        else if provider_error == 1 { "provider_error" }
+        else if code != 1 { "code_missing" }
+        else if exchanged == -1 { "exchange" }
+        else if exchanged != 1 { "exchange_failed" }
+        else { "tenant" }
+    write_text(action, mut out)
+}
+
+@export("signin_tenant")
+pub fn signin_tenant(found: i32, mut out: [u8]) -> i32 {
+    let action = if found == -1 { "tenancy_unavailable" }
+        else if found != 1 { "team_unknown" }
+        else { "lookup" }
+    write_text(action, mut out)
+}
+
+@export("signin_user")
+pub fn signin_user(existing: i32, verified: i32, mut out: [u8]) -> i32 {
+    let action = if verified != 1 { "email_unverified" }
+        else if existing == 1 { "session" }
+        else { "create" }
+    write_text(action, mut out)
+}
+
+@export("signin_binding")
+pub fn signin_binding(agent: i32, written: i32, mut out: [u8]) -> i32 {
+    let action = if agent != 1 || written == 0 { "bindingFailed" }
+        else if written == -1 { "write" }
+        else { "done" }
+    write_text(action, mut out)
+}
+
+@export("signin_status")
+pub fn signin_status(reason: [u8]) -> i32 {
+    let name = read_text(reason) ?? ""
+    match name {
+        "missing" => 404
+        "method" => 405
+        "inert" => 501
+        "signAuthorize" => 302
+        "signedIn" => 303
+        "auth_unavailable" | "state_unavailable" | "tenancy_unavailable" | "session_failed" => 503
+        "exchange_failed" => 502
+        "team_unknown" | "email_unverified" => 403
+        _ => 400
+    }
+}

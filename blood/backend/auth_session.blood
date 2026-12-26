@@ -1,0 +1,176 @@
+namespace aboiteau.backend
+
+// No cookies, session IDs, credentials or signatures cross this boundary.
+@export("auth_errors")
+pub fn wasm_auth_errors(mut out: [u8]) -> i32 {
+    write_text(r#"{
+        "missing":{"status":404,"error":"not found"},
+        "badID":{"status":400,"error":"invalid session id"},
+        "invalid":{"status":400,"error":"invalid binding"},
+        "postOnly":{"status":405,"error":"method not allowed","allow":"POST"},
+        "readWrite":{"status":405,"error":"method not allowed","allow":"GET, PUT"},
+        "tokens":{"status":503,"error":"API_TOKEN is not configured"},
+        "unauthorized":{"status":401,"error":"unauthorized"},
+        "config":{"status":503,"error":"auth is not configured"},
+        "expired":{"status":401,"error":"session expired"},
+        "absolute":{"status":401,"error":"session absolute"},
+        "idle":{"status":401,"error":"session idle"},
+        "unavailable":{"status":503,"error":"session binding is unavailable"},
+        "revoked":{"status":401,"error":"session revoked"},
+        "user":{"status":403,"error":"session binding user mismatch"},
+        "unbound":{"status":403,"error":"session is not bound to a tenant"},
+        "tenant":{"status":403,"error":"session is bound to another tenant"},
+        "origin":{"status":403,"error":"cross-origin request refused"},
+        "secret":{"status":503,"error":"auth secret is not configured"},
+        "csrf":{"status":403,"error":"invalid csrf token"}
+    }"#, mut out)
+}
+
+@export("auth_user")
+pub fn wasm_auth_user(user: [u8]) -> bool {
+    if user.len() == 0 || user.len() > 256 { return false }
+    for c in user {
+        if !is_ascii_word_char(c) && c != '.' && c != ':' && c != '@' && c != '-' { return false }
+    }
+    true
+}
+
+@export("auth_timestamp")
+pub fn wasm_auth_timestamp(value: f64) -> bool {
+    value > 0.0 && review_summary_is_safe_integer(value)
+}
+
+@export("auth_identity")
+pub fn wasm_auth_identity(session: i32, user: i32, email_length: f64) -> bool {
+    session == 1 && user == 1 && email_length > 0.0
+}
+
+// 0 absent, 1 explicit null, 2 valid, 3 malformed. Only PUT inherits.
+@export("auth_binding")
+pub fn wasm_auth_binding(put: i32, session: i32, tenant: i32, agent: i32, user: i32,
+                         team: i32, created: i32, revoked: i32) -> bool {
+    let minimum: i32 = if put == 1 { 0 } else { 1 }
+    session == 1 && tenant == 1 && agent == 1 && user == 1 &&
+        team >= minimum && team <= 2 && revoked >= minimum && revoked <= 2 &&
+        (put == 1 || created == 1)
+}
+
+@export("auth_path")
+pub fn wasm_auth_path(id: i32, action: i32, revoke: i32, extra: i32) -> bool {
+    id == 1 && extra == 0 && (action == 0 || revoke == 1)
+}
+
+@export("auth_route")
+pub fn wasm_auth_route(valid: i32, revoke: i32, method: [u8], mut out: [u8]) -> i32 {
+    let verb = read_text(method) ?? ""
+    let plan = if valid != 1 { "badID" }
+        else if revoke == 1 { if verb == "POST" { "revoke" } else { "postOnly" } }
+        else if verb == "GET" { "read" }
+        else if verb == "PUT" { "write" }
+        else { "readWrite" }
+    write_text(plan, mut out)
+}
+
+@export("auth_owner")
+pub fn wasm_auth_owner(count: f64) -> bool {
+    count == 1.0
+}
+
+@export("auth_window")
+pub fn wasm_auth_window(now: f64, expires: f64, created: f64, updated: f64, absolute: f64, idle: f64) -> i32 {
+    if now >= expires { return 1 }
+    if now - created >= absolute { return 2 }
+    if now - updated >= idle { return 3 }
+    0
+}
+
+@export("auth_start")
+pub fn wasm_auth_start(header: i32, cookie: i32, mut out: [u8]) -> i32 {
+    let plan = if header == 1 { "bearer" }
+        else if cookie == -1 { "cookie" }
+        else if cookie == 1 { "read" }
+        else { "unauthorized" }
+    write_text(plan, mut out)
+}
+
+// -1 unchecked, 0 unconfigured, 1 mismatch, 2 match.
+@export("auth_bearer")
+pub fn wasm_auth_bearer(api: i32, mcp: i32, mut out: [u8]) -> i32 {
+    let plan = if api == 2 { "api" }
+        else if mcp == -1 { "checkMcp" }
+        else if mcp == 2 { "mcp" }
+        else if api == 0 && mcp == 0 { "tokens" }
+        else { "unauthorized" }
+    write_text(plan, mut out)
+}
+
+@export("auth_bound")
+pub fn wasm_auth_bound(found: i32, revoked: i32, same_user: i32, scoped: i32, same_tenant: i32, mut out: [u8]) -> i32 {
+    let plan = if revoked == 1 { "revoked" }
+        else if found == 1 && same_user != 1 { "user" }
+        else if scoped == 1 && found != 1 { "unbound" }
+        else if scoped == 1 && same_tenant != 1 { "tenant" }
+        else { "method" }
+    write_text(plan, mut out)
+}
+
+@export("auth_safe")
+pub fn wasm_auth_safe(method: [u8]) -> bool {
+    let verb = read_text(method) ?? ""
+    verb == "GET" || verb == "HEAD" || verb == "OPTIONS"
+}
+
+@export("auth_csrf")
+pub fn wasm_auth_csrf(trusted: i32, configured: i32, matches: i32, mut out: [u8]) -> i32 {
+    let plan = if trusted != 1 { "origin" }
+        else if configured == -1 { "checkSecret" }
+        else if configured != 1 { "secret" }
+        else if matches == -1 { "sign" }
+        else if matches == 1 { "allow" }
+        else { "csrf" }
+    write_text(plan, mut out)
+}
+
+@export("auth_tenant_source")
+pub fn wasm_auth_tenant_source(api: i32, tenants: i32, conversations: i32) -> i32 {
+    if api != 1 { return 0 }
+    if tenants == 1 { return 1 }
+    if conversations == 1 { return 2 }
+    3
+}
+
+@export("auth_tenant")
+pub fn wasm_auth_tenant(value: [u8]) -> bool {
+    valid_tenant_id_text(read_text(value) ?? "")
+}
+
+// Return a projection mask for a validated PUT. Only omitted fields can
+// inherit, so explicit null can clear even a prior revocation.
+@export("auth_inherit")
+pub fn wasm_auth_inherit(existing: i32, team_missing: i32, revoked_missing: i32) -> i32 {
+    if existing != 1 { return 0 }
+    let fields: i32 = 1
+    if team_missing == 1 { fields += 2 }
+    if revoked_missing == 1 { fields += 4 }
+    fields
+}
+
+@export("auth_first")
+pub fn wasm_auth_first(present: [u8]) -> i32 {
+    for i in 0..present.len() {
+        if present[i] == 1 { return i.to_i32() }
+    }
+    -1
+}
+
+@export("auth_read")
+pub fn wasm_auth_read(config_error: i32, found: i32, issue: i32, mut out: [u8]) -> i32 {
+    let plan = if config_error == 1 { "config" }
+        else if found != 1 { "unauthorized" }
+        else if issue == 1 { "expired" }
+        else if issue == 2 { "absolute" }
+        else if issue == 3 { "idle" }
+        else if issue == 0 { "resolve" }
+        else { "unauthorized" }
+    write_text(plan, mut out)
+}

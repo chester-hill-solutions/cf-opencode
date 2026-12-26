@@ -6314,3 +6314,73 @@ median µs/call before → after: create 6.58 → 7.02, existing 2.82 → 2.78,
 repair 5.32 → 6.37. These are medians of three runs with three warmups and
 21 alternating batches of 300 calls each. Mock timings varied with load and
 exclude D1 latency.
+
+### Browser sessions and tenant bindings
+
+`auth_session.blood` and `src/blood/api-auth-session.ts` validate identities
+and binding fields, plan Settings routes and PUT inheritance, select the
+first binding in tenant order, and enforce expiry, absolute and idle limits.
+Bearer checks stop at the first match. Cookie requests resolve revocation,
+user and tenant before checking the method, origin, secret and CSRF match.
+A binding lookup exception closes access with 503. Blood names the next
+effect and supplies the denial statuses, messages and Allow headers.
+
+`src/auth-session.ts` keeps session IDs and their format check, raw headers,
+credentials, HMAC inputs and outputs, timing-safe comparisons, Better Auth,
+SQL, Settings I/O and HTTP responses on the host. The ABI passes presence
+and match flags, public identity fields, method and numeric dates. Missing
+dates use NaN. PUT distinguishes omission (inherit) from null (clear).
+
+Against `e5c56e50`, 19,360 mocked Bun comparisons matched, including response
+bytes, header and environment reads, storage effects and native errors.
+Median µs/call over 11 alternating warm batches of 5,000 (original → port):
+session window 0.020 → 0.048, stored binding 0.484 → 0.380, API bearer
+0.278 → 0.560. These measurements exclude network and storage latency.
+Zero-import Wasm: 18,289,934 bytes, SHA-256
+`d288c8c389b5174045425f7c3e8102139ef22cb5d56ffa43681770cbb8d584db`.
+
+### Slack OpenID Connect sign-in
+
+`auth_slack.blood` plans route and method precedence, redirect and profile
+validation, nonce reservation, callback checks, consumption, exchange, tenant
+lookup, user resolution and session binding. `src/blood/api-auth-slack.ts`
+passes flags, lengths and public status labels. A pending check uses `-1`;
+the consume outcome distinguishes replay, success and storage failure.
+
+`src/auth-slack.ts` keeps URL and cookie parsing, private field matching,
+Web Crypto, vault access, Better Auth, SQL, HTTP, exceptions and audit data
+on the host. The callback verifies the signature before parsing the payload,
+then checks expiry, redirects and browser binding before consuming. Provider
+errors and missing codes spend the nonce. Binding failure is audited before
+sign-in success and does not invalidate the session.
+
+Against `ac3152f4`, 1,100 mocked Bun comparisons matched, including two
+requests per route case, effect and audit order, response bodies, headers
+(random state nonce normalized) and thrown errors. Median µs/call across
+11 alternating warm batches of 10,000 (original → port): configuration
+0.715 → 0.925, identity 0.117 → 0.115. No external services were contacted.
+Zero-import Wasm: 18,296,053 bytes, SHA-256
+`1ae2e81cf7259d3be627c272fd5d03256b9ef4d20828ea5ceec3069af1e5070c`.
+
+### Better Auth factory
+
+`auth_factory.blood` supplies the session, cookie, password, verification,
+limiter and hardening settings. It selects the first missing binding error
+(TENANCY, APP_ORIGIN, BETTER_AUTH_SECRET), accepts either session cookie
+name and translates the signup and limiter flags into Better Auth options.
+`src/blood/api-auth-factory.ts` decodes the static defaults once. Its Wasm
+calls take only presence or match flags and output buffers.
+
+`src/auth.ts` builds fresh options and hooks per call. It retains native
+`AuthConfigError`, HTTP parsing, URL normalization and trusted-origin
+matching, CHS validation and hardening, Drizzle, Better Auth, mail and logs.
+`signupEnabled` in `src/auth-config.ts` remains the source of signup eligibility.
+The factory ABI receives no cookies, credentials, user data or origins.
+
+Against `e079b2d0`, 3,289 Bun comparisons matched, covering configuration
+and getter failures, option order, callback effects, cookies and origins.
+Drizzle, Better Auth, mail and logs were mocked; CHS validation ran locally.
+Median µs/call over 11 alternating warm batches of 10,000 (original → port):
+factory 2.673 → 4.312, cookie detection 0.132 → 0.125. These measurements
+exclude real provider setup and I/O. Zero-import Wasm: 18,298,615 bytes,
+SHA-256 `e4da38ea1cec47375714f6d6dd6d972845b0a2de19d6c25590b2aac984d9cb9f`.

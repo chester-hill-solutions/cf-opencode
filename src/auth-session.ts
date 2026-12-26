@@ -25,7 +25,9 @@ import {
   isTrustedAuthOrigin,
   type AuthEnv,
 } from "./auth"
-import { bearerAuthorized, bytesToHex, constantTimeEqual } from "./control-auth"
+import { Buffer } from "node:buffer"
+import { timingSafeEqual } from "node:crypto"
+import { authSession as policy, type AuthFailure } from "./blood/api-auth-session"
 import type { Env } from "./env"
 import { parseObjectJson } from "./http-json"
 import { parseConversationKey, validTenantID, type AgentRef, type TenancyDatabase } from "./tenancy"
@@ -36,33 +38,11 @@ export const SESSION_ABSOLUTE_MS = SESSION_ABSOLUTE_SECONDS * 1000
 /** Idle window in milliseconds. */
 export const SESSION_IDLE_MS = SESSION_IDLE_SECONDS * 1000
 
-// ── Small validators ──────────────────────────────────────────────
-
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined
-}
-
-function matching(value: unknown, pattern: RegExp): string | undefined {
-  return typeof value === "string" && pattern.test(value) ? value : undefined
-}
-
-function tenantIDValue(value: unknown): string | undefined {
-  return typeof value === "string" && validTenantID(value) ? value : undefined
-}
-
-function timestampValue(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
-}
-
 // ── Tenant binding records ─────────────────────────────────────────
 
 /** Storage prefix in a tenant default agent's Settings DO. */
 export const AUTH_BINDING_PREFIX = "auth-binding:"
 const AUTH_BINDING_PATH = "/auth-binding/"
-
-const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
-const USER_ID_PATTERN = /^[A-Za-z0-9_.:@-]{1,256}$/
-const SLACK_TEAM_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 
 /** One session bound to a tenant/agent/Slack team. Revocation is a field. */
 export interface AuthBinding {
@@ -75,154 +55,67 @@ export interface AuthBinding {
   revokedAt: number | null
 }
 
-function slackTeamValue(value: unknown): string | null | undefined {
-  if (value === null) return null
-  return matching(value, SLACK_TEAM_PATTERN)
-}
-
-function revokedAtValue(value: unknown): number | null | undefined {
-  if (value === null) return null
-  return timestampValue(value)
-}
-
-function objectRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
-}
-
 /** Validate a stored binding; malformed records are treated as absent. */
 export function parseAuthBinding(value: unknown): AuthBinding | null {
-  const record = objectRecord(value)
-  if (!record) return null
-  const sessionID = matching(record.sessionID, SESSION_ID_PATTERN)
-  const tenantID = tenantIDValue(record.tenantID)
-  const agentID = tenantIDValue(record.agentID)
-  const slackTeamID = slackTeamValue(record.slackTeamID)
-  const userID = matching(record.userID, USER_ID_PATTERN)
-  const createdAt = timestampValue(record.createdAt)
-  const revokedAt = revokedAtValue(record.revokedAt)
-  if (!sessionID || !tenantID) return null
-  if (!agentID || slackTeamID === undefined) return null
-  if (!userID || !createdAt) return null
-  if (revokedAt === undefined) return null
-  return { sessionID, tenantID, agentID, slackTeamID, userID, createdAt, revokedAt }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  const { sessionID, tenantID, agentID, slackTeamID, userID, createdAt, revokedAt } = value as Record<string, unknown>
+  const record = { sessionID, tenantID, agentID, slackTeamID, userID, createdAt, revokedAt }
+  return policy.binding(record, false) ? record as AuthBinding : null
 }
 
-function slackTeamInput(value: unknown, existing: AuthBinding | null): string | null | undefined {
-  return value === undefined ? existing?.slackTeamID ?? null : slackTeamValue(value)
-}
-
-function revokedAtInput(value: unknown, existing: AuthBinding | null): number | null | undefined {
-  return value === undefined ? existing?.revokedAt ?? null : revokedAtValue(value)
-}
-
-function bindingInput(
-  sessionID: string,
-  value: Record<string, unknown>,
-  existing: AuthBinding | null,
-): AuthBinding | null {
-  const tenantID = tenantIDValue(value.tenantID)
-  const agentID = tenantIDValue(value.agentID)
-  const userID = matching(value.userID, USER_ID_PATTERN)
-  if (!tenantID || !agentID || !userID) return null
-  const slackTeamID = slackTeamInput(value.slackTeamID, existing)
-  const revokedAt = revokedAtInput(value.revokedAt, existing)
-  if (slackTeamID === undefined || revokedAt === undefined) return null
+function bindingInput(sessionID: string, value: Record<string, unknown>, existing: AuthBinding | null): AuthBinding | null {
+  const { tenantID, agentID, userID, slackTeamID, revokedAt } = value
+  if (!policy.binding({ sessionID, tenantID, agentID, userID, slackTeamID, revokedAt }, true)) return null
+  const inherit = policy.inherit(Boolean(existing), slackTeamID === undefined, revokedAt === undefined)
   return {
-    sessionID,
-    tenantID,
-    agentID,
-    slackTeamID,
+    sessionID, tenantID, agentID,
+    slackTeamID: inherit.team ? existing?.slackTeamID : slackTeamID ?? null,
     userID,
-    createdAt: existing?.createdAt ?? Date.now(),
-    revokedAt,
-  }
+    createdAt: inherit.created ? existing?.createdAt : Date.now(),
+    revokedAt: inherit.revoked ? existing?.revokedAt : revokedAt ?? null,
+  } as AuthBinding
 }
 
-interface BindingTarget {
-  sessionID: string
-  action?: "revoke"
+function deny(reason: AuthFailure): Response {
+  const { status, error, allow } = policy.errors[reason]
+  return Response.json({ error }, { status, headers: allow ? { allow } : undefined })
 }
 
-function invalidBindingPath(): Response {
-  return Response.json({ error: "not found" }, { status: 404 })
+async function putBinding(storage: DurableObjectStorage, key: string, request: Request, sessionID: string): Promise<Response> {
+  const parsed = await parseObjectJson(request)
+  if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
+  const binding = bindingInput(sessionID, parsed.value, parseAuthBinding(await storage.get<unknown>(key)))
+  if (!binding) return deny("invalid")
+  await storage.put(key, binding)
+  return Response.json({ binding })
 }
 
-/** Decode /auth-binding/:sessionID[/revoke], or undefined for another path. */
-function bindingTarget(url: URL): BindingTarget | Response | undefined {
-  if (!url.pathname.startsWith(AUTH_BINDING_PATH)) return undefined
-  const [rawID, action, extra] = url.pathname.slice(AUTH_BINDING_PATH.length).split("/")
-  if (!rawID || extra !== undefined || (action !== undefined && action !== "revoke")) {
-    return invalidBindingPath()
-  }
-  let sessionID: string
-  try {
-    sessionID = decodeURIComponent(rawID)
-  } catch {
-    return Response.json({ error: "invalid session id" }, { status: 400 })
-  }
-  if (!SESSION_ID_PATTERN.test(sessionID)) return Response.json({ error: "invalid session id" }, { status: 400 })
-  return action === "revoke" ? { sessionID, action } : { sessionID }
-}
-
-async function revokeBindingRoute(
-  storage: DurableObjectStorage,
-  request: Request,
-  sessionID: string,
-): Promise<Response> {
-  if (request.method !== "POST") {
-    return Response.json({ error: "method not allowed" }, { status: 405, headers: { allow: "POST" } })
-  }
-  const key = `${AUTH_BINDING_PREFIX}${sessionID}`
-  const existing = parseAuthBinding(await storage.get<unknown>(key))
-  if (!existing) return Response.json({ error: "not found" }, { status: 404 })
-  const revoked: AuthBinding = { ...existing, revokedAt: existing.revokedAt ?? Date.now() }
-  await storage.put(key, revoked)
-  return Response.json({ binding: revoked })
-}
-
-async function readWriteBindingRoute(
-  storage: DurableObjectStorage,
-  request: Request,
-  sessionID: string,
-): Promise<Response> {
-  const key = `${AUTH_BINDING_PREFIX}${sessionID}`
-  if (request.method === "GET") {
-    const binding = parseAuthBinding(await storage.get<unknown>(key))
-    return binding
-      ? Response.json({ binding })
-      : Response.json({ error: "not found" }, { status: 404 })
-  }
-  if (request.method === "PUT") {
-    const parsed = await parseObjectJson(request)
-    if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
-    const binding = bindingInput(sessionID, parsed.value, parseAuthBinding(await storage.get<unknown>(key)))
-    if (!binding) return Response.json({ error: "invalid binding" }, { status: 400 })
-    await storage.put(key, binding)
-    return Response.json({ binding })
-  }
-  return Response.json({ error: "method not allowed" }, { status: 405, headers: { allow: "GET, PUT" } })
-}
-
-/**
- * Settings DO route for the binding record:
- *   GET    /auth-binding/:sessionID
- *   PUT    /auth-binding/:sessionID
- *   POST   /auth-binding/:sessionID/revoke
- * Returns undefined for any other path so Settings keeps its own table.
- */
+/** Settings DO binding route. Other paths fall through to Settings. */
 export async function authBindingRoute(
   storage: DurableObjectStorage,
   request: Request,
   url: URL,
 ): Promise<Response | undefined> {
-  const target = bindingTarget(url)
-  if (target === undefined) return undefined
-  if (target instanceof Response) return target
-  return target.action === "revoke"
-    ? revokeBindingRoute(storage, request, target.sessionID)
-    : readWriteBindingRoute(storage, request, target.sessionID)
+  if (!url.pathname.startsWith(AUTH_BINDING_PATH)) return undefined
+  const [rawID = "", action, extra] = url.pathname.slice(AUTH_BINDING_PATH.length).split("/")
+  if (!policy.path(rawID, action, extra)) return deny("missing")
+  const sessionID = safeDecodeSegment(rawID) ?? ""
+  const valid = policy.validID(sessionID)
+  const plan = policy.route(valid, action === "revoke", valid ? request.method : "")
+  const key = `${AUTH_BINDING_PREFIX}${sessionID}`
+  if (plan === "write") return putBinding(storage, key, request, sessionID)
+  if (plan !== "read" && plan !== "revoke") return deny(plan)
+  return storedBinding(storage, key, plan)
+}
+
+async function storedBinding(storage: DurableObjectStorage, key: string, plan: "read" | "revoke"): Promise<Response> {
+  const binding = parseAuthBinding(await storage.get<unknown>(key))
+  if (!binding) return deny("missing")
+  if (plan === "revoke") {
+    binding.revokedAt ??= Date.now()
+    await storage.put(key, binding)
+  }
+  return Response.json({ binding })
 }
 
 /** Route-table fallback: always a response, so the caller adds no branch. */
@@ -241,7 +134,7 @@ export async function readAuthBinding(
   agent: AgentRef,
   sessionID: string,
 ): Promise<AuthBinding | null> {
-  if (!SESSION_ID_PATTERN.test(sessionID)) return null
+  if (!policy.validID(sessionID)) return null
   const response = await env.SETTINGS.getByName(agentSettingsName(agent)).fetch(
     `https://settings${AUTH_BINDING_PATH}${encodeURIComponent(sessionID)}`,
   )
@@ -325,9 +218,9 @@ export async function ensureSessionBinding(
   env: AuthEnv,
   session: { id: string; userId: string },
 ): Promise<AuthBinding | null> {
-  if (!env.TENANCY || !SESSION_ID_PATTERN.test(session.id)) return null
+  if (!env.TENANCY || !policy.validID(session.id)) return null
   const tenants = await tenantsOwnedBy(env.TENANCY, session.userId)
-  if (tenants.length !== 1) return null
+  if (!policy.owner(tenants.length)) return null
   const tenant = tenants[0]
   if (!tenant) return null
   const agentID = await defaultAgentID(env.TENANCY, tenant.id)
@@ -368,7 +261,7 @@ export async function resolveSessionBinding(
   const candidates = await Promise.all(
     tenants.map((tenant) => bindingForTenant(env.TENANCY as TenancyDatabase, env, tenant.id, sessionID)),
   )
-  return candidates.find((candidate) => candidate !== null) ?? null
+  return policy.first(candidates)
 }
 
 // ── Browser session ───────────────────────────────────────────────
@@ -420,14 +313,14 @@ function sessionFromPayload(payload: AuthPayload | null): BrowserSession | undef
   const session = payload.session ?? undefined
   const user = payload.user ?? undefined
   if (!session || !user) return undefined
-  const id = matching(session.id, SESSION_ID_PATTERN)
-  const userID = matching(user.id, USER_ID_PATTERN)
-  const email = nonEmptyString(user.email)
-  if (!id || !userID || !email) return undefined
+  const id = session.id
+  const userID = user.id
+  const email = user.email
+  if (!policy.identity(id, userID, email)) return undefined
   return {
-    id,
-    userID,
-    email,
+    id: id as string,
+    userID: userID as string,
+    email: email as string,
     createdAt: epochMs(session.createdAt),
     updatedAt: epochMs(session.updatedAt),
     expiresAt: epochMs(session.expiresAt),
@@ -456,10 +349,7 @@ export function sessionWindowIssue(
   session: Pick<BrowserSession, "createdAt" | "updatedAt" | "expiresAt">,
   now = Date.now(),
 ): SessionWindowIssue | undefined {
-  if (session.expiresAt !== undefined && now >= session.expiresAt) return "expired"
-  if (session.createdAt !== undefined && now - session.createdAt >= SESSION_ABSOLUTE_MS) return "absolute"
-  if (session.updatedAt !== undefined && now - session.updatedAt >= SESSION_IDLE_MS) return "idle"
-  return undefined
+  return policy.issue(policy.window(now, session, SESSION_ABSOLUTE_MS, SESSION_IDLE_MS))
 }
 
 // ── CSRF ──────────────────────────────────────────────────────────
@@ -473,7 +363,7 @@ async function hmacHex(secret: string, message: string): Promise<string> {
     ["sign"],
   )
   const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message))
-  return bytesToHex(new Uint8Array(signature))
+  return Buffer.from(signature).toString("hex")
 }
 
 /** Session-derived CSRF token: HMAC-SHA256(secret, "csrf:" + session id). */
@@ -493,8 +383,6 @@ export function sessionCSRFTokenFor(
 
 // ── Request authorization ─────────────────────────────────────────
 
-const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"])
-
 export type ApiAuthEnv = AuthEnv & Pick<Env, "API_TOKEN" | "MCP_TOKEN">
 
 export type AuthActor =
@@ -511,60 +399,37 @@ export type AuthActor =
 
 export type AuthOutcome = { ok: true; actor: AuthActor } | { ok: false; response: Response }
 
-const deny = (status: number, error: string): Response => Response.json({ error }, { status })
+// The shared control-auth adapter passes its operands into Wasm. Keep
+// credentials on the host and give session policy only the match result.
+function equalSecret(a: string, b: string): boolean {
+  const left = Buffer.from(a)
+  const right = Buffer.from(b)
+  return left.length === right.length && timingSafeEqual(left, right)
+}
+
+function credential(header: string, token: string | undefined): 0 | 1 | 2 {
+  if (!token) return 0
+  return equalSecret(header, `Bearer ${token}`) ? 2 : 1
+}
 
 function bearerOutcome(authorization: string, env: Pick<Env, "API_TOKEN" | "MCP_TOKEN">): AuthOutcome {
-  if (!env.API_TOKEN && !env.MCP_TOKEN) {
-    return { ok: false, response: deny(503, "API_TOKEN is not configured") }
-  }
-  if (env.API_TOKEN && bearerAuthorized(authorization, env.API_TOKEN)) {
-    return { ok: true, actor: { kind: "bearer", token: "api" } }
-  }
-  if (env.MCP_TOKEN && bearerAuthorized(authorization, env.MCP_TOKEN)) {
-    return { ok: true, actor: { kind: "bearer", token: "mcp" } }
-  }
-  return { ok: false, response: deny(401, "unauthorized") }
+  // Match the config probe before either comparison; a configured API
+  // token short-circuits the MCP lookup until the API comparison fails.
+  const configured = Boolean(env.API_TOKEN || env.MCP_TOKEN)
+  const api = configured && env.API_TOKEN ? credential(authorization, env.API_TOKEN) : 0
+  let plan = policy.bearer(api, configured ? -1 : 0)
+  if (plan === "checkMcp") plan = policy.bearer(api, env.MCP_TOKEN ? credential(authorization, env.MCP_TOKEN) : 0)
+  if (plan === "api" || plan === "mcp") return { ok: true, actor: { kind: "bearer", token: plan } }
+  return { ok: false, response: deny(plan === "checkMcp" ? "unauthorized" : plan) }
 }
 
 async function csrfFailure(request: Request, env: ApiAuthEnv, sessionID: string): Promise<Response | undefined> {
-  if (!isTrustedAuthOrigin(env, request.headers.get("origin"))) {
-    return deny(403, "cross-origin request refused")
-  }
-  if (!env.BETTER_AUTH_SECRET) return deny(503, "auth secret is not configured")
+  const trusted = isTrustedAuthOrigin(env, request.headers.get("origin"))
+  if (policy.csrf(trusted) !== "checkSecret") return deny("origin")
+  if (policy.csrf(trusted, Number(Boolean(env.BETTER_AUTH_SECRET))) !== "sign") return deny("secret")
   const presented = request.headers.get("x-csrf-token") ?? ""
-  const expected = await sessionCSRFToken(env.BETTER_AUTH_SECRET, sessionID, request.headers.get("x-aboiteau-agent-scope") ?? "initial")
-  return constantTimeEqual(presented, expected) ? undefined : deny(403, "invalid csrf token")
-}
-
-type ResolvedBinding = Awaited<ReturnType<typeof resolveSessionBinding>>
-
-async function safeResolveBinding(
-  env: Pick<AuthEnv, "TENANCY" | "SETTINGS">,
-  session: BrowserSession,
-): Promise<{ resolved: ResolvedBinding } | { response: Response }> {
-  try {
-    return { resolved: await resolveSessionBinding(env, session.userID, session.id) }
-  } catch {
-    // The binding store is the revocation surface: unavailable means closed.
-    return { response: deny(503, "session binding is unavailable") }
-  }
-}
-
-function checkBinding(
-  resolved: ResolvedBinding,
-  session: BrowserSession,
-  tenantID: string | undefined,
-): { binding: AuthBinding | null } | { response: Response } {
-  if (resolved?.binding.revokedAt) return { response: deny(401, "session revoked") }
-  if (resolved && resolved.binding.userID !== session.userID) {
-    return { response: deny(403, "session binding user mismatch") }
-  }
-  if (tenantID === undefined) return { binding: resolved?.binding ?? null }
-  if (!resolved) return { response: deny(403, "session is not bound to a tenant") }
-  if (resolved.binding.tenantID !== tenantID) {
-    return { response: deny(403, "session is bound to another tenant") }
-  }
-  return { binding: resolved.binding }
+  const expected = await sessionCSRFToken(env.BETTER_AUTH_SECRET as string, sessionID, request.headers.get("x-aboiteau-agent-scope") ?? "initial")
+  return policy.csrf(trusted, 1, Number(equalSecret(presented, expected))) === "allow" ? undefined : deny("csrf")
 }
 
 async function bindingOutcome(
@@ -572,9 +437,14 @@ async function bindingOutcome(
   session: BrowserSession,
   tenantID: string | undefined,
 ): Promise<{ binding: AuthBinding | null } | { response: Response }> {
-  const resolved = await safeResolveBinding(env, session)
-  if ("response" in resolved) return resolved
-  return checkBinding(resolved.resolved, session, tenantID)
+  let binding: AuthBinding | null
+  try {
+    binding = (await resolveSessionBinding(env, session.userID, session.id))?.binding ?? null
+  } catch {
+    return { response: deny("unavailable") }
+  }
+  const plan = policy.bound(binding, session, tenantID)
+  return plan === "method" ? { binding } : { response: deny(plan) }
 }
 
 type SessionAuth =
@@ -586,20 +456,22 @@ async function authenticateSession(
   env: ApiAuthEnv,
   tenantID: string | undefined,
 ): Promise<SessionAuth> {
-  if (!hasSessionCookie(request)) return { ok: false, response: deny(401, "unauthorized") }
+  if (policy.start(false, Number(hasSessionCookie(request))) !== "read") return { ok: false, response: deny("unauthorized") }
   let read: SessionRead | undefined
+  let configError = false
   try {
     read = await readBrowserSession(env, request)
   } catch (error) {
-    if (error instanceof AuthConfigError) return { ok: false, response: deny(503, "auth is not configured") }
-    throw error
+    if (!(error instanceof AuthConfigError)) throw error
+    configError = true
   }
-  if (!read) return { ok: false, response: deny(401, "unauthorized") }
-  const issue = sessionWindowIssue(read.session)
-  if (issue) return { ok: false, response: deny(401, `session ${issue}`) }
+  const issue = read ? policy.window(Date.now(), read.session, SESSION_ABSOLUTE_MS, SESSION_IDLE_MS) : 0
+  const plan = policy.read(configError, Boolean(read), issue)
+  if (plan !== "resolve") return { ok: false, response: deny(plan) }
+  if (!read) return { ok: false, response: deny("unauthorized") }
   const bound = await bindingOutcome(env, read.session, tenantID)
   if ("response" in bound) return { ok: false, response: bound.response }
-  if (!SAFE_METHODS.has(request.method.toUpperCase())) {
+  if (!policy.safe(request.method.toUpperCase())) {
     const failure = await csrfFailure(request, env, read.session.id)
     if (failure) return { ok: false, response: failure }
   }
@@ -616,7 +488,9 @@ export async function authenticateRequest(
   options: { tenantID?: string } = {},
 ): Promise<AuthOutcome> {
   const authorization = request.headers.get("authorization")
-  if (authorization) return bearerOutcome(authorization, env)
+  const plan = policy.start(Boolean(authorization))
+  if (plan === "bearer" && authorization) return bearerOutcome(authorization, env)
+  if (plan !== "cookie") return { ok: false, response: deny("unauthorized") }
   const session = await authenticateSession(request, env, options.tenantID)
   if (!session.ok) return session
   return {
@@ -674,8 +548,9 @@ function queryTenant(url: URL): string | undefined {
  */
 export function requestTenantID(url: URL): string | undefined {
   const parts = url.pathname.split("/").filter(Boolean)
-  if (parts[0] !== "api") return undefined
-  if (parts[1] === "tenants") return tenantSegment(parts[2]) ?? queryTenant(url)
-  if (parts[1] === "conversations") return conversationTenantID(parts[2]) ?? queryTenant(url)
+  const source = policy.source(parts)
+  if (source === 0) return undefined
+  if (source === 1) return tenantSegment(parts[2]) ?? queryTenant(url)
+  if (source === 2) return conversationTenantID(parts[2]) ?? queryTenant(url)
   return queryTenant(url)
 }
