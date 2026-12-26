@@ -5983,3 +5983,38 @@ request fields, cancellation and header reads. Bun 1.4.4 median µs/call
 over five alternating 2,000-call batches after warmup (including Wasm):
 valid approval 1.67 → 2.16, mocked 403 lookup 1.74 → 1.99, mocked 403
 creation 2.92 → 2.84.
+
+### Settings operator source inventory (2026-12-26)
+
+`settings_source_key` decodes the JSON tuple after the storage prefix, checks
+shape before ownership and applies reconciliation's `bounded_text` only to a
+local ID. `settings_source_row` requests amounts after a valid date, then each
+reachable optional reference. The host sends `true` for an absent reference,
+`null` for a wrong type, and the original string otherwise. Blood reuses
+`sr_stored_date_value`, `sul_valid_amount_value` and `sr_has_positive_usage`,
+emits the ordered snapshot fields, and selects malformed and positive blockers.
+
+Settings retains the single storage list and its position among the other reads.
+The adapter retains `localeCompare`, restores original strings and signed zero
+in place, and supplies only requested scalars. Keys with potential unpaired
+surrogates use JS JSON decoding and quoted owner/session strings for lossless
+comparison in Blood. No credentials or unrelated row metadata cross the ABI.
+
+Compared with the extracted `fd06b4d5` parser, inventory loop and positive
+check, 6,111 Bun cases matched by deep equality and serialized order: 5,832
+owner/ID/target permutations, 13 key syntax cases and 266 field mutations.
+These included lone surrogates, whitespace, astral limits, leap days,
+non-finite numbers and signed zero. `tests/settings-sources.test.ts` covers
+unreachable getters and ordered output; `blood test -k settings_sources
+--engine native` covers the two ABI helpers.
+
+Local Bun 1.4.4 microbenchmark, one in-memory Map of 100 distinct IDs, all
+references present, five warmups then 50 samples (milliseconds per inventory):
+
+| Scope | Previous median / p95 | Blood median / p95 |
+| --- | ---: | ---: |
+| Local | 0.074 / 0.114 | 1.120 / 1.683 |
+| Foreign | 0.0085 / 0.016 | 0.118 / 0.137 |
+
+The staged protocol costs six Wasm calls per complete local row and one per
+foreign row. Timings exclude storage and network I/O.

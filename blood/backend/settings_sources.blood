@@ -1,0 +1,63 @@
+namespace aboiteau.backend
+
+priv const SOURCE_INVALID: str = r#"{"kind":"malformed","blocker":"malformed_source_inventory"}"#
+
+// The host lists only usage-source: keys. Scope precedes ID and row validation.
+pub fn settings_source_key(input: [u8], mut out: [u8]) -> i32 {
+    let doc = read_json(input) ?? { return -2 }
+    let key = sul_string(doc, "key") ?? { return -2 }
+    let owner = sul_string(doc, "conversationID") ?? { return -2 }
+    let session = sul_string(doc, "sessionID") ?? { return -2 }
+    let parts = std.json.decode<Vec<str>>(key) ?? { return write_text(SOURCE_INVALID, mut out) }
+    if parts.len() != 3 { return write_text(SOURCE_INVALID, mut out) }
+    if parts[0] != owner || parts[1] != session {
+        return write_text(r#"{"kind":"foreign"}"#, mut out)
+    }
+    if !bounded_text(parts[2], MAX_TEXT) { return write_text(SOURCE_INVALID, mut out) }
+    write_text("{\"kind\":\"local\",\"sourceID\":${std.json.encode<str>(parts[2])}}", mut out)
+}
+
+// Request only the next reachable fields. A missing optional is distinct from null.
+pub fn settings_source_row(input: [u8], mut out: [u8]) -> i32 {
+    let doc = read_json(input) ?? { return -2 }
+    let id = sul_string(doc, "sourceID") ?? { return -2 }
+    let date = sul_field(doc, "date") ?? .Null
+    if !sr_stored_date_value(date) { return write_text(SOURCE_INVALID, mut out) }
+    if sul_field(doc, "costUSD").is_none() {
+        return write_text(r#"{"kind":"amounts"}"#, mut out)
+    }
+    let row = std.json.object()
+    row.push("sourceID", .Str { value: id })
+    row.push("date", date)
+    for name in ["costUSD", "input", "output"] {
+        let amount = sul_field(doc, name) ?? .Null
+        if !sul_valid_amount_value(amount) { return write_text(SOURCE_INVALID, mut out) }
+        row.push(name, amount)
+    }
+    for name in ["assistantMessageID", "sourceKind", "operatorReceiptID"] {
+        let value = sul_field(doc, name) ?? {
+            return write_text("{\"kind\":\"reference\",\"field\":\"${name}\"}", mut out)
+        }
+        if value is .Bool { value: absent } { if absent { continue } }
+        let text = sul_string(doc, name) ?? { return write_text(SOURCE_INVALID, mut out) }
+        if name == "sourceKind" {
+            if text != "native" && text != "operator_observed" { return write_text(SOURCE_INVALID, mut out) }
+        } else if !bounded_text(text, MAX_TEXT) { return write_text(SOURCE_INVALID, mut out) }
+        row.push(name, value)
+    }
+    let result = std.json.object()
+    result.push("kind", .Str { value: "source" })
+    result.push("source", row.finish())
+    if sr_has_positive_usage(doc) { result.push("blocker", .Str { value: "existing_positive_session_source" }) }
+    write_text(std.json.encode<std.json.Value>(result.finish()), mut out)
+}
+
+@export("settings_source_key")
+pub fn wasm_settings_source_key(input: [u8], mut out: [u8]) -> i32 {
+    settings_source_key(input, mut out)
+}
+
+@export("settings_source_row")
+pub fn wasm_settings_source_row(input: [u8], mut out: [u8]) -> i32 {
+    settings_source_row(input, mut out)
+}

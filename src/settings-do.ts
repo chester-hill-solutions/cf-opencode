@@ -1,3 +1,4 @@
+import { operatorInventory } from "./blood/api-settings-sources.js"
 import { providerAlarm, providerSettingsRoute } from "./provider-channel/jobs"
 import { DurableObject } from "cloudflare:workers"
 import { defaultSettings, MAX_PERMISSION_PATTERNS, normalizeSettings, validateSettings, type HarnessSettings, type OnboardingState } from "./settings"
@@ -507,23 +508,6 @@ export class Settings extends DurableObject<Env> {
   }
 
   /** Read-only central authority snapshot for one held reservation and session. */
-  /** Session-scoped usage sources, with malformed inventory recorded as blockers. */
-  private async operatorSources(conversationID: string, sessionID: string): Promise<{
-    sources: OperatorReconciliationSource[]
-    sourceBlockers: string[]
-  }> {
-    const sources: OperatorReconciliationSource[] = []
-    const sourceBlockers: string[] = []
-    const sourceEntries = await this.ctx.storage.list<UsageSource>({ prefix: "usage-source:" })
-    for (const [key, source] of sourceEntries) {
-      const parsed = parseOperatorSource(key, source, conversationID, sessionID)
-      if (parsed.kind === "malformed") { sourceBlockers.push("malformed_source_inventory"); continue }
-      if (parsed.kind === "source") sources.push(parsed.source)
-    }
-    sources.sort((a, b) => a.date.localeCompare(b.date) || a.sourceID.localeCompare(b.sourceID))
-    return { sources, sourceBlockers }
-  }
-
   private async operatorReconciliationSnapshot(
     conversationID: string,
     sessionID: string,
@@ -537,7 +521,8 @@ export class Settings extends DurableObject<Env> {
       ? await this.ctx.storage.get<OperatorReconciliationReceipt>(operatorReceiptKey(ownerReceiptID))
       : undefined
 
-    const { sources, sourceBlockers } = await this.operatorSources(conversationID, sessionID)
+    const entries = await this.ctx.storage.list<UsageSource>({ prefix: "usage-source:" })
+    const { sources, sourceBlockers, observedActualBlockers } = operatorInventory(entries, conversationID, sessionID)
 
     const originDate = validStoredDate(hold?.date) ? hold.date : null
     let dayActualUSD = 0
@@ -580,8 +565,6 @@ export class Settings extends DurableObject<Env> {
     const blockers = [...ledger.blockers.flatMap((blocker) => blocker.invalidFields.map((field) =>
       `malformed_ledger:${blocker.date}:${field}`,
     )), ...sourceBlockers, ...basisBlockers]
-    const observedActualBlockers: string[] = []
-    if (sources.some((source) => hasPositiveUsage(source))) observedActualBlockers.push("existing_positive_session_source")
     for (const row of ledger.rows) {
       if (row.sourced !== true && hasPositiveUsage(row)) {
         observedActualBlockers.push(`uncorrelated_legacy_usage:${row.date}`)
@@ -978,64 +961,4 @@ function validAmount(value: unknown): value is number {
 
 function boundedID(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0 && value.length <= 256
-}
-
-/** The usage-source key carries `[owner, session, sourceID]`; anything else is malformed. */
-function sourceIdentity(key: string): [string, string, string] | undefined {
-  let identity: unknown
-  try {
-    identity = JSON.parse(key.slice("usage-source:".length))
-  } catch {
-    return undefined
-  }
-  if (!Array.isArray(identity) || identity.length !== 3 || !identity.every((part) => typeof part === "string")) {
-    return undefined
-  }
-  return identity as [string, string, string]
-}
-
-function validOperatorSource(sourceID: string, source: UsageSource | undefined): boolean {
-  return boundedID(sourceID) && validOperatorAmounts(source) && validOperatorReferences(source)
-}
-
-function validOperatorAmounts(source: UsageSource | undefined): boolean {
-  return validStoredDate(source?.date) && [source?.costUSD, source?.input, source?.output].every(validAmount)
-}
-
-function validOperatorReferences(source: UsageSource | undefined): boolean {
-  return (source?.assistantMessageID === undefined || boundedID(source.assistantMessageID)) &&
-    (source?.sourceKind === undefined || source.sourceKind === "native" || source.sourceKind === "operator_observed") &&
-    (source?.operatorReceiptID === undefined || boundedID(source.operatorReceiptID))
-}
-
-type ParsedOperatorSource =
-  | { kind: "foreign" }
-  | { kind: "malformed" }
-  | { kind: "source"; source: OperatorReconciliationSource }
-
-/** Reject malformed inventory but keep other sessions' sources out of this snapshot. */
-function parseOperatorSource(
-  key: string,
-  source: UsageSource | undefined,
-  conversationID: string,
-  sessionID: string,
-): ParsedOperatorSource {
-  const identity = sourceIdentity(key)
-  if (!identity) return { kind: "malformed" }
-  const [owner, sourceSessionID, sourceID] = identity
-  if (owner !== conversationID || sourceSessionID !== sessionID) return { kind: "foreign" }
-  if (!source || !validOperatorSource(sourceID, source)) return { kind: "malformed" }
-  return {
-    kind: "source",
-    source: {
-      sourceID,
-      date: source.date,
-      costUSD: source.costUSD,
-      input: source.input,
-      output: source.output,
-      ...(source.assistantMessageID ? { assistantMessageID: source.assistantMessageID } : {}),
-      ...(source.sourceKind ? { sourceKind: source.sourceKind } : {}),
-      ...(source.operatorReceiptID ? { operatorReceiptID: source.operatorReceiptID } : {}),
-    },
-  }
 }

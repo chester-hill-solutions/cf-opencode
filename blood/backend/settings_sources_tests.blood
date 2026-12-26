@@ -1,0 +1,23 @@
+namespace aboiteau.backend
+
+priv fn source_test_call(key: bool, input: str) -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = if key { settings_source_key(std.bytes.of_str(input), mut out) }
+        else { settings_source_row(std.bytes.of_str(input), mut out) }
+    if n < 0 { return "refused" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "settings_sources key shape before scope before bounds" {
+    assert source_test_call(true, r#"{"key":"[\"x\",\"s\",3]","conversationID":"o","sessionID":"s"}"#) == SOURCE_INVALID
+    assert source_test_call(true, r#"{"key":"[\"x\",\"s\",\"\"]","conversationID":"o","sessionID":"s"}"#) == r#"{"kind":"foreign"}"#
+    assert source_test_call(true, r#"{"key":"[\"o\",\"s\",\" a \"]","conversationID":"o","sessionID":"s"}"#) == r#"{"kind":"local","sourceID":" a "}"#
+}
+
+test "settings_sources lazy validation and ordered projection" {
+    assert source_test_call(false, r#"{"sourceID":"a","date":"2025-02-29"}"#) == SOURCE_INVALID
+    assert source_test_call(false, r#"{"sourceID":"a","date":"2024-02-29"}"#) == r#"{"kind":"amounts"}"#
+    assert source_test_call(false, r#"{"sourceID":"a","date":"2024-02-29","costUSD":0,"input":-1,"output":1}"#) == SOURCE_INVALID
+    assert source_test_call(false, r#"{"sourceID":"a","date":"2024-02-29","costUSD":0,"input":0,"output":1,"assistantMessageID":true,"sourceKind":"native","operatorReceiptID":"r"}"#) ==
+        r#"{"kind":"source","source":{"sourceID":"a","date":"2024-02-29","costUSD":0,"input":0,"output":1,"sourceKind":"native","operatorReceiptID":"r"},"blocker":"existing_positive_session_source"}"#
+}
