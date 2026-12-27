@@ -108,11 +108,14 @@ jobs:
           tar -xzf "$stage/blood.tar.gz" -C "$stage"
           export BLOOD_BIN="$stage/blood"
           # LLVM code generation changes the bytes even with the same Blood release.
+          # The runner image can cache an older patch release for both aliases.
+          export HOMEBREW_CACHE="$stage/homebrew"
+          brew update
           brew install llvm@23 lld@23
           export BLOOD_CC="$(brew --prefix llvm@23)/bin/clang"
           export BLOOD_WASM_LD="$(brew --prefix lld@23)/bin/wasm-ld"
-          "$BLOOD_CC" --version | grep -F 'clang version 23.1.8'
-          "$BLOOD_WASM_LD" --version | grep -F 'LLD 23.1.8'
+          "$BLOOD_CC" --version | tee /dev/stderr | grep -F 'clang version 23.1.8'
+          "$BLOOD_WASM_LD" --version | tee /dev/stderr | grep -F 'LLD 23.1.8'
           bun --no-env-file --no-install scripts/build-blood.ts --check
 
   workers:
