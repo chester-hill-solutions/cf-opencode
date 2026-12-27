@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
-import type { Page, Route } from "playwright"
+import { setTimeout as delay } from "node:timers/promises"
+import type { Locator, Page, Request, Route } from "playwright"
 import { githubAppAuthorize } from "../src/github-app"
 import { githubCodePath, githubConnectionPath, githubStartPath, type GithubConnection } from "../src/agent-github-contract"
 
@@ -27,7 +28,10 @@ type Approval = {
   unresolved: boolean
 }
 
+type CheckStage = "entered" | "sending409" | "fulfilled409" | "rejected409"
+
 export function githubFixture() {
+  const checks = new Map<Request, CheckStage>()
   let current = { revision: "initial", connection: null as { login: string; resource: string } | null }
   const approvals: Approval[] = []
   const approval = (requestId: string, revision: string): Approval => ({
@@ -52,7 +56,7 @@ export function githubFixture() {
     return route.fulfill({ json: { ...current, inspectionApprovals: true } })
   }
   const code = { revision: "initial", connection: null as { login: string; resource: string; verifiedAt: number } | null }
-  return {
+  const routes = {
     ["GET " + githubConnectionPath]: (route: Route) => route.fulfill({ json: { ...current, inspectionApprovals: true } }),
     ["GET /api/agent/credential-consents"]: (route: Route) => route.fulfill({ json: { items: approvals } }),
     ["POST /api/agent/credential-consents/decision"]: (route: Route) => {
@@ -75,9 +79,21 @@ export function githubFixture() {
     },
     ["GET " + githubCodePath]: (route: Route) => route.fulfill({ json: code }),
     ["PUT " + githubConnectionPath]: save,
-    ["POST " + githubConnectionPath]: (route: Route) => {
-      assert.deepEqual(route.request().postDataJSON(), { expectedRevision: current.revision })
-      if (current.connection?.login === "second") return route.fulfill({ status: 409, json: { error: token } })
+    ["POST " + githubConnectionPath]: async (route: Route) => {
+      const request = route.request()
+      checks.set(request, "entered")
+      assert.deepEqual(request.postDataJSON(), { expectedRevision: current.revision })
+      if (current.connection?.login === "second") {
+        checks.set(request, "sending409")
+        try {
+          await route.fulfill({ status: 409, json: { error: token } })
+          checks.set(request, "fulfilled409")
+        } catch (error) {
+          checks.set(request, "rejected409")
+          throw error
+        }
+        return
+      }
       return route.fulfill({ json: { revision: current.revision, accessible: true } })
     },
     ["DELETE " + githubConnectionPath]: (route: Route) => {
@@ -86,9 +102,30 @@ export function githubFixture() {
       return route.fulfill({ json: current })
     },
   }
+  return { routes, checks }
 }
 
-export async function githubJourney(page: Page, snapshot: (page: Page, name: string) => Promise<void>) {
+async function panelState(panel: Locator) {
+  const check = panel.getByRole("button", { name: "Check repository access", exact: true })
+  const visible = (locator: Locator) => locator.filter({ visible: true }).count().then(count => count > 0)
+  const [alerts, refresh, second, checking, controls] = await Promise.all([
+    panel.getByRole("alert").filter({ visible: true }).evaluateAll(items => ({
+      alert: items.length > 0,
+      alertFocused: items.some(item => item === document.activeElement),
+    })),
+    visible(panel.getByText(/Refresh the connection/)),
+    visible(panel.getByText("@second", { exact: true })),
+    visible(panel.getByRole("button", { name: "Checking…", exact: true })),
+    check.evaluateAll(buttons => buttons.map(button => ({
+      disabled: button.matches(':disabled, [aria-disabled="true"]'),
+      focused: button === document.activeElement,
+    }))),
+  ])
+  return { ...alerts, refresh, second, checking, controls }
+}
+
+export async function githubJourney(page: Page, snapshot: (page: Page, name: string) => Promise<void>,
+  checks: ReadonlyMap<Request, CheckStage>) {
   const panel = page.locator("#github")
   const press = (name: string) => panel.getByRole("button", { name, exact: true }).press("Enter")
   const secret = panel.getByLabel("Fine-grained GitHub token")
@@ -135,8 +172,38 @@ export async function githubJourney(page: Page, snapshot: (page: Page, name: str
   await secret.fill(token)
   await press("Confirm replacement")
   await panel.getByText("@second").waitFor()
-  await press("Check repository access")
-  await panel.getByText(/Refresh the connection/).waitFor()
+  const endpoint = new URL(githubConnectionPath, page.url()).href
+  const posts: Request[] = []
+  const observe = (request: Request) => {
+    if (request.method() === "POST" && request.url() === endpoint) posts.push(request)
+  }
+  let phase = "press"
+  page.on("request", observe)
+  try {
+    await press("Check repository access")
+    phase = "refresh"
+    await panel.getByText(/Refresh the connection/).waitFor()
+    phase = "source"
+    assert.equal(posts.length, 1, "Expected one replacement access check")
+    const stage = posts[0] && checks.get(posts[0])
+    assert(stage === "sending409" || stage === "fulfilled409", "Expected the replacement fixture conflict")
+  } catch (error) {
+    try {
+      // The outer scope guard can also return 409. Snapshot each POST before probing the DOM.
+      const requests = posts.map(request => ({
+        fixture: checks.get(request) ?? "unseen",
+        failed: Boolean(request.failure()),
+        status: request.existingResponse()?.status() ?? null,
+      }))
+      const postFailure = await Promise.race([panelState(panel), delay(500, null, { ref: false })]).catch(() => null)
+      console.error("GitHub replacement check", JSON.stringify({ viewport: page.viewportSize(), phase, requests, postFailure }))
+    } catch {
+      // Even a failed diagnostic must preserve the original Playwright error.
+    }
+    throw error
+  } finally {
+    page.off("request", observe)
+  }
   assert.equal(await panel.getByText("@second").count(), 0)
   await press("View GitHub connection")
   await press("Disconnect GitHub")
