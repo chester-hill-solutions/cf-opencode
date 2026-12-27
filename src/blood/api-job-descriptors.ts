@@ -1,5 +1,5 @@
 import type { JobDescriptorJson, JobPayloadJson } from "./types.js"
-import { BloodRefusalError, bool, callText, jsonForBlood, wasm, writeText } from "./runtime.js"
+import { BloodRefusalError, bool, callJson, callText, jsonForBlood, wasm, writeText } from "./runtime.js"
 
 // Keep the standalone storage executable independent of unrelated backend portals.
 export const jobDescriptors = {
@@ -21,8 +21,7 @@ export const jobDescriptors = {
     }
   },
   parseJobPayload(value: unknown): JobPayloadJson {
-    const raw = callText((p, l, o, ol) => wasm.parse_job_payload(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as JobPayloadJson
+    return callJson(value, wasm.parse_job_payload)
   },
   sameJobOwner(left: unknown, right: unknown): boolean {
     const input = writeText(jsonForBlood([left, right]))

@@ -1,0 +1,670 @@
+namespace aboiteau.backend
+
+pub fn workspace_access_saved_status_action_value(result: std.json.Value) -> WaActionOut {
+    if result.is_object() {
+        match wa_string_field(result, "kind") {
+            .Some(kind) => {
+                if kind == "unavailable" { return WaActionOut { action: "unavailable" } }
+                if kind == "ok" { return WaActionOut { action: "ok" } }
+            },
+            .None => {},
+        }
+    }
+    WaActionOut { action: "request" }
+}
+
+pub fn workspace_access_workspace_source_value(requester: std.json.Value) -> WaWorkspaceSourceOut {
+    if requester.is_object() {
+        match json_get(requester, "workspaceURL") {
+            .Some(.Str { value }) => {
+                return WaWorkspaceSourceOut { action: "use", workspace: value }
+            },
+            .Some(.Null) => {},
+            .None => {},
+            .Some(_) => {},
+        }
+        if wa_field_truthy(requester, "retryWorkspace") {
+            return WaWorkspaceSourceOut { action: "retry", workspace: "" }
+        }
+    }
+    WaWorkspaceSourceOut { action: "none", workspace: "" }
+}
+
+pub fn workspace_access_request_access_plan_value(input: WaRequestAccessIn) -> WaRequestAccessOut {
+    let row = input.row
+    let allowed = false
+    if row.is_object() {
+        let same = wa_opt_strict_equal(
+            json_get(row, "credential"),
+            .Some(wa_str_value(input.credential)),
+        )
+        if same && !wa_field_truthy(row, "outcome") {
+            allowed = true
+        }
+    }
+    if !allowed {
+        return WaRequestAccessOut {
+            action: "error",
+            response: WaResponseOut {
+                status: 409.0,
+                body: wa_error_body(WA_CREDENTIAL_USED.clone()),
+            },
+        }
+    }
+    let workspace = match json_get(row, "connection") {
+        .Some(connection) => wa_connection_workspace(connection) ?? "",
+        .None => "",
+    }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("state")
+    keys.push("workspace")
+    values.push(wa_str_value(WA_WAITING_STATE.clone()))
+    values.push(wa_str_value(workspace))
+    WaRequestAccessOut {
+        action: "wait",
+        response: WaResponseOut {
+            status: 202.0,
+            body: wa_object(keys, values),
+        },
+    }
+}
+
+pub fn workspace_access_credential_input_value(input: WaCredentialIn) -> str {
+    let team = if input.requester.is_object() {
+        match wa_string_field(input.requester, "team") {
+            .Some(value) => wa_str_value(value),
+            .None => std.json.Value.Null,
+        }
+    } else {
+        std.json.Value.Null
+    }
+    let user = if input.requester.is_object() {
+        match wa_string_field(input.requester, "user") {
+            .Some(value) => wa_str_value(value),
+            .None => std.json.Value.Null,
+        }
+    } else {
+        std.json.Value.Null
+    }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(team)
+    items.push(user)
+    items.push(input.connection.clone())
+    wa_encode_value(.List { items })
+}
+
+pub fn workspace_access_connections_equal_value(input: WaConnectionsEqualIn) -> bool {
+    if !input.currentPresent { return false }
+    wa_encode_value(input.current) == wa_encode_value(input.configured)
+}
+
+// ---------------------------------------------------------------------------
+// Stage, prompt and accept/remember records
+
+pub fn workspace_access_stage_record_value(input: WaStageRecordIn) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    wa_spread_into(input.scope, mut keys, mut values)
+    wa_set_field(mut keys, mut values, "expiresAt", wa_num_value(input.now + WA_REQUEST_LIFETIME_MS))
+    wa_set_field(mut keys, mut values, "resumeID", wa_str_value("msg_${input.uuid}"))
+    wa_object(keys, values)
+}
+
+pub fn workspace_access_stage_prior_matches_value(prior: std.json.Value, fresh: std.json.Value) -> bool {
+    wa_opt_strict_equal(json_get(prior, "turnID"), json_get(fresh, "turnID"))
+}
+
+pub fn workspace_access_prompt_claim_value(input: WaPromptClaimIn) -> WaPromptClaimOut {
+    let current = input.current
+    if !current.is_object() {
+        return WaPromptClaimOut { action: "skip", record: .None }
+    }
+    let same_resume = match json_get(current, "resumeID") {
+        .Some(.Str { value }) => value == input.resumeID,
+        _ => false,
+    }
+    if !same_resume ||
+        wa_field_truthy(current, "outcome") ||
+        wa_prompt_posted(current) ||
+        wa_prompt_pending_until(current) > input.now {
+        return WaPromptClaimOut { action: "skip", record: .None }
+    }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    wa_spread_into(current, mut keys, mut values)
+    let prompt_keys: buf<str> = std.buf.new<str>()
+    let prompt_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    prompt_keys.push("pendingUntil")
+    prompt_values.push(wa_num_value(input.now + WA_PROMPT_PENDING_MS))
+    wa_set_field(mut keys, mut values, "prompt", wa_object(prompt_keys, prompt_values))
+    WaPromptClaimOut { action: "claim", record: .Some(wa_object(keys, values)) }
+}
+
+priv fn wa_prompt_posted(row: std.json.Value) -> bool {
+    match json_get(row, "prompt") {
+        .Some(prompt) => if prompt.is_object() { wa_field_truthy(prompt, "posted") } else { false },
+        .None => false,
+    }
+}
+
+priv fn wa_prompt_pending_until(row: std.json.Value) -> f64 {
+    match json_get(row, "prompt") {
+        .Some(prompt) => if prompt.is_object() {
+            match json_get(prompt, "pendingUntil") {
+                .Some(.Number { value: number }) => number_as_f64(number) ?? 0.0,
+                _ => 0.0,
+            }
+        } else { 0.0 },
+        .None => 0.0,
+    }
+}
+
+pub fn workspace_access_prompt_message_value(input: WaPromptMessageIn) -> std.json.Value {
+    let row = input.row
+    let requester = match json_get(row, "requester") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let channel = if requester.is_object() { wa_string_field(requester, "channel") ?? "" } else { "" }
+    let thread = if requester.is_object() { wa_string_field(requester, "thread") ?? "" } else { "" }
+    let connection = match json_get(row, "connection") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let label = if connection.is_object() { wa_string_field(connection, "label") ?? "" } else { "" }
+    let text = "${WA_PROMPT_PREFIX}${label}${WA_PROMPT_SUFFIX}"
+    let turn_id = wa_string_field(row, "turnID") ?? ""
+    let value_keys: buf<str> = std.buf.new<str>()
+    let value_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    value_keys.push("key")
+    value_values.push(wa_str_value(input.key))
+    value_keys.push("turnID")
+    value_values.push(wa_str_value(turn_id))
+    let value_text = wa_encode_value(wa_object(value_keys, value_values))
+
+    let section_text_keys: buf<str> = std.buf.new<str>()
+    let section_text_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    section_text_keys.push("type")
+    section_text_values.push(wa_str_value("plain_text"))
+    section_text_keys.push("text")
+    section_text_values.push(wa_str_value(text))
+    let section_text = wa_object(section_text_keys, section_text_values)
+
+    let section_keys: buf<str> = std.buf.new<str>()
+    let section_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    section_keys.push("type")
+    section_values.push(wa_str_value("section"))
+    section_keys.push("text")
+    section_values.push(section_text)
+    let section = wa_object(section_keys, section_values)
+
+    let button_text_keys: buf<str> = std.buf.new<str>()
+    let button_text_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    button_text_keys.push("type")
+    button_text_values.push(wa_str_value("plain_text"))
+    button_text_keys.push("text")
+    button_text_values.push(wa_str_value(WA_CONNECT_TEXT.clone()))
+    let button_text = wa_object(button_text_keys, button_text_values)
+
+    let button_keys: buf<str> = std.buf.new<str>()
+    let button_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    button_keys.push("type")
+    button_values.push(wa_str_value("button"))
+    button_keys.push("text")
+    button_values.push(button_text)
+    button_keys.push("action_id")
+    button_values.push(wa_str_value(WA_ACTION.clone()))
+    button_keys.push("value")
+    button_values.push(wa_str_value(value_text))
+    let button = wa_object(button_keys, button_values)
+
+    let elements: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    elements.push(button)
+    let actions_keys: buf<str> = std.buf.new<str>()
+    let actions_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    actions_keys.push("type")
+    actions_values.push(wa_str_value("actions"))
+    actions_keys.push("elements")
+    actions_values.push(.List { items: elements })
+    let actions = wa_object(actions_keys, actions_values)
+
+    let blocks: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    blocks.push(section)
+    blocks.push(actions)
+    let body_keys: buf<str> = std.buf.new<str>()
+    let body_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    body_keys.push("channel")
+    body_values.push(wa_str_value(channel))
+    body_keys.push("thread_ts")
+    body_values.push(wa_str_value(thread))
+    body_keys.push("text")
+    body_values.push(wa_str_value(text))
+    body_keys.push("blocks")
+    body_values.push(.List { items: blocks })
+    wa_object(body_keys, body_values)
+}
+
+pub fn workspace_access_prompt_posted_value(input: WaPromptPostedIn) -> WaPromptPostedOut {
+    let current = input.current
+    if !current.is_object() {
+        return WaPromptPostedOut { action: "skip", record: .None }
+    }
+    let same_resume = match json_get(current, "resumeID") {
+        .Some(.Str { value }) => value == input.resumeID,
+        _ => false,
+    }
+    if !same_resume { return WaPromptPostedOut { action: "skip", record: .None } }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    wa_spread_into(current, mut keys, mut values)
+    let prompt_keys: buf<str> = std.buf.new<str>()
+    let prompt_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    prompt_keys.push("pendingUntil")
+    prompt_values.push(wa_num_value(0.0))
+    prompt_keys.push("posted")
+    prompt_values.push(wa_bool_value(true))
+    wa_set_field(mut keys, mut values, "prompt", wa_object(prompt_keys, prompt_values))
+    WaPromptPostedOut { action: "update", record: .Some(wa_object(keys, values)) }
+}
+
+pub fn workspace_access_intake_route_value(input: WaIntakeRouteIn) -> WaActionOut {
+    if input.method != "POST" {
+        return WaActionOut { action: "method-not-allowed" }
+    }
+    if input.path == WA_MIGRATE_PATH {
+        return WaActionOut { action: "migrate" }
+    }
+    if input.path == WA_LINK_PATH {
+        return WaActionOut { action: "link" }
+    }
+    if input.path == WA_SUBMIT_PATH {
+        return WaActionOut { action: "submit" }
+    }
+    WaActionOut { action: "other" }
+}
+
+pub fn workspace_access_issue_link_gate_value(input: WaIssueLinkGateIn) -> WaActionOut {
+    if !workspace_access_active_request_value(input.state, input.row) {
+        return WaActionOut { action: "closed" }
+    }
+    if !wa_opt_strict_equal(json_get(input.row, "turnID"), json_get(input.actor, "turnID")) {
+        return WaActionOut { action: "closed" }
+    }
+    if wa_field_truthy(input.row, "outcome") {
+        return WaActionOut { action: "closed" }
+    }
+    match wa_number_field(input.row, "expiresAt") {
+        .Some(expires) => if expires <= input.now { return WaActionOut { action: "closed" } },
+        .None => {},
+    }
+    let owner = match json_get(input.row, "requester") {
+        .Some(value) => value,
+        .None => { return WaActionOut { action: "forbidden" } },
+    }
+    if !owner.is_object() {
+        return WaActionOut { action: "forbidden" }
+    }
+    if !wa_opt_strict_equal(json_get(owner, "user"), json_get(input.actor, "user")) ||
+        !wa_opt_strict_equal(json_get(owner, "team"), json_get(input.actor, "team")) ||
+        !wa_opt_strict_equal(json_get(owner, "channel"), json_get(input.actor, "channel")) {
+        return WaActionOut { action: "forbidden" }
+    }
+    WaActionOut { action: "proceed" }
+}
+
+pub fn workspace_access_issue_link_result_value(input: WaIssueLinkResultIn) -> WaIssueLinkResultOut {
+    let row = input.row
+    let row_expires = wa_number_field(row, "expiresAt") ?? 0.0
+    let candidate = input.now + WA_LINK_LIFETIME_MS
+    let link_expires = if row_expires < candidate { row_expires } else { candidate }
+    let link_keys: buf<str> = std.buf.new<str>()
+    let link_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    link_keys.push("hash")
+    link_values.push(wa_str_value(input.hash))
+    link_keys.push("expiresAt")
+    link_values.push(wa_num_value(link_expires))
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    wa_spread_into(row, mut keys, mut values)
+    wa_set_field(mut keys, mut values, "link", wa_object(link_keys, link_values))
+    let owner = match json_get(row, "requester") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let origin = if owner.is_object() { wa_string_field(owner, "origin") ?? "" } else { "" }
+    let thread = if owner.is_object() { wa_string_field(owner, "thread") ?? "" } else { "" }
+    WaIssueLinkResultOut {
+        record: wa_object(keys, values),
+        reply: WaIssueLinkReplyOut {
+            origin,
+            thread,
+            capability: input.capability.clone(),
+        },
+    }
+}
+
+pub fn workspace_access_submit_gate_value(input: WaSubmitGateIn) -> WaActionOut {
+    if !workspace_access_active_request_value(input.state, input.row) {
+        return WaActionOut { action: "closed" }
+    }
+    if !wa_opt_strict_equal(
+        json_get(input.row, "turnID"),
+        json_get(input.input, "turnID"),
+    ) {
+        return WaActionOut { action: "closed" }
+    }
+    let origin = wa_string_field(input.input, "origin") ?? ""
+    if !workspace_access_has_live_link_value(input.row, origin, input.hash, input.now) {
+        return WaActionOut { action: "closed" }
+    }
+    WaActionOut { action: "proceed" }
+}
+
+pub fn workspace_access_submit_result_value(result: std.json.Value) -> WaSubmitResultOut {
+    if result.is_object() {
+        match wa_string_field(result, "kind") {
+            .Some(kind) => {
+                if kind == "ok" { return WaSubmitResultOut { ok: true, status: 0.0 } }
+                if kind == "denied" { return WaSubmitResultOut { ok: false, status: 422.0 } }
+                return WaSubmitResultOut { ok: false, status: 503.0 }
+            },
+            .None => {},
+        }
+    }
+    WaSubmitResultOut { ok: false, status: 503.0 }
+}
+
+pub fn workspace_access_accept_gate_value(input: WaAcceptGateIn) -> bool {
+    let current = input.current
+    if !workspace_access_active_request_value(input.state, current) { return false }
+    let same_resume = match json_get(current, "resumeID") {
+        .Some(.Str { value }) => match json_get(input.row, "resumeID") {
+            .Some(.Str { value: other }) => value == other,
+            _ => false,
+        },
+        _ => false,
+    }
+    if !same_resume { return false }
+    let requester = match json_get(input.row, "requester") {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    let origin = match wa_requester_origin(requester) {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    workspace_access_has_live_link_value(current, origin, input.hash, input.now)
+}
+
+pub fn workspace_access_verified_record_value(input: WaVerifiedRecordIn) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    wa_spread_into(input.current, mut keys, mut values)
+    wa_set_field(mut keys, mut values, "link", wa_undefined_value())
+    wa_set_field(mut keys, mut values, "outcome", wa_str_value("verified"))
+    wa_set_field(mut keys, mut values, "verifiedAt", wa_num_value(input.verifiedAt))
+    wa_object(keys, values)
+}
+
+pub fn workspace_access_finish_remember_gate_value(input: WaFinishRememberIn) -> WaFinishRememberOut {
+    let current = input.current
+    if !current.is_object() {
+        return WaFinishRememberOut { action: "return", credential: "", record: .None }
+    }
+    let same_resume = match json_get(current, "resumeID") {
+        .Some(.Str { value }) => match json_get(input.row, "resumeID") {
+            .Some(.Str { value: other }) => value == other,
+            _ => false,
+        },
+        _ => false,
+    }
+    if !same_resume {
+        return WaFinishRememberOut { action: "return", credential: "", record: .None }
+    }
+    match wa_string_field(current, "outcome") {
+        .Some(value) => if value != "verified" {
+            return WaFinishRememberOut { action: "return", credential: "", record: .None }
+        },
+        .None => { return WaFinishRememberOut { action: "return", credential: "", record: .None } },
+    }
+    let stored_verified = match json_get(current, "verifiedAt") {
+        .Some(.Number { value: number }) => number_as_f64(number) ?? 0.0,
+        .Some(.Null) => 0.0,
+        .None => 0.0,
+        .Some(_) => -1.0,
+    }
+    if stored_verified != input.verifiedAt {
+        return WaFinishRememberOut { action: "return", credential: "", record: .None }
+    }
+    let credential = wa_string_field(current, "credential") ?? ""
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    wa_spread_into(current, mut keys, mut values)
+    wa_set_field(mut keys, mut values, "remembered", wa_bool_value(true))
+    WaFinishRememberOut {
+        action: "remember",
+        credential,
+        record: .Some(wa_object(keys, values)),
+    }
+}
+
+pub fn workspace_access_migrate_verified_value(row: std.json.Value) -> bool {
+    if !row.is_object() { return false }
+    match wa_string_field(row, "outcome") {
+        .Some(value) => value == "verified",
+        .None => false,
+    }
+}
+
+pub fn workspace_access_migrate_remembered_value(row: std.json.Value) -> bool {
+    if !row.is_object() { return false }
+    wa_field_truthy(row, "remembered")
+}
+
+pub fn workspace_access_remember_reply_value(saved: bool) -> WaResponseOut {
+    if saved {
+        let keys: buf<str> = std.buf.new<str>()
+        let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        keys.push("remembered")
+        values.push(wa_bool_value(true))
+        return WaResponseOut { status: 200.0, body: wa_object(keys, values) }
+    }
+    WaResponseOut { status: 503.0, body: wa_error_body(WA_VAULT_UNAVAILABLE.clone()) }
+}
+
+// ---------------------------------------------------------------------------
+// Observe, expire, resume and continuation projections
+
+pub fn workspace_access_observe_entry_value(state: std.json.Value) -> bool {
+    if !state.is_object() { return false }
+    wa_field_truthy(state, "turnID") && wa_field_truthy(state, "slack")
+}
+
+pub fn workspace_access_observe_start_value(input: WaObserveStartIn) -> WaObserveStartOut {
+    if workspace_access_active_request_value(input.state, input.prior) {
+        return WaObserveStartOut { action: "prior" }
+    }
+    WaObserveStartOut { action: "request-known" }
+}
+
+pub fn workspace_access_observe_plan_value(input: WaObservePlanIn) -> WaObservePlanOut {
+    let row = input.row
+    if !workspace_access_active_request_value(input.state, row) {
+        return WaObservePlanOut { action: "return" }
+    }
+    if wa_field_truthy(row, "deliveredByTool") {
+        return WaObservePlanOut { action: "delivered" }
+    }
+    let resume_id = json_get(row, "resumeID")
+    match input.messages {
+        .List { items } => {
+            for i in 0..items.len() {
+                let message = items[i].clone()
+                if message.is_object() {
+                    if wa_opt_strict_equal(json_get(message, "id"), resume_id) {
+                        return WaObservePlanOut { action: "resume" }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    WaObservePlanOut { action: "continue" }
+}
+
+pub fn workspace_access_continue_gate_value(input: WaContinueGateIn) -> WaContinueGateOut {
+    let row = input.row
+    if row.is_object() && !wa_field_truthy(row, "outcome") {
+        match wa_number_field(row, "expiresAt") {
+            .Some(expires) => if expires > input.now {
+                return WaContinueGateOut { action: "waiting", postPrompt: !wa_prompt_posted(row) }
+            },
+            .None => {},
+        }
+    }
+    WaContinueGateOut { action: "assigned", postPrompt: false }
+}
+
+pub fn workspace_access_expire_decision_value(input: WaExpireIn) -> WaExpireDecisionOut {
+    let current = input.current
+    if !current.is_object() {
+        return WaExpireDecisionOut { action: "none", outcome: .None, record: .None }
+    }
+    let same_resume = match json_get(current, "resumeID") {
+        .Some(.Str { value }) => match json_get(input.row, "resumeID") {
+            .Some(.Str { value: other }) => value == other,
+            _ => false,
+        },
+        _ => false,
+    }
+    if !same_resume {
+        return WaExpireDecisionOut { action: "none", outcome: .None, record: .None }
+    }
+    if wa_field_truthy(current, "outcome") {
+        let outcome = wa_string_field(current, "outcome") ?? ""
+        return WaExpireDecisionOut { action: "existing", outcome: .Some(outcome), record: .None }
+    }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    wa_spread_into(current, mut keys, mut values)
+    wa_set_field(mut keys, mut values, "outcome", wa_str_value("expired"))
+    wa_set_field(mut keys, mut values, "link", wa_undefined_value())
+    WaExpireDecisionOut {
+        action: "expire",
+        outcome: .Some("expired"),
+        record: .Some(wa_object(keys, values)),
+    }
+}
+
+priv fn wa_nested_field(document: std.json.Value, outer: str, inner: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    match json_get(document, outer) {
+        .Some(parent) => if parent.is_object() { json_get(parent, inner) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn workspace_access_resume_needs_patch_value(current: std.json.Value, requester: std.json.Value) -> bool {
+    let reply_ts = wa_nested_field(current, "slack", "replyTs")
+    let thread: Option<std.json.Value> = if requester.is_object() { json_get(requester, "thread") } else { .None }
+    !wa_opt_strict_equal(reply_ts, thread)
+}
+
+pub fn workspace_access_resume_patch_value(requester: std.json.Value) -> WaResumePatchOut {
+    let channel = if requester.is_object() { wa_string_field(requester, "channel") ?? "" } else { "" }
+    let thread = if requester.is_object() { wa_string_field(requester, "thread") ?? "" } else { "" }
+    WaResumePatchOut { slack: WaSlackTargetOut { channel, replyTs: thread } }
+}
+
+pub fn workspace_access_verified_prompt_value(row: std.json.Value) -> str {
+    let workspace = if row.is_object() {
+        match wa_nested_field(row, "connection", "workspace") {
+            .Some(.Str { value }) => value,
+            _ => "undefined",
+        }
+    } else { "undefined" }
+    "${WA_VERIFIED_PROMPT_PREFIX}${workspace}${WA_VERIFIED_PROMPT_SUFFIX}"
+}
+
+pub fn workspace_access_unavailable_verified_text_value(prompt: str) -> str {
+    "${prompt}${WA_VERIFIED_UNAVAILABLE_SUFFIX}"
+}
+
+pub fn workspace_access_resume_status_text_value(input: WaResumeStatusIn) -> str {
+    let status = input.status
+    if status.is_object() {
+        match wa_string_field(status, "kind") {
+            .Some(kind) => if kind == "ok" {
+                let data_text = match json_get(status, "data") {
+                    .Some(value) => wa_encode_value(value),
+                    .None => "undefined",
+                }
+                return "${input.prompt}${WA_STATUS_INSTRUCTION}${data_text}"
+            },
+            .None => {},
+        }
+    }
+    "${input.prompt}${WA_STATUS_READ_FAILURE_SUFFIX}"
+}
+
+pub fn workspace_access_resume_remember_gate_value(row: std.json.Value) -> WaResumeRememberOut {
+    if !row.is_object() { return WaResumeRememberOut { needs: false, verifiedAt: 0.0 } }
+    let has_verified = json_get(row, "verifiedAt").is_some()
+    let remembered = wa_field_truthy(row, "remembered")
+    if !has_verified || remembered {
+        return WaResumeRememberOut { needs: false, verifiedAt: 0.0 }
+    }
+    let verified_at = match json_get(row, "verifiedAt") {
+        .Some(.Number { value: number }) => number_as_f64(number) ?? -1.0,
+        .Some(.Null) => -1.0,
+        _ => -1.0,
+    }
+    WaResumeRememberOut { needs: true, verifiedAt: verified_at }
+}
+
+pub fn workspace_access_can_resume_value(input: WaCanResumeIn) -> bool {
+    let row = input.row
+    if !row.is_object() { return false }
+    let session_id = wa_string_field(row, "sessionID") ?? ""
+    let scope = match workspace_access_scope_for_value(input.state, session_id) {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    let scope_turn = match json_get(row, "turnID") {
+        .Some(.Str { value }) => value,
+        _ => { return false },
+    }
+    if scope.turnID != scope_turn { return false }
+    let latest = input.latest
+    if !latest.is_object() { return false }
+    let same_resume = match json_get(row, "resumeID") {
+        .Some(.Str { value }) => match json_get(latest, "resumeID") {
+            .Some(.Str { value: other }) => value == other,
+            _ => false,
+        },
+        _ => false,
+    }
+    if !same_resume { return false }
+    match wa_string_field(latest, "outcome") {
+        .Some(value) => if value != input.outcome { return false },
+        .None => { return false },
+    }
+    !wa_field_truthy(latest, "deliveredByTool")
+}
+
+pub fn workspace_access_synthetic_payload_value(input: WaSyntheticIn) -> WaSyntheticPayloadOut {
+    let row = input.row
+    let session_id = if row.is_object() { wa_string_field(row, "sessionID") ?? "" } else { "" }
+    let resume_id = if row.is_object() { wa_string_field(row, "resumeID") ?? "" } else { "" }
+    WaSyntheticPayloadOut {
+        sessionID: session_id,
+        id: resume_id,
+        text: input.text.clone(),
+        delivery: "queue",
+        resume: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers

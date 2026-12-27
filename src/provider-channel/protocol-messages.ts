@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { assistantValid, messagePolicy as policy } from "../blood/api-channel-routes"
-import { backend } from "../blood/backend"
+import { workBackend as backend } from "../blood/api-work"
 
 const name = z.string().regex(new RegExp(policy.name))
 const callID = z.string().regex(new RegExp(policy.callID))

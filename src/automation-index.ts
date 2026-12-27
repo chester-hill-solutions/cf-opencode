@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { automationsBackend as backend } from "./blood/api-automations"
 import type { AgentRef } from "./tenancy"
 import { settingsDo } from "./worker-routes"
 import type { Env } from "./env"

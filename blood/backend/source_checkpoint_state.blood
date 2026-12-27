@@ -1,0 +1,449 @@
+namespace aboiteau.backend
+
+@derive(std.Json)
+pub struct ScPathIn {
+    path: str = ""
+}
+
+@derive(std.Json)
+pub struct ScStateIn {
+    state: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ScStatusIn {
+    state: std.json.Value = .Null
+    restore: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ScFailureIn {
+    phase: str = ""
+    message: str = ""
+    sizeLimit: bool = false
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct ScRouteIn {
+    method: str = ""
+    pathname: str = ""
+}
+
+@derive(std.Json)
+pub struct ScRouteOut {
+    action: str
+    status: f64
+    allow: str
+    cacheControl: str
+}
+
+@derive(Copy, std.Json)
+pub struct ScCaptureGateIn {
+    warm: bool = false
+}
+
+@derive(std.Json)
+pub struct ScCaptureGateOut {
+    ok: bool
+    status: f64
+    error: str
+}
+
+@derive(std.Json)
+pub struct ScCaptureRequestIn {
+    workspaceRepository: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ScCaptureRequestOut {
+    url: str
+    method: str
+    contentType: str
+    body: str
+    timeoutMs: f64
+    redirect: str
+}
+
+@derive(Copy, std.Json)
+pub struct ScCaptureResponseIn {
+    status: f64 = 0.0
+    ok: bool = false
+}
+
+@derive(std.Json)
+pub struct ScCaptureResponseOut {
+    action: str
+    error: str
+}
+
+@derive(std.Json)
+pub struct ScBaseGateIn {
+    revisionBase: str = ""
+    bindingBase: str = ""
+}
+
+@derive(std.Json)
+pub struct ScBindingGateIn {
+    state: std.json.Value = .Null
+    bindingID: str = ""
+}
+
+@derive(std.Json)
+pub struct ScGateOut {
+    ok: bool
+    error: str
+}
+
+@derive(std.Json)
+pub struct ScPatchKeyIn {
+    prefix: str = ""
+    id: str = ""
+}
+
+@derive(std.Json)
+pub struct ScKeyOut {
+    key: str
+}
+
+@derive(std.Json)
+pub struct ScSourceRecordIn {
+    base: str = ""
+    commit: str = ""
+    tree: str = ""
+    bindingID: str = ""
+    capturedAt: f64 = 0.0
+    sha256: str = ""
+    bytes: f64 = 0.0
+    key: str = ""
+    encrypted: bool = false
+}
+
+@derive(std.Json)
+pub struct ScCapturePatchIn {
+    failure: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ScSourcePatchIn {
+    source: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ScKeyGateIn {
+    key: str = ""
+    encrypted: bool = false
+    prefix: str = ""
+    allowsPlaintext: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct ScKeyGateOut {
+    action: str
+    code: str
+}
+
+@derive(std.Json)
+pub struct ScObjectGateIn {
+    present: bool = false
+    metadataEncrypted: Option<str> = .None
+    encrypted: bool = false
+}
+
+@derive(std.Json)
+pub struct ScObjectGateOut {
+    ok: bool
+    code: str
+}
+
+@derive(Copy, std.Json)
+pub struct ScLengthGateIn {
+    expected: f64 = 0.0
+    actual: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct ScDigestGateIn {
+    expected: str = ""
+    actual: str = ""
+}
+
+@derive(std.Json)
+pub struct ScDownloadPlanIn {
+    state: std.json.Value = .Null
+    sha256: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ScDownloadPlanOut {
+    action: str
+    error: str
+    status: f64
+    source: std.json.Value
+}
+
+@derive(std.Json)
+pub struct ScDownloadRecheckIn {
+    state: std.json.Value = .Null
+    key: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ScDownloadRecheckOut {
+    ok: bool
+    error: str
+    status: f64
+}
+
+@derive(std.Json)
+pub struct ScDownloadHeadersIn {
+    sha256: str = ""
+    commit: str = ""
+}
+
+@derive(std.Json)
+pub struct ScDownloadHeadersOut {
+    cacheControl: str
+    contentType: str
+    nosniff: str
+    sourceSha256: str
+    contentDisposition: str
+}
+
+@derive(std.Json)
+pub struct ScDownloadErrorIn {
+    readCode: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ScDownloadErrorOut {
+    error: Option<str>
+    status: f64
+}
+
+@derive(std.Json)
+pub struct ScPublicSourceIn {
+    source: std.json.Value = .Null
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn source_checkpoint_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(source_checkpoint_constants_value(), mut out)
+}
+
+pub fn source_checkpoint_is_path_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: ScPathIn = try { std.json.decode_bytes<ScPathIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if source_checkpoint_is_path_value(parsed) { 1 } else { 0 }
+}
+
+pub fn source_checkpoint_status_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScStatusIn = try { std.json.decode_bytes<ScStatusIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(source_checkpoint_status_value(parsed), mut out)
+}
+
+pub fn source_checkpoint_public_source_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScPublicSourceIn = try { std.json.decode_bytes<ScPublicSourceIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(source_checkpoint_public_source_value(parsed), mut out)
+}
+
+pub fn source_checkpoint_matching_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScStateIn = try { std.json.decode_bytes<ScStateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(source_checkpoint_matching_value(parsed), mut out)
+}
+
+pub fn source_checkpoint_failure_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScFailureIn = try { std.json.decode_bytes<ScFailureIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(source_checkpoint_failure_value(parsed), mut out)
+}
+
+pub fn source_checkpoint_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScRouteIn = try { std.json.decode_bytes<ScRouteIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScRouteOut>(source_checkpoint_route_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_capture_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScCaptureGateIn = try { std.json.decode_bytes<ScCaptureGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScCaptureGateOut>(source_checkpoint_capture_gate_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_capture_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScCaptureRequestIn = try { std.json.decode_bytes<ScCaptureRequestIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScCaptureRequestOut>(source_checkpoint_capture_request_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_capture_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScCaptureResponseIn = try { std.json.decode_bytes<ScCaptureResponseIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScCaptureResponseOut>(source_checkpoint_capture_response_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_base_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScBaseGateIn = try { std.json.decode_bytes<ScBaseGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScGateOut>(source_checkpoint_base_gate_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_binding_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScBindingGateIn = try { std.json.decode_bytes<ScBindingGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScGateOut>(source_checkpoint_binding_gate_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_binding_bound_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: ScStateIn = try { std.json.decode_bytes<ScStateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if source_checkpoint_binding_bound_value(parsed) { 1 } else { 0 }
+}
+
+pub fn source_checkpoint_patch_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScPatchKeyIn = try { std.json.decode_bytes<ScPatchKeyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScKeyOut>(source_checkpoint_patch_key_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_source_record_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScSourceRecordIn = try { std.json.decode_bytes<ScSourceRecordIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(source_checkpoint_source_record_value(parsed), mut out)
+}
+
+pub fn source_checkpoint_capture_failure_patch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScCapturePatchIn = try { std.json.decode_bytes<ScCapturePatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(source_checkpoint_capture_failure_patch_value(parsed), mut out)
+}
+
+pub fn source_checkpoint_published_patch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScSourcePatchIn = try { std.json.decode_bytes<ScSourcePatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(source_checkpoint_published_patch_value(parsed), mut out)
+}
+
+pub fn source_checkpoint_key_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScKeyGateIn = try { std.json.decode_bytes<ScKeyGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScKeyGateOut>(source_checkpoint_key_gate_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_object_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScObjectGateIn = try { std.json.decode_bytes<ScObjectGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScObjectGateOut>(source_checkpoint_object_gate_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_length_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScLengthGateIn = try { std.json.decode_bytes<ScLengthGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScGateOut>(source_checkpoint_length_gate_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_digest_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScDigestGateIn = try { std.json.decode_bytes<ScDigestGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScGateOut>(source_checkpoint_digest_gate_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_read_failure_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<ScKeyOut>(source_checkpoint_read_failure_value()), mut out)
+}
+
+pub fn source_checkpoint_download_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScDownloadPlanIn = try { std.json.decode_bytes<ScDownloadPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScDownloadPlanOut>(source_checkpoint_download_plan_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_download_recheck_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScDownloadRecheckIn = try { std.json.decode_bytes<ScDownloadRecheckIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScDownloadRecheckOut>(source_checkpoint_download_recheck_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_download_headers_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScDownloadHeadersIn = try { std.json.decode_bytes<ScDownloadHeadersIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScDownloadHeadersOut>(source_checkpoint_download_headers_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_download_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScDownloadErrorIn = try { std.json.decode_bytes<ScDownloadErrorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScDownloadErrorOut>(source_checkpoint_download_error_value(parsed)), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Exported wasm ABI
+
+@export("source_checkpoint_constants")
+pub fn wasm_source_checkpoint_constants(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_constants_abi(input, mut out) }
+
+@export("source_checkpoint_is_path")
+pub fn wasm_source_checkpoint_is_path(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    source_checkpoint_is_path_abi(input, mut out) == 1
+}
+
+@export("source_checkpoint_status")
+pub fn wasm_source_checkpoint_status(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_status_abi(input, mut out) }
+
+@export("source_checkpoint_public_source")
+pub fn wasm_source_checkpoint_public_source(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_public_source_abi(input, mut out) }
+
+@export("source_checkpoint_matching")
+pub fn wasm_source_checkpoint_matching(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_matching_abi(input, mut out) }
+
+@export("source_checkpoint_failure")
+pub fn wasm_source_checkpoint_failure(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_failure_abi(input, mut out) }
+
+@export("source_checkpoint_route")
+pub fn wasm_source_checkpoint_route(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_route_abi(input, mut out) }
+
+@export("source_checkpoint_capture_gate")
+pub fn wasm_source_checkpoint_capture_gate(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_capture_gate_abi(input, mut out) }
+
+@export("source_checkpoint_capture_request")
+pub fn wasm_source_checkpoint_capture_request(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_capture_request_abi(input, mut out) }
+
+@export("source_checkpoint_capture_response")
+pub fn wasm_source_checkpoint_capture_response(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_capture_response_abi(input, mut out) }
+
+@export("source_checkpoint_base_gate")
+pub fn wasm_source_checkpoint_base_gate(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_base_gate_abi(input, mut out) }
+
+@export("source_checkpoint_binding_gate")
+pub fn wasm_source_checkpoint_binding_gate(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_binding_gate_abi(input, mut out) }
+
+@export("source_checkpoint_binding_bound")
+pub fn wasm_source_checkpoint_binding_bound(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    source_checkpoint_binding_bound_abi(input, mut out) == 1
+}
+
+@export("source_checkpoint_patch_key")
+pub fn wasm_source_checkpoint_patch_key(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_patch_key_abi(input, mut out) }
+
+@export("source_checkpoint_source_record")
+pub fn wasm_source_checkpoint_source_record(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_source_record_abi(input, mut out) }
+
+@export("source_checkpoint_capture_failure_patch")
+pub fn wasm_source_checkpoint_capture_failure_patch(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_capture_failure_patch_abi(input, mut out) }
+
+@export("source_checkpoint_published_patch")
+pub fn wasm_source_checkpoint_published_patch(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_published_patch_abi(input, mut out) }
+
+@export("source_checkpoint_key_gate")
+pub fn wasm_source_checkpoint_key_gate(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_key_gate_abi(input, mut out) }
+
+@export("source_checkpoint_object_gate")
+pub fn wasm_source_checkpoint_object_gate(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_object_gate_abi(input, mut out) }
+
+@export("source_checkpoint_length_gate")
+pub fn wasm_source_checkpoint_length_gate(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_length_gate_abi(input, mut out) }
+
+@export("source_checkpoint_digest_gate")
+pub fn wasm_source_checkpoint_digest_gate(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_digest_gate_abi(input, mut out) }
+
+@export("source_checkpoint_read_failure")
+pub fn wasm_source_checkpoint_read_failure(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_read_failure_abi(input, mut out) }
+
+@export("source_checkpoint_download_plan")
+pub fn wasm_source_checkpoint_download_plan(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_download_plan_abi(input, mut out) }
+
+@export("source_checkpoint_download_recheck")
+pub fn wasm_source_checkpoint_download_recheck(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_download_recheck_abi(input, mut out) }
+
+@export("source_checkpoint_download_headers")
+pub fn wasm_source_checkpoint_download_headers(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_download_headers_abi(input, mut out) }
+
+@export("source_checkpoint_download_error")
+pub fn wasm_source_checkpoint_download_error(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_download_error_abi(input, mut out) }

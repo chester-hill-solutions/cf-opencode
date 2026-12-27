@@ -1,65 +1,19 @@
 /**
  * Publication receipt contract. Validation runs in
- * blood/backend/publication_contract.blood; this module keeps the public types,
- * error class and regular-expression constants.
+ * blood/backend/publication_contract.blood. The browser and Worker share
+ * the wire types, error class and patterns in workspace-publication-fields.
  */
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
+import {
+  type PublicationReceipt, invalidPublication,
+  PUBLICATION_COMMIT, PUBLICATION_PULL_URL, PUBLICATION_UUID,
+} from "./workspace-publication-fields"
 
-export type PublicationFailureReason =
-  "permission_denied" | "rate_limited" | "unavailable" | "invalid_reference" | "unknown"
-
-export class WorkspacePublicationError extends Error {
-  readonly code: "INVALID_PUBLICATION" | "GITHUB_UNAVAILABLE"
-  readonly failure?: PublicationFailureReason
-  readonly httpStatus?: number
-  constructor(code: "INVALID_PUBLICATION" | "GITHUB_UNAVAILABLE", message: string,
-    options: { failure?: PublicationFailureReason; status?: number } = {}) {
-    super(message)
-    this.code = code
-    this.name = "WorkspacePublicationError"
-    this.failure = options.failure
-    this.httpStatus = options.status
-  }
-}
-
-export type PublicationBlock = "WORKSPACE_BUSY" | "GITHUB_CREDENTIAL_UNAVAILABLE"
-
-export type DraftRejectionStatus = 403 | 422
-
-export function isDraftRejectionStatus(value: unknown): value is DraftRejectionStatus {
-  return value === 403 || value === 422
-}
-
-export const DRAFT_REJECTION_RESOLVED = "The failed publication attempt ended. The pushed branch remains on GitHub. Refresh Review and approve the exact revision before starting another publication."
+export * from "./workspace-publication-fields"
 
 /** Share guidance across passive status and action refusals. Unknown blocks still prevent publishing. */
 export function publicationBlockReason(blocked: unknown): string {
   return backend.publicationBlockReason(blocked)
-}
-
-export interface PullRequest {
-  number: number
-  url: string
-  draft: boolean
-}
-
-export interface PublicationReceipt {
-  schemaVersion: 1
-  requestID: string
-  repository: string
-  branch: string
-  baseBranch: string
-  commit: string
-  pullRequest: PullRequest
-  publishedAt: number
-}
-
-export const PUBLICATION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-export const PUBLICATION_COMMIT = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
-export const PUBLICATION_PULL_URL = /^https:\/\/github\.com\/\S+$/
-
-export function invalidPublication(): never {
-  throw new WorkspacePublicationError("INVALID_PUBLICATION", "Publication metadata is invalid.")
 }
 
 /** Map the exported pattern constants onto Blood's bounded pattern set. */

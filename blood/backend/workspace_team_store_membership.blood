@@ -1,0 +1,609 @@
+namespace aboiteau.backend
+
+pub fn wts_authority_value(document: std.json.Value) -> std.json.Value {
+    let workspace_opt = wts_field(document, "workspace")
+    if !ca_truthy_option(workspace_opt) {
+        return ca_set(wts_obj(), "ok", wts_bool(false))
+    }
+    let workspace = match workspace_opt { .Some(found) => found, .None => std.json.Value.Null }
+    let user_opt = wts_field(document, "user")
+    let user_is_null = match user_opt { .Some(.Null) => true, _ => false }
+    let who = if user_is_null {
+        wts_default_person()
+    } else {
+        let candidate_opt = wts_field(document, "who")
+        if !ca_truthy_option(candidate_opt) {
+            return ca_set(wts_obj(), "ok", wts_bool(false))
+        }
+        match candidate_opt { .Some(found) => found, .None => std.json.Value.Null }
+    }
+    if user_is_null {
+        let owner_field = wts_field(workspace, "ownerID")
+        let owner_is_null = match owner_field { .Some(.Null) => true, _ => false }
+        if !owner_is_null { return ca_set(wts_obj(), "ok", wts_bool(false)) }
+    }
+    let stamp = "[${wts_json_array_slot(wts_field(workspace, "workspaceID"))},${wts_json_array_slot(wts_field(workspace, "ownerID"))},${wts_json_array_slot(wts_field(workspace, "created"))}]"
+    let saved = match wts_field(document, "saved") {
+        .Some(.Null) => wts_default_directory(stamp),
+        .None => wts_default_directory(stamp),
+        .Some(found) => found
+    }
+    if !saved.is_object() { return ca_set(wts_obj(), "ok", wts_bool(false)) }
+    let directory = saved
+    let stamp_ok = wts_strict_opt_eq(wts_field(directory, "stamp"), .Some(wts_str(stamp)))
+    if !stamp_ok { return ca_set(wts_obj(), "ok", wts_bool(false)) }
+    let members = wts_items_field(directory, "members")
+    let member_index: i64 = -1
+    for i in 0..members.len() {
+        let item = members[i].clone()
+        let same_user = wts_strict_opt_eq(wts_field(item, "userID"), user_opt)
+        let same_created = wts_strict_opt_eq(wts_field(item, "created"), wts_field(who, "created"))
+        if same_user && same_created {
+            member_index = i.to_i64()
+            break
+        }
+    }
+    let role_owner = wts_strict_opt_eq(wts_field(workspace, "ownerID"), user_opt)
+    let role_opt: Option<std.json.Value> = if role_owner {
+        .Some(wts_str("owner"))
+    } else if member_index >= 0 {
+        match wts_item_field(members, member_index) {
+            .Some(member) => wts_field(member, "role"),
+            .None => .None
+        }
+    } else { .None }
+    let out = wts_obj()
+    let out = ca_set(out, "ok", wts_bool(true))
+    let out = ca_set(out, "who", who)
+    let out = ca_set(out, "directory", directory)
+    let out = ca_set(out, "memberIndex", wts_num(member_index.to_f64()))
+    match role_opt {
+        .Some(found) => ca_set(out, "role", found),
+        .None => out
+    }
+}
+
+priv fn wts_project_member(member: std.json.Value) -> std.json.Value {
+    let out = wts_obj()
+    let out = wts_set_opt(out, "userID", wts_field(member, "userID"))
+    let out = wts_set_opt(out, "role", wts_field(member, "role"))
+    wts_set_opt(out, "email", wts_field(member, "email"))
+}
+
+priv fn wts_project_invitation(invitation: std.json.Value) -> std.json.Value {
+    let out = wts_obj()
+    let out = wts_set_opt(out, "email", wts_field(invitation, "email"))
+    let out = wts_set_opt(out, "invitationID", wts_field(invitation, "invitationID"))
+    let out = wts_set_opt(out, "role", wts_field(invitation, "role"))
+    wts_set_opt(out, "expiresAt", wts_field(invitation, "expiresAt"))
+}
+
+pub fn wts_view_value(workspace: std.json.Value, directory: std.json.Value, role_opt: Option<std.json.Value>, now: f64) -> std.json.Value {
+    let out = wts_obj()
+    let out = wts_set_opt(out, "workspaceID", wts_field(workspace, "workspaceID"))
+    let out = wts_set_opt(out, "workspaceName", wts_field(workspace, "workspaceName"))
+    let out = wts_set_opt(out, "revision", wts_field(directory, "revision"))
+    let role_out = match role_opt {
+        .Some(.Null) => wts_str("legacy"),
+        .None => wts_str("legacy"),
+        .Some(found) => found
+    }
+    let out = ca_set(out, "role", role_out)
+    let privileged = match role_opt {
+        .Some(.Str { value: text }) => text == "admin" || text == "owner",
+        _ => false
+    }
+    if !privileged {
+        let out = ca_set(out, "members", wts_list_empty())
+        return ca_set(out, "invitations", wts_list_empty())
+    }
+    let members_out: Vec<std.json.Value> = []
+    let owner_id = wts_field(workspace, "ownerID")
+    let owner_email = wts_field(workspace, "ownerEmail")
+    if ca_truthy_option(owner_id) && ca_truthy_option(owner_email) {
+        let owner = wts_obj()
+        let owner = wts_set_opt(owner, "userID", owner_id)
+        let owner = ca_set(owner, "role", wts_str("owner"))
+        members_out.push(wts_set_opt(owner, "email", owner_email))
+    }
+    let member_items = wts_items_field(directory, "members")
+    for i in 0..member_items.len() {
+        members_out.push(wts_project_member(member_items[i].clone()))
+    }
+    let invitations_out: Vec<std.json.Value> = []
+    let invitation_items = wts_items_field(directory, "invitations")
+    for i in 0..invitation_items.len() {
+        let invitation = invitation_items[i].clone()
+        if wts_inactive_value(invitation, now) { continue }
+        if ca_truthy_option(wts_field(invitation, "recipient")) { continue }
+        invitations_out.push(wts_project_invitation(invitation))
+    }
+    let out = ca_set(out, "members", wts_list_value(members_out))
+    ca_set(out, "invitations", wts_list_value(invitations_out))
+}
+
+// ---------------------------------------------------------------------------
+// Mutations and commit
+
+priv fn wts_invitations_after_member_removal(directory: std.json.Value, target: std.json.Value) -> std.json.Value {
+    let target_user = wts_field(target, "userID")
+    let invitations = wts_items_field(directory, "invitations")
+    let kept: Vec<std.json.Value> = []
+    for i in 0..invitations.len() {
+        let invitation = invitations[i].clone()
+        let keep_recipient = !wts_strict_opt_eq(wts_field(invitation, "recipient"), target_user)
+        let keep_issuer = !wts_strict_opt_eq(wts_field(invitation, "issuer"), target_user)
+        if keep_recipient && keep_issuer { kept.push(invitation) }
+    }
+    ca_set(directory, "invitations", wts_list_value(kept))
+}
+
+pub fn wts_commit_value(directory: std.json.Value, now: f64, revision: str) -> std.json.Value {
+    let updated_revision = ca_set(directory, "revision", wts_str(revision))
+    let invitations = wts_items_field(updated_revision, "invitations")
+    let kept: Vec<std.json.Value> = []
+    for i in 0..invitations.len() {
+        let invitation = invitations[i].clone()
+        if !wts_inactive_value(invitation, now) { kept.push(invitation) }
+    }
+    let updated = ca_set(updated_revision, "invitations", wts_list_value(kept))
+    ca_set(wts_obj(), "directory", updated)
+}
+
+pub fn wts_invite_value(document: std.json.Value) -> std.json.Value {
+    let workspace = match wts_field(document, "workspace") { .Some(found) => found, .None => std.json.Value.Null }
+    let directory = match wts_field(document, "directory") { .Some(found) => found, .None => std.json.Value.Null }
+    let role_opt = wts_field(document, "role")
+    let body = match wts_field(document, "body") { .Some(found) => found, .None => std.json.Value.Null }
+    let now = wts_field_number(document, "now")
+    if !wts_exact_fields(body, ["email", "role", "expectedRevision"]) { return wts_invalid_plan() }
+    let email_raw = match wts_field(body, "email") {
+        .Some(.Str { value: text }) => text,
+        _ => { return wts_invalid_plan() }
+    }
+    let body_role = wts_field(body, "role")
+    if !wts_delegates_value(role_opt, body_role) { return wts_denied_plan() }
+    let role_text = match body_role { .Some(.Str { value: text }) => text, _ => "" }
+    let email = wts_normalize_email(email_raw)
+    if utf16_length(email) > 254u64 || !wts_valid_email(email) { return wts_invalid_plan() }
+    if wts_is_owner_email(email, workspace) { return wts_stale_plan() }
+    let members = wts_items_field(directory, "members")
+    for i in 0..members.len() {
+        let member = members[i].clone()
+        if wts_emails_match_normalized(email, wts_field(member, "email")) { return wts_stale_plan() }
+    }
+    let invitations = wts_items_field(directory, "invitations")
+    let active: Vec<std.json.Value> = []
+    for i in 0..invitations.len() {
+        let invitation = invitations[i].clone()
+        if !wts_inactive_value(invitation, now) { active.push(invitation) }
+    }
+    if active.len() >= WTS_LIMIT { return wts_stale_plan() }
+    for i in 0..active.len() {
+        let invitation = active[i].clone()
+        if !ca_truthy_option(wts_field(invitation, "recipient")) &&
+            wts_emails_match_normalized(email, wts_field(invitation, "email")) {
+            return wts_stale_plan()
+        }
+    }
+    let out = wts_proceed_plan("proceed")
+    let out = ca_set(out, "email", wts_str(email))
+    let out = ca_set(out, "role", wts_str(role_text))
+    ca_set(out, "expiresAt", wts_num(now + WTS_INVITE_LIFETIME_MS))
+}
+
+pub fn wts_cancel_value(document: std.json.Value) -> std.json.Value {
+    let directory = match wts_field(document, "directory") { .Some(found) => found, .None => std.json.Value.Null }
+    let role_opt = wts_field(document, "role")
+    let body = match wts_field(document, "body") { .Some(found) => found, .None => std.json.Value.Null }
+    if !wts_exact_fields(body, ["invitationID", "expectedRevision"]) { return wts_invalid_plan() }
+    let target_id = wts_field(body, "invitationID")
+    let invitations = wts_items_field(directory, "invitations")
+    let target_index: i64 = -1
+    for i in 0..invitations.len() {
+        let invitation = invitations[i].clone()
+        if wts_strict_opt_eq(wts_field(invitation, "invitationID"), target_id) {
+            target_index = i.to_i64()
+            break
+        }
+    }
+    let target_opt = wts_item_field(invitations, target_index)
+    if target_index < 0 { return wts_denied_plan() }
+    let target = match target_opt { .Some(found) => found, .None => { return wts_denied_plan() } }
+    if ca_truthy_option(wts_field(target, "recipient")) { return wts_denied_plan() }
+    if !wts_delegates_value(role_opt, wts_field(target, "role")) { return wts_denied_plan() }
+    let remaining = wts_without_index(invitations, target_index)
+    let updated = ca_set(directory, "invitations", wts_list_value(remaining))
+    let out = wts_proceed_plan("proceed")
+    ca_set(out, "directory", updated)
+}
+
+pub fn wts_update_value(document: std.json.Value) -> std.json.Value {
+    let directory = match wts_field(document, "directory") { .Some(found) => found, .None => std.json.Value.Null }
+    let role_opt = wts_field(document, "role")
+    let body = match wts_field(document, "body") { .Some(found) => found, .None => std.json.Value.Null }
+    let remove = wts_field_bool(document, "remove")
+    if remove {
+        if !wts_exact_fields(body, ["userID", "expectedRevision"]) { return wts_invalid_plan() }
+    } else {
+        if !wts_exact_fields(body, ["userID", "expectedRevision", "role"]) { return wts_invalid_plan() }
+    }
+    let target_user = wts_field(body, "userID")
+    let members = wts_items_field(directory, "members")
+    let target_index: i64 = -1
+    for i in 0..members.len() {
+        let member = members[i].clone()
+        if wts_strict_opt_eq(wts_field(member, "userID"), target_user) {
+            target_index = i.to_i64()
+            break
+        }
+    }
+    if target_index < 0 { return wts_denied_plan() }
+    let target = match wts_item_field(members, target_index) {
+        .Some(found) => found,
+        .None => { return wts_denied_plan() }
+    }
+    if !wts_delegates_value(role_opt, wts_field(target, "role")) { return wts_denied_plan() }
+    if remove {
+        let remaining_members = wts_without_index(members, target_index)
+        let updated = ca_set(directory, "members", wts_list_value(remaining_members))
+        let updated = wts_invitations_after_member_removal(updated, target)
+        let out = wts_proceed_plan("proceed")
+        ca_set(out, "directory", updated)
+    } else {
+        let body_role = wts_field(body, "role")
+        if !wts_delegates_value(role_opt, body_role) { return wts_denied_plan() }
+        let role_text = match body_role { .Some(.Str { value: text }) => text, _ => "" }
+        let out = wts_proceed_plan("edit")
+        let out = ca_set(out, "memberIndex", wts_num(target_index.to_f64()))
+        ca_set(out, "role", wts_str(role_text))
+    }
+}
+
+pub fn wts_update_apply_value(document: std.json.Value) -> std.json.Value {
+    let directory = match wts_field(document, "directory") { .Some(found) => found, .None => std.json.Value.Null }
+    let member_index = wts_field_number(document, "memberIndex")
+    let role_opt = wts_field(document, "role")
+    let incarnation = match wts_field_str(document, "incarnation") { .Some(text) => text, .None => "" }
+    let members = wts_items_field(directory, "members")
+    let idx = member_index.to_i64()
+    let target = match wts_item_field(members, idx) { .Some(found) => found, .None => { return ca_set(wts_obj(), "directory", directory) } }
+    let updated_target = ca_set(target, "role", match role_opt { .Some(found) => found, .None => .Null })
+    let updated_target = ca_set(updated_target, "incarnation", wts_str(incarnation))
+    let updated_members = wts_replace_index(members, idx, updated_target)
+    let updated = ca_set(directory, "members", wts_list_value(updated_members))
+    let updated = wts_invitations_after_member_removal(updated, target)
+    ca_set(wts_obj(), "directory", updated)
+}
+
+// ---------------------------------------------------------------------------
+// Invitation validation and join
+
+pub fn wts_invitation_value(document: std.json.Value) -> std.json.Value {
+    let who = match wts_field(document, "who") { .Some(found) => found, .None => std.json.Value.Null }
+    let workspace = match wts_field(document, "workspace") { .Some(found) => found, .None => std.json.Value.Null }
+    let directory = match wts_field(document, "directory") { .Some(found) => found, .None => std.json.Value.Null }
+    let body_field = wts_field(document, "body")
+    let body_nullish = match body_field.clone() { .None => true, .Some(.Null) => true, _ => false }
+    if body_nullish { return wts_throw_plan("keys") }
+    let body = match body_field { .Some(found) => found, .None => std.json.Value.Null }
+    if !wts_exact_fields(body, ["workspaceID", "invitationID", "token"]) { return wts_invalid_plan() }
+    if !wts_strict_opt_eq(wts_field(workspace, "workspaceID"), wts_field(body, "workspaceID")) {
+        return wts_invalid_plan()
+    }
+    let token = match wts_field(body, "token") {
+        .Some(.Str { value: text }) => text,
+        _ => { return wts_invalid_plan() }
+    }
+    let invitation_id = wts_field(body, "invitationID")
+    let invitations = wts_items_field(directory, "invitations")
+    let target_index: i64 = -1
+    for i in 0..invitations.len() {
+        let invitation = invitations[i].clone()
+        if wts_strict_opt_eq(wts_field(invitation, "invitationID"), invitation_id) {
+            target_index = i.to_i64()
+            break
+        }
+    }
+    if target_index < 0 { return wts_denied_plan() }
+    let target = match wts_item_field(invitations, target_index) {
+        .Some(found) => found,
+        .None => { return wts_denied_plan() }
+    }
+    if !wts_emails_match_option(wts_field(who, "email"), wts_field(target, "email")) {
+        return wts_denied_plan()
+    }
+    let out = wts_proceed_plan("verify")
+    let out = ca_set(out, "targetIndex", wts_num(target_index.to_f64()))
+    ca_set(out, "token", wts_str(token))
+}
+
+priv fn wts_receipt_body(workspace: std.json.Value) -> std.json.Value {
+    let body = wts_obj()
+    let body = wts_set_opt(body, "workspaceID", wts_field(workspace, "workspaceID"))
+    wts_set_opt(body, "workspaceName", wts_field(workspace, "workspaceName"))
+}
+
+pub fn wts_join_value(document: std.json.Value) -> std.json.Value {
+    let who = match wts_field(document, "who") { .Some(found) => found, .None => std.json.Value.Null }
+    let workspace = match wts_field(document, "workspace") { .Some(found) => found, .None => std.json.Value.Null }
+    let directory = match wts_field(document, "directory") { .Some(found) => found, .None => std.json.Value.Null }
+    let role_opt = wts_field(document, "role")
+    let target_index = wts_field_number(document, "targetIndex").to_i64()
+    let preview = wts_field_bool(document, "preview")
+    let invitations = wts_items_field(directory, "invitations")
+    let target = match wts_item_field(invitations, target_index) {
+        .Some(found) => found,
+        .None => { return wts_denied_plan() }
+    }
+    let receipt = wts_receipt_body(workspace)
+    let recipient = wts_field(target, "recipient")
+    if ca_truthy_option(recipient) {
+        if !wts_strict_opt_eq(recipient, wts_field(who, "userID")) ||
+            !wts_strict_opt_eq(role_opt, wts_field(target, "role")) {
+            return wts_denied_plan()
+        }
+        let body = if preview {
+            let body = wts_set_opt(receipt, "role", role_opt)
+            wts_set_opt(body, "expiresAt", wts_field(target, "expiresAt"))
+        } else {
+            receipt
+        }
+        let out = wts_plan("reply", 200.0, "")
+        return ca_set(out, "body", body)
+    }
+    if ca_truthy_option(role_opt) { return wts_stale_plan() }
+    let members = wts_items_field(directory, "members")
+    if members.len() >= WTS_LIMIT { return wts_stale_plan() }
+    if preview {
+        let body = wts_set_opt(receipt, "role", wts_field(target, "role"))
+        let body = wts_set_opt(body, "expiresAt", wts_field(target, "expiresAt"))
+        let out = wts_plan("reply", 200.0, "")
+        return ca_set(out, "body", body)
+    }
+    let hint_body = wts_set_opt(wts_obj(), "tenant", wts_field(workspace, "workspaceID"))
+    let out = wts_proceed_plan("hint")
+    let out = ca_set(out, "hintBody", hint_body)
+    ca_set(out, "body", receipt)
+}
+
+pub fn wts_join_accept_value(document: std.json.Value) -> std.json.Value {
+    let who = match wts_field(document, "who") { .Some(found) => found, .None => std.json.Value.Null }
+    let directory = match wts_field(document, "directory") { .Some(found) => found, .None => std.json.Value.Null }
+    let target_index = wts_field_number(document, "targetIndex").to_i64()
+    let incarnation = match wts_field_str(document, "incarnation") { .Some(text) => text, .None => "" }
+    let invitations = wts_items_field(directory, "invitations")
+    let target = match wts_item_field(invitations, target_index) {
+        .Some(found) => found,
+        .None => { return ca_set(wts_obj(), "directory", directory) }
+    }
+    let updated_target = wts_set_opt(target, "recipient", wts_field(who, "userID"))
+    let updated_invitations = wts_replace_index(invitations, target_index, updated_target)
+    let member = wts_copy_object(who)
+    let member = wts_set_opt(member, "role", wts_field(target, "role"))
+    let member = ca_set(member, "incarnation", wts_str(incarnation))
+    let members = wts_items_field(directory, "members")
+    let updated_members: Vec<std.json.Value> = []
+    for i in 0..members.len() { updated_members.push(members[i].clone()) }
+    updated_members.push(member)
+    let updated = ca_set(directory, "invitations", wts_list_value(updated_invitations))
+    let updated = ca_set(updated, "members", wts_list_value(updated_members))
+    ca_set(wts_obj(), "directory", updated)
+}
+
+// ---------------------------------------------------------------------------
+// Management routing
+
+pub fn wts_manage_value(document: std.json.Value) -> std.json.Value {
+    let action = match wts_field_str(document, "action") { .Some(text) => text, .None => "" }
+    let workspace = match wts_field(document, "workspace") { .Some(found) => found, .None => std.json.Value.Null }
+    let directory = match wts_field(document, "directory") { .Some(found) => found, .None => std.json.Value.Null }
+    let role_opt = wts_field(document, "role")
+    let body_field = wts_field(document, "body")
+    let body = match body_field.clone() { .Some(found) => found, .None => std.json.Value.Null }
+    if action == "accept" || action == "preview" {
+        let out = wts_proceed_plan("join")
+        return ca_set(out, "preview", wts_bool(action == "preview"))
+    }
+    if action == "access" {
+        let out_body = wts_set_opt(wts_obj(), "role", role_opt)
+        let member_opt = wts_field(document, "member")
+        let incarnation_opt: Option<std.json.Value> = match member_opt {
+            .Some(member) => wts_field(member, "incarnation"),
+            .None => .None
+        }
+        let out_body = wts_set_opt(out_body, "incarnation", incarnation_opt)
+        let out_body = wts_set_opt(out_body, "workspaceName", wts_field(workspace, "workspaceName"))
+        let out = wts_plan("reply", 200.0, "")
+        return ca_set(out, "body", out_body)
+    }
+    if action == "people" {
+        return wts_plan("view", 200.0, "")
+    }
+    if !ca_truthy_option(role_opt) { return wts_denied_plan() }
+    let is_member = match role_opt {
+        .Some(.Str { value: text }) => text == "member",
+        _ => false
+    }
+    if is_member { return wts_denied_plan() }
+    let body_nullish = match body_field { .None => true, .Some(.Null) => true, _ => false }
+    if body_nullish { return wts_throw_plan("revision") }
+    if !wts_strict_opt_eq(wts_field(body, "expectedRevision"), wts_field(directory, "revision")) {
+        return wts_stale_plan()
+    }
+    if action == "invite" { return wts_proceed_plan("invite") }
+    if action == "cancel" { return wts_proceed_plan("cancel") }
+    if action == "edit" {
+        let out = wts_proceed_plan("update")
+        return ca_set(out, "remove", wts_bool(false))
+    }
+    if action == "remove" {
+        let out = wts_proceed_plan("update")
+        return ca_set(out, "remove", wts_bool(true))
+    }
+    wts_denied_plan()
+}
+
+// ---------------------------------------------------------------------------
+// Durable Object routing, directory gates and hint index
+
+pub fn wts_route_value(document: std.json.Value) -> std.json.Value {
+    let pathname = match wts_field_str(document, "pathname") { .Some(text) => text, .None => "" }
+    let name_opt = wts_field_str(document, "name")
+    let has_tenancy = wts_field_bool(document, "hasTenancy")
+    let action = wts_slice_utf16(pathname, 19u64)
+    let is_hint_name = match name_opt.clone() {
+        .Some(name) => name.starts_with(WTS_HINT_PREFIX),
+        .None => false
+    }
+    if action == "index" && is_hint_name {
+        let out = wts_obj()
+        let out = ca_set(out, "kind", wts_str("index"))
+        let out = ca_set(out, "action", wts_str(action))
+        let out = ca_set(out, "tenant", wts_str(""))
+        let out = ca_set(out, "status", wts_num(0.0))
+        return ca_set(out, "error", wts_str(""))
+    }
+    let tenant_opt: Option<str> = match name_opt.clone() {
+        .Some(name) => .Some(wts_slice_utf16(name, 20u64)),
+        .None => .None
+    }
+    let tenant = match tenant_opt.clone() { .Some(text) => text, .None => "" }
+    let name_matches = match name_opt {
+        .Some(name) => name == "${WTS_DIRECTORY_PREFIX}${tenant}",
+        .None => false
+    }
+    let valid = has_tenancy && tenant.len() > 0 && valid_tenant_id_text(tenant) && name_matches
+    if !valid {
+        let out = wts_obj()
+        let out = ca_set(out, "kind", wts_str("denied"))
+        let out = ca_set(out, "action", wts_str(action))
+        let out = ca_set(out, "tenant", wts_str(""))
+        let out = ca_set(out, "status", wts_num(403.0))
+        return ca_set(out, "error", wts_str(WTS_DENIED_ERROR))
+    }
+    let out = wts_obj()
+    let out = ca_set(out, "kind", wts_str("directory"))
+    let out = ca_set(out, "action", wts_str(action))
+    let out = ca_set(out, "tenant", wts_str(tenant))
+    let out = ca_set(out, "status", wts_num(0.0))
+    ca_set(out, "error", wts_str(""))
+}
+
+pub fn wts_serve_phase_value(document: std.json.Value) -> std.json.Value {
+    let action = match wts_field_str(document, "action") { .Some(text) => text, .None => "" }
+    let kind = if action == "slack-check" { "slack-check" } else { "directory" }
+    ca_set(wts_obj(), "kind", wts_str(kind))
+}
+
+pub fn wts_bootstrap_action(action: str) -> bool {
+    action == "people" || action == "invite" || action == "cancel" || action == "remove"
+}
+
+pub fn wts_directory_gate_value(document: std.json.Value) -> std.json.Value {
+    let action = match wts_field_str(document, "action") { .Some(text) => text, .None => "" }
+    let user_is_null = match wts_field(document, "userID") { .Some(.Null) => true, _ => false }
+    if user_is_null && !wts_bootstrap_action(action) {
+        let out = wts_obj()
+        let out = ca_set(out, "allowed", wts_bool(false))
+        let out = ca_set(out, "status", wts_num(403.0))
+        return ca_set(out, "error", wts_str(WTS_DENIED_ERROR))
+    }
+    let out = wts_obj()
+    let out = ca_set(out, "allowed", wts_bool(true))
+    let out = ca_set(out, "status", wts_num(0.0))
+    ca_set(out, "error", wts_str(""))
+}
+
+pub fn wts_directory_dispatch_value(document: std.json.Value) -> std.json.Value {
+    let action = match wts_field_str(document, "action") { .Some(text) => text, .None => "" }
+    let auth_opt = wts_field(document, "auth")
+    let auth = match auth_opt.clone() { .Some(found) => found, .None => std.json.Value.Null }
+    let auth_truthy = ca_truthy_option(auth_opt)
+    let body_field = wts_field(document, "body")
+    let body = match body_field.clone() { .Some(found) => found, .None => std.json.Value.Null }
+    if action == "slack" && auth_truthy {
+        let body_nullish = match body_field { .None => true, .Some(.Null) => true, _ => false }
+        if body_nullish {
+            let out = wts_obj()
+            let out = ca_set(out, "kind", wts_str("throw"))
+            let out = ca_set(out, "status", wts_num(0.0))
+            let out = ca_set(out, "error", wts_str(""))
+            return ca_set(out, "target", wts_str("agentID"))
+        }
+        let agent_id_opt = wts_field_str(body, "agentID")
+        match agent_id_opt {
+            .Some(agent_id) => {
+                let role_opt = wts_field(auth, "role")
+                let value_opt = wts_field(body, "value")
+                let role_present = match role_opt { .Some(_) => true, .None => false }
+                let value_present = match value_opt.clone() { .Some(_) => true, .None => false }
+                let role_value = match role_opt {
+                    .Some(found) => found,
+                    .None => std.json.Value.Null
+                }
+                let value_value = match value_opt {
+                    .Some(found) => found,
+                    .None => std.json.Value.Null
+                }
+                let out = wts_obj()
+                let out = ca_set(out, "kind", wts_str("slack"))
+                let out = ca_set(out, "status", wts_num(0.0))
+                let out = ca_set(out, "error", wts_str(""))
+                let out = ca_set(out, "agentID", wts_str(agent_id))
+                let out = ca_set(out, "rolePresent", wts_bool(role_present))
+                let out = ca_set(out, "role", role_value)
+                let out = ca_set(out, "valuePresent", wts_bool(value_present))
+                return ca_set(out, "value", value_value)
+            },
+            .None => {}
+        }
+    }
+    if auth_truthy {
+        let out = wts_obj()
+        let out = ca_set(out, "kind", wts_str("manage"))
+        let out = ca_set(out, "status", wts_num(0.0))
+        ca_set(out, "error", wts_str(""))
+    } else {
+        let out = wts_obj()
+        let out = ca_set(out, "kind", wts_str("denied"))
+        let out = ca_set(out, "status", wts_num(403.0))
+        ca_set(out, "error", wts_str(WTS_DENIED_ERROR))
+    }
+}
+
+pub fn wts_index_value(document: std.json.Value) -> std.json.Value {
+    let method = match wts_field_str(document, "method") { .Some(text) => text, .None => "" }
+    let ids = wts_items_field(document, "ids")
+    if method == "GET" {
+        let out = wts_plan("reply", 200.0, "")
+        let out = ca_set(out, "body", wts_list_value(ids))
+        let out = ca_set(out, "store", wts_bool(false))
+        return ca_set(out, "hints", wts_list_value(ids))
+    }
+    let tenant_opt = wts_field_str(document, "tenant")
+    let tenant = match tenant_opt {
+        .Some(text) => text,
+        .None => { return wts_invalid_plan() }
+    }
+    if !valid_tenant_id_text(tenant) { return wts_invalid_plan() }
+    let included = false
+    for i in 0..ids.len() {
+        match ids[i].clone() {
+            .Str { value: text } => if text == tenant { included = true },
+            _ => {}
+        }
+    }
+    let hints: Vec<std.json.Value> = []
+    for i in 0..ids.len() { hints.push(ids[i].clone()) }
+    if !included { hints.push(wts_str(tenant)) }
+    let body = ca_set(wts_obj(), "ok", wts_bool(true))
+    let out = wts_proceed_plan("proceed")
+    let out = ca_set(out, "status", wts_num(200.0))
+    let out = ca_set(out, "body", body)
+    let out = ca_set(out, "store", wts_bool(!included))
+    ca_set(out, "hints", wts_list_value(hints))
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers

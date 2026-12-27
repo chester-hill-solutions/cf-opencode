@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer"
 import { buildWorkspaceRevisionSnapshot } from "../workspace-revision-snapshot"
 import { requireStow, stowPlan } from "../blood/api-stow-native-writer"
-import { backend } from "../blood/backend"
+import { baseBackend as backend } from "../blood/api-base"
 import { CHECK_UUID } from "../workspace-check-dispatch"
 import { WorkspaceCheckValidationError } from "../workspace-check"
 import { verifyWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot } from "../workspace-check-snapshot"

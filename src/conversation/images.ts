@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { imagesBackend as backend } from "../blood/api-images"
 import { isFreshLifecycleMetadata } from "./job-state"
 import { logEvent } from "../log"
 import { withSpan } from "../telemetry"

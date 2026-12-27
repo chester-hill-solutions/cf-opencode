@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { slackPolicyStoreBackend as backend } from "./blood/api-slack-policy-store"
 import { accessResponse } from "./agent-access-grant"
 import { sha256Hex } from "./control-auth"
 import type { Env } from "./env"

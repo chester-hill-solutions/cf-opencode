@@ -1,0 +1,453 @@
+namespace aboiteau.backend
+
+pub fn workspace_project_setup_inventory_rows(root: std.json.Cursor) -> WprRowsResult {
+    if (root.kind() ?? .Null) != .Array {
+        return WprRowsResult { ok: false, error: WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone(), count: 0.0, rows: [] }
+    }
+    let rows: Vec<WprRow> = []
+    let iter: std.json.Cursor = root
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if (item.kind() ?? .Null) != .Object {
+            return WprRowsResult { ok: false, error: WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone(), count: 0.0, rows: [] }
+        }
+        let name = match cursor_string(item, "name") {
+            .Some(v) => v,
+            .None => { return WprRowsResult { ok: false, error: WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone(), count: 0.0, rows: [] } }
+        }
+        let version = match cursor_string(item, "version") {
+            .Some(v) => v,
+            .None => { return WprRowsResult { ok: false, error: WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone(), count: 0.0, rows: [] } }
+        }
+        rows.push(WprRow { name, version })
+    }
+    rows.sort_by { left, right => objective_evidence_compare(left.name, right.name) }
+    for i in 0..rows.len() {
+        if i > 0u64 && rows[i - 1u64].name == rows[i].name {
+            return WprRowsResult { ok: false, error: WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone(), count: 0.0, rows: [] }
+        }
+    }
+    let count: f64 = rows.len().to_f64()
+    if count > WORKSPACE_PROJECT_SETUP_MAX_PACKAGES {
+        return WprRowsResult { ok: false, error: WORKSPACE_CHECK_MESSAGE.clone(), count: 0.0, rows: [] }
+    }
+    if count == 0.0 {
+        return WprRowsResult { ok: false, error: WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone(), count: 0.0, rows: [] }
+    }
+    WprRowsResult { ok: true, error: "", count, rows }
+}
+
+// ---------------------------------------------------------------------------
+// Approval parsing (parseWorkspaceProjectSetupApproval)
+
+pub fn workspace_project_setup_parse_approval(root: std.json.Cursor) -> WprApprovalResult {
+    let names: [str; 4] = ["schemaVersion", "profile", "inputs", "inventory"]
+    if !workspace_check_has_exact_fields(root, names, []) {
+        return wpr_approval_failure(WORKSPACE_CHECK_MESSAGE.clone())
+    }
+    let profile_cursor = match cursor_field(root, "profile") {
+        .Some(v) => v,
+        .None => { return wpr_approval_failure(WORKSPACE_PROJECT_SETUP_PROFILE_ERROR.clone()) }
+    }
+    let profile = match wpr_parse_profile(profile_cursor) {
+        .Some(v) => v,
+        .None => { return wpr_approval_failure(WORKSPACE_PROJECT_SETUP_PROFILE_ERROR.clone()) }
+    }
+    let inputs_cursor = match cursor_field(root, "inputs") {
+        .Some(v) => v,
+        .None => { return wpr_approval_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    let input_names: [str; 2] = ["manifestOID", "lockfileOID"]
+    if !workspace_check_has_exact_fields(inputs_cursor, input_names, []) {
+        return wpr_approval_failure(WORKSPACE_CHECK_MESSAGE.clone())
+    }
+    let manifest_oid = match wpr_field_string(inputs_cursor, "manifestOID") {
+        .Some(v) => v,
+        .None => { return wpr_approval_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    if !workspace_check_oid_text(manifest_oid) {
+        return wpr_approval_failure(WORKSPACE_CHECK_MESSAGE.clone())
+    }
+    let lockfile_oid = match wpr_field_string(inputs_cursor, "lockfileOID") {
+        .Some(v) => v,
+        .None => { return wpr_approval_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    if !workspace_check_oid_text(lockfile_oid) {
+        return wpr_approval_failure(WORKSPACE_CHECK_MESSAGE.clone())
+    }
+    let schema_cursor = match cursor_field(root, "schemaVersion") {
+        .Some(v) => v,
+        .None => { return wpr_approval_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()) }
+    }
+    let schema_valid: bool = match cursor_as_number(schema_cursor) {
+        .Some(v) => v == 1.0,
+        .None => false,
+    }
+    if !schema_valid || profile.registry != "https://registry.npmjs.org" ||
+        manifest_oid.len() != profile.source.commit.len() || lockfile_oid.len() != profile.source.commit.len() {
+        return wpr_approval_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone())
+    }
+    let inventory_cursor = match cursor_field(root, "inventory") {
+        .Some(v) => v,
+        .None => { return wpr_approval_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    let inventory_result = workspace_project_setup_parse_inventory(inventory_cursor)
+    if !inventory_result.ok {
+        return wpr_approval_failure(inventory_result.error)
+    }
+    let inventory = match inventory_result.value {
+        .Some(v) => v,
+        .None => { return wpr_approval_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()) }
+    }
+    WprApprovalResult {
+        ok: true,
+        error: "",
+        value: .Some(WprApproval {
+            schemaVersion: 1.0,
+            profile,
+            inputs: WprInputs { manifestOID: manifest_oid, lockfileOID: lockfile_oid },
+            inventory,
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Work receipt parsing (parseWorkspaceProjectSetupWorkReceipt)
+
+priv fn wpr_is_outcome(text: str) -> bool {
+    text == "passed" || text == "failed" || text == "timeout" ||
+        text == "collector_error" || text == "not_run" || text == "cleanup_unknown"
+}
+
+priv fn wpr_is_freshness(text: str) -> bool {
+    text == "matched" || text == "stale" || text == "unknown"
+}
+
+priv fn wpr_parse_freshness(root: std.json.Cursor) -> Option<WprFreshness> {
+    let names: [str; 2] = ["before", "after"]
+    if !workspace_check_has_exact_fields(root, names, []) { return .None }
+    let before = match wpr_field_string(root, "before") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !wpr_is_freshness(before) { return .None }
+    let after = match wpr_field_string(root, "after") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !wpr_is_freshness(after) { return .None }
+    .Some(WprFreshness { before, after })
+}
+
+pub fn workspace_project_setup_parse_receipt(root: std.json.Cursor) -> WprReceiptResult {
+    let names: [str; 13] = [
+        "requestID", "approvalSHA256", "binding", "commitOID", "treeOID", "sourceSHA256",
+        "startedAt", "finishedAt", "outcome", "exitCode", "cleanupConfirmed", "freshness", "inventory",
+    ]
+    if !workspace_check_has_exact_fields(root, names, []) {
+        return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone())
+    }
+    let commit_oid = match wpr_field_string(root, "commitOID") {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    if !workspace_check_oid_text(commit_oid) {
+        return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone())
+    }
+    let tree_oid = match wpr_field_string(root, "treeOID") {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    if !workspace_check_oid_text(tree_oid) {
+        return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone())
+    }
+    if commit_oid.len() != tree_oid.len() {
+        return wpr_receipt_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone())
+    }
+    let request_id = match wpr_field_string(root, "requestID") {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    if !workspace_check_uuid_text(request_id) {
+        return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone())
+    }
+    let approval_sha = match wpr_field_string(root, "approvalSHA256") {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    if !workspace_check_digest_text(approval_sha) {
+        return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone())
+    }
+    let binding_cursor = match cursor_field(root, "binding") {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_REPOSITORY_MESSAGE.clone()) }
+    }
+    let binding = match workspace_repository_parse_receipt_cursor(binding_cursor) {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_REPOSITORY_MESSAGE.clone()) }
+    }
+    let source_sha = match wpr_field_string(root, "sourceSHA256") {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    if !workspace_check_digest_text(source_sha) {
+        return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone())
+    }
+    let started_at_cursor = match cursor_field(root, "startedAt") {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    let started_at = match workspace_check_integer_value(started_at_cursor, WORKSPACE_CHECK_MAX_SAFE_INTEGER) {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    let finished_at_cursor = match cursor_field(root, "finishedAt") {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    let finished_at = match workspace_check_integer_value(finished_at_cursor, WORKSPACE_CHECK_MAX_SAFE_INTEGER) {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    let outcome = match wpr_field_string(root, "outcome") {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()) }
+    }
+    if !wpr_is_outcome(outcome) {
+        return wpr_receipt_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone())
+    }
+    let exit_cursor = match cursor_field(root, "exitCode") {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    let exit_code: Option<f64> = if (exit_cursor.kind() ?? .Null) == .Null {
+        .None
+    } else {
+        match workspace_check_integer_value(exit_cursor, 255.0) {
+            .Some(v) => .Some(v),
+            .None => { return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+        }
+    }
+    let inventory_cursor = match cursor_field(root, "inventory") {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    let inventory_value: Option<WprInventory> = if (inventory_cursor.kind() ?? .Null) == .Null {
+        .None
+    } else {
+        let parsed = workspace_project_setup_parse_inventory(inventory_cursor)
+        if !parsed.ok { return wpr_receipt_failure(parsed.error) }
+        parsed.value
+    }
+    let cleanup_cursor = match cursor_field(root, "cleanupConfirmed") {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()) }
+    }
+    let freshness_cursor = match cursor_field(root, "freshness") {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    let freshness = match wpr_parse_freshness(freshness_cursor) {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()) }
+    }
+    if started_at > finished_at {
+        return wpr_receipt_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone())
+    }
+    let cleanup = match workspace_check_boolean_value(cleanup_cursor) {
+        .Some(v) => v,
+        .None => { return wpr_receipt_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()) }
+    }
+    if cleanup == (outcome == "cleanup_unknown") {
+        return wpr_receipt_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone())
+    }
+    if outcome == "passed" {
+        let valid_exit: bool = match exit_code {
+            .Some(code) => code == 0.0,
+            .None => false,
+        }
+        if !valid_exit || inventory_value is .None || freshness.before != "matched" {
+            return wpr_receipt_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone())
+        }
+    } else if inventory_value is .Some(_) {
+        return wpr_receipt_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone())
+    }
+    WprReceiptResult {
+        ok: true,
+        error: "",
+        value: .Some(WprReceipt {
+            requestID: request_id,
+            approvalSHA256: approval_sha,
+            binding,
+            commitOID: commit_oid,
+            treeOID: tree_oid,
+            sourceSHA256: source_sha,
+            startedAt: started_at,
+            finishedAt: finished_at,
+            outcome,
+            exitCode: exit_code,
+            cleanupConfirmed: cleanup,
+            freshness,
+            inventory: inventory_value,
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Report parsing (parseWorkspaceProjectSetupReport)
+
+pub fn workspace_project_setup_same_inventory_values(left: WprInventory, right: WprInventory) -> bool {
+    left.count == right.count && left.sha256 == right.sha256
+}
+
+pub fn workspace_project_setup_parse_report_cursor(root: std.json.Cursor, expected_approval_sha: Option<str>) -> WprReportResult {
+    let names: [str; 4] = ["schemaVersion", "collectorID", "approval", "receipt"]
+    if !workspace_check_has_exact_fields(root, names, []) {
+        return wpr_report_failure(WORKSPACE_CHECK_MESSAGE.clone())
+    }
+    let approval_cursor = match cursor_field(root, "approval") {
+        .Some(v) => v,
+        .None => { return wpr_report_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    let approval_result = workspace_project_setup_parse_approval(approval_cursor)
+    if !approval_result.ok { return wpr_report_failure(approval_result.error) }
+    let approval = match approval_result.value {
+        .Some(v) => v,
+        .None => { return wpr_report_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()) }
+    }
+    let receipt_cursor = match cursor_field(root, "receipt") {
+        .Some(v) => v,
+        .None => { return wpr_report_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    let receipt_result = workspace_project_setup_parse_receipt(receipt_cursor)
+    if !receipt_result.ok { return wpr_report_failure(receipt_result.error) }
+    let receipt = match receipt_result.value {
+        .Some(v) => v,
+        .None => { return wpr_report_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()) }
+    }
+    let schema_cursor = match cursor_field(root, "schemaVersion") {
+        .Some(v) => v,
+        .None => { return wpr_report_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()) }
+    }
+    let schema_valid: bool = match cursor_as_number(schema_cursor) {
+        .Some(v) => v == 2.0,
+        .None => false,
+    }
+    let digest_matches: bool = match expected_approval_sha {
+        .Some(expected) => receipt.approvalSHA256 == expected,
+        .None => true,
+    }
+    if !schema_valid || !digest_matches ||
+        receipt.binding.repository != approval.profile.source.repository ||
+        receipt.commitOID != approval.profile.source.commit ||
+        receipt.treeOID != approval.profile.source.tree {
+        return wpr_report_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone())
+    }
+    if receipt.outcome == "passed" {
+        let receipt_inventory = match receipt.inventory {
+            .Some(v) => v,
+            .None => { return wpr_report_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()) }
+        }
+        if !workspace_project_setup_same_inventory_values(receipt_inventory, approval.inventory) {
+            return wpr_report_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone())
+        }
+    }
+    let collector_id = match wpr_field_string(root, "collectorID") {
+        .Some(v) => v,
+        .None => { return wpr_report_failure(WORKSPACE_CHECK_MESSAGE.clone()) }
+    }
+    if !workspace_check_uuid_text(collector_id) {
+        return wpr_report_failure(WORKSPACE_CHECK_MESSAGE.clone())
+    }
+    WprReportResult {
+        ok: true,
+        error: "",
+        value: .Some(WprReport {
+            schemaVersion: 2.0,
+            collectorID: collector_id,
+            approval,
+            receipt,
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Review assembly (workspaceProjectSetupReview)
+
+pub fn workspace_project_setup_review_json(report: WprReport, reported_at: f64, head: Option<WprHead>, current_approval_sha: Option<str>) -> str {
+    let approval = report.approval
+    let profile = approval.profile
+    let inventory = approval.inventory
+    let receipt = report.receipt
+    let comparison: str = match head {
+        .Some(h) => if receipt.commitOID == h.commit && receipt.treeOID == h.tree { "matches" } else { "different" },
+        .None => "unknown",
+    }
+    let approved: str = match current_approval_sha {
+        .Some(current) => if current.len() == 0u64 {
+            "unknown"
+        } else if receipt.approvalSHA256 == current {
+            "matches"
+        } else {
+            "different"
+        },
+        .None => "unknown",
+    }
+    let exit_zero: bool = match receipt.exitCode {
+        .Some(code) => code == 0.0,
+        .None => false,
+    }
+    let verified: bool = comparison == "matches" && approved == "matches" &&
+        receipt.outcome == "passed" && exit_zero &&
+        receipt.cleanupConfirmed && receipt.freshness.before == "matched" && receipt.freshness.after == "matched"
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(receipt.requestID.clone()))
+    text.push(",\"commit\":")
+    text.push(std.json.encode<str>(receipt.commitOID.clone()))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(receipt.treeOID.clone()))
+    text.push(",\"imageID\":")
+    text.push(std.json.encode<str>(profile.checker.imageID.clone()))
+    text.push(",\"platform\":")
+    text.push(std.json.encode<str>(profile.checker.platform.clone()))
+    text.push(",\"reportedAt\":")
+    text.push(format_number(reported_at))
+    text.push(",\"finishedAt\":")
+    text.push(format_number(receipt.finishedAt))
+    text.push(",\"outcome\":")
+    text.push(std.json.encode<str>(receipt.outcome.clone()))
+    text.push(",\"exitCode\":")
+    text.push(wpr_optional_number_json(receipt.exitCode))
+    text.push(",\"cleanupConfirmed\":")
+    text.push(if receipt.cleanupConfirmed { "true" } else { "false" })
+    text.push(",\"freshness\":")
+    text.push(wpr_freshness_json(receipt.freshness))
+    text.push(",\"provenance\":\"authenticated_collector\",\"comparison\":")
+    text.push(std.json.encode<str>(comparison))
+    text.push(",\"approval\":")
+    text.push(std.json.encode<str>(approved))
+    text.push(",\"verified\":")
+    text.push(if verified { "true" } else { "false" })
+    text.push(",\"profile\":{\"repository\":")
+    text.push(std.json.encode<str>(profile.source.repository.clone()))
+    text.push(",\"registry\":")
+    text.push(std.json.encode<str>(profile.registry.clone()))
+    text.push(",\"tool\":{\"name\":\"bun\",\"version\":")
+    text.push(std.json.encode<str>(profile.checker.bunVersion.clone()))
+    text.push("},\"manifestSHA256\":")
+    text.push(std.json.encode<str>(profile.source.manifestSHA256.clone()))
+    text.push(",\"lockfileSHA256\":")
+    text.push(std.json.encode<str>(profile.source.lockfileSHA256.clone()))
+    text.push(",\"cache\":")
+    text.push(wpr_cache_json(profile.cache))
+    text.push(",\"inventory\":")
+    text.push(workspace_project_setup_inventory_json(inventory))
+    text.push("}}")
+    text
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers

@@ -5,7 +5,7 @@
  * blood/backend/issue_triage_report.blood; this file keeps the public types and
  * resolves the line-count lookups verifySections needs from the host.
  */
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 
 export const TRIAGE_MARKER = "<!-- issue-triage:v1 -->"
 export const PRIORITIES = ["Urgent", "High", "Medium", "Low"] as const

@@ -133,7 +133,7 @@ export const slackAdapterBackend = {
     return callJson(input, (p, l, o, ol) => wasm.slack_adapter_precheck(p, l, o, ol))
   },
   slackAdapterTarget(input: unknown): SlackAdapterTargetJson {
-    return JSON.parse(callText((p, l, o, ol) => wasm.slack_adapter_target(p, l, o, ol), jsonForBlood(input))) as SlackAdapterTargetJson
+    return callJson(input, wasm.slack_adapter_target)
   },
   slackAdapterRoute(input: unknown): SlackAdapterRouteJson {
     return callJson(input, (p, l, o, ol) => wasm.slack_adapter_route(p, l, o, ol))
@@ -178,10 +178,10 @@ export const slackAdapterBackend = {
     return callText((p, l, o, ol) => wasm.slack_adapter_prompt_final(p, l, o, ol), jsonForBlood(input))
   },
   slackAdapterAccessIdentity(input: unknown): SlackAdapterIdentityJson | null {
-    return JSON.parse(callText((p, l, o, ol) => wasm.slack_adapter_access_identity(p, l, o, ol), jsonForBlood(input))) as SlackAdapterIdentityJson | null
+    return callJson(input, wasm.slack_adapter_access_identity)
   },
   slackAdapterWorkspaceContext(input: unknown): SlackAdapterWorkspaceContextJson {
-    return JSON.parse(callText((p, l, o, ol) => wasm.slack_adapter_workspace_context(p, l, o, ol), jsonForBlood(input))) as SlackAdapterWorkspaceContextJson
+    return callJson(input, wasm.slack_adapter_workspace_context)
   },
   slackAdapterErrorText(input: unknown): string {
     return callText((p, l, o, ol) => wasm.slack_adapter_error_text(p, l, o, ol), jsonForBlood(input))
@@ -190,7 +190,7 @@ export const slackAdapterBackend = {
     return callText((p, l, o, ol) => wasm.slack_adapter_queue_failure(p, l, o, ol), jsonForBlood(input))
   },
   slackAdapterQueueResult(input: unknown): Record<string, unknown> {
-    return JSON.parse(callText((p, l, o, ol) => wasm.slack_adapter_queue_result(p, l, o, ol), jsonForBlood(input))) as Record<string, unknown>
+    return callJson(input, wasm.slack_adapter_queue_result)
   },
   slackAdapterRequireIdle(input: unknown): SlackAdapterRequireIdleJson {
     return callJson(input, (p, l, o, ol) => wasm.slack_adapter_require_idle(p, l, o, ol))
@@ -211,16 +211,16 @@ export const slackAdapterBackend = {
     return callJson(input, (p, l, o, ol) => wasm.slack_adapter_stop_gate(p, l, o, ol))
   },
   slackAdapterStopPostBody(input: unknown): Record<string, unknown> {
-    return JSON.parse(callText((p, l, o, ol) => wasm.slack_adapter_stop_post_body(p, l, o, ol), jsonForBlood(input))) as Record<string, unknown>
+    return callJson(input, wasm.slack_adapter_stop_post_body)
   },
   slackAdapterStopStoreNotice(input: unknown): SlackAdapterStopStoreNoticeJson {
-    return JSON.parse(callText((p, l, o, ol) => wasm.slack_adapter_stop_store_notice(p, l, o, ol), jsonForBlood(input))) as SlackAdapterStopStoreNoticeJson
+    return callJson(input, wasm.slack_adapter_stop_store_notice)
   },
   slackAdapterStopNoticeGate(input: unknown): SlackAdapterStopNoticeGateJson {
     return callJson(input, (p, l, o, ol) => wasm.slack_adapter_stop_notice_gate(p, l, o, ol))
   },
   slackAdapterStopUpdateBody(input: unknown): Record<string, unknown> {
-    return JSON.parse(callText((p, l, o, ol) => wasm.slack_adapter_stop_update_body(p, l, o, ol), jsonForBlood(input))) as Record<string, unknown>
+    return callJson(input, wasm.slack_adapter_stop_update_body)
   },
   slackAdapterDeliveryRefresh(input: unknown): boolean {
     return callFlag(input, wasm.slack_adapter_delivery_refresh)
@@ -229,7 +229,7 @@ export const slackAdapterBackend = {
     return callJson(input, (p, l, o, ol) => wasm.slack_adapter_delivery_action(p, l, o, ol))
   },
   slackAdapterPostChunked(input: unknown): SlackAdapterPostChunkedJson {
-    return JSON.parse(callText((p, l, o, ol) => wasm.slack_adapter_post_chunked(p, l, o, ol), jsonForBlood(input))) as SlackAdapterPostChunkedJson
+    return callJson(input, wasm.slack_adapter_post_chunked)
   },
   slackAdapterFinalReply(input: unknown): SlackAdapterFinalReplyJson {
     return callJson(input, (p, l, o, ol) => wasm.slack_adapter_final_reply(p, l, o, ol))
@@ -238,7 +238,7 @@ export const slackAdapterBackend = {
     return callJson(input, (p, l, o, ol) => wasm.slack_adapter_final_reply_ack(p, l, o, ol))
   },
   slackAdapterPermissionPost(input: unknown): Record<string, unknown> {
-    return JSON.parse(callText((p, l, o, ol) => wasm.slack_adapter_permission_post(p, l, o, ol), jsonForBlood(input))) as Record<string, unknown>
+    return callJson(input, wasm.slack_adapter_permission_post)
   },
   slackAdapterApiRetry(input: unknown): SlackAdapterApiRetryJson {
     return callJson(input, (p, l, o, ol) => wasm.slack_adapter_api_retry(p, l, o, ol))

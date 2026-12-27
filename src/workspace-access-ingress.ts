@@ -7,7 +7,7 @@ import { slackAccess } from "./slack-access"
 import { resolveChannelAgent } from "./tenancy"
 import { conversationStub } from "./worker-routes"
 import { privateSlackReply } from "./workspace-access-slack"
-import { backend } from "./blood/backend"
+import { workspaceAccessIngressBackend as backend } from "./blood/api-workspace-access-ingress"
 
 interface ConnectTarget { key: string; turnID: string }
 interface SlackActor { user: string; team: string; channel: string }

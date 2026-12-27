@@ -1,0 +1,453 @@
+namespace aboiteau.backend
+
+pub fn workspace_checks_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<WcConstantsOut>(workspace_checks_constants_value()), mut out)
+}
+
+pub fn workspace_checks_keys_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcKeysIn = try { std.json.decode_bytes<WcKeysIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcKeysOut>(workspace_checks_keys_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_turn_owner_matches_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: WcTurnOwnerIn = try { std.json.decode_bytes<WcTurnOwnerIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_checks_turn_owner_matches_value(parsed) { 1 } else { 0 }
+}
+
+pub fn workspace_checks_parse_owner_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcValueIn = try { std.json.decode_bytes<WcValueIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    wc_write_string_result(workspace_checks_parse_owner_value(parsed), mut out)
+}
+
+pub fn workspace_checks_owner_lookup_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcOwnerLookupGateIn = try { std.json.decode_bytes<WcOwnerLookupGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_owner_lookup_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_binding_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcBindingDecisionIn = try { std.json.decode_bytes<WcBindingDecisionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcBindingDecisionOut>(workspace_checks_binding_decision_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_assert_binding_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcAssertBindingIn = try { std.json.decode_bytes<WcAssertBindingIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    wc_write_string_result(workspace_checks_assert_binding_value(parsed), mut out)
+}
+
+pub fn workspace_checks_binding_conflict_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcBindingConflictIn = try { std.json.decode_bytes<WcBindingConflictIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_binding_conflict_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_public_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcValueIn = try { std.json.decode_bytes<WcValueIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    wc_write_string_result(workspace_checks_public_request_value(parsed), mut out)
+}
+
+pub fn workspace_checks_freshness_status_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcFreshnessStatusIn = try { std.json.decode_bytes<WcFreshnessStatusIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcFreshnessStatusOut>(workspace_checks_freshness_status_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_embedded_freshness_status_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcEmbeddedFreshnessStatusIn = try { std.json.decode_bytes<WcEmbeddedFreshnessStatusIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcFreshnessStatusOut>(workspace_checks_embedded_freshness_status_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_freshness_body_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcFreshnessBodyIn = try { std.json.decode_bytes<WcFreshnessBodyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    wc_write_string_result(workspace_checks_freshness_body_value(parsed), mut out)
+}
+
+pub fn workspace_checks_read_start_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcReadStartIn = try { std.json.decode_bytes<WcReadStartIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcReadStartOut>(workspace_checks_read_start_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_read_chunk_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcReadChunkIn = try { std.json.decode_bytes<WcReadChunkIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcReadChunkOut>(workspace_checks_read_chunk_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_upload_descriptor_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcUploadDescriptorIn = try { std.json.decode_bytes<WcUploadDescriptorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcUploadDescriptorOut>(workspace_checks_upload_descriptor_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_stored_source_metadata_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcStoredSourceMetadataIn = try { std.json.decode_bytes<WcStoredSourceMetadataIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_stored_source_metadata_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_stored_stream_length_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcStoredStreamLengthIn = try { std.json.decode_bytes<WcStoredStreamLengthIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcStoredStreamLengthOut>(workspace_checks_stored_stream_length_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_stream_accept_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcStreamAcceptIn = try { std.json.decode_bytes<WcStreamAcceptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcStreamAcceptOut>(workspace_checks_stream_accept_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_source_metadata_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcSourceMetadataIn = try { std.json.decode_bytes<WcSourceMetadataIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    wc_write_string_result(workspace_checks_source_metadata_value(parsed), mut out)
+}
+
+pub fn workspace_checks_stream_setup_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcStreamSetupInputIn = try { std.json.decode_bytes<WcStreamSetupInputIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcMessageGateOut>(workspace_checks_stream_setup_input_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_offline_source_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcValueIn = try { std.json.decode_bytes<WcValueIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcOfflineSourceGateOut>(workspace_checks_offline_source_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_offline_symlink_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcCountGateIn = try { std.json.decode_bytes<WcCountGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcMessageGateOut>(workspace_checks_offline_symlink_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_offline_result_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcOfflineResultGateIn = try { std.json.decode_bytes<WcOfflineResultGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_offline_result_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_source_available_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcPresentGateIn = try { std.json.decode_bytes<WcPresentGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_source_available_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_head_source_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcPresentGateIn = try { std.json.decode_bytes<WcPresentGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_head_source_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_recover_upload_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcRecoverUploadGateIn = try { std.json.decode_bytes<WcRecoverUploadGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_recover_upload_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_project_setup_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcProjectSetupGateIn = try { std.json.decode_bytes<WcProjectSetupGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_project_setup_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_project_setup_binding_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcProjectSetupBindingIn = try { std.json.decode_bytes<WcProjectSetupBindingIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_project_setup_binding_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_embedded_owner_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcPresentGateIn = try { std.json.decode_bytes<WcPresentGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_embedded_owner_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_reuse_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcReuseGateIn = try { std.json.decode_bytes<WcReuseGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcReuseGateOut>(workspace_checks_reuse_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_owner_head_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcOwnerHeadGateIn = try { std.json.decode_bytes<WcOwnerHeadGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_owner_head_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_embedded_head_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcEmbeddedHeadGateIn = try { std.json.decode_bytes<WcEmbeddedHeadGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_embedded_head_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_head_shape_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcValueIn = try { std.json.decode_bytes<WcValueIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcHeadShapeOut>(workspace_checks_head_shape_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_verified_snapshot_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcVerifiedSnapshotGateIn = try { std.json.decode_bytes<WcVerifiedSnapshotGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_verified_snapshot_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_head_fence_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcHeadFenceIn = try { std.json.decode_bytes<WcHeadFenceIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_head_fence_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_requested_intent_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcRequestedIntentIn = try { std.json.decode_bytes<WcRequestedIntentIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    wc_write_string_result(workspace_checks_requested_intent_value(parsed), mut out)
+}
+
+pub fn workspace_checks_export_update_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcExportUpdateIn = try { std.json.decode_bytes<WcExportUpdateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    wc_write_string_result(workspace_checks_export_update_value(parsed), mut out)
+}
+
+pub fn workspace_checks_match_source_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcMatchSourceGateIn = try { std.json.decode_bytes<WcMatchSourceGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_match_source_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_persist_intent_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcPersistIntentGateIn = try { std.json.decode_bytes<WcPersistIntentGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_persist_intent_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_intent_limit_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcSizeGateIn = try { std.json.decode_bytes<WcSizeGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_intent_limit_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_list_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcSizeGateIn = try { std.json.decode_bytes<WcSizeGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_list_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_list_row_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcListRowIn = try { std.json.decode_bytes<WcListRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    wc_write_string_result(workspace_checks_list_row_value(parsed), mut out)
+}
+
+pub fn workspace_checks_eligible_binding_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcEligibleBindingIn = try { std.json.decode_bytes<WcEligibleBindingIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    wc_write_string_result(workspace_checks_eligible_binding_value(parsed), mut out)
+}
+
+pub fn workspace_checks_busy_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcBusyGateIn = try { std.json.decode_bytes<WcBusyGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_busy_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_create_existing_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcCreateExistingIn = try { std.json.decode_bytes<WcCreateExistingIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcIntentionGateOut>(workspace_checks_create_existing_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_create_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcCreateReplyIn = try { std.json.decode_bytes<WcCreateReplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    wc_write_string_result(workspace_checks_create_reply_value(parsed), mut out)
+}
+
+pub fn workspace_checks_snapshot_refusal_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcSnapshotRefusalIn = try { std.json.decode_bytes<WcSnapshotRefusalIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcSnapshotRefusalOut>(workspace_checks_snapshot_refusal_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_crypto_key_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcPresentGateIn = try { std.json.decode_bytes<WcPresentGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_crypto_key_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_warm_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcBoolGateIn = try { std.json.decode_bytes<WcBoolGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_warm_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_get_action_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcGetActionIn = try { std.json.decode_bytes<WcGetActionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    wc_write_string_result(workspace_checks_get_action_value(parsed), mut out)
+}
+
+pub fn workspace_checks_source_retained_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcValueIn = try { std.json.decode_bytes<WcValueIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcGateOut>(workspace_checks_source_retained_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcRouteIn = try { std.json.decode_bytes<WcRouteIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcRouteOut>(workspace_checks_route_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_error_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcErrorReplyIn = try { std.json.decode_bytes<WcErrorReplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcErrorReplyOut>(workspace_checks_error_reply_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_review_warm_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcBoolGateIn = try { std.json.decode_bytes<WcBoolGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcMessageGateOut>(workspace_checks_review_warm_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_review_evidence_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcReviewEvidenceIn = try { std.json.decode_bytes<WcReviewEvidenceIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcReviewEvidenceOut>(workspace_checks_review_evidence_value(parsed)), mut out)
+}
+
+pub fn workspace_checks_review_payload_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WcReviewPayloadIn = try { std.json.decode_bytes<WcReviewPayloadIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    wc_write_string_result(workspace_checks_review_payload_value(parsed), mut out)
+}
+
+@export("workspace_checks_constants")
+pub fn wasm_workspace_checks_constants(input: [u8], mut out: [u8]) -> i32 { workspace_checks_constants_abi(input, mut out) }
+
+@export("workspace_checks_keys")
+pub fn wasm_workspace_checks_keys(input: [u8], mut out: [u8]) -> i32 { workspace_checks_keys_abi(input, mut out) }
+
+@export("workspace_checks_turn_owner_matches")
+pub fn wasm_workspace_checks_turn_owner_matches(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    workspace_checks_turn_owner_matches_abi(input, mut out) == 1
+}
+
+@export("workspace_checks_parse_owner")
+pub fn wasm_workspace_checks_parse_owner(input: [u8], mut out: [u8]) -> i32 { workspace_checks_parse_owner_abi(input, mut out) }
+
+@export("workspace_checks_owner_lookup_gate")
+pub fn wasm_workspace_checks_owner_lookup_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_owner_lookup_gate_abi(input, mut out) }
+
+@export("workspace_checks_binding_decision")
+pub fn wasm_workspace_checks_binding_decision(input: [u8], mut out: [u8]) -> i32 { workspace_checks_binding_decision_abi(input, mut out) }
+
+@export("workspace_checks_assert_binding")
+pub fn wasm_workspace_checks_assert_binding(input: [u8], mut out: [u8]) -> i32 { workspace_checks_assert_binding_abi(input, mut out) }
+
+@export("workspace_checks_binding_conflict")
+pub fn wasm_workspace_checks_binding_conflict(input: [u8], mut out: [u8]) -> i32 { workspace_checks_binding_conflict_abi(input, mut out) }
+
+@export("workspace_checks_public_request")
+pub fn wasm_workspace_checks_public_request(input: [u8], mut out: [u8]) -> i32 { workspace_checks_public_request_abi(input, mut out) }
+
+@export("workspace_checks_freshness_status")
+pub fn wasm_workspace_checks_freshness_status(input: [u8], mut out: [u8]) -> i32 { workspace_checks_freshness_status_abi(input, mut out) }
+
+@export("workspace_checks_embedded_freshness_status")
+pub fn wasm_workspace_checks_embedded_freshness_status(input: [u8], mut out: [u8]) -> i32 { workspace_checks_embedded_freshness_status_abi(input, mut out) }
+
+@export("workspace_checks_freshness_body")
+pub fn wasm_workspace_checks_freshness_body(input: [u8], mut out: [u8]) -> i32 { workspace_checks_freshness_body_abi(input, mut out) }
+
+@export("workspace_checks_read_start")
+pub fn wasm_workspace_checks_read_start(input: [u8], mut out: [u8]) -> i32 { workspace_checks_read_start_abi(input, mut out) }
+
+@export("workspace_checks_read_chunk")
+pub fn wasm_workspace_checks_read_chunk(input: [u8], mut out: [u8]) -> i32 { workspace_checks_read_chunk_abi(input, mut out) }
+
+@export("workspace_checks_upload_descriptor")
+pub fn wasm_workspace_checks_upload_descriptor(input: [u8], mut out: [u8]) -> i32 { workspace_checks_upload_descriptor_abi(input, mut out) }
+
+@export("workspace_checks_stored_source_metadata")
+pub fn wasm_workspace_checks_stored_source_metadata(input: [u8], mut out: [u8]) -> i32 { workspace_checks_stored_source_metadata_abi(input, mut out) }
+
+@export("workspace_checks_stored_stream_length")
+pub fn wasm_workspace_checks_stored_stream_length(input: [u8], mut out: [u8]) -> i32 { workspace_checks_stored_stream_length_abi(input, mut out) }
+
+@export("workspace_checks_stream_accept")
+pub fn wasm_workspace_checks_stream_accept(input: [u8], mut out: [u8]) -> i32 { workspace_checks_stream_accept_abi(input, mut out) }
+
+@export("workspace_checks_source_metadata")
+pub fn wasm_workspace_checks_source_metadata(input: [u8], mut out: [u8]) -> i32 { workspace_checks_source_metadata_abi(input, mut out) }
+
+@export("workspace_checks_stream_setup_input")
+pub fn wasm_workspace_checks_stream_setup_input(input: [u8], mut out: [u8]) -> i32 { workspace_checks_stream_setup_input_abi(input, mut out) }
+
+@export("workspace_checks_offline_source_gate")
+pub fn wasm_workspace_checks_offline_source_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_offline_source_gate_abi(input, mut out) }
+
+@export("workspace_checks_offline_symlink_gate")
+pub fn wasm_workspace_checks_offline_symlink_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_offline_symlink_gate_abi(input, mut out) }
+
+@export("workspace_checks_offline_result_gate")
+pub fn wasm_workspace_checks_offline_result_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_offline_result_gate_abi(input, mut out) }
+
+@export("workspace_checks_source_available_gate")
+pub fn wasm_workspace_checks_source_available_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_source_available_gate_abi(input, mut out) }
+
+@export("workspace_checks_head_source_gate")
+pub fn wasm_workspace_checks_head_source_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_head_source_gate_abi(input, mut out) }
+
+@export("workspace_checks_recover_upload_gate")
+pub fn wasm_workspace_checks_recover_upload_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_recover_upload_gate_abi(input, mut out) }
+
+@export("workspace_checks_project_setup_gate")
+pub fn wasm_workspace_checks_project_setup_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_project_setup_gate_abi(input, mut out) }
+
+@export("workspace_checks_project_setup_binding")
+pub fn wasm_workspace_checks_project_setup_binding(input: [u8], mut out: [u8]) -> i32 { workspace_checks_project_setup_binding_abi(input, mut out) }
+
+@export("workspace_checks_embedded_owner_gate")
+pub fn wasm_workspace_checks_embedded_owner_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_embedded_owner_gate_abi(input, mut out) }
+
+@export("workspace_checks_reuse_gate")
+pub fn wasm_workspace_checks_reuse_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_reuse_gate_abi(input, mut out) }
+
+@export("workspace_checks_owner_head_gate")
+pub fn wasm_workspace_checks_owner_head_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_owner_head_gate_abi(input, mut out) }
+
+@export("workspace_checks_embedded_head_gate")
+pub fn wasm_workspace_checks_embedded_head_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_embedded_head_gate_abi(input, mut out) }
+
+@export("workspace_checks_head_shape")
+pub fn wasm_workspace_checks_head_shape(input: [u8], mut out: [u8]) -> i32 { workspace_checks_head_shape_abi(input, mut out) }
+
+@export("workspace_checks_verified_snapshot_gate")
+pub fn wasm_workspace_checks_verified_snapshot_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_verified_snapshot_gate_abi(input, mut out) }
+
+@export("workspace_checks_head_fence")
+pub fn wasm_workspace_checks_head_fence(input: [u8], mut out: [u8]) -> i32 { workspace_checks_head_fence_abi(input, mut out) }
+
+@export("workspace_checks_requested_intent")
+pub fn wasm_workspace_checks_requested_intent(input: [u8], mut out: [u8]) -> i32 { workspace_checks_requested_intent_abi(input, mut out) }
+
+@export("workspace_checks_export_update")
+pub fn wasm_workspace_checks_export_update(input: [u8], mut out: [u8]) -> i32 { workspace_checks_export_update_abi(input, mut out) }
+
+@export("workspace_checks_match_source_gate")
+pub fn wasm_workspace_checks_match_source_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_match_source_gate_abi(input, mut out) }
+
+@export("workspace_checks_persist_intent_gate")
+pub fn wasm_workspace_checks_persist_intent_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_persist_intent_gate_abi(input, mut out) }
+
+@export("workspace_checks_intent_limit")
+pub fn wasm_workspace_checks_intent_limit(input: [u8], mut out: [u8]) -> i32 { workspace_checks_intent_limit_abi(input, mut out) }
+
+@export("workspace_checks_list_gate")
+pub fn wasm_workspace_checks_list_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_list_gate_abi(input, mut out) }
+
+@export("workspace_checks_list_row")
+pub fn wasm_workspace_checks_list_row(input: [u8], mut out: [u8]) -> i32 { workspace_checks_list_row_abi(input, mut out) }
+
+@export("workspace_checks_eligible_binding")
+pub fn wasm_workspace_checks_eligible_binding(input: [u8], mut out: [u8]) -> i32 { workspace_checks_eligible_binding_abi(input, mut out) }
+
+@export("workspace_checks_busy_gate")
+pub fn wasm_workspace_checks_busy_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_busy_gate_abi(input, mut out) }
+
+@export("workspace_checks_create_existing")
+pub fn wasm_workspace_checks_create_existing(input: [u8], mut out: [u8]) -> i32 { workspace_checks_create_existing_abi(input, mut out) }
+
+@export("workspace_checks_create_reply")
+pub fn wasm_workspace_checks_create_reply(input: [u8], mut out: [u8]) -> i32 { workspace_checks_create_reply_abi(input, mut out) }
+
+@export("workspace_checks_snapshot_refusal")
+pub fn wasm_workspace_checks_snapshot_refusal(input: [u8], mut out: [u8]) -> i32 { workspace_checks_snapshot_refusal_abi(input, mut out) }
+
+@export("workspace_checks_crypto_key_gate")
+pub fn wasm_workspace_checks_crypto_key_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_crypto_key_gate_abi(input, mut out) }
+
+@export("workspace_checks_warm_gate")
+pub fn wasm_workspace_checks_warm_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_warm_gate_abi(input, mut out) }
+
+@export("workspace_checks_get_action")
+pub fn wasm_workspace_checks_get_action(input: [u8], mut out: [u8]) -> i32 { workspace_checks_get_action_abi(input, mut out) }
+
+@export("workspace_checks_source_retained")
+pub fn wasm_workspace_checks_source_retained(input: [u8], mut out: [u8]) -> i32 { workspace_checks_source_retained_abi(input, mut out) }
+
+@export("workspace_checks_route")
+pub fn wasm_workspace_checks_route(input: [u8], mut out: [u8]) -> i32 { workspace_checks_route_abi(input, mut out) }
+
+@export("workspace_checks_error_reply")
+pub fn wasm_workspace_checks_error_reply(input: [u8], mut out: [u8]) -> i32 { workspace_checks_error_reply_abi(input, mut out) }
+
+@export("workspace_checks_review_warm_gate")
+pub fn wasm_workspace_checks_review_warm_gate(input: [u8], mut out: [u8]) -> i32 { workspace_checks_review_warm_gate_abi(input, mut out) }
+
+@export("workspace_checks_review_evidence")
+pub fn wasm_workspace_checks_review_evidence(input: [u8], mut out: [u8]) -> i32 { workspace_checks_review_evidence_abi(input, mut out) }
+
+@export("workspace_checks_review_payload")
+pub fn wasm_workspace_checks_review_payload(input: [u8], mut out: [u8]) -> i32 { workspace_checks_review_payload_abi(input, mut out) }

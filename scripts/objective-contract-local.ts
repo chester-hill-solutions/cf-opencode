@@ -37,7 +37,7 @@ async function bundle() {
 
 function staticFile(path: string) {
   const file = path === "/workspace/" ? "workspace/index.html" : path.slice(1)
-  if (!/^(?:workspace\/index\.html|assets\/aboiteau_backend-[a-zA-Z0-9_-]+\.wasm|(?:assets|brand)\/[a-zA-Z0-9_-]+\.(?:css|js|svg|woff2))$/.test(file)) {
+  if (!/^(?:workspace\/index\.html|(?:assets|brand)\/[a-zA-Z0-9_-]+\.(?:css|js|svg|woff2))$/.test(file)) {
     return new Response(null, { status: 404 })
   }
   return new Response(Bun.file(join(root, "public", file)))

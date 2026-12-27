@@ -2,7 +2,7 @@
  * Repository inspection request parsing. Path safety and the permission
  * summary check run in blood/backend/repository_inspection.blood.
  */
-import { backend } from "./blood/backend.js"
+import { policyBackend as backend } from "./blood/api-policy.js"
 
 export const REPOSITORY_INSPECTION = "repository_inspection"
 export const ALLOW_REPOSITORY_INSPECTION = "allow_repository_inspection"

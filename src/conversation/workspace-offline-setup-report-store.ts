@@ -5,7 +5,7 @@ import {
   workspaceOfflineSetupReportSHA256,
   parseWorkspaceOfflineSetupRecord, type WorkspaceOfflineSetupRecord, type WorkspaceOfflineSetupReport,
 } from "../workspace-offline-setup-report"
-import { backend } from "../blood/backend"
+import { workspaceOfflineSetupReportStoreBackend as backend } from "../blood/api-workspace-offline-setup-report-store"
 
 const CONSTANTS = backend.workspaceOfflineSetupReportStoreConstants()
 const PREFIX = CONSTANTS.prefix

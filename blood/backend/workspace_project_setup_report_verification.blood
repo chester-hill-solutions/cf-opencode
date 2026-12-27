@@ -1,0 +1,369 @@
+namespace aboiteau.backend
+
+pub fn workspace_project_setup_inventory_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = workspace_project_setup_inventory_rows(root)
+    if !result.ok {
+        return write_text(workspace_project_setup_failure_json(result.error), mut out)
+    }
+    let text: str = "{\"count\":"
+    text.push(format_number(result.count))
+    text.push(",\"rows\":")
+    text.push(workspace_project_setup_rows_json(result.rows))
+    text.push("}")
+    write_text(workspace_project_setup_success_json(text), mut out)
+}
+
+priv fn wpr_strict_cursor_equal(left: std.json.Cursor, right: std.json.Cursor) -> bool {
+    let left_kind = left.kind() ?? .Null
+    let right_kind = right.kind() ?? .Null
+    if left_kind != right_kind { return false }
+    match left_kind {
+        .Null => true,
+        .Bool => match workspace_check_boolean_value(left) {
+            .Some(a) => match workspace_check_boolean_value(right) { .Some(b) => a == b, .None => false },
+            .None => false,
+        },
+        .Str => match workspace_check_string_value(left) {
+            .Some(a) => match workspace_check_string_value(right) { .Some(b) => a == b, .None => false },
+            .None => false,
+        },
+        .Number => match cursor_as_number(left) {
+            .Some(a) => match cursor_as_number(right) { .Some(b) => a == b, .None => false },
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn wpr_strict_field_equal(left: std.json.Cursor, right: std.json.Cursor, key: str) -> bool {
+    let left_field = cursor_field(left, key)
+    let right_field = cursor_field(right, key)
+    match left_field {
+        .Some(lv) => match right_field {
+            .Some(rv) => wpr_strict_cursor_equal(lv, rv),
+            .None => false,
+        },
+        .None => match right_field {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+pub fn workspace_project_setup_same_inventory_abi(input: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return -2 }
+    let left_field = match cursor_field(root, "left") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let right_field = match cursor_field(root, "right") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    if (right_field.kind() ?? .Null) != .Object { return -2 }
+    if (left_field.kind() ?? .Null) == .Null { return 0 }
+    if (left_field.kind() ?? .Null) != .Object { return -2 }
+    if !wpr_strict_field_equal(left_field, right_field, "count") { return 0 }
+    if !wpr_strict_field_equal(left_field, right_field, "sha256") { return 0 }
+    1
+}
+
+pub fn workspace_project_setup_parse_approval_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = workspace_project_setup_parse_approval(root)
+    if !result.ok {
+        return write_text(workspace_project_setup_failure_json(result.error), mut out)
+    }
+    let value = match result.value {
+        .Some(v) => v,
+        .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()), mut out) }
+    }
+    write_text(workspace_project_setup_success_json(workspace_project_setup_approval_json(value)), mut out)
+}
+
+pub fn workspace_project_setup_approval_sha256_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = workspace_project_setup_parse_approval(root)
+    if !result.ok {
+        return write_text(workspace_project_setup_failure_json(result.error), mut out)
+    }
+    let value = match result.value {
+        .Some(v) => v,
+        .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()), mut out) }
+    }
+    let canonical = workspace_project_setup_approval_json(value)
+    write_text(workspace_project_setup_success_json(std.json.encode<str>(canonical)), mut out)
+}
+
+pub fn workspace_project_setup_argv_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let text = match workspace_check_string_value(root) {
+        .Some(v) => v,
+        .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_CHECK_MESSAGE.clone()), mut out) }
+    }
+    if !workspace_check_digest_text(text) {
+        return write_text(workspace_project_setup_failure_json(WORKSPACE_CHECK_MESSAGE.clone()), mut out)
+    }
+    let first = std.json.encode<str>(WORKSPACE_PROJECT_SETUP_SOURCE_MARKER.clone())
+    let second = std.json.encode<str>(text)
+    let value = "[${first},${second}]"
+    write_text(workspace_project_setup_success_json(value), mut out)
+}
+
+pub fn workspace_project_setup_is_argv_abi(input: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Array { return 0 }
+    let iter: std.json.Cursor = root
+    let first = match (iter.next_elem() ?? .None) {
+        .Some(v) => v,
+        .None => { return 0 }
+    }
+    let text = match workspace_check_string_value(first) {
+        .Some(v) => v,
+        .None => { return 0 }
+    }
+    if text == WORKSPACE_PROJECT_SETUP_SOURCE_MARKER { 1 } else { 0 }
+}
+
+pub fn workspace_project_setup_parse_receipt_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = workspace_project_setup_parse_receipt(root)
+    if !result.ok {
+        return write_text(workspace_project_setup_failure_json(result.error), mut out)
+    }
+    let value = match result.value {
+        .Some(v) => v,
+        .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()), mut out) }
+    }
+    write_text(workspace_project_setup_success_json(wpr_receipt_json(value)), mut out)
+}
+
+pub fn workspace_project_setup_parse_report_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let candidate: std.json.Cursor = root
+    let expected: Option<str> = .None
+    if (root.kind() ?? .Null) == .Object && !wpr_field_present(root, "schemaVersion") {
+        let wrapper_names: [str; 2] = ["report", "approvalSHA256"]
+        if !workspace_check_has_exact_fields(root, wrapper_names, []) {
+            return write_text(workspace_project_setup_failure_json(WORKSPACE_CHECK_MESSAGE.clone()), mut out)
+        }
+        let report_cursor = match cursor_field(root, "report") {
+            .Some(v) => v,
+            .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_CHECK_MESSAGE.clone()), mut out) }
+        }
+        let digest_cursor = match cursor_field(root, "approvalSHA256") {
+            .Some(v) => v,
+            .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_CHECK_MESSAGE.clone()), mut out) }
+        }
+        let digest = match workspace_check_string_value(digest_cursor) {
+            .Some(v) => v,
+            .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_CHECK_MESSAGE.clone()), mut out) }
+        }
+        if !workspace_check_digest_text(digest) {
+            return write_text(workspace_project_setup_failure_json(WORKSPACE_CHECK_MESSAGE.clone()), mut out)
+        }
+        candidate = report_cursor
+        expected = .Some(digest)
+    }
+    let result = workspace_project_setup_parse_report_cursor(candidate, expected)
+    if !result.ok {
+        return write_text(workspace_project_setup_failure_json(result.error), mut out)
+    }
+    let value = match result.value {
+        .Some(v) => v,
+        .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()), mut out) }
+    }
+    write_text(workspace_project_setup_success_json(workspace_project_setup_report_json(value)), mut out)
+}
+
+pub fn workspace_project_setup_report_sha256_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let candidate: std.json.Cursor = root
+    let expected: Option<str> = .None
+    if (root.kind() ?? .Null) == .Object && !wpr_field_present(root, "schemaVersion") {
+        let wrapper_names: [str; 2] = ["report", "approvalSHA256"]
+        if !workspace_check_has_exact_fields(root, wrapper_names, []) {
+            return write_text(workspace_project_setup_failure_json(WORKSPACE_CHECK_MESSAGE.clone()), mut out)
+        }
+        let report_cursor = match cursor_field(root, "report") {
+            .Some(v) => v,
+            .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_CHECK_MESSAGE.clone()), mut out) }
+        }
+        let digest_cursor = match cursor_field(root, "approvalSHA256") {
+            .Some(v) => v,
+            .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_CHECK_MESSAGE.clone()), mut out) }
+        }
+        let digest = match workspace_check_string_value(digest_cursor) {
+            .Some(v) => v,
+            .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_CHECK_MESSAGE.clone()), mut out) }
+        }
+        if !workspace_check_digest_text(digest) {
+            return write_text(workspace_project_setup_failure_json(WORKSPACE_CHECK_MESSAGE.clone()), mut out)
+        }
+        candidate = report_cursor
+        expected = .Some(digest)
+    }
+    let result = workspace_project_setup_parse_report_cursor(candidate, expected)
+    if !result.ok {
+        return write_text(workspace_project_setup_failure_json(result.error), mut out)
+    }
+    let value = match result.value {
+        .Some(v) => v,
+        .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()), mut out) }
+    }
+    let canonical = workspace_project_setup_report_json(value)
+    write_text(workspace_project_setup_success_json(std.json.encode<str>(canonical)), mut out)
+}
+
+pub fn workspace_project_setup_review_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let required: [str; 2] = ["report", "reportedAt"]
+    let optional: [str; 2] = ["head", "currentApprovalSHA256"]
+    if !workspace_check_has_exact_fields(root, required, optional) {
+        return write_text(workspace_project_setup_failure_json(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()), mut out)
+    }
+    let report_cursor = match cursor_field(root, "report") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()), mut out) }
+    }
+    let report_result = workspace_project_setup_parse_report_cursor(report_cursor, .None)
+    if !report_result.ok {
+        return write_text(workspace_project_setup_failure_json(report_result.error), mut out)
+    }
+    let report = match report_result.value {
+        .Some(v) => v,
+        .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()), mut out) }
+    }
+    let reported_at_cursor = match cursor_field(root, "reportedAt") {
+        .Some(v) => v,
+        .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()), mut out) }
+    }
+    let reported_at = match cursor_as_number(reported_at_cursor) {
+        .Some(v) => v,
+        .None => { return write_text(workspace_project_setup_failure_json(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()), mut out) }
+    }
+    let head: Option<WprHead> = match cursor_field(root, "head") {
+        .Some(v) => {
+            if (v.kind() ?? .Null) == .Null {
+                .None
+            } else if (v.kind() ?? .Null) == .Object {
+                let commit = match cursor_field(v, "commit") {
+                    .Some(c) => workspace_check_string_value(c) ?? "",
+                    .None => "",
+                }
+                let tree = match cursor_field(v, "tree") {
+                    .Some(c) => workspace_check_string_value(c) ?? "",
+                    .None => "",
+                }
+                .Some(WprHead { commit, tree })
+            } else {
+                .Some(WprHead { commit: "", tree: "" })
+            }
+        },
+        .None => .None,
+    }
+    let current: Option<str> = match cursor_field(root, "currentApprovalSHA256") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(text) => .Some(text),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let json = workspace_project_setup_review_json(report, reported_at, head, current)
+    write_text(workspace_project_setup_success_json(json), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("workspace_project_setup_inventory")
+pub fn wasm_workspace_project_setup_inventory(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_inventory_abi(input, mut out)
+}
+
+@export("same_project_setup_inventory")
+pub fn wasm_same_project_setup_inventory(input: [u8]) -> i32 {
+    workspace_project_setup_same_inventory_abi(input)
+}
+
+@export("parse_workspace_project_setup_approval")
+pub fn wasm_parse_workspace_project_setup_approval(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_parse_approval_abi(input, mut out)
+}
+
+@export("workspace_project_setup_approval_sha256_input")
+pub fn wasm_workspace_project_setup_approval_sha256_input(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_approval_sha256_input_abi(input, mut out)
+}
+
+@export("workspace_project_setup_argv")
+pub fn wasm_workspace_project_setup_argv(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_argv_abi(input, mut out)
+}
+
+@export("is_workspace_project_setup_argv")
+pub fn wasm_is_workspace_project_setup_argv(input: [u8]) -> i32 {
+    workspace_project_setup_is_argv_abi(input)
+}
+
+@export("parse_workspace_project_setup_work_receipt")
+pub fn wasm_parse_workspace_project_setup_work_receipt(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_parse_receipt_abi(input, mut out)
+}
+
+@export("parse_workspace_project_setup_report")
+pub fn wasm_parse_workspace_project_setup_report(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_parse_report_abi(input, mut out)
+}
+
+@export("workspace_project_setup_report_sha256_input")
+pub fn wasm_workspace_project_setup_report_sha256_input(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_report_sha256_input_abi(input, mut out)
+}
+
+@export("workspace_project_setup_review")
+pub fn wasm_workspace_project_setup_review(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_review_abi(input, mut out)
+}

@@ -14,7 +14,7 @@ import { emitConversationTelemetry, type ConversationTelemetryInput } from "./te
 import { ConversationStore, type CheckpointManifest, type ConversationState } from "../state"
 import { checkpointFailure, ConversationSourceCheckpoint, type SourceCaptureResult } from "./source-checkpoint"
 import type { CheckpointFailure } from "../workspace-source-checkpoint"
-import { backend } from "../blood/backend"
+import { checkpointsBackend as backend } from "../blood/api-checkpoints"
 import type { CheckpointsEffectJson } from "../blood/api-checkpoints"
 import type { QuotaRefusal } from "../tenancy-quota-contract"
 import type { QuotaStorageHandle, QuotaStoragePort } from "./quota-types"

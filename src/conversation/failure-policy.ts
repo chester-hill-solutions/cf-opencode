@@ -1,6 +1,6 @@
 import type { TurnFailure } from "../messages"
 import type { ConversationState } from "../conversation-state"
-import { backend } from "../blood/backend"
+import { policyBackend as backend } from "../blood/api-policy"
 
 /**
  * Decide whether a turn that ended with an error can be resumed automatically.

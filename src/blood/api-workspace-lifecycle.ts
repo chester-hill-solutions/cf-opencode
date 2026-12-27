@@ -1,4 +1,4 @@
-import { callText, jsonForBlood, wasm } from "./runtime.js"
+import { callJson, wasm } from "./runtime.js"
 
 export interface WorkspaceLifecycleProfile {
   schemaVersion: 1
@@ -122,104 +122,95 @@ export interface WorkspaceLifecycleRoute {
   jsonError: string
 }
 
-function decode<T>(invoke: (p: number, l: number, o: number, ol: number) => number, input: unknown): T {
-  return JSON.parse(callText(invoke, jsonForBlood(input))) as T
-}
-
 export const workspaceLifecycleBackend = {
   workspaceLifecycleConstants(): WorkspaceLifecycleConstants {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_constants(p, l, o, ol), {})
+    return callJson({}, wasm.workspace_lifecycle_constants)
   },
   workspaceLifecycleParseUpdate(value: unknown): WorkspaceLifecycleUpdateParse {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_parse_update(p, l, o, ol), value)
+    return callJson(value, wasm.workspace_lifecycle_parse_update)
   },
   workspaceLifecycleUpdateDecision(input: unknown): WorkspaceLifecycleUpdateDecision {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_update_decision(p, l, o, ol), input)
+    return callJson(input, wasm.workspace_lifecycle_update_decision)
   },
   workspaceLifecycleProfileCheck(profile: unknown): WorkspaceLifecycleStatus {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_profile_check(p, l, o, ol), { profile })
+    return callJson({ profile }, wasm.workspace_lifecycle_profile_check)
   },
   workspaceLifecycleNewProfile(profileID: string): WorkspaceLifecycleProfile {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_new_profile(p, l, o, ol), { profileID })
+    return callJson({ profileID }, wasm.workspace_lifecycle_new_profile)
   },
   workspaceLifecycleProfileView(profile: unknown, pending: boolean): WorkspaceLifecycleProfile {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_profile_view(p, l, o, ol), { profile, pending })
+    return callJson({ profile, pending }, wasm.workspace_lifecycle_profile_view)
   },
   workspaceLifecycleParseDiscard(value: unknown): WorkspaceLifecycleDiscardParse {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_parse_discard(p, l, o, ol), value)
+    return callJson(value, wasm.workspace_lifecycle_parse_discard)
   },
   workspaceLifecycleParseLegacy(value: unknown): WorkspaceLifecycleLegacyParse {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_parse_legacy(p, l, o, ol), value)
+    return callJson(value, wasm.workspace_lifecycle_parse_legacy)
   },
   workspaceLifecycleLegacyIntent(operation: "reset" | "delete", profile: unknown): WorkspaceLifecycleLegacyParse {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_legacy_intent(p, l, o, ol), { operation, profile })
+    return callJson({ operation, profile }, wasm.workspace_lifecycle_legacy_intent)
   },
   workspaceLifecycleLegacyCheck(operation: "reset" | "delete", profile: unknown, record: unknown): WorkspaceLifecycleStatus {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_legacy_check(p, l, o, ol), { operation, profile, record })
+    return callJson({ operation, profile, record }, wasm.workspace_lifecycle_legacy_check)
   },
   workspaceLifecycleCanonicalCheck(input: unknown): WorkspaceLifecycleCanonicalCheck {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_canonical_check(p, l, o, ol), input)
+    return callJson(input, wasm.workspace_lifecycle_canonical_check)
   },
   workspaceLifecycleDiscardRecordCheck(input: unknown): WorkspaceLifecycleRecordCheck {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_discard_record_check(p, l, o, ol), input)
+    return callJson(input, wasm.workspace_lifecycle_discard_record_check)
   },
   workspaceLifecyclePendingIdCheck(present: boolean, value: unknown): WorkspaceLifecyclePendingIdCheck {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_pending_id_check(p, l, o, ol),
-      { present, value: value ?? null })
+    return callJson({ present, value: value ?? null }, wasm.workspace_lifecycle_pending_id_check)
   },
   workspaceLifecycleHasPendingRecordCheck(present: boolean, record: unknown): WorkspaceLifecycleStatus {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_has_pending_record_check(p, l, o, ol),
-      { present, record: record ?? null })
+    return callJson({ present, record: record ?? null }, wasm.workspace_lifecycle_has_pending_record_check)
   },
   workspaceLifecycleDiscardGetPlan(input: unknown): WorkspaceLifecycleGetPlan {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_discard_get_plan(p, l, o, ol), input)
+    return callJson(input, wasm.workspace_lifecycle_discard_get_plan)
   },
   workspaceLifecycleDiscardPrevious(input: unknown): WorkspaceLifecyclePreviousDecision {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_discard_previous(p, l, o, ol), input)
+    return callJson(input, wasm.workspace_lifecycle_discard_previous)
   },
   workspaceLifecycleDiscardCurrentCheck(request: unknown, current: unknown): WorkspaceLifecycleStatus {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_discard_current_check(p, l, o, ol), { request, current })
+    return callJson({ request, current }, wasm.workspace_lifecycle_discard_current_check)
   },
   workspaceLifecycleDiscardLegacyCheck(present: boolean): WorkspaceLifecycleStatus {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_discard_legacy_check(p, l, o, ol), { present })
+    return callJson({ present }, wasm.workspace_lifecycle_discard_legacy_check)
   },
   workspaceLifecycleDiscardRecord(input: unknown): WorkspaceLifecycleDiscardRecord {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_discard_record(p, l, o, ol), input)
+    return callJson(input, wasm.workspace_lifecycle_discard_record)
   },
   workspaceLifecycleDiscardPending(input: unknown): WorkspaceLifecyclePendingDecision {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_discard_pending(p, l, o, ol), input)
+    return callJson(input, wasm.workspace_lifecycle_discard_pending)
   },
   workspaceLifecycleBeforeCleanup(input: unknown): WorkspaceLifecycleBeforeCleanup {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_before_cleanup(p, l, o, ol), input)
+    return callJson(input, wasm.workspace_lifecycle_before_cleanup)
   },
   workspaceLifecycleDiscardSavedCheck(present: boolean, record: unknown): WorkspaceLifecycleStatus {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_discard_saved_check(p, l, o, ol),
-      { present, record: record ?? null })
+    return callJson({ present, record: record ?? null }, wasm.workspace_lifecycle_discard_saved_check)
   },
   workspaceLifecycleDiscardCompletion(input: unknown): WorkspaceLifecycleCompletion {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_discard_completion(p, l, o, ol), input)
+    return callJson(input, wasm.workspace_lifecycle_discard_completion)
   },
   workspaceLifecycleAliasCompletion(input: unknown): WorkspaceLifecycleAliasCompletion {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_alias_completion(p, l, o, ol), input)
+    return callJson(input, wasm.workspace_lifecycle_alias_completion)
   },
   workspaceLifecyclePendingValueMatches(value: unknown, canonicalID: string): boolean {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_pending_value_matches(p, l, o, ol),
-      { value: value ?? null, canonicalID })
+    return callJson({ value: value ?? null, canonicalID }, wasm.workspace_lifecycle_pending_value_matches)
   },
   workspaceLifecyclePendingFence(value: unknown, canonicalID: string): WorkspaceLifecycleStatus {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_pending_fence(p, l, o, ol),
-      { value: value ?? null, canonicalID })
+    return callJson({ value: value ?? null, canonicalID }, wasm.workspace_lifecycle_pending_fence)
   },
   workspaceLifecycleDiscardPendingGuard(present: boolean): WorkspaceLifecycleStatus {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_discard_pending_guard(p, l, o, ol), { present })
+    return callJson({ present }, wasm.workspace_lifecycle_discard_pending_guard)
   },
   workspaceLifecycleFetchError(input: unknown): WorkspaceLifecycleErrorResponse {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_fetch_error(p, l, o, ol), input)
+    return callJson(input, wasm.workspace_lifecycle_fetch_error)
   },
   workspaceLifecycleLegacyError(input: unknown): WorkspaceLifecycleErrorResponse {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_legacy_error(p, l, o, ol), input)
+    return callJson(input, wasm.workspace_lifecycle_legacy_error)
   },
   workspaceLifecycleRoute(pathname: string, method: string): WorkspaceLifecycleRoute {
-    return decode((p, l, o, ol) => wasm.workspace_lifecycle_route(p, l, o, ol), { pathname, method })
+    return callJson({ pathname, method }, wasm.workspace_lifecycle_route)
   },
 }

@@ -1,0 +1,464 @@
+namespace aboiteau.backend
+
+priv fn slcmd_work_status_lines(state: std.json.Value) -> Vec<str> fails { std.Malformed } {
+    let lines: Vec<str> = []
+    let progress_value = slcmd_field(state, "lastProgress")
+    if json_truthy(progress_value) {
+        let kind = slcmd_str_field(progress_value, "kind")
+        let label = match work_progress_label_for(kind) {
+            .Some(text) => text,
+            .None => "undefined",
+        }
+        let observed_at = slcmd_field(progress_value, "observedAt")
+        let at_text: str = match observed_at {
+            .Null => "",
+            .Number { value: number } => match number_as_f64(number) {
+                .Some(at) => " · ${slcmd_slack_date(at)?}",
+                .None => "",
+            },
+            _ => "",
+        }
+        lines.push("Last progress: ${label}${at_text}")
+    }
+    let attention_value = slcmd_field(state, "attention")
+    let settlement_value = slcmd_field(state, "settlement")
+    let attention_is_settlement = match attention_value.clone() {
+        .Str { value: text } => text == "settlement",
+        _ => false,
+    }
+    if json_truthy(attention_value) && !(attention_is_settlement && json_truthy(settlement_value)) {
+        let attention = slcmd_str_field(state, "attention")
+        let label = match work_attention_label_for(attention) {
+            .Some(text) => text,
+            .None => "",
+        }
+        lines.push(label)
+    }
+    let retry_value = slcmd_field(state, "retry")
+    if json_truthy(retry_value) {
+        let prompted = slcmd_bool_field(retry_value, "prompted")
+        let when = if prompted {
+            "resumed"
+        } else {
+            let next_at = slcmd_number_field_or(retry_value, "nextAttemptAt", 0.0)
+            "next attempt ${slcmd_slack_time(next_at)?}"
+        }
+        let attempts = slcmd_number_field_or(retry_value, "attempts", 0.0)
+        let limit = slcmd_number_field_or(retry_value, "limit", 0.0)
+        let reason = slcmd_str_field(retry_value, "reason")
+        lines.push("Automatic retry ${js_number_to_string(attempts)}/${js_number_to_string(limit)} (${when}): ${reason}")
+    }
+    if json_truthy(settlement_value) {
+        let hold = if slcmd_bool_field(settlement_value, "hold") { " The usage hold remains." } else { "" }
+        let settlement_state = slcmd_str_field(settlement_value, "state")
+        if settlement_state == "needs_operator" {
+            lines.push("Settlement needs an operator; no automatic retry remains.${hold}")
+        } else {
+            let state_text = if settlement_state == "progressing" { "is progressing" } else { "is retrying" }
+            let next = match slcmd_field(settlement_value, "nextRetryAt") {
+                .Null => "",
+                .Number { value: number } => match number_as_f64(number) {
+                    .Some(at) => " · next check ${slcmd_slack_time(at)?}",
+                    .None => "",
+                },
+                _ => "",
+            }
+            lines.push("Settlement ${state_text}${next}.${hold}")
+        }
+    }
+    lines
+}
+
+priv fn slcmd_retention_lines(retention: std.json.Value) -> Vec<str> {
+    let lines: Vec<str> = []
+    if !json_truthy(slcmd_field(retention, "available")) { return lines }
+    if !json_truthy(slcmd_field(retention, "ok")) {
+        lines.push(SLCMD_RETENTION_UNAVAILABLE.clone())
+        return lines
+    }
+    let profile = slcmd_field(retention, "profile")
+    let value = slcmd_str_field(profile, "retention")
+    let name: str = match slcmd_field(profile, "name") {
+        .Str { value: text } => if text.len() > 0 { " — ${mrkdwn_escape(text)}" } else { "" },
+        _ => "",
+    }
+    let status = slcmd_str_field(profile, "status")
+    let pending: str = if status == "discarding" { " (discard pending)" } else { "" }
+    lines.push("Retention: ${value}${name}${pending}.")
+    lines
+}
+
+priv fn slcmd_queue_lines(queue_value: std.json.Value) -> Vec<str> {
+    let lines: Vec<str> = []
+    let queue = slcmd_list(queue_value)
+    if queue.len() == 0 { return lines }
+    let count = queue.len().to_f64()
+    let plural = if queue.len() == 1 { "" } else { "s" }
+    lines.push("⏳ ${js_number_to_string(count)} message${plural} queued.")
+    let head = queue[0].clone()
+    let id_suffix: str = match slcmd_field(head, "id") {
+        .Str { value: id } => " [${slcmd_bounded_slack_text(id, 80)}]",
+        _ => "",
+    }
+    let queue_text: str = match slcmd_field(head, "text") {
+        .Str { value: text } => text,
+        _ => "(message text unavailable)",
+    }
+    let bounded_text: str = if utf16_length(queue_text) > 180u64 {
+        "${prefix_utf16_units(queue_text, 177)}…"
+    } else {
+        queue_text
+    }
+    lines.push("Next: ${slcmd_bounded_slack_text(bounded_text, 180)}${id_suffix}")
+    lines
+}
+
+priv fn slcmd_problem_lines(state: std.json.Value) -> Vec<str> {
+    let lines: Vec<str> = []
+    let observation = slcmd_field(state, "turnObservation")
+    if observation.is_object() && json_truthy(slcmd_field(observation, "overdue")) {
+        let threshold = slcmd_number_field_or(observation, "thresholdMs", 0.0)
+        let minutes = std.f64.round(threshold / 60000.0)
+        lines.push("⚠️ Turn exceeded the ${js_number_to_string(minutes)}-minute observation threshold. This reports elapsed time only; execution is not automatically stopped.")
+    }
+    let last_error = slcmd_field(state, "lastTurnError")
+    if json_truthy(last_error) {
+        let text = match last_error {
+            .Str { value: text } => text,
+            _ => "",
+        }
+        lines.push("⚠️ Last turn error: ${text}")
+    }
+    let settlement_error = slcmd_field(state, "settlementError")
+    if json_truthy(settlement_error) {
+        let text = match settlement_error {
+            .Str { value: text } => text,
+            _ => "",
+        }
+        lines.push("⚠️ Settlement error: ${text}")
+    }
+    lines
+}
+
+pub fn slcmd_status_panel(
+    state: std.json.Value,
+    warm: bool,
+    model: std.json.Value,
+    retention: std.json.Value,
+) -> SlcmdStatusPanelOut fails { std.Malformed } {
+    let session_id_value = slcmd_field(state, "sessionID")
+    let has_session = json_truthy(session_id_value)
+    let session_id: str = match session_id_value {
+        .Str { value: text } => text,
+        _ => "",
+    }
+    let lines: Vec<str> = []
+    if has_session {
+        lines.push("Session `${session_id}`")
+    } else {
+        lines.push("No session mapped here yet.")
+    }
+    let phase_value = slcmd_field(state, "phase")
+    let phase: str = match phase_value {
+        .Str { value: text } => text,
+        .Null => "idle",
+        _ => "idle",
+    }
+    lines.push("Phase: ${phase}")
+    let work = slcmd_work_status_lines(state)?
+    for i in 0..work.len() { lines.push(work[i].clone()) }
+    lines.push(slcmd_runtime_line(warm))
+    lines.push(slcmd_workspace_line(state))
+    let source = slcmd_source_context_lines(state)?
+    for i in 0..source.len() { lines.push(source[i].clone()) }
+    if slcmd_bool_field(retention, "pending") {
+        return SlcmdStatusPanelOut { action: "retention", text: "", lines: [], sessionID: session_id }
+    }
+    let retain = slcmd_retention_lines(retention)
+    for i in 0..retain.len() { lines.push(retain[i].clone()) }
+    if json_truthy(model) {
+        match model {
+            .Str { value: text } => if text.len() > 0 { lines.push("Model: `${text}`") },
+            _ => {}
+        }
+    }
+    let queue = slcmd_queue_lines(slcmd_field(state, "queue"))
+    for i in 0..queue.len() { lines.push(queue[i].clone()) }
+    let problems = slcmd_problem_lines(state)
+    for i in 0..problems.len() { lines.push(problems[i].clone()) }
+    if !has_session || !warm {
+        if has_session { lines.push(SLCMD_SESSION_COLD_NOTE.clone()) }
+        return SlcmdStatusPanelOut {
+            action: "reply",
+            text: std.text.join(lines, "\n"),
+            lines,
+            sessionID: session_id,
+        }
+    }
+    SlcmdStatusPanelOut { action: "inspect", text: "", lines, sessionID: session_id }
+}
+
+pub fn slcmd_status_describe(lines: Vec<str>, session_id: str, session: std.json.Value, forms: std.json.Value) -> str {
+    if !json_truthy(session) || !session.is_object() {
+        let copy: Vec<str> = []
+        for i in 0..lines.len() { copy.push(lines[i].clone()) }
+        copy.push(SLCMD_SESSION_STOPPED_NOTE.clone())
+        return std.text.join(copy, "\n")
+    }
+    let title = slcmd_opt_str_field(session, "title")
+    let title_part: str = match title {
+        .Some(text) => if text.len() > 0 { " — *${mrkdwn_escape(text)}*" } else { "" },
+        .None => "",
+    }
+    let first = "Session `${session_id}`${title_part}"
+    let model_value = slcmd_field(session, "model")
+    let has_model = json_truthy(model_value)
+    let model_index: i64 = -1
+    if has_model {
+        for i in 1..lines.len() {
+            if lines[i].starts_with("Model: ") {
+                model_index = i.to_i64()
+                break
+            }
+        }
+    }
+    let model_shown: str = if has_model {
+        "Model: `${slcmd_model_ref_from_value(model_value)}`"
+    } else {
+        ""
+    }
+    let out: Vec<str> = []
+    out.push(first)
+    out.push("Directory: `/workspace`")
+    if has_model && model_index < 0 { out.push(model_shown.clone()) }
+    for i in 1..lines.len() {
+        if has_model && model_index == i.to_i64() {
+            out.push(model_shown.clone())
+        } else {
+            out.push(lines[i].clone())
+        }
+    }
+    let forms_list = slcmd_list(forms)
+    if forms_list.len() > 0 {
+        let count = forms_list.len().to_f64()
+        let plural: str = if forms_list.len() == 1 {
+            ""
+        } else {
+            "s (${js_number_to_string(count)})".clone()
+        }
+        out.push("Pending question${plural}: use `!answer` or `!cancel`.")
+    }
+    std.text.join(out, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Memory command parsing and rendering
+
+pub fn slcmd_remember_scope(args: str) -> SlcmdRememberPlanJson {
+    let trimmed = trim_js(args)
+    let is_team = false
+    let team_text: str = ""
+    if trimmed.len() > 4 && slcmd_starts_with_folded(trimmed, 0, "team") {
+        let after = std.text.decode_char(trimmed, 4)
+        if is_js_whitespace(after.c) {
+            let at = 4
+            while at < trimmed.len() {
+                let decoded = std.text.decode_char(trimmed, at)
+                if !is_js_whitespace(decoded.c) { break }
+                at += decoded.len
+            }
+            if at < trimmed.len() {
+                is_team = true
+                team_text = trimmed[at..trimmed.len()].clone()
+            }
+        }
+    }
+    let scope = "user"
+    let text = trimmed
+    if is_team {
+        scope = "team"
+        text = team_text
+    }
+    if text.len() == 0 {
+        return SlcmdRememberPlanJson {
+            action: "reply",
+            scope: "user",
+            text: "",
+            reply: "Use `!remember <something>` or `!remember team <something>`.",
+        }
+    }
+    SlcmdRememberPlanJson { action: "remember", scope: scope, text, reply: "" }
+}
+
+pub fn slcmd_remember_result(scope: str, ok: bool, entry_text: std.json.Value, error: str) -> str {
+    if !ok { return "⚠️ ${error}" }
+    let text = match entry_text {
+        .Str { value: text } => text,
+        _ => "",
+    }
+    if scope == "team" {
+        "🧠 Remembered for the team: ${text}"
+    } else {
+        "🧠 Noted: ${text}"
+    }
+}
+
+pub fn slcmd_forget_plan(args: str) -> SlcmdForgetPlanJson {
+    let invalid = SlcmdForgetPlanJson {
+        valid: false,
+        scope: "",
+        index: 0.0,
+        reply: "Use `!forget <n>` or `!forget team <n>`, where n is the number `!memory` shows.",
+    }
+    let trimmed = trim_js(args)
+    if trimmed.len() == 0 { return invalid }
+    let scope = "user"
+    let digit_start: i64 = -1
+    if slcmd_all_digits(trimmed) {
+        digit_start = 0
+    } else if trimmed.len() > 5 && slcmd_starts_with_folded(trimmed, 0, "team") {
+        let after = std.text.decode_char(trimmed, 4)
+        if !is_js_whitespace(after.c) { return invalid }
+        let at = 4
+        while at < trimmed.len() {
+            let decoded = std.text.decode_char(trimmed, at)
+            if !is_js_whitespace(decoded.c) { break }
+            at += decoded.len
+        }
+        if at >= trimmed.len() { return invalid }
+        scope = "team"
+        digit_start = at.to_i64()
+    } else {
+        return invalid
+    }
+    let start = digit_start.to_u64()
+    let digits = trimmed[start..trimmed.len()].clone()
+    if digits.len() == 0 || digits.len() > 3 { return invalid }
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if c < '0' || c > '9' { return invalid }
+    }
+    let index: f64 = 0.0
+    for i in 0..digits.len() {
+        index = index * 10.0 + (digits.byte(i) - '0').to_f64()
+    }
+    if index < 1.0 { return invalid }
+    SlcmdForgetPlanJson { valid: true, scope: scope, index, reply: "" }
+}
+
+pub fn slcmd_forget_result(ok: bool, entry_text: std.json.Value, error: str) -> str {
+    if !ok { return "⚠️ ${error}" }
+    let text = match entry_text {
+        .Str { value: text } => text,
+        _ => "",
+    }
+    "🧽 Forgot: ${text}"
+}
+
+priv fn slcmd_memory_section(title: str, entries: Vec<std.json.Value>) -> str {
+    if entries.len() == 0 { return "" }
+    let lines: Vec<str> = []
+    lines.push("\n*${title}*")
+    for i in 0..entries.len() {
+        let text = slcmd_str_field(entries[i].clone(), "text")
+        lines.push("${js_number_to_string((i + 1).to_f64())}. ${text}")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn slcmd_memory_render(team_value: std.json.Value, user_value: std.json.Value) -> str {
+    let team = slcmd_list(team_value)
+    let user = slcmd_list(user_value)
+    let lines: Vec<str> = ["*Memory*"]
+    if team.len() == 0 && user.len() == 0 { lines.push("Nothing is remembered yet.") }
+    lines.push(slcmd_memory_section("Team", team))
+    lines.push(slcmd_memory_section("You", user))
+    lines.push("`!remember <text>` adds a note; `!remember team <text>` shares it. `!forget <n>` removes one.")
+    let kept: Vec<str> = []
+    for i in 0..lines.len() {
+        if lines[i].len() > 0 { kept.push(lines[i].clone()) }
+    }
+    std.text.join(kept, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Form command plans
+
+pub fn slcmd_form_precheck(session_id: std.json.Value, warm: bool) -> SlcmdActionReplyOut {
+    if !json_truthy(session_id) {
+        return SlcmdActionReplyOut { action: "reply", reply: "No session here yet — send a message first." }
+    }
+    if !warm {
+        return SlcmdActionReplyOut {
+            action: "reply",
+            reply: slcmd_runtime_required("Reading and answering the waiting question"),
+        }
+    }
+    SlcmdActionReplyOut { action: "proceed", reply: "" }
+}
+
+pub fn slcmd_form_plan(name: str, args: str, forms_value: std.json.Value) -> SlcmdFormPlanOut {
+    let forms = slcmd_list(forms_value)
+    if forms.len() == 0 {
+        let reply = if name == "answer" {
+            "No question is waiting for an answer."
+        } else {
+            "No question is waiting to be cancelled."
+        }
+        return SlcmdFormPlanOut { action: "reply", formID: "", reply, answer: .Null }
+    }
+    let form = forms[0].clone()
+    let form_id = slcmd_str_field(form, "id")
+    if name == "cancel" {
+        let title = slcmd_str_field(form, "title")
+        return SlcmdFormPlanOut {
+            action: "cancel",
+            formID: form_id,
+            reply: "🚫 Cancelled — *${mrkdwn_escape(title)}*.",
+            answer: .Null,
+        }
+    }
+    let parsed_form = slack_form_from_value(form)
+    if args.len() == 0 {
+        let shown = describe_slack_form(parsed_form)
+        let hint = slack_answer_hint(parsed_form)
+        return SlcmdFormPlanOut {
+            action: "reply",
+            formID: form_id,
+            reply: "${shown}\n${hint}",
+            answer: .Null,
+        }
+    }
+    let outcome = parse_form_answer_entries(parsed_form, args)
+    if !outcome.ok {
+        return SlcmdFormPlanOut {
+            action: "reply",
+            formID: form_id,
+            reply: "⚠️ ${outcome.error}",
+            answer: .Null,
+        }
+    }
+    let encoded = encode_parse_form_outcome(outcome)
+    let parsed = match read_json(std.bytes.of_str(encoded)) {
+        .Some(value) => value,
+        .None => return SlcmdFormPlanOut { action: "reply", formID: form_id, reply: "⚠️ Invalid form answer.", answer: .Null },
+    }
+    let answer_value = slcmd_field(parsed, "answer")
+    let visible = visible_field_values(form)
+    let fields_value = slcmd_list_value(visible)
+    let summary = describe_slack_form_answer(answer_value, fields_value)
+    let suffix: str = if summary.len() > 0 { " — ${summary}" } else { "" }
+    SlcmdFormPlanOut {
+        action: "answer",
+        formID: form_id,
+        reply: "✅ Answered${suffix}.",
+        answer: answer_value,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+priv fn slcmd_decode<T: std.Json>(input: [u8]) -> Option<T> {
+    try { .Some(std.json.decode_bytes<T>(input)?) } catch { std.json.Bad { .. } => .None }
+}

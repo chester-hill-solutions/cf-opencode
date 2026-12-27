@@ -11,7 +11,7 @@ const built = await Bun.build({
   plugins: [{
     name: "frozen-stow-contract",
     setup(build) {
-      build.onResolve({ filter: /^\.\/src\/blood\/backend$/ }, ({ importer }) => {
+      build.onResolve({ filter: /^\.\/src\/blood\/api-base$/ }, ({ importer }) => {
         if (importer === resolve(import.meta.dir, "../../stow-workspace.ts")) {
           return { path: resolve(import.meta.dir, "frozen-stow.ts") }
         }

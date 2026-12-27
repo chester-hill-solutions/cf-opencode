@@ -1,0 +1,589 @@
+namespace aboiteau.backend
+
+pub fn workspace_review_check_path_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrPathIn = try { std.json.decode_bytes<WrPathIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    if workspace_review_check_path_value(parsed.path) { 1 } else { 0 }
+}
+
+pub fn workspace_review_check_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrRouteIn = try { std.json.decode_bytes<WrRouteIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = WrRouteOut { kind: workspace_review_check_route_value(parsed.pathname) }
+    write_text(std.json.encode<WrRouteOut>(result), mut out)
+}
+
+pub fn workspace_review_request_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrRequestPlanIn = try { std.json.decode_bytes<WrRequestPlanIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_request_plan_value(parsed.pathname, parsed.method)
+    write_text(std.json.encode<WrRequestPlanOut>(result), mut out)
+}
+
+pub fn workspace_review_error_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrErrorPlanIn = try { std.json.decode_bytes<WrErrorPlanIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_error_plan_value(parsed.status, parsed.error)
+    write_text(std.json.encode<WrErrorPlanOut>(result), mut out)
+}
+
+pub fn workspace_review_refusal_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrRefusalPlanIn = try { std.json.decode_bytes<WrRefusalPlanIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_refusal_plan_value(parsed.status, parsed.code, parsed.error)
+    write_text(std.json.encode<WrRefusalPlanOut>(result), mut out)
+}
+
+pub fn workspace_review_method_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrAllowIn = try { std.json.decode_bytes<WrAllowIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_method_plan_value(parsed.allow)
+    write_text(std.json.encode<WrMethodPlanOut>(result), mut out)
+}
+
+pub fn workspace_review_public_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrRestorePlanIn = try { std.json.decode_bytes<WrRestorePlanIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_public_error_value(parsed.reason)
+    write_text(std.json.encode<WrErrorPlanOut>(result), mut out)
+}
+
+pub fn workspace_review_comparison_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrComparisonIn = try { std.json.decode_bytes<WrComparisonIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_comparison_value(parsed.intent, parsed.head)
+    write_text(std.json.encode<str>(result), mut out)
+}
+
+pub fn workspace_review_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WrResultIn = try { std.json.decode_bytes<WrResultIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_result_value(parsed.intent, parsed.execution)
+    write_text(std.json.encode<WrResultPlanOut>(result), mut out)
+}
+
+pub fn workspace_review_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WrCheckIn = try { std.json.decode_bytes<WrCheckIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_check_value(parsed.intent, parsed.head, parsed.execution)
+    write_text(std.json.encode<WrCheckPlanOut>(result), mut out)
+}
+
+pub fn workspace_review_repository_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrRepositoryIn = try { std.json.decode_bytes<WrRepositoryIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    match workspace_review_repository_value(parsed.binding) {
+        .Some(text) => write_text(text, mut out),
+        .None => write_text("null", mut out),
+    }
+}
+
+pub fn workspace_review_revision_selection_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrRevisionSelectionIn = try { std.json.decode_bytes<WrRevisionSelectionIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_revision_selection_value(
+        parsed.size, parsed.bindingID, parsed.base, parsed.commit, parsed.tree,
+    )
+    write_text(std.json.encode<WrRevisionSelectionOut>(result), mut out)
+}
+
+pub fn workspace_review_summary_selection_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrSummarySelectionIn = try { std.json.decode_bytes<WrSummarySelectionIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_summary_selection_value(
+        parsed.turnIDs, parsed.revisionSize, parsed.bindingID, parsed.base, parsed.commit, parsed.tree,
+    )
+    write_text(std.json.encode<WrSelectionOut>(result), mut out)
+}
+
+pub fn workspace_review_selected_binding_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrSelectedBindingIn = try { std.json.decode_bytes<WrSelectedBindingIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_selected_binding_value(parsed.present, parsed.value, parsed.bindingID, parsed.base)
+    write_text(std.json.encode<WrBindingOut>(result), mut out)
+}
+
+pub fn workspace_review_binding_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrBindingIn = try { std.json.decode_bytes<WrBindingIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_binding_value(parsed.present, parsed.value)
+    write_text(std.json.encode<WrBindingOut>(result), mut out)
+}
+
+pub fn workspace_review_slack_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrStateBindingIn = try { std.json.decode_bytes<WrStateBindingIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_slack_plan_value(parsed.present, parsed.value)
+    write_text(std.json.encode<WrSlackOut>(result), mut out)
+}
+
+pub fn workspace_review_binding_equal_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrBindingPairIn = try { std.json.decode_bytes<WrBindingPairIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_binding_equal_value(parsed.left, parsed.right)
+    write_text(std.json.encode<WrBindingEqualOut>(result), mut out)
+}
+
+pub fn workspace_review_binding_matches_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrBindingMatchIn = try { std.json.decode_bytes<WrBindingMatchIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_binding_matches_value(parsed.state, parsed.binding)
+    write_text(std.json.encode<WrBindingEqualOut>(result), mut out)
+}
+
+pub fn workspace_review_raw_matches_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrBindingMatchIn = try { std.json.decode_bytes<WrBindingMatchIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    if workspace_review_raw_matches_value(parsed.state, parsed.binding) { 1 } else { 0 }
+}
+
+pub fn workspace_review_has_checkpoint_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrCheckpointIn = try { std.json.decode_bytes<WrCheckpointIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    if workspace_review_has_checkpoint_value(parsed.checkpointManifest, parsed.checkpointKey) { 1 } else { 0 }
+}
+
+pub fn workspace_review_filter_intents_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrFilterIntentsIn = try { std.json.decode_bytes<WrFilterIntentsIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_filter_intents_value(parsed.intents, parsed.identity)
+    write_text(std.json.encode<WrIndicesOut>(result), mut out)
+}
+
+pub fn workspace_review_setup_reports_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrSetupReportsIn = try { std.json.decode_bytes<WrSetupReportsIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_setup_reports_value(parsed.records, parsed.identity)
+    write_text(std.json.encode<WrIndicesOut>(result), mut out)
+}
+
+pub fn workspace_review_github_ci_authority_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrAuthorityIn = try { std.json.decode_bytes<WrAuthorityIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    if workspace_review_github_ci_authority_value(parsed.header) { 1 } else { 0 }
+}
+
+pub fn workspace_review_revision_copy_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrChangesIn = try { std.json.decode_bytes<WrChangesIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_revision_copy_value(parsed.changes)
+    write_text(std.json.encode<WrCopyOut>(result), mut out)
+}
+
+pub fn workspace_review_revision_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrRevisionResponseIn = try { std.json.decode_bytes<WrRevisionResponseIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_revision_response_value(parsed.changes, parsed.commit)
+    write_text(std.json.encode<WrResponsePlanOut>(result), mut out)
+}
+
+pub fn workspace_review_revision_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrRevisionErrorIn = try { std.json.decode_bytes<WrRevisionErrorIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_revision_error_value(parsed.changes, parsed.reason)
+    write_text(std.json.encode<WrErrorPlanOut>(result), mut out)
+}
+
+pub fn workspace_review_patch_export_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrPatchExportErrorIn = try { std.json.decode_bytes<WrPatchExportErrorIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_patch_export_error_value(parsed.changes, parsed.status)
+    write_text(std.json.encode<WrErrorPlanOut>(result), mut out)
+}
+
+pub fn workspace_review_summary_order_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrSummaryOrderIn = try { std.json.decode_bytes<WrSummaryOrderIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_summary_order_value(parsed.requested, parsed.turn, parsed.order)
+    write_text(std.json.encode<WrOrderOut>(result), mut out)
+}
+
+pub fn workspace_review_summary_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrSummaryErrorIn = try { std.json.decode_bytes<WrSummaryErrorIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_summary_error_value(parsed.reason)
+    write_text(std.json.encode<WrErrorPlanOut>(result), mut out)
+}
+
+pub fn workspace_review_summary_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrCommitIn = try { std.json.decode_bytes<WrCommitIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_summary_response_value(parsed.commit)
+    write_text(std.json.encode<WrSummaryResponseOut>(result), mut out)
+}
+
+pub fn workspace_review_restore_binding_id_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrRestoreBindingIDIn = try { std.json.decode_bytes<WrRestoreBindingIDIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_restore_binding_id_value(parsed.value)
+    write_text(std.json.encode<WrBindingIDOut>(result), mut out)
+}
+
+pub fn workspace_review_restore_binding_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrBindingIDsIn = try { std.json.decode_bytes<WrBindingIDsIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_restore_binding_gate_value(parsed.state, parsed.bindingID)
+    write_text(std.json.encode<WrActionOut>(result), mut out)
+}
+
+pub fn workspace_review_restore_blocked_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrBlockedIn = try { std.json.decode_bytes<WrBlockedIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    if workspace_review_restore_blocked_value(parsed.pending, parsed.checkpointPending, parsed.lifecycleJobsSealed) {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn workspace_review_restore_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrRestoreGateIn = try { std.json.decode_bytes<WrRestoreGateIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_restore_gate_value(parsed.blocked, parsed.busy)
+    write_text(std.json.encode<WrActionOut>(result), mut out)
+}
+
+pub fn workspace_review_restore_checkpoint_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrRestoreCheckpointIn = try { std.json.decode_bytes<WrRestoreCheckpointIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_restore_checkpoint_value(parsed.warm, parsed.hasCheckpoint)
+    write_text(std.json.encode<WrActionOut>(result), mut out)
+}
+
+pub fn workspace_review_restore_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrRestorePlanIn = try { std.json.decode_bytes<WrRestorePlanIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_restore_plan_value(parsed.reason)
+    write_text(std.json.encode<WrRestorePlanOut>(result), mut out)
+}
+
+pub fn workspace_review_restore_availability_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrAvailabilityIn = try { std.json.decode_bytes<WrAvailabilityIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_restore_availability_value(
+        parsed.head, parsed.repositoryStatus, parsed.warm, parsed.checkpoint,
+    )
+    write_text(std.json.encode<WrAvailabilityOut>(result), mut out)
+}
+
+pub fn workspace_review_matches_head_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrMatchesHeadIn = try { std.json.decode_bytes<WrMatchesHeadIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    if workspace_review_matches_head_value(parsed.head, parsed.commit, parsed.tree) { 1 } else { 0 }
+}
+
+pub fn workspace_review_slack_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    write_text(std.json.encode<str>(WR_SLACK_BINDING_CHANGED.clone()), mut out)
+}
+
+pub fn workspace_review_checks_target_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrBindingMatchIn = try { std.json.decode_bytes<WrBindingMatchIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_checks_target_value(parsed.state, parsed.binding)
+    write_text(std.json.encode<WrBindingOut>(result), mut out)
+}
+
+pub fn workspace_review_checks_status_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrChecksStatusIn = try { std.json.decode_bytes<WrChecksStatusIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = workspace_review_checks_status_value(parsed.pathname, parsed.method, parsed.responseOk)
+    write_text(std.json.encode<WrChecksStatusOut>(result), mut out)
+}
+
+pub fn workspace_review_checks_status_failure_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let result = workspace_review_checks_status_failure_value()
+    write_text(std.json.encode<WrErrorPlanOut>(result), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Exported ABI entry points
+
+@export("workspace_review_check_path")
+pub fn wasm_workspace_review_check_path(input: [u8]) -> i32 {
+    workspace_review_check_path_abi(input)
+}
+
+@export("workspace_review_check_route")
+pub fn wasm_workspace_review_check_route(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_check_route_abi(input, mut out)
+}
+
+@export("workspace_review_request_plan")
+pub fn wasm_workspace_review_request_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_request_plan_abi(input, mut out)
+}
+
+@export("workspace_review_error_plan")
+pub fn wasm_workspace_review_error_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_error_plan_abi(input, mut out)
+}
+
+@export("workspace_review_refusal_plan")
+pub fn wasm_workspace_review_refusal_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_refusal_plan_abi(input, mut out)
+}
+
+@export("workspace_review_method_plan")
+pub fn wasm_workspace_review_method_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_method_plan_abi(input, mut out)
+}
+
+@export("workspace_review_public_error")
+pub fn wasm_workspace_review_public_error(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_public_error_abi(input, mut out)
+}
+
+@export("workspace_review_comparison")
+pub fn wasm_workspace_review_comparison(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_comparison_abi(input, mut out)
+}
+
+@export("workspace_review_result")
+pub fn wasm_workspace_review_result(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_result_abi(input, mut out)
+}
+
+@export("workspace_review_check")
+pub fn wasm_workspace_review_check(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_check_abi(input, mut out)
+}
+
+@export("workspace_review_repository")
+pub fn wasm_workspace_review_repository(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_repository_abi(input, mut out)
+}
+
+@export("workspace_review_revision_selection")
+pub fn wasm_workspace_review_revision_selection(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_revision_selection_abi(input, mut out)
+}
+
+@export("workspace_review_summary_selection")
+pub fn wasm_workspace_review_summary_selection(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_summary_selection_abi(input, mut out)
+}
+
+@export("workspace_review_selected_binding")
+pub fn wasm_workspace_review_selected_binding(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_selected_binding_abi(input, mut out)
+}
+
+@export("workspace_review_binding")
+pub fn wasm_workspace_review_binding(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_binding_abi(input, mut out)
+}
+
+@export("workspace_review_slack_plan")
+pub fn wasm_workspace_review_slack_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_slack_plan_abi(input, mut out)
+}
+
+@export("workspace_review_binding_equal")
+pub fn wasm_workspace_review_binding_equal(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_binding_equal_abi(input, mut out)
+}
+
+@export("workspace_review_binding_matches")
+pub fn wasm_workspace_review_binding_matches(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_binding_matches_abi(input, mut out)
+}
+
+@export("workspace_review_raw_matches")
+pub fn wasm_workspace_review_raw_matches(input: [u8]) -> i32 {
+    workspace_review_raw_matches_abi(input)
+}
+
+@export("workspace_review_has_checkpoint")
+pub fn wasm_workspace_review_has_checkpoint(input: [u8]) -> i32 {
+    workspace_review_has_checkpoint_abi(input)
+}
+
+@export("workspace_review_filter_intents")
+pub fn wasm_workspace_review_filter_intents(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_filter_intents_abi(input, mut out)
+}
+
+@export("workspace_review_setup_reports")
+pub fn wasm_workspace_review_setup_reports(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_setup_reports_abi(input, mut out)
+}
+
+@export("workspace_review_github_ci_authority")
+pub fn wasm_workspace_review_github_ci_authority(input: [u8]) -> i32 {
+    workspace_review_github_ci_authority_abi(input)
+}
+
+@export("workspace_review_revision_copy")
+pub fn wasm_workspace_review_revision_copy(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_revision_copy_abi(input, mut out)
+}
+
+@export("workspace_review_revision_response")
+pub fn wasm_workspace_review_revision_response(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_revision_response_abi(input, mut out)
+}
+
+@export("workspace_review_revision_error")
+pub fn wasm_workspace_review_revision_error(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_revision_error_abi(input, mut out)
+}
+
+@export("workspace_review_patch_export_error")
+pub fn wasm_workspace_review_patch_export_error(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_patch_export_error_abi(input, mut out)
+}
+
+@export("workspace_review_summary_order")
+pub fn wasm_workspace_review_summary_order(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_summary_order_abi(input, mut out)
+}
+
+@export("workspace_review_summary_error")
+pub fn wasm_workspace_review_summary_error(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_summary_error_abi(input, mut out)
+}
+
+@export("workspace_review_summary_response")
+pub fn wasm_workspace_review_summary_response(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_summary_response_abi(input, mut out)
+}
+
+@export("workspace_review_restore_binding_id")
+pub fn wasm_workspace_review_restore_binding_id(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_restore_binding_id_abi(input, mut out)
+}
+
+@export("workspace_review_restore_binding_gate")
+pub fn wasm_workspace_review_restore_binding_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_restore_binding_gate_abi(input, mut out)
+}
+
+@export("workspace_review_restore_blocked")
+pub fn wasm_workspace_review_restore_blocked(input: [u8]) -> i32 {
+    workspace_review_restore_blocked_abi(input)
+}
+
+@export("workspace_review_restore_gate")
+pub fn wasm_workspace_review_restore_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_restore_gate_abi(input, mut out)
+}
+
+@export("workspace_review_restore_checkpoint")
+pub fn wasm_workspace_review_restore_checkpoint(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_restore_checkpoint_abi(input, mut out)
+}
+
+@export("workspace_review_restore_plan")
+pub fn wasm_workspace_review_restore_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_restore_plan_abi(input, mut out)
+}
+
+@export("workspace_review_restore_availability")
+pub fn wasm_workspace_review_restore_availability(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_restore_availability_abi(input, mut out)
+}
+
+@export("workspace_review_matches_head")
+pub fn wasm_workspace_review_matches_head(input: [u8]) -> i32 {
+    workspace_review_matches_head_abi(input)
+}
+
+@export("workspace_review_slack_error")
+pub fn wasm_workspace_review_slack_error(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_slack_error_abi(input, mut out)
+}
+
+@export("workspace_review_checks_target")
+pub fn wasm_workspace_review_checks_target(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_checks_target_abi(input, mut out)
+}
+
+@export("workspace_review_checks_status")
+pub fn wasm_workspace_review_checks_status(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_checks_status_abi(input, mut out)
+}
+
+@export("workspace_review_checks_status_failure")
+pub fn wasm_workspace_review_checks_status_failure(input: [u8], mut out: [u8]) -> i32 {
+    workspace_review_checks_status_failure_abi(input, mut out)
+}

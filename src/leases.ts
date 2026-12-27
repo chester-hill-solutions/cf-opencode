@@ -4,7 +4,7 @@
  * lease store and caps; this decision helper remains for pure policy checks.
  * Blood implements the pure decision in blood/backend/leases.blood.
  */
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
 export interface ContainerLease {
   id: string

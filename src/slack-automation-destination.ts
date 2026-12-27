@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { slackDestinationBackend as backend } from "./blood/api-slack-destination"
 import type { SlackDestinationConfig as Config } from "./blood/api-slack-destination"
 import type { AutomationScope } from "./conversation-state"
 import { readBoundedJsonResponse } from "./http-json"

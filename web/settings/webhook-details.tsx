@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { Button, Field, FieldLabel, Input, SecretInput } from "@aboiteau/ui"
 import type { AutomationRun, AutomationWebhook } from "../../src/workspace-automation"
-import { workTurnPath } from "../../src/work-turn-link"
+import { workTurnPath } from "../shared/contracts/work-turn-link"
 import { executionLabel, reasonText } from "../workspace/automation-settings"
 import { dateTime } from "../workspace/work-data"
 import type { Schedule } from "./automation-data"

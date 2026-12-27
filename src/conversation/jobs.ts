@@ -5,7 +5,7 @@ import {
   type LifecycleJobContext,
   type LifecycleJobOutcome,
 } from "agents/lifecycle"
-import { backend } from "../blood/backend"
+import { conversationJobsBackend as backend } from "../blood/api-conversation-jobs"
 import {
   conversationJobDescriptor,
   parseConversationJobPayload,

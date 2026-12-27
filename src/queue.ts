@@ -2,7 +2,7 @@
  * Queue helpers. The capacity policy runs in blood/backend/queue.blood so it is
  * testable without a Durable Object.
  */
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
 /** Error raised when the container lease cap has no free slot. */
 export const CAPACITY_ERROR = backend.capacityError() as "container capacity reached"

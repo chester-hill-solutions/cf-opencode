@@ -1,5 +1,5 @@
 /** Minimal SSE frame parser (works for OpenCode's event stream). Framing and field parsing run in blood/backend/sse.blood. */
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
 export interface SseMessage {
   event?: string

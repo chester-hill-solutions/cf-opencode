@@ -3,7 +3,7 @@
  * run in blood/backend/internet_policy.blood so no caller-supplied pattern can
  * reach a backtracking regular-expression engine.
  */
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 import type { HarnessSettings } from "./settings"
 
 export type InternetPolicy = { mode: "on" | "off" | "filtered"; hosts: string[] }

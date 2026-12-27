@@ -1,5 +1,5 @@
 import { SLACK_ENGAGEMENT_PATH, type SlackEventEnvelope } from "./adapters/slack"
-import { backend } from "./blood/backend"
+import { slackIngressBackend as backend } from "./blood/api-slack-ingress"
 import type { Env } from "./env"
 import { readBoundedJsonResponse } from "./http-json"
 import { logEvent } from "./log"

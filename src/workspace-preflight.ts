@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { workspacePreflightBackend as backend } from "./blood/api-workspace-preflight"
 import type { HARNESS_FEEDBACK_REPORT_PATH } from "./harness-feedback-contract"
 
 /** Bound worker configuration for the reporting tool; null when inspection cannot evaluate it. */

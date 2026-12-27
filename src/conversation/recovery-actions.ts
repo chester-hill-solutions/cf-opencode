@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { baseBackend as backend } from "../blood/api-base"
 import { errorMessage } from "./error-message"
 import { ConversationStore, type BudgetReservation, type ConversationState } from "../state"
 import type { ConversationUsage } from "./usage"

@@ -1,6 +1,6 @@
 import type { Env } from "./env"
 import type { Alert } from "./alerts"
-import { backend } from "./blood/backend"
+import { alertDeliveryBackend as backend } from "./blood/api-alert-delivery"
 
 /**
  * Post one alert to Slack. A human-needed alert goes to the escalation channel

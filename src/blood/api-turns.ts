@@ -1,3 +1,5 @@
+import { maxJsonBytes, requestBodyLimit } from "./api-request-body.js"
+import { workspaceCheckContract } from "./api-workspace-checks.js"
 import { secretFieldsBackend } from "./api-secret-fields.js"
 import type {
   AgentSelectionJson,
@@ -16,7 +18,6 @@ import type {
   ReviewSummaryOutJson,
   TenantAgentRefJson,
   TenantRoleDecisionJson,
-  WorkspaceCheckEnvelopeJson,
   SlackFormButtonJson,
   SlackFormParseJson,
   WorkTurnLinkJson,
@@ -29,6 +30,7 @@ import type {
 import {
   BloodRefusalError,
   bool,
+  callJson,
   callOut,
   callText,
   encodeText,
@@ -40,13 +42,42 @@ import {
 } from "./runtime.js"
 
 /** JSON cannot carry own properties whose value is undefined; expectedBaseCommit presence is significant. */
-function workspaceRepositoryInput(value: unknown): string {
+function workspaceRepositoryInput(value: unknown): unknown {
   if (value !== null && typeof value === "object" && !Array.isArray(value) &&
       Object.hasOwn(value, "expectedBaseCommit") &&
       (value as Record<string, unknown>).expectedBaseCommit === undefined) {
-    return jsonForBlood({ ...(value as Record<string, unknown>), expectedBaseCommit: null })
+    return { ...(value as Record<string, unknown>), expectedBaseCommit: null }
   }
-  return jsonForBlood(value)
+  return value
+}
+
+function validTenantId(value: unknown): boolean {
+  if (typeof value !== "string") return false
+  const encoded = writeText(jsonForBlood(value))
+  return bool(wasm.valid_tenant_id(encoded.pointer, encoded.length))
+}
+
+// Short-circuit before reading agentID. Never serialize the caller's object.
+function agentInput(value: unknown): TenantAgentRefJson | null {
+  if (!value) return null
+  const agent = value as { tenantID?: unknown; agentID?: unknown }
+  const tenantID = agent.tenantID
+  if (typeof tenantID !== "string" || !validTenantId(tenantID)) return null
+  const agentID = agent.agentID
+  return typeof agentID === "string" ? { tenantID, agentID } : null
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === "string" ? value : null
+}
+
+// The channel decision distinguishes missing IDs from truthy but unsafe IDs.
+function bindingId(value: unknown): string | boolean {
+  return typeof value === "string" ? value : Boolean(value)
+}
+
+function agentListInput(agents: unknown) {
+  return Array.isArray(agents) ? Array.from(agents, agentInput) : null
 }
 
 export const turnsBackend = {
@@ -101,17 +132,10 @@ export const turnsBackend = {
       throw error
     }
   },
-  maxJsonBytes(): number {
-    return wasm.max_json_bytes()
-  },
-  requestBodyLimit(path: string): number {
-    const input = writeText(path)
-    return wasm.request_body_limit(input.pointer, input.length)
-  },
+  maxJsonBytes,
+  requestBodyLimit,
   assessObjectiveEvidence(input: unknown): ObjectiveEvidenceResultJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.assess_objective_evidence(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as ObjectiveEvidenceResultJson
+    return callJson(input, wasm.assess_objective_evidence)
   },
   objectiveEvidenceLimitFacts(): number {
     return wasm.objective_evidence_limit_facts()
@@ -123,19 +147,13 @@ export const turnsBackend = {
     return wasm.objective_evidence_limit_inputs()
   },
   parsePublicationRequest(value: unknown): PublicationRequestParseJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_publication_request(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as PublicationRequestParseJson
+    return callJson(value, wasm.parse_publication_request)
   },
   publicationRepositoryIdentity(repository: string): RepositoryIdentityJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.publication_repository_identity(pointer, length, out, outLength), jsonForBlood(repository))
-    return JSON.parse(raw) as RepositoryIdentityJson
+    return callJson(repository, wasm.publication_repository_identity)
   },
   matchingBranch(matches: unknown, branch: string): MatchingBranchJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.matching_branch(pointer, length, out, outLength), jsonForBlood({ matches, branch }))
-    return JSON.parse(raw) as MatchingBranchJson
+    return callJson({ matches, branch }, wasm.matching_branch)
   },
   githubPull(input: {
     pull: unknown
@@ -147,9 +165,7 @@ export const turnsBackend = {
     const payload = input.expected === undefined
       ? { pull: input.pull, owner: input.owner, repo: input.repo, branch: input.branch }
       : { pull: input.pull, owner: input.owner, repo: input.repo, branch: input.branch, expected: input.expected }
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.github_pull(pointer, length, out, outLength), jsonForBlood(payload))
-    return JSON.parse(raw) as PublicationPullJson
+    return callJson(payload, wasm.github_pull)
   },
   branchStatusOrigin(origin: string): string {
     return callText((pointer, length, out, outLength) =>
@@ -160,64 +176,42 @@ export const turnsBackend = {
     return bool(wasm.valid_base_commit(encoded.pointer, encoded.length))
   },
   parseWorkspaceRepositoryURL(value: unknown): WorkspaceRepositoryEnvelopeJson<string> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_workspace_repository_url(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceRepositoryEnvelopeJson<string>
+    return callJson(value, wasm.parse_workspace_repository_url)
   },
   parseWorkspaceBranch(value: unknown): WorkspaceRepositoryEnvelopeJson<string> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_workspace_branch(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceRepositoryEnvelopeJson<string>
+    return callJson(value, wasm.parse_workspace_branch)
   },
   parseWorkspaceRepositorySelection(value: unknown): WorkspaceRepositoryEnvelopeJson<WorkspaceRepositorySelectionJson> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_workspace_repository_selection(pointer, length, out, outLength), workspaceRepositoryInput(value))
-    return JSON.parse(raw) as WorkspaceRepositoryEnvelopeJson<WorkspaceRepositorySelectionJson>
+    return callJson(workspaceRepositoryInput(value), wasm.parse_workspace_repository_selection)
   },
   parseWorkspaceRepositoryBinding(value: unknown): WorkspaceRepositoryEnvelopeJson<WorkspaceRepositoryBindingJson> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_workspace_repository_binding(pointer, length, out, outLength), workspaceRepositoryInput(value))
-    return JSON.parse(raw) as WorkspaceRepositoryEnvelopeJson<WorkspaceRepositoryBindingJson>
+    return callJson(workspaceRepositoryInput(value), wasm.parse_workspace_repository_binding)
   },
   parseWorkspaceRepositoryReceipt(value: unknown): WorkspaceRepositoryEnvelopeJson<WorkspaceRepositoryBindingJson> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_workspace_repository_receipt(pointer, length, out, outLength), workspaceRepositoryInput(value))
-    return JSON.parse(raw) as WorkspaceRepositoryEnvelopeJson<WorkspaceRepositoryBindingJson>
+    return callJson(workspaceRepositoryInput(value), wasm.parse_workspace_repository_receipt)
   },
   parseWorkspaceRepositoryImportIdentity(value: unknown): WorkspaceRepositoryEnvelopeJson<WorkspaceRepositoryImportIdentityJson> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_workspace_repository_import_identity(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceRepositoryEnvelopeJson<WorkspaceRepositoryImportIdentityJson>
+    return callJson(value, wasm.parse_workspace_repository_import_identity)
   },
   branchReference(value: unknown): WorkspaceRepositoryEnvelopeJson<WorkspaceRepositoryBranchReferenceJson> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.branch_reference(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceRepositoryEnvelopeJson<WorkspaceRepositoryBranchReferenceJson>
+    return callJson(value, wasm.branch_reference)
   },
   sameWorkspaceRepositorySelection(left: unknown, right: unknown): boolean {
     const encoded = writeText(jsonForBlood({ left, right }))
     return bool(wasm.same_workspace_repository_selection(encoded.pointer, encoded.length))
   },
   formatWorkspaceReviewSummary(input: unknown): ReviewSummaryOutJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.format_workspace_review_summary(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as ReviewSummaryOutJson
+    return callJson(input, wasm.format_workspace_review_summary)
   },
   workspaceReviewSummaryFilename(commit: string): ReviewSummaryOutJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.workspace_review_summary_filename(pointer, length, out, outLength), jsonForBlood(commit))
-    return JSON.parse(raw) as ReviewSummaryOutJson
+    return callJson(commit, wasm.workspace_review_summary_filename)
   },
   normalizeSettings<T>(stored: unknown, fallback: T): T {
     const input = stored === undefined || stored === null ? { fallback } : { stored, fallback }
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.normalize_settings(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.normalize_settings)
   },
   validateSettings<T>(input: unknown, base: T): { ok: true; value: T } | { ok: false; error: string } {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.validate_settings(pointer, length, out, outLength), jsonForBlood({ input, base }))
-    return JSON.parse(raw) as { ok: true; value: T } | { ok: false; error: string }
+    return callJson({ input, base }, wasm.validate_settings)
   },
   validSettingsModel(value: unknown, current: unknown): boolean {
     const encoded = writeText(jsonForBlood({ value, current }))
@@ -233,9 +227,7 @@ export const turnsBackend = {
     return wasm.default_poll_seconds()
   },
   defaultSettings<T>(env: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.default_settings(pointer, length, out, outLength), jsonForBlood(env))
-    return JSON.parse(raw) as T
+    return callJson(env, wasm.default_settings)
   },
   defaultAllow(): string[] {
     const raw = callOut((out, outLength) => wasm.default_allow(out, outLength))
@@ -254,9 +246,7 @@ export const turnsBackend = {
       wasm.catalog_slot(pointer, length, out, outLength), operation)
   },
   attachConnections(metadata: unknown, credentials: unknown, now: number): unknown {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.attach_connections(pointer, length, out, outLength), jsonForBlood({ metadata, credentials, now }))
-    return JSON.parse(raw) as unknown
+    return callJson({ metadata, credentials, now }, wasm.attach_connections)
   },
   cacheReadAllowed(input: unknown): boolean {
     const encoded = writeText(jsonForBlood(input))
@@ -267,9 +257,7 @@ export const turnsBackend = {
     asOf: number | null
     payload: unknown
   } {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.cache_read(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as { hit: boolean; asOf: number | null; payload: unknown }
+    return callJson(input, wasm.cache_read)
   },
   cacheExpires(asOf: number, credentials: unknown): number {
     const input = writeText(jsonForBlood(credentials))
@@ -290,26 +278,14 @@ export const turnsBackend = {
     storeStorage: boolean
     payload: unknown
   } {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.live_cache_entry(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as {
-      cacheable: boolean
-      key: string | null
-      expires: number | null
-      bytes: number | null
-      storeMemory: boolean
-      storeStorage: boolean
-      payload: unknown
-    }
+    return callJson(input, wasm.live_cache_entry)
   },
   isSecretField(key: string): boolean {
     return callText((pointer, length, out, outLength) =>
       wasm.is_secret_field(pointer, length, out, outLength), key) === "true"
   },
   visibleFields(form: unknown): unknown[] {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.visible_fields(pointer, length, out, outLength), jsonForBlood(form))
-    return JSON.parse(raw) as unknown[]
+    return callJson(form, wasm.visible_fields)
   },
   describeSlackForm(form: unknown): string {
     return callText((pointer, length, out, outLength) =>
@@ -320,14 +296,10 @@ export const turnsBackend = {
       wasm.slack_answer_hint(pointer, length, out, outLength), jsonForBlood(form))
   },
   slackFormButtons(form: unknown, limit: number): SlackFormButtonJson[] {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.slack_form_buttons(pointer, length, out, outLength), jsonForBlood({ form, limit }))
-    return JSON.parse(raw) as SlackFormButtonJson[]
+    return callJson({ form, limit }, wasm.slack_form_buttons)
   },
   parseSlackFormAnswer(form: unknown, input: string): SlackFormParseJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_slack_form_answer(pointer, length, out, outLength), jsonForBlood({ form, input }))
-    return JSON.parse(raw) as SlackFormParseJson
+    return callJson({ form, input }, wasm.parse_slack_form_answer)
   },
   describeSlackFormAnswer(answers: unknown, fields: unknown): string {
     return callText((pointer, length, out, outLength) =>
@@ -342,105 +314,118 @@ export const turnsBackend = {
     return JSON.parse(raw) as string[]
   },
   buildPermissionRules(lists: unknown, workspace: string, stateRoot: string): PermissionRuleJson[] {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.build_permission_rules(pointer, length, out, outLength),
-    jsonForBlood({ lists, workspace, stateRoot }))
-    return JSON.parse(raw) as PermissionRuleJson[]
+    return callJson({ lists, workspace, stateRoot }, wasm.build_permission_rules)
   },
   reviewEvidenceMarker(input: unknown): ReviewEvidenceEnvelopeJson<string> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.review_evidence_marker(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as ReviewEvidenceEnvelopeJson<string>
+    return callJson(input, wasm.review_evidence_marker)
   },
   parseReviewEvidenceRecord<T>(value: unknown): ReviewEvidenceEnvelopeJson<T> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_review_evidence_record(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as ReviewEvidenceEnvelopeJson<T>
+    return callJson(value, wasm.parse_review_evidence_record)
   },
   composeReviewEvidence<T>(input: unknown): ReviewEvidenceEnvelopeJson<T> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.compose_review_evidence(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as ReviewEvidenceEnvelopeJson<T>
+    return callJson(input, wasm.compose_review_evidence)
   },
   summarizeReviewEvidence<T>(record: unknown): ReviewEvidenceEnvelopeJson<T> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.summarize_review_evidence(pointer, length, out, outLength), jsonForBlood(record))
-    return JSON.parse(raw) as ReviewEvidenceEnvelopeJson<T>
+    return callJson(record, wasm.summarize_review_evidence)
   },
   formatReviewEvidenceComment(record: unknown): ReviewEvidenceEnvelopeJson<string> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.format_review_evidence_comment(pointer, length, out, outLength), jsonForBlood(record))
-    return JSON.parse(raw) as ReviewEvidenceEnvelopeJson<string>
+    return callJson(record, wasm.format_review_evidence_comment)
   },
   changedRows(value: unknown): number {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.changed_rows(pointer, length, out, outLength), jsonForBlood(value))
-    const parsed = JSON.parse(raw) as { changes: number }
-    return parsed.changes
+    const changes = (value as { meta?: { changes?: unknown } } | null)?.meta?.changes
+    // Only integer row counts round-trip reliably through the numeric ABI.
+    if (typeof changes === "number" && (!Number.isSafeInteger(changes) || Object.is(changes, -0))) return changes
+    const meta = { changes: typeof changes === "number" ? changes : null }
+    return callJson<{ changes: number }>({ meta }, wasm.changed_rows).changes
   },
-  validTenantId(value: unknown): boolean {
-    const encoded = writeText(jsonForBlood(value))
-    return bool(wasm.valid_tenant_id(encoded.pointer, encoded.length))
-  },
+  validTenantId,
   validAgentRef(agent: unknown): boolean {
-    const encoded = writeText(jsonForBlood(agent))
+    const encoded = writeText(jsonForBlood(agentInput(agent)))
     return bool(wasm.valid_agent_ref(encoded.pointer, encoded.length))
   },
-  agentKeyPrefix(agent: unknown): string {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.agent_key_prefix(pointer, length, out, outLength), jsonForBlood(agent))
-    return (JSON.parse(raw) as { prefix: string }).prefix
+  agentKeyPrefix(agent: TenantAgentRefJson): string {
+    // Prefix formatting accepts unvalidated IDs and uses template-string coercion.
+    const fields = { tenantID: `${agent.tenantID}`, agentID: `${agent.agentID}` }
+    // UTF-8 would replace unmatched UTF-16 surrogate code units.
+    if (/[\uD800-\uDFFF]/u.test(fields.tenantID) || /[\uD800-\uDFFF]/u.test(fields.agentID)) {
+      return `tenant:${fields.tenantID}:agent:${fields.agentID}:`
+    }
+    return callJson<{ prefix: string }>(fields, wasm.agent_key_prefix).prefix
   },
   conversationKey(agent: unknown, legacyKey: string): { ok: boolean; key: string; error: string } {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.conversation_key(pointer, length, out, outLength), jsonForBlood({ agent, legacyKey }))
-    return JSON.parse(raw) as { ok: boolean; key: string; error: string }
+    const fields = agentInput(agent)
+    // Keep the opaque JS suffix out of the UTF-8 ABI, even for malformed UTF-16.
+    const result = callJson<{ ok: boolean; key: string; error: string }>({ agent: fields, legacyKey: "" }, wasm.conversation_key)
+    if (result.ok) result.key += `${legacyKey}`
+    return result
   },
   parseConversationKey(key: unknown): TenantAgentRefJson | null {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_conversation_key(pointer, length, out, outLength), jsonForBlood(key))
-    return (JSON.parse(raw) as { agent: TenantAgentRefJson | null }).agent
+    return callJson<{ agent: TenantAgentRefJson | null }>(stringOrNull(key), wasm.parse_conversation_key).agent
   },
   tenantAccountStateKey(agent: unknown): string {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.account_state_key(pointer, length, out, outLength), jsonForBlood(agent))
-    return (JSON.parse(raw) as { key: string }).key
+    return callJson<{ key: string }>(agentInput(agent), wasm.account_state_key).key
   },
   tenancyMode(tenancyPresent: boolean, mode: string | null | undefined): "legacy" | "strict" {
-    const tenancyMode = mode === undefined ? null : mode === null ? "" : mode
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.tenancy_mode(pointer, length, out, outLength), jsonForBlood({ tenancyPresent, tenancyMode }))
-    return (JSON.parse(raw) as { mode: "legacy" | "strict" }).mode
+    const tenancyMode = mode === undefined ? null : stringOrNull(mode) ?? ""
+    return callJson<{ mode: "legacy" | "strict" }>({ tenancyPresent, tenancyMode }, wasm.tenancy_mode).mode
   },
   selectAgents(agents: unknown): AgentSelectionJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.select_agents(pointer, length, out, outLength), jsonForBlood(agents))
-    return JSON.parse(raw) as AgentSelectionJson
+    return callJson(agentListInput(agents), wasm.select_agents)
   },
-  resolveChannelAgentDecision(input: unknown): ChannelResolutionJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.resolve_channel_agent_decision(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as ChannelResolutionJson
+  resolveChannelAgentDecision(input: {
+    tenancyPresent: boolean
+    tenancyMode?: string
+    teamId?: string
+    channelId?: string
+    row?: { agent_id: unknown; tenant_id: unknown } | null
+  }): ChannelResolutionJson {
+    const tenancyPresent = Boolean(input.tenancyPresent)
+    const teamId = tenancyPresent ? stringOrNull(input.teamId) : null
+    const channelId = teamId ? stringOrNull(input.channelId) : null
+    const row = channelId ? input.row : null
+    const agent_id = row && bindingId(row.agent_id)
+    return callJson({
+      tenancyPresent, tenancyMode: tenancyPresent ? null : stringOrNull(input.tenancyMode), teamId, channelId,
+      row: row ? { agent_id, tenant_id: agent_id && bindingId(row.tenant_id) } : null,
+    }, wasm.resolve_channel_agent_decision)
   },
-  requireTenantRoleDecision(input: unknown): TenantRoleDecisionJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.require_tenant_role_decision(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as TenantRoleDecisionJson
+  requireTenantRoleDecision(input: {
+    tenantID: string
+    tenancyPresent: boolean
+    dbUnavailable: boolean
+    row: { owner_user_id: string | null } | null
+    actor: { kind: string; userID?: string }
+    requiredRole: string
+  }): TenantRoleDecisionJson {
+    const tenantID = stringOrNull(input.tenantID)
+    const tenancyPresent = validTenantId(tenantID) && Boolean(input.tenancyPresent)
+    const dbUnavailable = tenancyPresent && Boolean(input.dbUnavailable)
+    const actor = tenancyPresent && !dbUnavailable ? input.actor : null
+    const row = actor ? input.row : null
+    const kind = stringOrNull(actor?.kind)
+    const facts = { tenantID, tenancyPresent, dbUnavailable, actor: { kind }, row: Boolean(row) }
+    if (!row || kind === "bearer") return callJson(facts, wasm.require_tenant_role_decision)
+    return callJson({
+      ...facts,
+      row: { owner_user_id: stringOrNull(row.owner_user_id) },
+      actor: { kind, userID: stringOrNull(actor?.userID) },
+      requiredRole: stringOrNull(input.requiredRole),
+    }, wasm.require_tenant_role_decision)
   },
-  agentRegistryDecision(input: unknown): {
+  agentRegistryDecision(input: { tenancyPresent: boolean; tenancyMode?: string; agents?: unknown }): {
     ok: boolean
     error: string
     agents: TenantAgentRefJson[]
     rejected: number
   } {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.agent_registry_decision(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as { ok: boolean; error: string; agents: TenantAgentRefJson[]; rejected: number }
+    const tenancyPresent = Boolean(input.tenancyPresent)
+    return callJson({
+      tenancyPresent, tenancyMode: tenancyPresent ? null : stringOrNull(input.tenancyMode),
+      agents: tenancyPresent ? agentListInput(input.agents) : null,
+    }, wasm.agent_registry_decision)
   },
   tenantRoleRank(role: unknown): number | null {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.tenant_role_rank(pointer, length, out, outLength), jsonForBlood(role))
-    return (JSON.parse(raw) as { rank: number | null }).rank
+    return callJson<{ rank: number | null }>(stringOrNull(role), wasm.tenant_role_rank).rank
   },
   legacyAccountStateKey(): string {
     return callOut((out, outLength) => wasm.legacy_account_state_key(out, outLength))
@@ -448,76 +433,21 @@ export const turnsBackend = {
   tenantRoleOwnerRank(): number {
     return wasm.tenant_role_owner_rank()
   },
-  parseWorkspaceCheckArgv<T>(value: unknown): WorkspaceCheckEnvelopeJson<T> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_workspace_check_argv(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceCheckEnvelopeJson<T>
-  },
-  parseWorkspaceCheckRequest<T>(value: unknown): WorkspaceCheckEnvelopeJson<T> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_workspace_check_request(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceCheckEnvelopeJson<T>
-  },
-  workspaceCheckRequestFrom<T>(value: unknown): WorkspaceCheckEnvelopeJson<T> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.workspace_check_request_from(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceCheckEnvelopeJson<T>
-  },
-  parseWorkspaceCheckIntent<T>(value: unknown): WorkspaceCheckEnvelopeJson<T> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_workspace_check_intent(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceCheckEnvelopeJson<T>
-  },
-  sameWorkspaceCheckRequest(left: unknown, right: unknown): WorkspaceCheckEnvelopeJson<boolean> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.same_workspace_check_request(pointer, length, out, outLength), jsonForBlood({ left, right }))
-    return JSON.parse(raw) as WorkspaceCheckEnvelopeJson<boolean>
-  },
-  parseWorkspaceCheckLocalReceipt<T>(value: unknown): WorkspaceCheckEnvelopeJson<T> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_workspace_check_local_receipt(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceCheckEnvelopeJson<T>
-  },
-  workspaceCheckRecord<T>(value: unknown, required: string[], optional: string[]): WorkspaceCheckEnvelopeJson<T> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.workspace_check_record(pointer, length, out, outLength), jsonForBlood({ value, required, optional }))
-    return JSON.parse(raw) as WorkspaceCheckEnvelopeJson<T>
-  },
-  workspaceCheckString(value: unknown, pattern: string): WorkspaceCheckEnvelopeJson<string> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.workspace_check_string(pointer, length, out, outLength), jsonForBlood({ value, pattern }))
-    return JSON.parse(raw) as WorkspaceCheckEnvelopeJson<string>
-  },
-  workspaceCheckInteger(value: unknown, max: number): WorkspaceCheckEnvelopeJson<number> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.workspace_check_integer(pointer, length, out, outLength), jsonForBlood({ value, max }))
-    return JSON.parse(raw) as WorkspaceCheckEnvelopeJson<number>
-  },
+  ...workspaceCheckContract,
   projectQuestions<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.project_questions(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.project_questions)
   },
   permissionOptions(action: string, turnID: string | undefined): string[] {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.permission_options(pointer, length, out, outLength),
-    jsonForBlood({ action, turnID: turnID === undefined ? null : turnID }))
-    return JSON.parse(raw) as string[]
+    return callJson({ action, turnID: turnID === undefined ? null : turnID }, wasm.permission_options)
   },
   turnProgress<T>(state: unknown, turn: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.turn_progress(pointer, length, out, outLength), jsonForBlood({ state, turn }))
-    return JSON.parse(raw) as T
+    return callJson({ state, turn }, wasm.turn_progress)
   },
   conversationProgress<T>(state: unknown, now: number): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.conversation_progress(pointer, length, out, outLength), jsonForBlood({ state, now }))
-    return JSON.parse(raw) as T
+    return callJson({ state, now }, wasm.conversation_progress)
   },
   turnAttention<T>(state: unknown, turn: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.turn_attention(pointer, length, out, outLength), jsonForBlood({ state, turn }))
-    return JSON.parse(raw) as T
+    return callJson({ state, turn }, wasm.turn_attention)
   },
   waitCanReturn(turn: unknown): boolean {
     const encoded = writeText(jsonForBlood(turn))
@@ -536,24 +466,16 @@ export const turnsBackend = {
     return JSON.parse(raw) as Record<string, string>
   },
   isRecoveryAction(value: unknown): boolean {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.is_recovery_action(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) === true
+    return callJson(value, wasm.is_recovery_action) === true
   },
   recoveryRequest<T>(value: unknown): RecoveryEnvelopeJson<T> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.recovery_request(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as RecoveryEnvelopeJson<T>
+    return callJson(value, wasm.recovery_request)
   },
   recoveryQueueSummary(state: unknown): RecoveryQueueSummaryJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.recovery_queue_summary(pointer, length, out, outLength), jsonForBlood(state))
-    return JSON.parse(raw) as RecoveryQueueSummaryJson
+    return callJson(state, wasm.recovery_queue_summary)
   },
   classifyRecovery(input: unknown): RecoveryClassificationJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.classify_recovery(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as RecoveryClassificationJson
+    return callJson(input, wasm.classify_recovery)
   },
   recoverySnapshotPayload(input: unknown): string {
     return callText((pointer, length, out, outLength) =>
@@ -564,29 +486,19 @@ export const turnsBackend = {
       wasm.recovery_snapshot_id(pointer, length, out, outLength), jsonForBlood(input))
   },
   parseCommitRequest<T>(value: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_commit_request(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson(value, wasm.parse_commit_request)
   },
   parseRuntimeUpgradePending<T>(value: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_runtime_upgrade_pending(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson(value, wasm.parse_runtime_upgrade_pending)
   },
   runtimeUpgradeTimeoutMs(value: unknown): ValueEnvelopeJson<number> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.runtime_upgrade_timeout_ms(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as ValueEnvelopeJson<number>
+    return callJson(value, wasm.runtime_upgrade_timeout_ms)
   },
   verifyRestoredRuntimeUpgrade<T>(input: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.verify_restored_runtime_upgrade(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson(input, wasm.verify_restored_runtime_upgrade)
   },
   runtimeUpgradeRestoreError(aborted: boolean, ownError: string | null): string {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.runtime_upgrade_restore_error(pointer, length, out, outLength), jsonForBlood({ aborted, ownError }))
-    const parsed = JSON.parse(raw) as ValueEnvelopeJson<string>
+    const parsed = callJson<ValueEnvelopeJson<string>>({ aborted, ownError }, wasm.runtime_upgrade_restore_error)
     return parsed.value ?? ""
   },
   turnRetentionCount(): number {
@@ -618,48 +530,32 @@ export const turnsBackend = {
       wasm.turn_digest_body(pointer, length, out, outLength), jsonForBlood(input))
   },
   newTurn<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.new_turn(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.new_turn)
   },
   retainTurns<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.retain_turns(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.retain_turns)
   },
   publicTurn<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.public_turn(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.public_turn)
   },
   waitingKey<T>(input: unknown): T | null {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.waiting_key(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T | null
+    return callJson(input, wasm.waiting_key)
   },
   admitTurn<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.admit_turn(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.admit_turn)
   },
   isFreshTurnState(state: unknown): boolean {
     const input = writeText(jsonForBlood(state))
     return bool(wasm.is_fresh_turn_state(input.pointer, input.length))
   },
   existingTurnKey<T>(input: unknown): T | null {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.existing_turn_key(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T | null
+    return callJson(input, wasm.existing_turn_key)
   },
   reconcileLostQueueTurn<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.reconcile_lost_queue_turn(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.reconcile_lost_queue_turn)
   },
   abandonedTurn<T>(input: unknown): T | null {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.abandoned_turn(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T | null
+    return callJson(input, wasm.abandoned_turn)
   },
   transitionedTurn<T>(
     state: unknown,
@@ -672,112 +568,70 @@ export const turnsBackend = {
       if (value === undefined) unset.push(key)
       else defined[key] = value
     }
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.transitioned_turn(pointer, length, out, outLength), jsonForBlood({ state, id, patch: defined, unset }))
-    return JSON.parse(raw) as T | null
+    return callJson({ state, id, patch: defined, unset }, wasm.transitioned_turn)
   },
   turnById<T>(input: unknown): T | null {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.turn_by_id(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T | null
+    return callJson(input, wasm.turn_by_id)
   },
   claimedQueuedRevision<T>(input: unknown): T | null {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.claimed_queued_revision(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T | null
+    return callJson(input, wasm.claimed_queued_revision)
   },
   blockedQueuedRevision<T>(input: unknown): T | null {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.blocked_queued_revision(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T | null
+    return callJson(input, wasm.blocked_queued_revision)
   },
   cancelWaitingTurns<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.cancel_waiting_turns(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.cancel_waiting_turns)
   },
   hasInterruptionEvidence(input: unknown): boolean {
     const encoded = writeText(jsonForBlood(input))
     return bool(wasm.has_interruption_evidence(encoded.pointer, encoded.length))
   },
   dispatchConversationTurn<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.dispatch_conversation_turn(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.dispatch_conversation_turn)
   },
   withoutQueueEntry<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.without_queue_entry(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.without_queue_entry)
   },
   turnListTurns<T>(state: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.turn_list_turns(pointer, length, out, outLength), jsonForBlood(state))
-    return JSON.parse(raw) as T
+    return callJson(state, wasm.turn_list_turns)
   },
   turnListView<T>(state: unknown, now: number): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.turn_list_view(pointer, length, now, out, outLength), jsonForBlood(state))
-    return JSON.parse(raw) as T
+    return callJson(state, (pointer, length, out, outLength) => wasm.turn_list_view(pointer, length, now, out, outLength))
   },
   sameRun(left: unknown, right: unknown): boolean {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.same_run(pointer, length, out, outLength), jsonForBlood({ left, right }))
-    return JSON.parse(raw) === true
+    return callJson({ left, right }, wasm.same_run) === true
   },
   branchTargets<T>(grant: unknown): { ok: boolean; error: string; value: T | null } {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.branch_targets(pointer, length, out, outLength), jsonForBlood(grant))
-    return JSON.parse(raw) as { ok: boolean; error: string; value: T | null }
+    return callJson(grant, wasm.branch_targets)
   },
   branchScope<T>(grant: unknown): { ok: boolean; error: string; value: T | null } {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.branch_scope(pointer, length, out, outLength), jsonForBlood(grant))
-    return JSON.parse(raw) as { ok: boolean; error: string; value: T | null }
+    return callJson(grant, wasm.branch_scope)
   },
   conversationSessionParseModelRef<T>(input: unknown): T | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.conversation_session_parse_model_ref(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T | null
+    return callJson(input, wasm.conversation_session_parse_model_ref)
   },
   conversationSessionModelPlan<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.conversation_session_model_plan(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.conversation_session_model_plan)
   },
   conversationSessionModelMatches(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.conversation_session_model_matches(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return callJson(input, wasm.conversation_session_model_matches) === true
   },
   conversationSessionModelListed(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.conversation_session_model_listed(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return callJson(input, wasm.conversation_session_model_listed) === true
   },
   conversationSessionTitle<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.conversation_session_title(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.conversation_session_title)
   },
   conversationSessionNotFound(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.conversation_session_not_found(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return callJson(input, wasm.conversation_session_not_found) === true
   },
   conversationSessionBaseline<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.conversation_session_baseline(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.conversation_session_baseline)
   },
   conversationSessionRetentionOk(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.conversation_session_retention_ok(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return callJson(input, wasm.conversation_session_retention_ok) === true
   },
   conversationSessionReset<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.conversation_session_reset(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.conversation_session_reset)
   },
 }

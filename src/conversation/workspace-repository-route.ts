@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { workspaceRepositoryRouteBackend as backend } from "../blood/api-workspace-repository-route"
 import { isBenignSlackControlTombstones, type ConversationStore, type WorkspaceRepositorySelectionResult } from "../state"
 import { pinnedStartRefusal, type FeatureRollout } from "../workspace-features"
 import type { HarnessSettings } from "../settings"

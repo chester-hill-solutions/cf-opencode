@@ -12,7 +12,7 @@
  * orchestration, turn digesting and Response construction.
  */
 
-import { backend } from "../blood/backend"
+import { ticketIntakeWorkBackend as backend } from "../blood/api-ticket-intake-work"
 import type { TicketIntakeResponsePlanJson } from "../blood/api-ticket-intake-work"
 import { parseTicketIntakeRecord, ticketIntakePrompt, ticketIntakeReceiptKey, type TicketIntake } from "../ticket-intake"
 import type { ConversationStore } from "../state"

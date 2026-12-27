@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { turnsBackend as backend } from "../blood/api-turns"
 import { makeClient } from "../opencode"
 import type { ConversationState, ConversationStore, SlackTarget, Transport } from "../state"
 import type { MessageInfo } from "../messages"

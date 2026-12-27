@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { backend } from "./blood/backend"
+import { automationTimingBackend as backend } from "./blood/api-automation-timing"
 import {
   parseDailyScheduleRule, planDailySchedule, occurrenceCursor,
   type DailyOccurrence, type DailyScheduleRule,

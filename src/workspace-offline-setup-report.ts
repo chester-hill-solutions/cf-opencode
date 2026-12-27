@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 import { WorkspaceCheckValidationError, type WorkspaceCheckLocalReceipt } from "./workspace-check"
 import {
   WORKSPACE_OFFLINE_SETUP_ARTIFACT_SHA256, WORKSPACE_OFFLINE_SETUP_BUN_VERSION,

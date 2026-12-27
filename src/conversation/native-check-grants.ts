@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { grantsBackend as backend } from "../blood/api-grants"
 import type { ConversationStore, ConversationState, KeyValueStorage } from "../state"
 import type { ConversationTransactionStorage } from "./mutation"
 import type { WorkspaceCheckIntent } from "../workspace-check"

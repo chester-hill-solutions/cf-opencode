@@ -3,7 +3,7 @@
  * key encoding and metadata classification run in
  * blood/backend/workspace_profile.blood.
  */
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 
 export interface WorkspaceProfile {
   schemaVersion: 1

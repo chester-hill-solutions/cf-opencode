@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { workspaceAccessRootBackend as backend } from "../blood/api-workspace-access-root"
 import type { MessageInfo } from "../messages"
 import type { ConversationState } from "../state"
 import { turnDigest } from "../turns"

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { backend } from "../blood/backend"
+import { workspaceProjectSetupReportStoreBackend as backend } from "../blood/api-workspace-project-setup-report-store"
 import type { CheckRows } from "./workspace-check-ports"
 import type { ConversationStore } from "../state"
 import { WorkspaceCheckValidationError, type WorkspaceCheckIntent } from "../workspace-check"

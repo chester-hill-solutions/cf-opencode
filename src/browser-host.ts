@@ -9,7 +9,8 @@
  */
 
 import { isAbsolute, join, resolve } from "node:path"
-import { backend } from "./blood/backend.js"
+import { browserHostBackend } from "./blood/api-browser-host.js"
+import { baseBackend } from "./blood/api-base.js"
 
 export type BrowserHostMode = "headless" | "headed"
 
@@ -49,20 +50,20 @@ export type BrowserHostSpec = Readonly<{
   identity: BrowserIdentity
 }>
 
-const launch = backend.browserHostLaunch()
+const launch = browserHostBackend.browserHostLaunch()
 
 function check(error: string): void {
   if (error) throw new Error(error)
 }
 
 function validate(field: "conversation" | "image" | "memory" | "cpus", value: string): string {
-  check(backend.browserHostError(field, `${value}`))
+  check(browserHostBackend.browserHostError(field, `${value}`))
   return value
 }
 
 function integer(field: "uid" | "gid" | "pidsLimit", value: number): number {
   const valid = Number.isInteger(value)
-  check(backend.browserHostError(field, "", valid, valid ? value : 0))
+  check(browserHostBackend.browserHostError(field, "", valid, valid ? value : 0))
   return value
 }
 
@@ -71,11 +72,11 @@ function browserUrl(field: "origin" | "proxy", value: string): string {
   try {
     url = new URL(value)
   } catch {
-    throw new Error(backend.browserHostError(field) + (field === "origin" ? `${value}` : ""))
+    throw new Error(browserHostBackend.browserHostError(field) + (field === "origin" ? `${value}` : ""))
   }
   const clean = !url.username && !url.password
   const extra = Boolean(url.pathname !== "/" || url.search || url.hash)
-  const error = backend.browserHostError(field, url.protocol, clean, Number(extra))
+  const error = browserHostBackend.browserHostError(field, url.protocol, clean, Number(extra))
   if (error) throw new Error(error + (field === "origin" ? `${value}` : ""))
   return field === "origin" ? url.origin : value
 }
@@ -85,9 +86,9 @@ function requireOrigins(values: string[]): string[] {
 }
 
 function requireUserAgent(value: string): string {
-  check(backend.browserHostError("userAgentLength", "", Boolean(value), value ? Number(value.length) : 0))
-  const clean = backend.printable(value) && !value.includes("\n") && !value.includes("\t")
-  check(backend.browserHostError("userAgent", "", clean))
+  check(browserHostBackend.browserHostError("userAgentLength", "", Boolean(value), value ? Number(value.length) : 0))
+  const clean = baseBackend.printable(value) && !value.includes("\n") && !value.includes("\t")
+  check(browserHostBackend.browserHostError("userAgent", "", clean))
   return value
 }
 
@@ -100,7 +101,7 @@ function parseIdentity(value: BrowserIdentity | undefined): BrowserIdentity {
     if (key === "proxy") identity[key] = browserUrl(key, item)
     else if (key === "userAgent") identity[key] = requireUserAgent(item)
     else {
-      check(backend.browserHostError(key, `${item}`))
+      check(browserHostBackend.browserHostError(key, `${item}`))
       identity[key] = item
     }
   }
@@ -110,11 +111,11 @@ function parseIdentity(value: BrowserIdentity | undefined): BrowserIdentity {
 export function browserHostSpec(input: BrowserHostInput): BrowserHostSpec {
   const conversation = validate("conversation", input.conversation)
   const path = input.root
-  check(backend.browserHostError("root", "", isAbsolute(path)))
+  check(browserHostBackend.browserHostError("root", "", isAbsolute(path)))
   const root = resolve(path)
   const image = validate("image", input.image)
   const mode = input.mode ?? launch.mode
-  check(backend.browserHostError("mode", typeof mode === "string" ? mode : ""))
+  check(browserHostBackend.browserHostError("mode", typeof mode === "string" ? mode : ""))
   const uid = integer("uid", input.uid ?? launch.uid)
   const gid = integer("gid", input.gid ?? launch.gid)
   const memory = validate("memory", input.memory ?? launch.memory)
@@ -123,7 +124,7 @@ export function browserHostSpec(input: BrowserHostInput): BrowserHostSpec {
   const allowedSensitive = requireOrigins(input.allowedSensitive ?? [])
   const identity = parseIdentity(input.identity)
   const supportDir = join(root, conversation)
-  check(backend.browserHostError("support", "", supportDir.startsWith(`${root}/`)))
+  check(browserHostBackend.browserHostError("support", "", supportDir.startsWith(`${root}/`)))
   return Object.freeze({
     conversation, containerName: launch.prefix + conversation, supportDir, image, mode,
     uid, gid, memory, cpus, pidsLimit, allowedSensitive, identity,

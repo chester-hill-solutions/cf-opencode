@@ -1,19 +1,6 @@
-/**
- * Portal to the Blood backend.
- *
- * blood/backend is compiled to a WebAssembly cdylib by scripts/build-blood.ts
- * and committed as blood/backend/aboiteau_backend.wasm. Workers and the Vite
- * worker test pool import it as a precompiled module; Bun and the browser
- * bundle receive its path and instantiate the same bytes. Every ported backend
- * module calls this synchronous, zero-import instance. The ABI is documented
- * in docs/blood-backend.md: scalars pass directly, strings and JSON cross as
- * UTF-8 bytes through one reusable input/output scratch region, and output
- * functions return the byte count written (-1 asks the caller to grow the
- * buffer, other negatives are refusals).
- *
- * The API object is assembled from focused modules to stay within the file-size
- * ratchet: base primitives, policy/text helpers, conversation/work helpers and
- * native-check grant decisions.
+/** Compatibility export. Production code imports the owning api-* module
+ * directly so isolated runtimes only need their own host adapters.
+ * The single Wasm instance and ABI helpers live in runtime.ts.
  */
 import { channelJobsBackend } from "./api-channel-jobs.js"
 import { channelModelBackend } from "./api-channel-model.js"
@@ -141,4 +128,127 @@ import { slackIntakeBackend } from "./api-slack-intake.js"
 export { BloodRefusalError, jsonForBlood } from "./runtime.js"
 export type * from "./types.js"
 
-export const backend = { ... baseBackend, ... policyBackend, ... workBackend, ... turnsBackend, ... grantsBackend, ... workspaceLifecycleBackend, ... workspaceSyncBackend, ... turnRepliesBackend, ... turnRetryBackend, ... conversationTurnObservationBackend, ... budgetReservationsBackend, ... accountingCutoverBackend, ... conversationRuntimeUpgradesBackend, ... deliveryControlsBackend, ... conversationLeaseBackend, ... conversationAdmissionsBackend, ... conversationAdmissionRuntimeBackend, ... workspaceChecksBackend, ... workspaceAccessBackend, ... workspaceReviewBackend, ... workspacePublishBackend, ... workspaceCheckDispatcherBackend, ... workspaceCheckCollectorBackend, ... workspaceOfflineSetupReportsBackend, ... workspaceOfflineSetupReportStoreBackend, ... workspaceCheckStreamBackend, ... workspaceFileToolsBackend, ... messagePipelineBackend, ... checkpointsBackend, ... sourceCheckpointBackend, ... slackAdapterBackend, ... automationsBackend, ... webhookSettingsBackend, ... controlPlaneBackend, ... reconciliationBackend, ... imagesBackend, ... readinessBackend, ... workspaceSourceCheckpointBackend, ... workspaceRepositoryRouteBackend, ... agentToolsBackend, ... workspacePreflightBackend, ... githubReviewJournalBackend, ... githubReviewRunnerBackend, ... webhookDeliveryBackend, ... githubReviewAutomationBackend, ... turnNativeCheckBackend, ... startupContextBackend, ... workspaceCheckRegistrationBackend, ... workspaceProjectSetupRoutesBackend, ... workspaceProjectSetupReportStoreBackend, ... workspacePreflightRouteBackend, ... providerRepairBackend, ... workspaceProjectSetupSourceBackend, ... workspaceProjectSetupBackend, ... workspaceCheckSourceBackend, ... archiveKeysBackend, ... repositoryImportBackend, ... branchReceiptBackend, ... providerOnboardingBackend, ... turnExecutionBackend, ... conversationRuntimeBackend, ... agentProvidersBackend, ... conversationTelemetryBackend, ... nativeCheckRegistrationBackend, ... nativeCheckToolsBackend, ... eventStreamBackend, ... harnessFeedbackWorkBackend, ... harnessFeedbackIntakeBackend, ... workspaceGitHubCIBackend, ... conversationInternetBackend, ... ticketIntakeWorkBackend, ... conversationJobsBackend, ... memoryShadowBackend, ... runtimeGateBackend, ... runtimeAccessBackend, ... repositoryInspectionBackend, ... workspaceRevisionBackend, ... memoryPortBackend, ... sessionHostBackend, ... leaseRenewalBackend, ... opencodeDeviceBackend, ... recycleRouteBackend, ... workRunTransferStoreBackend, ... workspaceTeamStoreBackend, ... githubReviewSourceBackend, ... workRunTransferRouteBackend, ... workspaceAccessIngressBackend, ... githubReviewReportBackend, ... githubReviewWebhookBackend, ... alertAggregationBackend, ... githubWorkflowRunsBackend, ... workspaceAccessRootBackend, ... alertSchedulingBackend, ... githubReviewPreviewBackend, ... alertDeliveryBackend, ... slackIngressBackend, ... slackCommandsBackend, ... automationTimingBackend, ... automationWebhookRouteBackend, ... slackIntakeBackend, ... ticketIntakeBackend, ... slackWorkspaceReviewBackend, ... slackInteractivityBackend, ... slackAccessBackend, ... slackDestinationBackend, ... slackPolicyStoreBackend, ... automationScheduleBackend, ... agentAutomationsBackend, ... workspaceProjectSetupIngressBackend, ... agentInternetBackend, ... agentPreferencesBackend, ... agentProviderRouteBackend, ... agentProviderStoreBackend, ... vaultRecordsBackend, ... workerRoutesBackend, ... workspaceCredentialVaultBackend, ... channelModelBackend, ... providerKeysBackend, ... browserHostBackend, ... channelJobsBackend, ... mcpBackend, ... runtimeQuiescenceBackend }
+export const backend = {
+  ...baseBackend,
+  ...policyBackend,
+  ...workBackend,
+  ...turnsBackend,
+  ...grantsBackend,
+  ...workspaceLifecycleBackend,
+  ...workspaceSyncBackend,
+  ...turnRepliesBackend,
+  ...turnRetryBackend,
+  ...conversationTurnObservationBackend,
+  ...budgetReservationsBackend,
+  ...accountingCutoverBackend,
+  ...conversationRuntimeUpgradesBackend,
+  ...deliveryControlsBackend,
+  ...conversationLeaseBackend,
+  ...conversationAdmissionsBackend,
+  ...conversationAdmissionRuntimeBackend,
+  ...workspaceChecksBackend,
+  ...workspaceAccessBackend,
+  ...workspaceReviewBackend,
+  ...workspacePublishBackend,
+  ...workspaceCheckDispatcherBackend,
+  ...workspaceCheckCollectorBackend,
+  ...workspaceOfflineSetupReportsBackend,
+  ...workspaceOfflineSetupReportStoreBackend,
+  ...workspaceCheckStreamBackend,
+  ...workspaceFileToolsBackend,
+  ...messagePipelineBackend,
+  ...checkpointsBackend,
+  ...sourceCheckpointBackend,
+  ...slackAdapterBackend,
+  ...automationsBackend,
+  ...webhookSettingsBackend,
+  ...controlPlaneBackend,
+  ...reconciliationBackend,
+  ...imagesBackend,
+  ...readinessBackend,
+  ...workspaceSourceCheckpointBackend,
+  ...workspaceRepositoryRouteBackend,
+  ...agentToolsBackend,
+  ...workspacePreflightBackend,
+  ...githubReviewJournalBackend,
+  ...githubReviewRunnerBackend,
+  ...webhookDeliveryBackend,
+  ...githubReviewAutomationBackend,
+  ...turnNativeCheckBackend,
+  ...startupContextBackend,
+  ...workspaceCheckRegistrationBackend,
+  ...workspaceProjectSetupRoutesBackend,
+  ...workspaceProjectSetupReportStoreBackend,
+  ...workspacePreflightRouteBackend,
+  ...providerRepairBackend,
+  ...workspaceProjectSetupSourceBackend,
+  ...workspaceProjectSetupBackend,
+  ...workspaceCheckSourceBackend,
+  ...archiveKeysBackend,
+  ...repositoryImportBackend,
+  ...branchReceiptBackend,
+  ...providerOnboardingBackend,
+  ...turnExecutionBackend,
+  ...conversationRuntimeBackend,
+  ...agentProvidersBackend,
+  ...conversationTelemetryBackend,
+  ...nativeCheckRegistrationBackend,
+  ...nativeCheckToolsBackend,
+  ...eventStreamBackend,
+  ...harnessFeedbackWorkBackend,
+  ...harnessFeedbackIntakeBackend,
+  ...workspaceGitHubCIBackend,
+  ...conversationInternetBackend,
+  ...ticketIntakeWorkBackend,
+  ...conversationJobsBackend,
+  ...memoryShadowBackend,
+  ...runtimeGateBackend,
+  ...runtimeAccessBackend,
+  ...repositoryInspectionBackend,
+  ...workspaceRevisionBackend,
+  ...memoryPortBackend,
+  ...sessionHostBackend,
+  ...leaseRenewalBackend,
+  ...opencodeDeviceBackend,
+  ...recycleRouteBackend,
+  ...workRunTransferStoreBackend,
+  ...workspaceTeamStoreBackend,
+  ...githubReviewSourceBackend,
+  ...workRunTransferRouteBackend,
+  ...workspaceAccessIngressBackend,
+  ...githubReviewReportBackend,
+  ...githubReviewWebhookBackend,
+  ...alertAggregationBackend,
+  ...githubWorkflowRunsBackend,
+  ...workspaceAccessRootBackend,
+  ...alertSchedulingBackend,
+  ...githubReviewPreviewBackend,
+  ...alertDeliveryBackend,
+  ...slackIngressBackend,
+  ...slackCommandsBackend,
+  ...automationTimingBackend,
+  ...automationWebhookRouteBackend,
+  ...slackIntakeBackend,
+  ...ticketIntakeBackend,
+  ...slackWorkspaceReviewBackend,
+  ...slackInteractivityBackend,
+  ...slackAccessBackend,
+  ...slackDestinationBackend,
+  ...slackPolicyStoreBackend,
+  ...automationScheduleBackend,
+  ...agentAutomationsBackend,
+  ...workspaceProjectSetupIngressBackend,
+  ...agentInternetBackend,
+  ...agentPreferencesBackend,
+  ...agentProviderRouteBackend,
+  ...agentProviderStoreBackend,
+  ...vaultRecordsBackend,
+  ...workerRoutesBackend,
+  ...workspaceCredentialVaultBackend,
+  ...channelModelBackend,
+  ...providerKeysBackend,
+  ...browserHostBackend,
+  ...channelJobsBackend,
+  ...mcpBackend,
+  ...runtimeQuiescenceBackend,
+}

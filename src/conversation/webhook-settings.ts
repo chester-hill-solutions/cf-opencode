@@ -1,6 +1,6 @@
 import { webhookCredentials, webhookResponse } from "../automation-webhook-route"
 import type { AutomationWebhook } from "../workspace-automation"
-import { backend } from "../blood/backend"
+import { webhookSettingsBackend as backend } from "../blood/api-webhook-settings"
 import type { StoredAutomation } from "./automations"
 
 export type SavedHook = AutomationWebhook & { owner: string }

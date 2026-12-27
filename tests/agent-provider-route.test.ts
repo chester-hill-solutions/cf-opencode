@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
-import { backend } from "../src/blood/backend"
+import { baseBackend as backend } from "../src/blood/api-base"
 
 type SettingsHandle = { fetch(input: string, init?: RequestInit): Promise<Response> }
 type ProviderEnv = ReturnType<typeof mockEnv>

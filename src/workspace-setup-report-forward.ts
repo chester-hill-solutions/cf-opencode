@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { workspaceOfflineSetupReportsBackend as backend } from "./blood/api-workspace-offline-setup-reports"
 import type { Env } from "./env"
 import { parseWorkspaceOfflineSetupReportAck } from "./workspace-offline-setup-report"
 

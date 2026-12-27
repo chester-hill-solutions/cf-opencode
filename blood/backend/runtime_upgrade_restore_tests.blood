@@ -1,0 +1,463 @@
+namespace aboiteau.backend
+
+test "runtime_upgrade pending parser validates the split checkpoint manifest" {
+    let manifest_failure = ru_failure(RUNTIME_UPGRADE_MANIFEST_ERROR)
+    let fp_failure = ru_failure(RUNTIME_UPGRADE_CHECKPOINT_FINGERPRINT_ERROR)
+    let state_fp_failure = ru_failure(RUNTIME_UPGRADE_STATE_FINGERPRINT_ERROR)
+    let invalid: Vec<str> = [
+        "null",
+        "[]",
+        "\"x\"",
+        "1",
+        "true",
+        "{}",
+        ru_manifest_without_created(ru_workspace_archive(), ru_state_archive()),
+        ru_manifest_with(ru_workspace_archive(), "null", "", "1"),
+        ru_manifest_with("null", ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_workspace_archive(), ru_state_archive(), ",\"extra\":true", "1"),
+        ru_manifest_with(ru_archive_extra(ru_workspace_key(), "100", "true", ",\"extra\":1"),
+            ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_workspace_archive(),
+            ru_archive_extra(ru_state_key(), "50", "true", ",\"extra\":1"), "", "1"),
+        ru_manifest_with("{\"size\":1,\"encrypted\":true}", ru_state_archive(), "", "1"),
+        ru_manifest_with("{\"key\":\"w\",\"encrypted\":true}", ru_state_archive(), "", "1"),
+        ru_manifest_with("{\"key\":\"w\",\"size\":1}", ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_workspace_archive(), "{\"size\":1,\"encrypted\":true}", "", "1"),
+        ru_manifest_with(ru_workspace_archive(), "{\"key\":\"s\",\"encrypted\":true}", "", "1"),
+        ru_manifest_with(ru_workspace_archive(), "{\"key\":\"s\",\"size\":1}", "", "1"),
+        ru_manifest_with(ru_archive_json("", "1", "true"), ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_archive_json("   ", "1", "true"), ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_archive_json("w".repeat(513), "1", "true"), ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_archive_json(ru_workspace_key(), "100", "true"),
+            ru_archive_json(ru_workspace_key(), "50", "true"), "", "1"),
+        ru_manifest_with(ru_archive_json(ru_workspace_key(), "100", "true"),
+            ru_archive_json("", "50", "true"), "", "1"),
+        ru_manifest_with(ru_archive_json("w", "0", "true"), ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_archive_json("w", "-1", "true"), ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_archive_json("w", "1.5", "true"), ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_archive_json("w", "9007199254740992", "true"), ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_archive_json("w", "\"100\"", "true"), ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_archive_json("w", "true", "true"), ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_archive_json("w", "null", "true"), ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_workspace_archive(), ru_archive_json("s", "0", "true"), "", "1"),
+        ru_manifest_with(ru_workspace_archive(), ru_archive_json("s", "-1", "true"), "", "1"),
+        ru_manifest_with(ru_archive_json("w", "1", "1"), ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_archive_json("w", "1", "\"true\""), ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_archive_json("w", "1", "null"), ru_state_archive(), "", "1"),
+        ru_manifest_with(ru_workspace_archive(), ru_archive_json("s", "1", "0"), "", "1"),
+        ru_manifest_with(ru_workspace_archive(), ru_state_archive(), "", "0"),
+        ru_manifest_with(ru_workspace_archive(), ru_state_archive(), "", "-1"),
+        ru_manifest_with(ru_workspace_archive(), ru_state_archive(), "", "1.5"),
+        ru_manifest_with(ru_workspace_archive(), ru_state_archive(), "", "9007199254740992"),
+        ru_manifest_with(ru_workspace_archive(), ru_state_archive(), "", "\"1\""),
+        ru_manifest_with(ru_workspace_archive(), ru_state_archive(), "", "true"),
+        ru_manifest_with(ru_workspace_archive(), ru_state_archive(), "", "null"),
+    ]
+    for manifest in invalid {
+        assert ru_out_parse(ru_pending_with_manifest(manifest.clone())) == manifest_failure
+    }
+
+    // Key length 512 is accepted.
+    let ws_512 = ru_archive_json("w".repeat(512), "1", "true")
+    let state_1 = ru_archive_json("s", "1", "false")
+    let manifest_512 = ru_manifest_with(ws_512, state_1, "", "1")
+    assert ru_out_parse(ru_pending_with_manifest(manifest_512)) != manifest_failure
+
+    // Fingerprint validation errors have their own exact messages and order.
+    let fp = ru_fingerprint()
+    let sfp = ru_state_fingerprint()
+    let bad_fingerprints: Vec<str> = [
+        "null",
+        "\"\"",
+        "\"${"a".repeat(63)}\"",
+        "\"${"a".repeat(65)}\"",
+        "\"${"A".repeat(64)}\"",
+        "\"${"g".repeat(64)}\"",
+        "1",
+        "true",
+        "[]",
+    ]
+    for value in bad_fingerprints {
+        assert ru_out_parse(ru_pending_with_manifest(ru_manifest_with(
+            ru_workspace_archive(), ru_state_archive(),
+            ",\"fingerprint\":${value}", "1"))) == fp_failure
+        assert ru_out_parse(ru_pending_with_manifest(ru_manifest_with(
+            ru_workspace_archive(), ru_state_archive(),
+            ",\"stateFingerprint\":${value}", "1"))) == state_fp_failure
+    }
+    // Malformed manifest wins over a malformed fingerprint.
+    assert ru_out_parse(ru_pending_with_manifest(
+        "{\"workspace\":null,\"state\":${ru_state_archive()},\"fingerprint\":\"bad\",\"createdAt\":1}")) == manifest_failure
+    // Checkpoint fingerprint wins over state fingerprint.
+    assert ru_out_parse(ru_pending_with_manifest(ru_manifest_with(
+        ru_workspace_archive(), ru_state_archive(),
+        ",\"fingerprint\":\"bad\",\"stateFingerprint\":\"also_bad\"", "1"))) == fp_failure
+    // Manifest is validated before the remaining pending fields.
+    assert ru_out_parse(ru_pending_fields("", "conv_1", "ses_1", ru_digest(), "gen_old", ru_image(),
+        "{\"workspace\":${ru_workspace_archive()}}", "2", "")) == manifest_failure
+
+    // Valid fingerprints are preserved in canonical order.
+    let manifest_ok = ru_manifest_with(ru_workspace_archive(), ru_state_archive(),
+        ",\"stateFingerprint\":\"${sfp}\",\"fingerprint\":\"${fp}\"", "1")
+    let expected_manifest = ru_manifest_expected(
+        ru_archive_expected(ru_workspace_key(), "100", true),
+        ru_archive_expected(ru_state_key(), "50", true),
+        .Some(fp.clone()), .Some(sfp.clone()), "1")
+    let expected_pending = ru_pending_expected("plan_1", "conv_1", "ses_1", ru_digest(), "gen_old",
+        ru_image(), expected_manifest, "2")
+    assert ru_out_parse(ru_pending_with_manifest(manifest_ok)) == ru_success(expected_pending)
+    // Processing a structurally valid manifest directly reports ok.
+    let direct = parse_runtime_upgrade_manifest_cursor(std.json.Cursor.new(std.bytes.of_str(manifest_ok)))
+    assert direct.ok && direct.error == ""
+    assert direct.manifest.fingerprint == .Some(fp)
+    assert direct.manifest.stateFingerprint == .Some(sfp)
+}
+
+test "runtime_upgrade timeout validation matches the capped deadline rule" {
+    assert ru_out_timeout("null") == ru_success("10000")
+    assert ru_out_timeout("10000") == ru_success("10000")
+    assert ru_out_timeout("10001") == ru_success("10000")
+    assert ru_out_timeout("1000000") == ru_success("10000")
+    assert ru_out_timeout("5") == ru_success("5")
+    assert ru_out_timeout("0.5") == ru_success("0.5")
+    assert ru_out_timeout("1") == ru_success("1")
+    assert ru_out_timeout("\"5\"") == ru_success("5")
+    assert ru_out_timeout("\" 10001 \"") == ru_success("10000")
+    assert ru_out_timeout("\"0x10\"") == ru_success("16")
+    assert ru_out_timeout("\"1e2\"") == ru_success("100")
+    assert ru_out_timeout("\"Infinity\"") == ru_success("10000")
+    assert ru_out_timeout("true") == ru_success("1")
+
+    let failure = ru_failure(RUNTIME_UPGRADE_TIMEOUT_ERROR)
+    let invalid: Vec<str> = [
+        "0", "-1", "-0", "0.0", "\"0\"", "\"\"", "\" \"", "\"abc\"", "\"-Infinity\"",
+        "\"NaN\"", "false", "[]", "{}",
+    ]
+    for input in invalid {
+        assert ru_out_timeout(input) == failure
+    }
+
+    // Ordering inside verify: timeout is checked after target, events and generation.
+    assert ru_out_verify(ru_verify_full(ru_pending(),
+        "\"registry.example/other@sha256:${"b".repeat(64)}\"", "true", "\"gen_new\"", "0",
+        "{\"id\":\"ses_1\"}", "[]", std.json.encode<str>(ru_digest()), "99")) ==
+        ru_failure(RUNTIME_UPGRADE_TARGET_IMAGE_ERROR)
+    assert ru_out_verify(ru_verify_full(ru_pending(),
+        std.json.encode<str>(ru_image()), "false", "\"gen_new\"", "0",
+        "{\"id\":\"ses_1\"}", "[]", std.json.encode<str>(ru_digest()), "99")) ==
+        ru_failure(RUNTIME_UPGRADE_EVENTS_ERROR)
+    assert ru_out_verify(ru_verify_full(ru_pending(),
+        std.json.encode<str>(ru_image()), "true", "\"gen_old\"", "0",
+        "{\"id\":\"ses_1\"}", "[]", std.json.encode<str>(ru_digest()), "99")) ==
+        ru_failure(RUNTIME_UPGRADE_GENERATION_ERROR)
+    assert ru_out_verify(ru_verify_full(ru_pending(),
+        std.json.encode<str>(ru_image()), "true", "\"gen_new\"", "0",
+        "{\"id\":\"ses_1\"}", "[]", std.json.encode<str>(ru_digest()), "99")) == failure
+    assert ru_out_verify(ru_verify_full(ru_pending(),
+        std.json.encode<str>(ru_image()), "true", "\"gen_new\"", "10001",
+        "{\"id\":\"ses_1\"}", "[]", std.json.encode<str>(ru_digest()), "99")) ==
+        ru_success(ru_receipt_expected(ru_default_pending_expected(), "gen_new", "99"))
+}
+
+test "runtime_upgrade verify completes when the original session and history survive" {
+    let pending_expected = ru_default_pending_expected()
+    let receipt_expected = ru_receipt_expected(pending_expected, "gen_new", "99")
+    let default_input = ru_verify_default()
+    let out = ru_out_verify(default_input)
+    assert out == ru_success(receipt_expected)
+    // Key order: pending fields, targetGeneration, completedAt.
+    assert out.contains("\"startedAt\":2,\"targetGeneration\":\"gen_new\",\"completedAt\":99}")
+
+    let result = runtime_upgrade_verify_cursor(std.json.Cursor.new(std.bytes.of_str(default_input)), 99.0)
+    assert result.ok && result.error == ""
+    assert result.completion.pending.planID == "plan_1"
+    assert result.completion.pending.checkpointManifest.fingerprint == .None
+    assert result.completion.targetGeneration == "gen_new"
+    assert result.completion.completedAt == 99.0
+
+    // Current generation keeps its raw whitespace in targetGeneration.
+    let spaced_generation = default_input.replace(
+        "\"currentGeneration\":\"gen_new\"", "\"currentGeneration\":\" gen_new \"")
+    assert ru_out_verify(spaced_generation) ==
+        ru_success(ru_receipt_expected(pending_expected, " gen_new ", "99"))
+
+    // Generation length is bounded at 512 UTF-16 code units.
+    let gen_512 = "g".repeat(512)
+    let generation_512 = default_input.replace(
+        "\"currentGeneration\":\"gen_new\"",
+        "\"currentGeneration\":${std.json.encode<str>(gen_512)}")
+    assert ru_out_verify(generation_512) ==
+        ru_success(ru_receipt_expected(pending_expected, gen_512, "99"))
+    let gen_513 = "g".repeat(513)
+    let generation_513 = default_input.replace(
+        "\"currentGeneration\":\"gen_new\"",
+        "\"currentGeneration\":${std.json.encode<str>(gen_513)}")
+    assert ru_out_verify(generation_513) == ru_failure(RUNTIME_UPGRADE_GENERATION_ERROR)
+
+    // The generation comparison is strict on the raw string, as in TS.
+    let spaced_source_pending = ru_pending_custom(
+        "plan_1", "conv_1", "ses_1", ru_digest(), " gen_old ", ru_image(), "2")
+    let spaced_source_expected = ru_pending_expected(
+        "plan_1", "conv_1", "ses_1", ru_digest(), " gen_old ", ru_image(),
+        ru_default_manifest_expected(), "2")
+    let strict_compare = ru_verify_full(spaced_source_pending,
+        std.json.encode<str>(ru_image()), "true", "\"gen_old\"", "5",
+        "{\"id\":\"ses_1\"}", "[]", std.json.encode<str>(ru_digest()), "99")
+    assert ru_out_verify(strict_compare) ==
+        ru_success(ru_receipt_expected(spaced_source_expected, "gen_old", "99"))
+
+    // Optional fingerprints survive into the receipt.
+    let fp = ru_fingerprint()
+    let manifest_fp = ru_manifest_with(ru_workspace_archive(), ru_state_archive(),
+        ",\"fingerprint\":\"${fp}\"", "1")
+    let pending_fp = ru_pending_with_manifest(manifest_fp)
+    let manifest_fp_expected = ru_manifest_expected(
+        ru_archive_expected(ru_workspace_key(), "100", true),
+        ru_archive_expected(ru_state_key(), "50", true),
+        .Some(fp), .None, "1")
+    let pending_fp_expected = ru_pending_expected("plan_1", "conv_1", "ses_1", ru_digest(),
+        "gen_old", ru_image(), manifest_fp_expected, "2")
+    assert ru_out_verify(ru_verify_default_with_pending(pending_fp)) ==
+        ru_success(ru_receipt_expected(pending_fp_expected, "gen_new", "99"))
+
+    // Missing or null timeoutMs uses the 10000 ms default; extra session fields are ignored.
+    let no_timeout = default_input.replace("\"timeoutMs\":5,", "")
+    assert ru_out_verify(no_timeout) == ru_success(receipt_expected)
+    let null_timeout = default_input.replace("\"timeoutMs\":5", "\"timeoutMs\":null")
+    assert ru_out_verify(null_timeout) == ru_success(receipt_expected)
+    let extra_session = default_input.replace(
+        "{\"id\":\"ses_1\"}", "{\"id\":\"ses_1\",\"extra\":true}")
+    assert ru_out_verify(extra_session) == ru_success(receipt_expected)
+    // Any array is a readable context; the digest is still what is compared.
+    let context_items = default_input.replace(
+        "\"context\":[]", "\"context\":[{\"id\":\"msg_1\",\"role\":\"assistant\"}]")
+    assert ru_out_verify(context_items) == ru_success(receipt_expected)
+
+    // completedAt is echoed using JavaScript number formatting.
+    let completed_zero = default_input.replace("\"completedAt\":99", "\"completedAt\":0")
+    assert ru_out_verify(completed_zero) == ru_success(ru_receipt_expected(pending_expected, "gen_new", "0"))
+    let completed_negative = default_input.replace("\"completedAt\":99", "\"completedAt\":-5")
+    assert ru_out_verify(completed_negative) == ru_success(ru_receipt_expected(pending_expected, "gen_new", "-5"))
+    let completed_fraction = default_input.replace("\"completedAt\":99", "\"completedAt\":1.5")
+    assert ru_out_verify(completed_fraction) == ru_success(ru_receipt_expected(pending_expected, "gen_new", "1.5"))
+
+    // Verify output length matches the exact envelope.
+    let expected_length = ru_success(receipt_expected).len()
+    let big: [u8; 65536] = [0; 65536]
+    let written = runtime_upgrade_verify_abi(std.bytes.of_str(default_input), mut big)
+    assert written.to_u64() == expected_length
+}
+
+test "runtime_upgrade verify fails closed in the exact precedence order" {
+    let malformed = ru_failure(RUNTIME_UPGRADE_MALFORMED_ERROR)
+    let manifest_failure = ru_failure(RUNTIME_UPGRADE_MANIFEST_ERROR)
+    let image_failure = ru_failure(RUNTIME_UPGRADE_TARGET_IMAGE_ERROR)
+    let events_failure = ru_failure(RUNTIME_UPGRADE_EVENTS_ERROR)
+    let generation_failure = ru_failure(RUNTIME_UPGRADE_GENERATION_ERROR)
+    let timeout_failure = ru_failure(RUNTIME_UPGRADE_TIMEOUT_ERROR)
+    let session_failure = ru_failure(RUNTIME_UPGRADE_SESSION_ERROR)
+    let context_failure = ru_failure(RUNTIME_UPGRADE_CONTEXT_ERROR)
+    let history_failure = ru_failure(RUNTIME_UPGRADE_HISTORY_ERROR)
+
+    // Pending failures are reported before any observation is checked.
+    let bad_digest_pending = ru_pending_custom(
+        "plan_1", "conv_1", "ses_1", "bad", "gen_old", ru_image(), "2")
+    assert ru_out_verify(ru_verify_default_with_pending(bad_digest_pending)) == malformed
+    let missing_state_manifest = ru_manifest_with(ru_workspace_archive(), "null", "", "1")
+    assert ru_out_verify(ru_verify_default_with_pending(
+        ru_pending_with_manifest(missing_state_manifest))) == manifest_failure
+    let unpinned_pending = ru_pending_custom(
+        "plan_1", "conv_1", "ses_1", ru_digest(), "gen_old", "registry.example/runtime:latest", "2")
+    assert ru_out_verify(ru_verify_default_with_pending(unpinned_pending)) == malformed
+    let blank_session_pending = ru_pending_custom(
+        "plan_1", "conv_1", " ", ru_digest(), "gen_old", ru_image(), "2")
+    assert ru_out_verify(ru_verify_default_with_pending(blank_session_pending)) == malformed
+
+    // Target image mismatch (including missing and non-string observations).
+    let default = ru_verify_default()
+    let image_field = "\"actualTargetImage\":${std.json.encode<str>(ru_image())}"
+    let wrong_image: Vec<str> = [
+        default.replace(image_field,
+            "\"actualTargetImage\":\"registry.example/other@sha256:${"b".repeat(64)}\""),
+        default.replace(image_field, "\"actualTargetImage\":null"),
+        default.replace(image_field, "\"actualTargetImage\":1"),
+        default.replace(image_field, "\"actualTargetImage\":true"),
+        default.replace(image_field, "\"actualTargetImage\":[]"),
+        default.replace(image_field, "\"actualTargetImage\":{}"),
+        default.replace("\"actualTargetImage\":${std.json.encode<str>(ru_image())},", ""),
+    ]
+    for input in wrong_image {
+        assert ru_out_verify(input) == image_failure
+    }
+
+    // Event persistence must be exactly true.
+    let persistence_field = "\"eventPersistence\":true"
+    let no_events: Vec<str> = [
+        default.replace(persistence_field, "\"eventPersistence\":false"),
+        default.replace(persistence_field, "\"eventPersistence\":null"),
+        default.replace(persistence_field, "\"eventPersistence\":\"true\""),
+        default.replace(persistence_field, "\"eventPersistence\":1"),
+        default.replace("\"eventPersistence\":true,", ""),
+    ]
+    for input in no_events {
+        assert ru_out_verify(input) == events_failure
+    }
+
+    // Generation must be a bounded non-empty string different from sourceGeneration.
+    let gen_field = "\"currentGeneration\":\"gen_new\""
+    let bad_generations: Vec<str> = [
+        default.replace(gen_field, "\"currentGeneration\":\"gen_old\""),
+        default.replace(gen_field, "\"currentGeneration\":\"\""),
+        default.replace(gen_field, "\"currentGeneration\":\"   \""),
+        default.replace(gen_field, "\"currentGeneration\":\"${"g".repeat(513)}\""),
+        default.replace(gen_field, "\"currentGeneration\":null"),
+        default.replace(gen_field, "\"currentGeneration\":1"),
+        default.replace(gen_field, "\"currentGeneration\":\"\\ud800\""),
+        default.replace("\"currentGeneration\":\"gen_new\",", ""),
+    ]
+    for input in bad_generations {
+        assert ru_out_verify(input) == generation_failure
+    }
+
+    // Timeout must be positive and finite (capped at 10000).
+    let timeout_field = "\"timeoutMs\":5"
+    let bad_timeouts: Vec<str> = [
+        default.replace(timeout_field, "\"timeoutMs\":0"),
+        default.replace(timeout_field, "\"timeoutMs\":-1"),
+        default.replace(timeout_field, "\"timeoutMs\":\"abc\""),
+        default.replace(timeout_field, "\"timeoutMs\":[]"),
+    ]
+    for input in bad_timeouts {
+        assert ru_out_verify(input) == timeout_failure
+    }
+
+    // Session must be an object with id equal to pending.sessionID.
+    let bad_sessions: Vec<str> = [
+        "{\"id\":\"ses_other\"}",
+        "{\"id\":\"ses_1 \"}",
+        "{\"id\":1}",
+        "{}",
+        "null",
+        "[]",
+        "\"ses_1\"",
+        "true",
+    ]
+    for session in bad_sessions {
+        assert ru_out_verify(ru_verify_observations(
+            session,
+            "[]",
+            std.json.encode<str>(ru_digest()))) == session_failure
+    }
+    let missing_session = default.replace(",\"session\":{\"id\":\"ses_1\"}", "")
+    assert ru_out_verify(missing_session) == session_failure
+
+    // Context must be a JSON array.
+    let bad_contexts: Vec<str> = ["null", "{}", "\"[]\"", "1", "true"]
+    for context in bad_contexts {
+        assert ru_out_verify(ru_verify_observations(
+            "{\"id\":\"ses_1\"}",
+            context,
+            std.json.encode<str>(ru_digest()))) == context_failure
+    }
+    let missing_context = default.replace(",\"context\":[]", "")
+    assert ru_out_verify(missing_context) == context_failure
+
+    // Digest must equal pending.contextDigest as a string.
+    let bad_digests: Vec<str> = [
+        std.json.encode<str>("c".repeat(64)),
+        std.json.encode<str>("D".repeat(64)),
+        std.json.encode<str>("bad"),
+        "null",
+        "1",
+    ]
+    for digest in bad_digests {
+        assert ru_out_verify(ru_verify_observations(
+            "{\"id\":\"ses_1\"}",
+            "[]",
+            digest)) == history_failure
+    }
+    let missing_digest = default.replace(
+        ",\"context\":[],\"contextDigest\":${std.json.encode<str>(ru_digest())}", ",\"context\":[]")
+    assert ru_out_verify(missing_digest) == history_failure
+
+    // Precedence between observation failures.
+    assert ru_out_verify(ru_verify_observations(
+        "{\"id\":\"ses_other\"}", "{}", "null")) == session_failure
+    assert ru_out_verify(ru_verify_observations(
+        "{\"id\":\"ses_1\"}", "{}", "null")) == context_failure
+}
+
+test "runtime_upgrade async restore error mapping preserves exact messages" {
+    assert runtime_upgrade_restore_error(true, .Some("custom")) == RUNTIME_UPGRADE_ABORT_ERROR
+    assert runtime_upgrade_restore_error(true, .None) == RUNTIME_UPGRADE_ABORT_ERROR
+    assert runtime_upgrade_restore_error(false, .Some("custom")) == "custom"
+    assert runtime_upgrade_restore_error(false, .None) == RUNTIME_UPGRADE_UNVERIFIED_ERROR
+    assert ru_out_restore_error(r#"{"aborted":true,"ownError":"ignored"}"#) ==
+        "{\"ok\":true,\"value\":\"restored runtime verification timed out or was cancelled\"}"
+    assert ru_out_restore_error(r#"{"aborted":true}"#) ==
+        "{\"ok\":true,\"value\":\"restored runtime verification timed out or was cancelled\"}"
+    assert ru_out_restore_error(r#"{"aborted":true,"ownError":null}"#) ==
+        "{\"ok\":true,\"value\":\"restored runtime verification timed out or was cancelled\"}"
+    assert ru_out_restore_error(r#"{"aborted":false,"ownError":"restored runtime does not retain events"}"#) ==
+        "{\"ok\":true,\"value\":\"restored runtime does not retain events\"}"
+    assert ru_out_restore_error(r#"{"aborted":false}"#) ==
+        "{\"ok\":true,\"value\":\"restored session history could not be verified\"}"
+    assert ru_out_restore_error(r#"{"aborted":"true"}"#) ==
+        "{\"ok\":true,\"value\":\"restored session history could not be verified\"}"
+    assert ru_out_restore_error(r#"{"aborted":false,"ownError":1}"#) ==
+        "{\"ok\":true,\"value\":\"restored session history could not be verified\"}"
+    assert ru_out_restore_error("") == "REFUSED:-2"
+}
+
+test "runtime_upgrade ABI refuses malformed input, missing completedAt and small buffers" {
+    let malformed: Vec<str> = ["", "{", "{\"planID\":", "nullx", "{\"a\":1,}"]
+    for input in malformed {
+        assert ru_code_parse(std.bytes.of_str(input)) == -2
+        assert ru_code_timeout(std.bytes.of_str(input)) == -2
+        assert ru_code_verify(std.bytes.of_str(input)) == -2
+    }
+    let bad_utf8: Vec<u8> = [0xff, 0xfe]
+    assert ru_code_parse(bad_utf8) == -2
+    assert ru_code_timeout(bad_utf8) == -2
+    assert ru_code_verify(bad_utf8) == -2
+
+    let non_objects: Vec<str> = ["null", "[]", "true", "1", "\"x\""]
+    for input in non_objects {
+        assert ru_code_verify(std.bytes.of_str(input)) == -2
+    }
+
+    // completedAt is required by the ABI and must be a finite number.
+    let default = ru_verify_default()
+    let missing_completed = default.replace(",\"completedAt\":99", "")
+    assert ru_code_verify(std.bytes.of_str(missing_completed)) == -2
+    let completed_variants: Vec<str> = [
+        default.replace("\"completedAt\":99", "\"completedAt\":null"),
+        default.replace("\"completedAt\":99", "\"completedAt\":\"99\""),
+        default.replace("\"completedAt\":99", "\"completedAt\":true"),
+        default.replace("\"completedAt\":99", "\"completedAt\":[]"),
+        default.replace("\"completedAt\":99", "\"completedAt\":{}"),
+    ]
+    for input in completed_variants {
+        assert ru_code_verify(std.bytes.of_str(input)) == -2
+    }
+    // Envelope validation precedes domain validation.
+    let wrong_image_no_completed = default
+        .replace("\"actualTargetImage\":${std.json.encode<str>(ru_image())}",
+            "\"actualTargetImage\":\"registry.example/other@sha256:${"b".repeat(64)}\"")
+        .replace(",\"completedAt\":99", "")
+    assert ru_code_verify(std.bytes.of_str(wrong_image_no_completed)) == -2
+
+    // Too-small output buffers return -1; the exact size succeeds.
+    assert ru_small_parse(ru_pending()) == -1
+    assert ru_small_timeout("5") == -1
+    assert ru_small_verify(default) == -1
+    let exact: [u8; 21] = [0; 21]
+    assert runtime_upgrade_timeout_abi(std.bytes.of_str("5"), mut exact) == 21
+    let short: [u8; 20] = [0; 20]
+    assert runtime_upgrade_timeout_abi(std.bytes.of_str("5"), mut short) == -1
+    assert ru_code_parse(std.bytes.of_str(ru_pending())) > 0
+    assert ru_code_timeout(std.bytes.of_str("10001")) > 0
+    assert ru_code_verify(std.bytes.of_str(default)) > 0
+    // Invalid timeout still returns a JSON failure envelope, not a trap.
+    assert ru_out_timeout("0") == ru_failure(RUNTIME_UPGRADE_TIMEOUT_ERROR)
+}

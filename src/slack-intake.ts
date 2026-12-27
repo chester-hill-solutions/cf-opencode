@@ -3,7 +3,7 @@ import { slackDispatchAccess } from "./slack-dispatch-access"
 import type { Env } from "./env"
 import { logEvent } from "./log"
 import { conversationStub } from "./worker-routes"
-import { backend } from "./blood/backend"
+import { slackIntakeBackend as backend } from "./blood/api-slack-intake"
 import type {
   SlackIntakeAlarmPlanJson,
   SlackIntakeCompletePlanJson,

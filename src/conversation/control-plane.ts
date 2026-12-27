@@ -1,5 +1,6 @@
 import { errorMessage } from "./mutation"
-import { backend } from "../blood/backend"
+import { controlPlaneBackend } from "../blood/api-control-plane"
+import { baseBackend } from "../blood/api-base"
 import type { ControlPlaneTelemetryJson } from "../blood/api-control-plane"
 import { dispatchApproval, dispatchRejection, withQuestionDeadline } from "./permission-dispatch"
 import { isFormAlreadySettledError, isFormInvalidAnswerError, isFormNotFoundError, isPermissionNotFoundError } from "@opencode/client"
@@ -187,13 +188,13 @@ function questionConflict(error: Conflict): Response {
 }
 
 function questionsUnavailable(): Response {
-  const plan = backend.controlPlaneQuestionsUnavailable()
+  const plan = controlPlaneBackend.controlPlaneQuestionsUnavailable()
   return Response.json(plan.body, { status: plan.status })
 }
 
 /** Phases in which a turn can be blocked waiting for an answer. */
 function isBlockingPhase(phase: ConversationState["phase"]): boolean {
-  return backend.controlPlaneBlockingPhase(phase)
+  return controlPlaneBackend.controlPlaneBlockingPhase(phase)
 }
 
 function matchesPermission(live: { sessionID: string; id: string; action: string }, sessionID: string, requestID: string) {
@@ -310,7 +311,7 @@ export class ConversationControlPlane {
       if (stored) return stored
       const bytes = new Uint8Array(32)
       crypto.getRandomValues(bytes)
-      const created = backend.bytesToHex(bytes)
+      const created = baseBackend.bytesToHex(bytes)
       await txn.put("controlToken", created)
       return created
     })
@@ -454,13 +455,13 @@ export class ConversationControlPlane {
 
   /** `warm` reads on the runtime that is already running instead of preparing one. */
   async pendingForms(sessionID: string, access: "prepare" | "warm" = "prepare", signal?: AbortSignal): Promise<Form[]> {
-    const accessPlan = backend.controlPlanePendingFormsAccess(access)
+    const accessPlan = controlPlaneBackend.controlPlanePendingFormsAccess(access)
     const read = accessPlan.mode === "warm" ? this.options.withWarmClient : this.options.withClient
     const rows = await read((client) => client.session.form.list({ sessionID }, { signal }), false)
     const pending: Form[] = []
     for (const row of rows) {
       const form = await read((client) => client.session.form.get({ sessionID, formID: row.id }, { signal }), false)
-      if (form.id === row.id && backend.controlPlanePendingForm(sessionID, form)) pending.push(form)
+      if (form.id === row.id && controlPlaneBackend.controlPlanePendingForm(sessionID, form)) pending.push(form)
     }
     return pending
   }
@@ -472,7 +473,7 @@ export class ConversationControlPlane {
   private async replyOwnedForm(owner: QuestionOwner, formID: string, answer?: FormAnswer): Promise<void> {
     const { sessionID } = owner
     await this.options.withAdmissionLock(async () => {
-      const upgrade = backend.controlPlaneReplyUpgradeGate(await this.options.hasPendingRuntimeUpgrade())
+      const upgrade = controlPlaneBackend.controlPlaneReplyUpgradeGate(await this.options.hasPendingRuntimeUpgrade())
       if (upgrade.blocked) throw new Error(upgrade.message)
       assertQuestionOwner(await this.options.store.get(), owner)
       const form = await this.options.withClient(
@@ -494,7 +495,7 @@ export class ConversationControlPlane {
         false,
       )
       const current = await this.options.store.get()
-      const observation = backend.controlPlaneFormObservationPlan(current, sessionID)
+      const observation = controlPlaneBackend.controlPlaneFormObservationPlan(current, sessionID)
       await this.options.scheduleObservation(Date.now() + observation.delayMs, observation.payload)
     })
   }
@@ -513,43 +514,43 @@ export class ConversationControlPlane {
       if (blocked) return blocked
       return await this.answerSlackForm(input)
     } catch (error) {
-      const plan = backend.controlPlaneSlackCatchPlan(errorMessage(error))
+      const plan = controlPlaneBackend.controlPlaneSlackCatchPlan(errorMessage(error))
       return Response.json(plan.body, { status: plan.status })
     }
   }
 
   private async slackFormBlocked(input: SlackFormRequest): Promise<Response | undefined> {
-    const inputGate = backend.controlPlaneSlackInputGate({
+    const inputGate = controlPlaneBackend.controlPlaneSlackInputGate({
       pendingUpgrade: await this.options.hasPendingRuntimeUpgrade(),
       input,
     })
     if (inputGate.blocked) return Response.json(inputGate.body, { status: inputGate.status })
     const state = await this.options.store.get()
-    const gate = backend.controlPlaneSlackBlocked({ pendingUpgrade: false, input, state })
+    const gate = controlPlaneBackend.controlPlaneSlackBlocked({ pendingUpgrade: false, input, state })
     if (gate.blocked) return Response.json(gate.body, { status: gate.status })
     return undefined
   }
 
   private async answerSlackForm(input: SlackFormRequest): Promise<Response> {
-    if (backend.controlPlaneSlackCancel(input)) {
+    if (controlPlaneBackend.controlPlaneSlackCancel(input)) {
       await this.replyToForm(input.sessionID, input.formID)
-      const ok = backend.controlPlaneOkResponse()
+      const ok = controlPlaneBackend.controlPlaneOkResponse()
       return Response.json(ok.body, { status: ok.status })
     }
     const forms = await this.pendingForms(input.sessionID)
-    const match = backend.controlPlaneSlackFormIndex(forms, input.formID)
+    const match = controlPlaneBackend.controlPlaneSlackFormIndex(forms, input.formID)
     const form = match.index >= 0 ? forms[match.index] : undefined
-    const plan = backend.controlPlaneSlackFormPlan(form ?? null, input)
+    const plan = controlPlaneBackend.controlPlaneSlackFormPlan(form ?? null, input)
     if (plan.action === "error") return Response.json(plan.body, { status: plan.status })
     await this.replyToForm(input.sessionID, input.formID, plan.answer as FormAnswer)
-    const ok = backend.controlPlaneOkResponse()
+    const ok = controlPlaneBackend.controlPlaneOkResponse()
     return Response.json(ok.body, { status: ok.status })
   }
 
   private async permissionSessionOrRefusal(input: PermissionRequest, owner?: QuestionOwner): Promise<{ sessionID: string } | { response: Response }> {
     const sessionID = await this.permissionSession(input, owner)
     if (sessionID) return { sessionID }
-    const plan = backend.controlPlanePermissionUnknown()
+    const plan = controlPlaneBackend.controlPlanePermissionUnknown()
     this.emitTelemetry(plan.telemetry)
     return { response: Response.json(plan.body, { status: plan.status }) }
   }
@@ -557,7 +558,7 @@ export class ConversationControlPlane {
   private async permissionSession(input: PermissionRequest, owner?: QuestionOwner): Promise<string | undefined> {
     if (!owner) {
       const peeked = await this.options.store.peekPermission(input.requestID)
-      const plan = backend.controlPlanePermissionFallback(peeked, input.sessionID)
+      const plan = controlPlaneBackend.controlPlanePermissionFallback(peeked, input.sessionID)
       return plan.ok ? plan.sessionID : undefined
     }
     const state = await this.options.store.get()
@@ -757,14 +758,14 @@ export class ConversationControlPlane {
       try {
         await this.options.store.clearPermission(input.requestID, resolved.sessionID)
       } catch (error) {
-        this.emitTelemetry(backend.controlPlanePermissionClearFailed())
+        this.emitTelemetry(controlPlaneBackend.controlPlanePermissionClearFailed())
         await this.recordDecision(input, context, {
           outcome: "unknown", reasonCode: "local_clear_failed", action: refusal.action, sessionID: resolved.sessionID,
         })
         throw error
       }
       await this.recordDecision(input, context, detail)
-      this.emitTelemetry(backend.controlPlanePermissionResolvedTelemetry(input.decision))
+      this.emitTelemetry(controlPlaneBackend.controlPlanePermissionResolvedTelemetry(input.decision))
       return Response.json({ ok: true })
     })
   }

@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { workspaceTeamStoreBackend as backend } from "./blood/api-workspace-team-store"
 import type { Env } from "./env"
 import type { AgentRef } from "./tenancy"
 import { hashOpaqueToken } from "@chester-hill-solutions/auth"

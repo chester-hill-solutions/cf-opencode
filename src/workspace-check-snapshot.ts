@@ -75,7 +75,7 @@ function objectDigest(type: WorkspaceCheckGitObject["type"], content: Uint8Array
 }
 
 type TreeMode = "40000" | WorkspaceCheckCodeFile["mode"] | "120000"
-type TreeEntry = { mode: TreeMode; name: string; oid: string }
+export type TreeEntry = { mode: TreeMode; name: string; oid: string }
 
 function unwrap<T>(result: { ok: boolean; value: T | null }): T {
   if (!result.ok || result.value === null) invalid()
@@ -84,11 +84,11 @@ function unwrap<T>(result: { ok: boolean; value: T | null }): T {
 
 /** Raw tree framing shared by the bounded reader and complete graph verifier. */
 export function workspaceCheckTreeEntries(data: Uint8Array, oidLength: number): TreeEntry[] {
-  return unwrap(backend.workspaceCheckTreeEntries<TreeEntry[]>(Buffer.from(data).toString("base64"), oidLength))
+  return unwrap(backend.workspaceCheckTreeEntries(Buffer.from(data).toString("base64"), oidLength))
 }
 
 export function parseWorkspaceCheckSnapshotHeader(value: unknown): WorkspaceCheckSnapshotHeader {
-  return unwrap(backend.parseWorkspaceCheckSnapshotHeader<WorkspaceCheckSnapshotHeader>(value))
+  return unwrap(backend.parseWorkspaceCheckSnapshotHeader(value))
 }
 
 type Node = { type: "blob"; size: number; linkBytes?: Uint8Array } | { type: "commit" | "tree"; data: Uint8Array }
@@ -204,7 +204,7 @@ function treeFiles({ commit, tree }: WorkspaceCheckSnapshotHeader, graph: Map<st
  * has no way to store a link, so accepting one there would silently drop it.
  */
 export async function verifyWorkspaceCheckSnapshot(value: unknown, options: { regularFilesOnly?: boolean } = {}): Promise<VerifiedWorkspaceCheckSnapshot> {
-  return unwrap(backend.verifyWorkspaceCheckSnapshot<VerifiedWorkspaceCheckSnapshot>({
+  return unwrap(backend.verifyWorkspaceCheckSnapshot({
     snapshot: value,
     regularFilesOnly: options.regularFilesOnly ?? true,
   }))

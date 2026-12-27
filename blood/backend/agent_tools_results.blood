@@ -1,0 +1,377 @@
+namespace aboiteau.backend
+
+pub fn agent_tools_verify_first_value(parsed: AtVerifyFirstIn) -> std.json.Value {
+    let lookups: Vec<SectionLookup> = []
+    for i in 0..parsed.triage.codeSections.len() {
+        let section = parsed.triage.codeSections[i].clone()
+        lookups.push(SectionLookup {
+            exists: at_contains(parsed.treePaths, section.path),
+            lineCount: .None
+        })
+    }
+    let verified = verify_sections_value(VerifyInput {
+        sections: parsed.triage.codeSections.clone(),
+        lookups
+    })
+    let measure_paths: Vec<str> = []
+    for i in 0..verified.kept.len() {
+        let section = verified.kept[i].clone()
+        match section.lines {
+            .Some(lines) => if lines.len() > 0 && !parsed.truncated { measure_paths.push(section.path) },
+            .None => {}
+        }
+    }
+    let first_triage = TriageOut {
+        summary: parsed.triage.summary.clone(),
+        priority: parsed.triage.priority.clone(),
+        priorityConfidence: parsed.triage.priorityConfidence.clone(),
+        priorityReason: parsed.triage.priorityReason.clone(),
+        missingInfo: parsed.triage.missingInfo.clone(),
+        questions: parsed.triage.questions.clone(),
+        codeSections: verified.kept.clone(),
+        nextStep: parsed.triage.nextStep.clone()
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "triage", at_project_triage_value(first_triage))
+    let out = ca_set(out, "dropped", at_section_list_value(verified.dropped))
+    let out = ca_set(out, "measurePaths", at_str_list(measure_paths))
+    ca_set(out, "truncated", at_bool(parsed.truncated))
+}
+
+pub fn agent_tools_verify_second_value(parsed: AtVerifySecondIn) -> std.json.Value {
+    let lookups: Vec<SectionLookup> = []
+    for i in 0..parsed.triage.codeSections.len() {
+        let section = parsed.triage.codeSections[i].clone()
+        let exists = at_contains(parsed.treePaths, section.path)
+        let count: Option<f64> = .None
+        if exists {
+            let m: u64 = parsed.measured.len()
+            let found = false
+            while m > 0 && !found {
+                m -= 1
+                let entry = parsed.measured[m].clone()
+                if entry.path == section.path {
+                    found = true
+                    match entry.lineCount {
+                        .Number { value: number } => count = number_as_f64(number),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        lookups.push(SectionLookup { exists, lineCount: count })
+    }
+    let second = verify_sections_value(VerifyInput {
+        sections: parsed.triage.codeSections.clone(),
+        lookups
+    })
+    let second_triage = TriageOut {
+        summary: parsed.triage.summary.clone(),
+        priority: parsed.triage.priority.clone(),
+        priorityConfidence: parsed.triage.priorityConfidence.clone(),
+        priorityReason: parsed.triage.priorityReason.clone(),
+        missingInfo: parsed.triage.missingInfo.clone(),
+        questions: parsed.triage.questions.clone(),
+        codeSections: second.kept.clone(),
+        nextStep: parsed.triage.nextStep.clone()
+    }
+    let dropped_all: Vec<TriageSectionOut> = []
+    for i in 0..parsed.firstDropped.len() { dropped_all.push(parsed.firstDropped[i].clone()) }
+    for i in 0..second.dropped.len() { dropped_all.push(second.dropped[i].clone()) }
+    let out = ca_empty_object()
+    let out = ca_set(out, "triage", at_project_triage_value(second_triage))
+    let out = ca_set(out, "dropped", at_section_list_value(dropped_all))
+    ca_set(out, "truncated", at_bool(parsed.truncated))
+}
+
+// ---------------------------------------------------------------------------
+// Priority field reads and write planning
+
+priv fn at_repository_variables(repository: str, issue: f64) -> std.json.Value {
+    let path = at_repo_path(repository)
+    let slash: i64 = -1
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '/' {
+            slash = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    let owner = if slash >= 0 { path[0..slash.to_u64()].clone() } else { path.clone() }
+    let vars = ca_empty_object()
+    let vars = ca_set(vars, "owner", at_str(owner))
+    if slash >= 0 {
+        let start = slash.to_u64() + 1
+        let end: u64 = path.len()
+        let j: u64 = start
+        while j < path.len() {
+            if path.byte(j) == '/' { end = j; break }
+            j += 1
+        }
+        let name = if start < end { path[start..end].clone() } else { "" }
+        vars = ca_set(vars, "name", at_str(name))
+    }
+    ca_set(vars, "number", at_num(issue))
+}
+
+pub fn agent_tools_priority_ids_plan_value(repository: str, issue: f64) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "query", at_str(AT_PRIORITY_IDS_QUERY))
+    ca_set(out, "variables", at_repository_variables(repository, issue))
+}
+
+pub fn agent_tools_stored_priority_plan_value(repository: str, issue: f64) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "query", at_str(AT_STORED_PRIORITY_QUERY))
+    ca_set(out, "variables", at_repository_variables(repository, issue))
+}
+
+pub fn agent_tools_priority_ids_result_value(value: std.json.Value, priority: str) -> std.json.Value {
+    let data = match at_prop(value, "data") {
+        .Some(v) => v,
+        .None => std.json.Value.Null
+    }
+    let issue_id = match at_prop_of(at_prop_of(at_prop_of(.Some(data.clone()), "repository"), "issue"), "id") {
+        .Some(.Str { value: text }) => text,
+        _ => ""
+    }
+    let field_found = false
+    let field_id = ""
+    let field_id_present = false
+    let option_id = ""
+    let option_id_present = false
+    let nodes = at_prop_of(at_prop_of(at_prop_of(.Some(data), "organization"), "issueFields"), "nodes")
+    match nodes {
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            while i < items.len() && !field_found {
+                let node = items[i].clone()
+                let name_text = match at_prop(node, "name") {
+                    .Some(.Null) => "",
+                    .Some(raw) => ctrlp_js_string(raw),
+                    .None => ""
+                }
+                if std.text.ascii_lower_str(name_text) == "priority" {
+                    field_found = true
+                    match at_prop(node, "id") {
+                        .Some(.Str { value: text }) => { field_id = text; field_id_present = true },
+                        _ => {}
+                    }
+                    if field_id_present {
+                        match at_prop(node, "options") {
+                            .Some(.List { items: opts }) => {
+                                let j: u64 = 0
+                                let option_found = false
+                                while j < opts.len() && !option_found {
+                                    let candidate = opts[j].clone()
+                                    let option_name = match at_prop(candidate, "name") {
+                                        .Some(.Str { value: text }) => text,
+                                        _ => ""
+                                    }
+                                    if option_name == priority {
+                                        match at_prop(candidate, "id") {
+                                            .Some(.Str { value: text }) => {
+                                                option_id = text
+                                                option_id_present = true
+                                                option_found = true
+                                            },
+                                            _ => {}
+                                        }
+                                    }
+                                    j += 1
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                }
+                i += 1
+            }
+        },
+        _ => {}
+    }
+    let ok = issue_id.len() > 0 && field_id_present && option_id_present
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", at_bool(ok))
+    let out = ca_set(out, "issueID", at_str(issue_id))
+    let out = ca_set(out, "fieldID", at_str(field_id))
+    ca_set(out, "optionID", at_str(option_id))
+}
+
+pub fn agent_tools_stored_priority_result_value(value: std.json.Value) -> std.json.Value {
+    let data = match at_prop(value, "data") {
+        .Some(v) => v,
+        .None => std.json.Value.Null
+    }
+    let nodes = at_prop_of(at_prop_of(at_prop_of(at_prop_of(.Some(data), "repository"), "issue"), "issueFieldValues"), "nodes")
+    let present = false
+    let priority = ""
+    match nodes {
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            let matched = false
+            while i < items.len() && !matched {
+                let candidate = items[i].clone()
+                let field = at_prop(candidate, "field")
+                let field_name = match at_prop_of(field, "name") {
+                    .Some(.Null) => "",
+                    .Some(.Str { value: text }) => text.clone(),
+                    .Some(raw) => ctrlp_js_string(raw),
+                    .None => ""
+                }
+                if std.text.ascii_lower_str(field_name) == "priority" {
+                    matched = true
+                    match at_string_field(candidate, "name") {
+                        .Some(text) => { present = true; priority = text },
+                        .None => {}
+                    }
+                }
+                i += 1
+            }
+        },
+        _ => {}
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "present", at_bool(present))
+    ca_set(out, "priority", at_str(priority))
+}
+
+pub fn agent_tools_priority_start_value(priority: Option<str>) -> std.json.Value {
+    let usable = match priority {
+        .Some(text) => text.len() > 0,
+        .None => false
+    }
+    let out = ca_empty_object()
+    if !usable {
+        let out = ca_set(out, "action", at_str("outcome"))
+        return ca_set(out, "outcome", at_str("unset"))
+    }
+    let value = match priority { .Some(text) => text, .None => "" }
+    let out = ca_set(out, "action", at_str("fetch_ids"))
+    ca_set(out, "priority", at_str(value))
+}
+
+pub fn agent_tools_priority_failure_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", at_str("outcome"))
+    let out = ca_set(out, "outcome", at_str("failed"))
+    let out = ca_set(out, "log", at_bool(true))
+    ca_set(out, "event", at_str("agent.triage.priority.unavailable"))
+}
+
+pub fn agent_tools_priority_after_write_value(suggest: bool) -> std.json.Value {
+    let out = ca_empty_object()
+    if suggest {
+        let out = ca_set(out, "action", at_str("outcome"))
+        return ca_set(out, "outcome", at_str("suggested"))
+    }
+    ca_set(out, "action", at_str("verify_stored"))
+}
+
+pub fn agent_tools_priority_outcome_value(target: str, stored: Option<str>) -> std.json.Value {
+    let matched = match stored {
+        .Some(text) => text == target,
+        .None => false
+    }
+    let out = ca_empty_object()
+    ca_set(out, "outcome", at_str(if matched { "set" } else { "failed" }))
+}
+
+// ---------------------------------------------------------------------------
+// Publish gates, result projection and code-chat notice
+
+pub fn agent_tools_publish_binding_value(binding_present: bool, binding_repository: Option<str>, request_repository: str) -> std.json.Value {
+    let matches = false
+    match binding_repository {
+        .Some(repo) => matches = repo == request_repository,
+        .None => {}
+    }
+    if !binding_present || !matches {
+        return at_error_reply(409, "repository is not bound to this conversation")
+    }
+    at_continue()
+}
+
+pub fn agent_tools_publish_token_value(token_present: bool) -> std.json.Value {
+    if !token_present { return at_error_reply(503, "GitHub credential is unavailable") }
+    at_continue()
+}
+
+pub fn agent_tools_publish_ref_value(request_ref: Option<str>, base_commit: Option<str>) -> std.json.Value {
+    let ref: Option<str> = .None
+    match request_ref {
+        .Some(text) => ref = .Some(text.clone()),
+        .None => match base_commit {
+            .Some(text) => ref = .Some(text.clone()),
+            .None => {}
+        }
+    }
+    match ref {
+        .Some(text) => if text.len() > 0 {
+            let out = ca_empty_object()
+            let out = ca_set(out, "action", at_str("proceed"))
+            ca_set(out, "ref", at_str(text))
+        } else {
+            at_error_reply(409, "the workspace has no base commit")
+        },
+        .None => at_error_reply(409, "the workspace has no base commit")
+    }
+}
+
+pub fn agent_tools_publish_tree_missing_value() -> std.json.Value {
+    at_error_reply(502, "the cited commit is unavailable")
+}
+
+pub fn agent_tools_publish_result_value(comment: Option<str>, priority: str, dropped: Vec<str>, truncated: bool) -> std.json.Value {
+    let comment_ok = false
+    let comment_text = ""
+    match comment {
+        .Some(text) => if text.len() > 0 { comment_ok = true; comment_text = text },
+        .None => {}
+    }
+    if !comment_ok { return at_error_reply(502, "GitHub did not accept the comment") }
+    let body = ca_empty_object()
+    let body = ca_set(body, "published", at_bool(true))
+    let body = ca_set(body, "comment", at_str(comment_text))
+    let body = ca_set(body, "priority", at_str(priority))
+    let body = ca_set(body, "dropped", at_str_list(dropped))
+    let body = if truncated {
+        ca_set(body, "lineRanges", at_str("not verified: the tree response was truncated"))
+    } else { body }
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", at_str("publish"))
+    let out = ca_set(out, "status", at_int(200))
+    let out = ca_set(out, "body", body)
+    ca_set(out, "cacheControl", at_str(AT_CACHE_CONTROL))
+}
+
+@derive(std.Json)
+pub struct AtNoticeIn {
+    repository: str
+    issue: f64
+    priority: std.json.Value = .Null
+    commentURL: str
+    body: str
+}
+
+pub fn agent_tools_triage_notice_value(parsed: AtNoticeIn) -> str {
+    let issue_text = js_number_to_string(parsed.issue)
+    let priority_text = match parsed.priority {
+        .Str { value: text } => text,
+        _ => "unset"
+    }
+    let head = "*Triage #${issue_text} — ${priority_text}*"
+    let raw = "${head}
+<${parsed.repository}/issues/${issue_text}|Issue #${issue_text}> · <${parsed.commentURL}|Comment>
+
+${parsed.body}"
+    code_chat_text(raw)
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+priv fn at_input_object(input: [u8]) -> Option<std.json.Value> {
+    ca_input_object(input)
+}

@@ -1,0 +1,558 @@
+namespace aboiteau.backend
+
+pub fn admission_session_failure_decision_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let queued = match car_required_object_field(document, "queued") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let message = match ca_field_string(document, "message") { .Some(v) => v, .None => { return .None } }
+    let attempts_before = car_queued_attempts(queued)
+    if ca_truthy_field(document, "modelUnavailable") {
+        let out = ca_empty_object()
+        let out = ca_set(out, "action", .Str { value: "finish" })
+        let out = ca_set(out, "reason", .Str { value: "model_unavailable" })
+        let out = ca_set(out, "attempts", car_number_value(attempts_before))
+        return .Some(ca_raw_json(out))
+    }
+    if ca_truthy_field(document, "revisionBlocked") {
+        let code = match ca_opt_field(document, "revisionCode") {
+            .Some(.Str { value }) => value,
+            .None => "",
+            _ => "",
+        }
+        let out = ca_empty_object()
+        let out = ca_set(out, "action", .Str { value: "block_revision" })
+        let out = ca_set(out, "code", .Str { value: code })
+        return .Some(ca_raw_json(out))
+    }
+    if ca_truthy_field(document, "capacity") {
+        let telemetry = ca_empty_object()
+        let telemetry = ca_set(telemetry, "event", .Str { value: "queue.capacity" })
+        let telemetry = ca_set(telemetry, "attempt", car_number_value(attempts_before))
+        let telemetry = ca_set(telemetry, "result", .Str { value: "scheduled" })
+        let telemetry = ca_set(telemetry, "reasonCode", .Str { value: "capacity" })
+        let updates = ca_empty_object()
+        let updates = ca_set(updates, "lastError", .Str { value: CAPACITY_ERROR.clone() })
+        let out = ca_empty_object()
+        let out = ca_set(out, "action", .Str { value: "capacity" })
+        let out = ca_set(out, "delayMs", car_number_value(CAPACITY_RETRY_MS))
+        let out = ca_set(out, "updates", updates)
+        let out = ca_set(out, "reason", .Str { value: "queue-capacity-retry" })
+        let out = ca_set(out, "telemetry", telemetry)
+        return .Some(ca_raw_json(out))
+    }
+    let attempts = attempts_before + 1.0
+    if attempts >= CAR_RETRY_LIMIT {
+        let out = ca_empty_object()
+        let out = ca_set(out, "action", .Str { value: "fail_session" })
+        let out = ca_set(out, "attempts", car_number_value(attempts))
+        return .Some(ca_raw_json(out))
+    }
+    let delay = CAR_SESSION_RETRY_BASE_MS * attempts
+    let delay = if delay > CAR_SESSION_RETRY_CAP_MS { CAR_SESSION_RETRY_CAP_MS } else { delay }
+    let updates = ca_empty_object()
+    let updates = ca_set(updates, "attempts", car_number_value(attempts))
+    let updates = ca_set(updates, "lastError", .Str { value: message })
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", .Str { value: "retry" })
+    let out = ca_set(out, "delayMs", car_number_value(delay))
+    let out = ca_set(out, "updates", updates)
+    let out = ca_set(out, "reason", .Str { value: "queue-session-retry" })
+    .Some(ca_raw_json(out))
+}
+
+pub fn admission_session_failure_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_session_failure_decision_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_session_failure_decision")
+pub fn wasm_admission_session_failure_decision(input: [u8], mut out: [u8]) -> i32 {
+    admission_session_failure_decision_abi(input, mut out)
+}
+
+pub fn admission_finish_failed_plan_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let queued = match car_required_object_field(document, "queued") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let message = match ca_field_string(document, "message") { .Some(v) => v, .None => { return .None } }
+    let attempts = match ca_field_number(document, "attempts") { .Some(v) => v, .None => { return .None } }
+    let reason = match ca_field_string(document, "reason") { .Some(v) => v, .None => { return .None } }
+    let model_unavailable = reason == "model_unavailable"
+    let wake_reason = if model_unavailable { "queued-after-model-unavailable" } else { "queued-after-retry-limit" }
+    let reason_code = if model_unavailable { reason.clone() } else { "retry_limit" }
+    let telemetry = ca_empty_object()
+    let telemetry = ca_set(telemetry, "event", .Str { value: "queue.failed" })
+    let telemetry = ca_set(telemetry, "attempt", car_number_value(attempts))
+    let telemetry = ca_set(telemetry, "result", .Str { value: "failed" })
+    let telemetry = ca_set(telemetry, "reasonCode", .Str { value: reason_code })
+    let error_event = ca_empty_object()
+    let error_event = ca_set(error_event, "type", .Str { value: "error" })
+    let error_event = ca_set(error_event, "message", .Str { value: "queued message could not start: ${message}" })
+    let options = ca_empty_object()
+    let options = ca_set(options, "slack", .Bool { value: false })
+    let slack_text = "⚠️ Couldn't start the session: ${message}"
+    let out = ca_empty_object()
+    let out = ca_set(out, "failReason", .Str { value: reason.clone() })
+    let out = ca_set(out, "wakeReason", .Str { value: wake_reason.clone() })
+    let out = ca_set(out, "count", .Str { value: "queue.failed" })
+    let out = ca_set(out, "telemetry", telemetry)
+    let out = ca_set(out, "event", error_event)
+    let out = ca_set(out, "eventOptions", options)
+    let out = ca_set(out, "slackPost", car_slack_post(queued, slack_text))
+    .Some(ca_raw_json(out))
+}
+
+pub fn admission_finish_failed_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_finish_failed_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_finish_failed_plan")
+pub fn wasm_admission_finish_failed_plan(input: [u8], mut out: [u8]) -> i32 {
+    admission_finish_failed_plan_abi(input, mut out)
+}
+
+pub fn admission_failure_gate_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let queued = match car_required_object_field(document, "queued") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if ca_truthy_field(queued, "automation") {
+        return .Some("{\"action\":\"block_automation\",\"reason\":\"session_unavailable\"}")
+    }
+    .Some("{\"action\":\"block_revision\",\"code\":\"WORKSPACE_REVISION_SESSION_UNAVAILABLE\"}")
+}
+
+pub fn admission_failure_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_failure_gate_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_failure_gate")
+pub fn wasm_admission_failure_gate(input: [u8], mut out: [u8]) -> i32 {
+    admission_failure_gate_abi(input, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Revision release and automation hold reconciliation
+
+pub fn admission_release_revision_gate_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let state = match ca_opt_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let queued = match car_required_object_field(document, "queued") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let reservation = match car_optional_object_field(state, "budgetReservation") {
+        .Some(value) => value,
+        .None => { return .Some("{\"action\":\"skip\"}") }
+    }
+    let dispatched_false = match ca_opt_field(reservation, "dispatched") {
+        .Some(.Bool { value: false }) => true,
+        _ => false,
+    }
+    if !dispatched_false || !ca_truthy_field(reservation, "date") {
+        return .Some("{\"action\":\"skip\"}")
+    }
+    let queue_id = match ca_field_string(queued, "id") {
+        .Some(value) => value,
+        .None => { return .Some("{\"action\":\"skip\"}") }
+    }
+    let claimed = match claimed_queued_revision(state, queue_id) {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !claimed { return .Some("{\"action\":\"skip\"}") }
+    .Some("{\"action\":\"release\",\"reservation\":${ca_raw_json(reservation)}}")
+}
+
+pub fn admission_release_revision_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_release_revision_gate_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_release_revision_gate")
+pub fn wasm_admission_release_revision_gate(input: [u8], mut out: [u8]) -> i32 {
+    admission_release_revision_gate_abi(input, mut out)
+}
+
+pub fn admission_automation_block_entry_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let queued = match car_required_object_field(document, "queued") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let owner = match ca_opt_field(queued, "automation") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    if !json_truthy(owner) {
+        return .Some("{\"action\":\"return\"}")
+    }
+    let run_id = match ca_opt_field(owner, "runID") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    .Some("{\"action\":\"reconcile\",\"runID\":${ca_raw_json(run_id)}}")
+}
+
+pub fn admission_automation_block_entry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_automation_block_entry_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_automation_block_entry")
+pub fn wasm_admission_automation_block_entry(input: [u8], mut out: [u8]) -> i32 {
+    admission_automation_block_entry_abi(input, mut out)
+}
+
+pub fn admission_reconcile_start_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let hold = match ca_opt_field(document, "hold") { .Some(value) => value, .None => std.json.Value.Null }
+    if !json_truthy(hold) {
+        let attempt = car_attempt("not-started", .None, "no budget attempt is persisted")
+        let out = ca_empty_object()
+        let out = ca_set(out, "action", .Str { value: "finished" })
+        let out = ca_set(out, "attempt", attempt)
+        return .Some(ca_raw_json(out))
+    }
+    if ca_truthy_field(hold, "dispatched") {
+        let attempt = car_attempt("committed", .Some(hold), "the provider request may have been sent")
+        let out = ca_empty_object()
+        let out = ca_set(out, "action", .Str { value: "finished" })
+        let out = ca_set(out, "attempt", attempt)
+        return .Some(ca_raw_json(out))
+    }
+    let out = ca_empty_object()
+    if ca_truthy_field(hold, "date") {
+        let out = ca_set(out, "action", .Str { value: "release" })
+        let out = ca_set(out, "hold", hold)
+        return .Some(ca_raw_json(out))
+    }
+    let out = ca_set(out, "action", .Str { value: "local" })
+    let out = ca_set(out, "hold", hold)
+    .Some(ca_raw_json(out))
+}
+
+pub fn admission_reconcile_start_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_reconcile_start_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_reconcile_start")
+pub fn wasm_admission_reconcile_start(input: [u8], mut out: [u8]) -> i32 {
+    admission_reconcile_start_abi(input, mut out)
+}
+
+pub fn admission_reconcile_released_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    if ca_truthy_field(document, "released") {
+        let attempt = car_attempt("not-started", .None, "the durable hold was retired")
+        let out = ca_empty_object()
+        let out = ca_set(out, "action", .Str { value: "finished" })
+        let out = ca_set(out, "attempt", attempt)
+        return .Some(ca_raw_json(out))
+    }
+    .Some("{\"action\":\"local\"}")
+}
+
+pub fn admission_reconcile_released_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_reconcile_released_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_reconcile_released")
+pub fn wasm_admission_reconcile_released(input: [u8], mut out: [u8]) -> i32 {
+    admission_reconcile_released_abi(input, mut out)
+}
+
+pub fn admission_reconcile_local_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let hold = match car_required_object_field(document, "hold") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let before_lookup = car_optional_object_field(document, "beforeLookup")
+    let lookup = match before_lookup {
+        .Some(value) => value,
+        .None => {
+            let attempt = car_attempt("not-started", .None, "the local hold was cleared")
+            let out = ca_empty_object()
+            let out = ca_set(out, "action", .Str { value: "finished" })
+            let out = ca_set(out, "attempt", attempt)
+            return .Some(ca_raw_json(out))
+        },
+    }
+    let same_owner = ca_strict_option_eq(ca_opt_field(lookup, "reservationID"), ca_opt_field(hold, "reservationID"))
+    if !same_owner {
+        let attempt = car_attempt("unknown", .Some(lookup), "local hold ownership changed during reconciliation")
+        let out = ca_empty_object()
+        let out = ca_set(out, "action", .Str { value: "finished" })
+        let out = ca_set(out, "attempt", attempt)
+        return .Some(ca_raw_json(out))
+    }
+    .Some("{\"action\":\"acquire\"}")
+}
+
+pub fn admission_reconcile_local_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_reconcile_local_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_reconcile_local")
+pub fn wasm_admission_reconcile_local(input: [u8], mut out: [u8]) -> i32 {
+    admission_reconcile_local_abi(input, mut out)
+}
+
+pub fn admission_classify_acquired_pre_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let result = match car_required_object_field(document, "result") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let kind = match ca_field_string(result, "kind") { .Some(v) => v, .None => { return .None } }
+    let current = car_optional_object_field(document, "current")
+    if kind == "already-dispatched" {
+        let attempt = car_attempt("committed", current, "Settings reports the attempt already dispatched")
+        return .Some("{\"action\":\"attempt\",\"attempt\":${ca_raw_json(attempt)}}")
+    }
+    if kind == "granted" {
+        let reservation = match ca_opt_field(result, "reservation") { .Some(value) => value, .None => std.json.Value.Null }
+        return .Some("{\"action\":\"release\",\"reservation\":${ca_raw_json(reservation)}}")
+    }
+    if kind == "denied" {
+        let attempt = match current {
+            .Some(value) => car_attempt("unknown", .Some(value), "Settings denied the hold but local ownership changed"),
+            .None => car_attempt("failed", .None, "Settings denied the hold"),
+        }
+        return .Some("{\"action\":\"attempt\",\"attempt\":${ca_raw_json(attempt)}}")
+    }
+    if kind == "conflict" {
+        let attempt = match current {
+            .Some(value) => car_attempt("unknown", .Some(value), "Settings reported an ownership conflict"),
+            .None => car_attempt("not-started", .None, "Settings retired the attempt"),
+        }
+        return .Some("{\"action\":\"attempt\",\"attempt\":${ca_raw_json(attempt)}}")
+    }
+    let attempt = car_attempt("unknown", current, "budget authority is unavailable")
+    .Some("{\"action\":\"attempt\",\"attempt\":${ca_raw_json(attempt)}}")
+}
+
+pub fn admission_classify_acquired_pre_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_classify_acquired_pre_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_classify_acquired_pre")
+pub fn wasm_admission_classify_acquired_pre(input: [u8], mut out: [u8]) -> i32 {
+    admission_classify_acquired_pre_abi(input, mut out)
+}
+
+pub fn admission_classify_granted_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    if ca_truthy_field(document, "released") {
+        return .Some(ca_raw_json(car_attempt("not-started", .None, "the durable hold was retired")))
+    }
+    let retained = car_optional_object_field(document, "retained")
+    .Some(ca_raw_json(car_attempt("unknown", retained, "the durable hold exists but its release was not acknowledged")))
+}
+
+pub fn admission_classify_granted_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_classify_granted_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_classify_granted")
+pub fn wasm_admission_classify_granted(input: [u8], mut out: [u8]) -> i32 {
+    admission_classify_granted_abi(input, mut out)
+}
+
+pub fn admission_automation_block_plan_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    match car_required_object_field(document, "queued") {
+        .Some(_) => {},
+        .None => { return .None }
+    }
+    let attempt = match car_required_object_field(document, "attempt") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let disposition = match ca_field_string(attempt, "disposition") { .Some(v) => v, .None => { return .None } }
+    let detail = match ca_field_string(attempt, "detail") { .Some(v) => v, .None => "" }
+    let committed = disposition == "committed"
+    let unknown = disposition == "unknown"
+    if committed || unknown {
+        let retained_field = ca_opt_field(attempt, "retained")
+        let retained_text = if ca_truthy_option(retained_field) {
+            let id = match retained_field {
+                .Some(value) => ca_js_string_option(ca_opt_field(value, "reservationID")),
+                .None => "undefined",
+            }
+            "hold ${id} retained"
+        } else {
+            "no local hold"
+        }
+        let last_error = "budget attempt ${disposition}: ${detail}; ${retained_text}"
+        let updates = ca_empty_object()
+        let updates = ca_set(updates, "lastError", .Str { value: last_error })
+        let reason = if committed { "automation-hold-committed" } else { "automation-release-retry" }
+        let out = ca_empty_object()
+        let out = ca_set(out, "action", .Str { value: "retry" })
+        let out = ca_set(out, "delayMs", car_number_value(CAR_RETRY_MS))
+        let out = ca_set(out, "updates", updates)
+        let out = ca_set(out, "reason", .Str { value: reason })
+        return .Some(ca_raw_json(out))
+    }
+    .Some("{\"action\":\"cleanup\"}")
+}
+
+pub fn admission_automation_block_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_automation_block_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_automation_block_plan")
+pub fn wasm_admission_automation_block_plan(input: [u8], mut out: [u8]) -> i32 {
+    admission_automation_block_plan_abi(input, mut out)
+}
+
+pub fn admission_automation_block_turn_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let queued = match car_required_object_field(document, "queued") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    match ca_opt_field(queued, "turnID") {
+        .Some(value) => if json_truthy(value) {
+            .Some("{\"transition\":true,\"turnID\":${ca_raw_json(value)}}")
+        } else {
+            .Some("{\"transition\":false}")
+        },
+        .None => .Some("{\"transition\":false}"),
+    }
+}
+
+pub fn admission_automation_block_turn_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_automation_block_turn_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_automation_block_turn")
+pub fn wasm_admission_automation_block_turn(input: [u8], mut out: [u8]) -> i32 {
+    admission_automation_block_turn_abi(input, mut out)
+}
+
+pub fn admission_failed_turn_patch_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let now = match ca_field_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    .Some("{\"state\":\"failed\",\"finishedAt\":${ca_num_json(now)}}")
+}
+
+pub fn admission_failed_turn_patch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_failed_turn_patch_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_failed_turn_patch")
+pub fn wasm_admission_failed_turn_patch(input: [u8], mut out: [u8]) -> i32 {
+    admission_failed_turn_patch_abi(input, mut out)
+}
+
+pub fn admission_automation_block_advance_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let state = match ca_opt_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let phase = if ca_queue_length(state) > 0 { "queued" } else { "idle" }
+    .Some("{\"phase\":${ca_str_json(phase)},\"wakeReason\":\"queued-after-automation-block\"}")
+}
+
+pub fn admission_automation_block_advance_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_automation_block_advance_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_automation_block_advance")
+pub fn wasm_admission_automation_block_advance(input: [u8], mut out: [u8]) -> i32 {
+    admission_automation_block_advance_abi(input, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Budget reservation decisions
+
+pub fn admission_budget_denied_decision_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let queued = match car_required_object_field(document, "queued") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if ca_truthy_field(queued, "automation") {
+        return .Some("{\"action\":\"block_automation\",\"reason\":\"budget_denied\"}")
+    }
+    .Some("{\"action\":\"retry\"}")
+}
+
+pub fn admission_budget_denied_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_budget_denied_decision_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("admission_budget_denied_decision")
+pub fn wasm_admission_budget_denied_decision(input: [u8], mut out: [u8]) -> i32 {
+    admission_budget_denied_decision_abi(input, mut out)
+}
+
+pub fn admission_budget_denied_retry_plan_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let queued = match car_required_object_field(document, "queued") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let message = match ca_field_string(document, "message") { .Some(v) => v, .None => { return .None } }
+    let now = match ca_field_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let retry_at = next_budget_reset(now)
+    let notice = "daily budget reached"
+    let slack_post = if ca_truthy_field(queued, "slack") &&
+        !car_field_eq_string(queued, "lastError", notice) {
+        let text = "⚠️ ${message}. I'll retry this queued message after the daily reset."
+        car_slack_post(queued, text)
+    } else { std.json.Value.Null }
+    let updates = ca_empty_object()
+    let updates = ca_set(updates, "lastError", .Str { value: notice })
+    let out = ca_empty_object()
+    let out = ca_set(out, "retryAt", car_number_value(retry_at))
+    let out = ca_set(out, "updates", updates)
+    let out = ca_set(out, "reason", .Str { value: "queue-budget-reset" })
+    let out = ca_set(out, "slackPost", slack_post)
+    .Some(ca_raw_json(out))
+}
+
+pub fn admission_budget_denied_retry_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match admission_budget_denied_retry_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}

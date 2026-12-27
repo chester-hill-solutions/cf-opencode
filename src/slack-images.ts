@@ -1,5 +1,5 @@
 import type { ModelInfo, SessionPromptInput } from "@opencode/client"
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 
 export const SLACK_IMAGE_MAX_BYTES = 5 * 1024 * 1024
 export const SLACK_IMAGE_DOWNLOAD_TIMEOUT_MS = 15_000

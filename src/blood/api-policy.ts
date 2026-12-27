@@ -28,6 +28,7 @@ import {
   BloodRefusalError,
   bool,
   callOut,
+  callJson,
   callText,
   jsonForBlood,
   wasm,
@@ -227,9 +228,7 @@ export const policyBackend = {
       wasm.work_order_prompt(pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength, out, outLength))
   },
   observeMessages(query: unknown): ObserveResultJson {
-    const raw = callText((input, length, out, outLength) =>
-      wasm.messages_observe(input, length, out, outLength), jsonForBlood(query))
-    return JSON.parse(raw) as ObserveResultJson
+    return callJson(query, wasm.messages_observe)
   },
   turnRetryLimit(): number {
     return wasm.turn_retry_limit()
@@ -256,14 +255,10 @@ export const policyBackend = {
     return bool(wasm.is_retryable_turn_failure(input.pointer, input.length))
   },
   turnRetryStatus(input: unknown): TurnRetryStatusJson {
-    const raw = callText((inputPtr, length, out, outLength) =>
-      wasm.turn_retry_status(inputPtr, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as TurnRetryStatusJson
+    return callJson(input, wasm.turn_retry_status)
   },
   parseOperatorReconciliationProposal(input: unknown): ParseProposalResultJson {
-    const raw = callText((inputPtr, length, out, outLength) =>
-      wasm.parse_operator_reconciliation_proposal(inputPtr, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as ParseProposalResultJson
+    return callJson(input, wasm.parse_operator_reconciliation_proposal)
   },
   canonicalOperatorQuiescenceProof(proof: unknown): string {
     return callText((input, length, out, outLength) =>
@@ -299,9 +294,7 @@ export const policyBackend = {
     return JSON.parse(raw) as TriageParseJson
   },
   verifyTriageSections(input: unknown): VerifySectionsJson {
-    const raw = callText((inputPtr, length, out, outLength) =>
-      wasm.verify_triage_sections(inputPtr, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as VerifySectionsJson
+    return callJson(input, wasm.verify_triage_sections)
   },
   shouldSuggest(triage: unknown): boolean {
     const input = writeText(jsonForBlood(triage))
@@ -312,9 +305,7 @@ export const policyBackend = {
       wasm.render_triage_comment(inputPtr, length, out, outLength), jsonForBlood(input))
   },
   priorityVariables(input: unknown): Record<string, unknown> {
-    const raw = callText((inputPtr, length, out, outLength) =>
-      wasm.priority_variables(inputPtr, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as Record<string, unknown>
+    return callJson(input, wasm.priority_variables)
   },
   slackMaxReplyBytes(): number {
     return wasm.slack_max_reply_bytes()
@@ -355,9 +346,7 @@ export const policyBackend = {
     return bool(wasm.has_connected_provider(encoded.pointer, encoded.length))
   },
   summarizeNativeExecution(sample: unknown): NativeExecutionSummaryJson {
-    const raw = callText((input, length, out, outLength) =>
-      wasm.summarize_native_execution(input, length, out, outLength), jsonForBlood(sample))
-    return JSON.parse(raw) as NativeExecutionSummaryJson
+    return callJson(sample, wasm.summarize_native_execution)
   },
   codeChatText(comment: string): string {
     return callText((input, length, out, outLength) =>
@@ -394,10 +383,7 @@ export const policyBackend = {
     }
   },
   repositoryInspectionRequest(request: unknown): InspectionRequestJson {
-    const input = jsonForBlood(request)
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.repository_inspection_request(pointer, length, out, outLength), input)
-    return JSON.parse(raw) as InspectionRequestJson
+    return callJson(request, wasm.repository_inspection_request)
   },
   slackModelRef(model: SlackModelRefInput): string {
     const input = slackModelRefInput(model)
@@ -414,9 +400,7 @@ export const policyBackend = {
       ref,
       limit,
     }
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.slack_model_suggestions(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as string[]
+    return callJson(input, wasm.slack_model_suggestions)
   },
   slackRelativeTime(timestamp: number | undefined, now: number): string {
     const input: SlackRelativeTimeInput = { timestamp: finiteNumber(timestamp), now }
@@ -458,14 +442,10 @@ export const policyBackend = {
       sessions: sessions.map(slackSessionSummaryInput),
       arg,
     }
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.slack_resolve_session_choice(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as SessionChoiceJson
+    return callJson(input, wasm.slack_resolve_session_choice)
   },
   decodeSlackCommandEntities(text: string): string {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.decode_slack_command_entities(pointer, length, out, outLength), jsonForBlood(text))
-    return JSON.parse(raw) as string
+    return callJson(text, wasm.decode_slack_command_entities)
   },
   slackWorkspaceCommandEntry(name: string, servicesAvailable: boolean): {
     command: string
@@ -527,9 +507,7 @@ export const policyBackend = {
     return slackEnvelopeValue<{ kind: string; retention: string; name: string | null; message: string }>(raw)
   },
   slackWorkspacePublishControlKind(rawArgs: string): string {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.slack_workspace_publish_control_kind(pointer, length, out, outLength), jsonForBlood(rawArgs))
-    return JSON.parse(raw) as string
+    return callJson(rawArgs, wasm.slack_workspace_publish_control_kind)
   },
   slackWorkspaceDiscardReply(outcome: string, priorPresent: boolean, profileRetention: string | null): string {
     const raw = callText((pointer, length, out, outLength) =>
@@ -564,9 +542,7 @@ export const policyBackend = {
     return slackEnvelopeValue<{ kind: string; argv: string[]; target: string; message: string }>(raw)
   },
   parseSlackPublication(args: string): SlackPublicationJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_slack_publication(pointer, length, out, outLength), jsonForBlood(args))
-    return JSON.parse(raw) as SlackPublicationJson
+    return callJson(args, wasm.parse_slack_publication)
   },
   describePublicationReply(responseOk: boolean, body: unknown): string {
     const raw = callText((pointer, length, out, outLength) =>
@@ -595,9 +571,7 @@ export const policyBackend = {
     error: string
     value: T | null
   } {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.slack_workspace_profile_response(pointer, length, out, outLength), jsonForBlood({ ok, body }))
-    return JSON.parse(raw) as { ok: boolean; error: string; value: T | null }
+    return callJson({ ok, body }, wasm.slack_workspace_profile_response)
   },
   slackWorkspaceMessage(key: string): string {
     const raw = callText((pointer, length, out, outLength) =>
@@ -605,106 +579,65 @@ export const policyBackend = {
     return slackTextOut(raw)
   },
   withAgentBounds<T>(settings: unknown, stored: boolean): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.with_agent_bounds(pointer, length, out, outLength), jsonForBlood({ settings, stored }))
-    return JSON.parse(raw) as T
+    return callJson({ settings, stored }, wasm.with_agent_bounds)
   },
   withOperatorBounds<T>(next: unknown, current: unknown, body: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.with_operator_bounds(pointer, length, out, outLength), jsonForBlood({ next, current, body }))
-    return JSON.parse(raw) as T
+    return callJson({ next, current, body }, wasm.with_operator_bounds)
   },
   parseOwnerPolicy<T>(value: unknown, bounds: unknown): ValueEnvelopeJson<T> & { field?: string } {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_owner_policy(pointer, length, out, outLength),
-    jsonForBlood({ value, bounds: bounds === undefined ? null : bounds }))
-    return JSON.parse(raw) as ValueEnvelopeJson<T> & { field?: string }
+    return callJson({ value, bounds: bounds === undefined ? null : bounds }, wasm.parse_owner_policy)
   },
   changedPolicy<T>(next: unknown, current: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.changed_policy(pointer, length, out, outLength), jsonForBlood({ next, current }))
-    return JSON.parse(raw) as T
+    return callJson({ next, current }, wasm.changed_policy)
   },
   assertOpenCodeVersion(input: unknown): { ok: boolean; error: string } {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.assert_open_code_version(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as { ok: boolean; error: string }
+    return callJson(input, wasm.assert_open_code_version)
   },
   assertAccountingPolicy(input: unknown): { ok: boolean; error: string } {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.assert_accounting_policy(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as { ok: boolean; error: string }
+    return callJson(input, wasm.assert_accounting_policy)
   },
   ...finalReplies,
   nativeExecutionInputs<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.native_execution_inputs(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_execution_inputs)
   },
   nativeExecutionMerge<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.native_execution_merge(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_execution_merge)
   },
   nativeExecutionIdentity<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.native_execution_identity(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_execution_identity)
   },
   nativeExecutionTurnIds<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.native_execution_turn_ids(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_execution_turn_ids)
   },
   nativeExecutionRead<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.native_execution_read(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_execution_read)
   },
   nativeExecutionCharge<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.native_execution_charge(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_execution_charge)
   },
   nativeWriterIntentSha256<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.native_writer_intent_sha256(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_writer_intent_sha256)
   },
   nativeWriterValidateProof<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.native_writer_validate_proof(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_writer_validate_proof)
   },
   nativeWriterUsageSample<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.native_writer_usage_sample(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_writer_usage_sample)
   },
   nativeWriterInspectSetup<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.native_writer_inspect_setup(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_writer_inspect_setup)
   },
   nativeWriterInspectResult<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.native_writer_inspect_result(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_writer_inspect_result)
   },
   nativeWriterSettleSetup<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.native_writer_settle_setup(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_writer_settle_setup)
   },
   nativeWriterPublished<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.native_writer_published(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_writer_published)
   },
   nativeWriterDiscarded<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.native_writer_discarded(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_writer_discarded)
   },
   turnNativeWriterAssert(...[gate, ...facts]:
     | [gate: "identity", valid: boolean]
@@ -742,48 +675,30 @@ export const policyBackend = {
     return bool(wasm.turn_native_writer_pending(Number(queued), Number(running)))
   },
   turnNativeWriterCallValid(input: unknown): boolean {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.turn_native_writer_call_valid(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return callJson(input, wasm.turn_native_writer_call_valid) === true
   },
   turnNativeWriterRequestIdValid(input: unknown): boolean {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.turn_native_writer_request_id_valid(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return callJson(input, wasm.turn_native_writer_request_id_valid) === true
   },
   turnNativeWriterReduceHandoff<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.turn_native_writer_reduce_handoff(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.turn_native_writer_reduce_handoff)
   },
   turnNativeWriterClaimDecision<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.turn_native_writer_claim_decision(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.turn_native_writer_claim_decision)
   },
   turnNativeWriterHandoffReady(input: unknown): boolean {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.turn_native_writer_handoff_ready(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return callJson(input, wasm.turn_native_writer_handoff_ready) === true
   },
   turnNativeWriterCancellationFenced(input: unknown): boolean {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.turn_native_writer_cancellation_fenced(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return callJson(input, wasm.turn_native_writer_cancellation_fenced) === true
   },
   turnNativeWriterPinnedUnresolved<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.turn_native_writer_pinned_unresolved(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.turn_native_writer_pinned_unresolved)
   },
   turnNativeWriterStoppedDecision(input: unknown): string {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.turn_native_writer_stopped_decision(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as string
+    return callJson(input, wasm.turn_native_writer_stopped_decision)
   },
   turnNativeWriterObserved<T>(input: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.turn_native_writer_observed(pointer, length, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.turn_native_writer_observed)
   },
 }

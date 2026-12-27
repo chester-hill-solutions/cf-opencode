@@ -7,7 +7,7 @@
  */
 
 import { commandCode } from "./blood/state-events.js"
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 import type { WorkspaceRepositoryBinding, WorkspaceRepositoryImportIdentity } from "./workspace-repository"
 import type { TurnKey, TurnRecord } from "./turns"
 import type { CheckpointFailure, SourceRestoreFailureValue, StoredSourceCheckpoint } from "./workspace-source-checkpoint"

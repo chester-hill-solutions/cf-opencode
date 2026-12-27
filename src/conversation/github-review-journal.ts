@@ -4,7 +4,7 @@ import { githubReviewOccurrenceIdentity, type GitHubReviewEvent, type GitHubRevi
 import type { GitHubReviewReportOutcome, GitHubReviewReportSource } from "../github-review-report"
 import type { HoldPricing } from "../spend-catalog"
 import type { GitHubReviewProviderConfig } from "./github-review-accounting"
-import { backend } from "../blood/backend"
+import { githubReviewJournalBackend as backend } from "../blood/api-github-review-journal"
 
 const CONSTANTS = backend.githubReviewJournalConstants()
 const JOURNAL = CONSTANTS.journalKey

@@ -3,7 +3,7 @@ import { readGitHubReviewDiff, readGitHubReviewSnapshot, type GithubFetch } from
 import { revalidateGitHubReview, type GitHubReviewEvent, type GitHubReviewMatch, type GitHubReviewRule } from "./github-review-trigger"
 import { createProviderProxyGrant, PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH, proxyProviderRequest, type ProviderProxyPorts } from "./provider-egress"
 import { gitHubReviewInputTokenLimit, gitHubReviewOutputTokenLimit } from "./conversation/github-review-accounting"
-import { backend } from "./blood/backend"
+import { githubReviewReportBackend as backend } from "./blood/api-github-review-report"
 import type { GitHubReviewReportUsageJson } from "./blood/api-github-review-report"
 
 type MatchFailure = Extract<GitHubReviewMatch, { matched: false }>["reason"]

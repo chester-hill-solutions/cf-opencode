@@ -1,7 +1,7 @@
 import type { WorkspaceCheckCollectorReplyJson as ReplyPlan } from "./blood/api-workspace-check-collector"
 import { reply } from "./workspace-collector-reply"
 import type { Env } from "./env"
-import { backend } from "./blood/backend"
+import { workspaceCheckCollectorBackend as backend } from "./blood/api-workspace-check-collector"
 import { parseWorkspaceCheckCollectorClaimRequest, parseWorkspaceCheckExecution, WorkspaceCheckDispatchError } from "./workspace-check-dispatch"
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import {

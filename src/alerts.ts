@@ -3,7 +3,7 @@
  * Blood evaluates the original counters and budget. Quota counters follow
  * the original counters and precede the budget notice.
  */
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 
 export interface AlertInput {
   metrics?: Record<string, number>

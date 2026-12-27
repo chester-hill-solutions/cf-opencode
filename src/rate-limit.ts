@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 import { sha256Hex } from "./control-auth"
 
 /**

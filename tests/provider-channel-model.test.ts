@@ -1,7 +1,7 @@
 import { channelHoldPricing } from "../src/provider-channel/pricing"
 import { expect, spyOn, test } from "bun:test"
 import { wasm } from "../src/blood/runtime"
-import { backend } from "../src/blood/backend"
+import { channelModelBackend as backend } from "../src/blood/api-channel-model"
 
 const agent = { tenantID: "tenant-1", agentID: "agent-1" }
 const secret = 'synthetic-"credential'

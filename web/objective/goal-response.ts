@@ -1,4 +1,4 @@
-import { sha256Hex } from "../../src/control-auth"
+import { sha256Hex } from "../../src/sha256"
 import {
   objectiveResult, objectiveReview, type ObjectiveDispatch, type ObjectiveExecution, type ObjectiveReview,
 } from "../../src/objective-execution"

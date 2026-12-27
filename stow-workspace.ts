@@ -1,5 +1,5 @@
 import { isAbsolute, resolve } from "node:path"
-import { backend } from "./src/blood/backend"
+import { baseBackend as backend } from "./src/blood/api-base"
 
 export type WorkspaceIdentity = Readonly<{
   version: 1

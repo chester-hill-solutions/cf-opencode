@@ -1,5 +1,5 @@
 import { admissionDeadline, afterDrain, checkpointDeadline, wake, Wake } from "../blood/conversation-wakes"
-import { backend } from "../blood/backend"
+import { workBackend as backend } from "../blood/api-work"
 import { prepareLifecycleJob } from "./lifecycle-handlers"
 import { isContainerIdleRecord } from "./idle-state"
 import type { RecoverySchedulerEvidence } from "../recovery"

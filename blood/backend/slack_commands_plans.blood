@@ -1,0 +1,603 @@
+namespace aboiteau.backend
+
+pub fn slcmd_parse_model_ref(ref: str) -> Option<SlcmdModelRef> {
+    if ref.len() == 0 { return .None }
+    let at_check: u64 = 0
+    while at_check < ref.len() {
+        let decoded = std.text.decode_char(ref, at_check)
+        if is_js_whitespace(decoded.c) { return .None }
+        at_check += decoded.len
+    }
+    let slash: i64 = -1
+    for i in 0..ref.len() {
+        if ref.byte(i) == '/' { slash = i.to_i64(); break }
+    }
+    if slash <= 0 { return .None }
+    let cut = slash.to_u64()
+    if cut + 1 >= ref.len() { return .None }
+    for i in 0..cut {
+        if ref.byte(i) == '#' { return .None }
+    }
+    let hash: i64 = -1
+    for i in cut + 1..ref.len() {
+        if ref.byte(i) == '#' { hash = i.to_i64(); break }
+    }
+    let provider = ref[0..cut].clone()
+    if hash < 0 {
+        let id = ref[cut + 1..ref.len()].clone()
+        if id.len() == 0 { return .None }
+        return .Some(SlcmdModelRef { providerID: provider, id, variant: .None })
+    }
+    let hash_at = hash.to_u64()
+    let id = ref[cut + 1..hash_at].clone()
+    let variant = ref[hash_at + 1..ref.len()].clone()
+    if id.len() == 0 || variant.len() == 0 { return .None }
+    for i in hash_at + 1..ref.len() {
+        if ref.byte(i) == '#' { return .None }
+    }
+    .Some(SlcmdModelRef { providerID: provider, id, variant: .Some(variant) })
+}
+
+priv fn slcmd_model_ref_json(model: SlcmdModelRef) -> str {
+    let out: str = "${model.providerID}/${model.id}"
+    match model.variant {
+        .Some(variant) => if variant.len() > 0 { out.push("#"); out.push(variant) },
+        .None => {}
+    }
+    out
+}
+
+pub fn slcmd_model_ref_from_value(value: std.json.Value) -> str {
+    let provider = slcmd_str_field(value, "providerID")
+    let id = slcmd_str_field(value, "id")
+    let variant: Option<str> = match slcmd_field(value, "variant") {
+        .Str { value: text } => if text.len() > 0 { Option.Some(text.clone()) } else { Option.None },
+        _ => Option.None,
+    }
+    slcmd_model_ref_json(SlcmdModelRef { providerID: provider, id, variant })
+}
+
+pub fn slcmd_model_line(model: std.json.Value) -> str {
+    match model {
+        .Str { value: text } => if text.len() > 0 { "Current model: `${text}`" } else { "_No model is selected yet._" },
+        _ => "_No model is selected yet._",
+    }
+}
+
+pub fn slcmd_model_summary_in(value: std.json.Value) -> ModelSummaryIn {
+    ModelSummaryIn {
+        providerID: slcmd_str_field(value, "providerID"),
+        id: slcmd_str_field(value, "id"),
+        name: slcmd_opt_str_field(value, "name"),
+        status: slcmd_opt_str_field(value, "status"),
+        enabled: slcmd_opt_bool_field(value, "enabled"),
+        type: slcmd_opt_str_field(value, "type"),
+    }
+}
+
+priv fn slcmd_model_usable(value: std.json.Value, has_types: bool) -> bool {
+    match slcmd_field(value, "enabled") {
+        .Bool { value: flag } => if flag == false { return false },
+        _ => {}
+    }
+    match slcmd_field(value, "status") {
+        .Str { value: text } => if text == "deprecated" || text == "unavailable" { return false },
+        _ => {}
+    }
+    if has_types {
+        match slcmd_field(value, "type") {
+            .Str { value: text } => return text == "chat",
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub fn slcmd_usable_models_value(models: std.json.Value) -> std.json.Value {
+    let items = slcmd_list(models)
+    let has_types = for i in 0..items.len() {
+        if slcmd_has_field(items[i].clone(), "type") { break true }
+    } else { false }
+    let usable: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if slcmd_model_usable(items[i].clone(), has_types) { usable.push(items[i].clone()) }
+    }
+    slcmd_list_value(usable)
+}
+
+// ---------------------------------------------------------------------------
+// Session directory/sorting and selection
+
+pub fn slcmd_current_directory_session(session: std.json.Value) -> bool {
+    if !session.is_object() { return false }
+    if slcmd_is_truthy_field(session, "parentID") { return false }
+    let location = slcmd_field(session, "location")
+    if !location.is_object() { return false }
+    match slcmd_field(location, "directory") {
+        .Str { value: text } => text == SLCMD_SESSION_DIRECTORY,
+        _ => false,
+    }
+}
+
+priv fn slcmd_session_updated(session: std.json.Value) -> f64 {
+    let time = slcmd_field(session, "time")
+    if !time.is_object() { return 0.0 }
+    match slcmd_number_value(slcmd_field(time, "updated")) {
+        .Some(value) => value,
+        .None => 0.0,
+    }
+}
+
+pub fn slcmd_sessions_prepare_value(sessions: std.json.Value) -> std.json.Value {
+    let source = slcmd_list(sessions)
+    let kept: Vec<std.json.Value> = []
+    for i in 0..source.len() {
+        if slcmd_current_directory_session(source[i]) { kept.push(source[i].clone()) }
+    }
+    // Stable recency sort preserves host locale order for ties.
+    for i in 1..kept.len() {
+        let key = kept[i].clone()
+        let j = i
+        while j > 0 && slcmd_session_updated(kept[j - 1]) < slcmd_session_updated(key) {
+            kept[j] = kept[j - 1].clone()
+            j -= 1
+        }
+        kept[j] = key
+    }
+    slcmd_list_value(kept)
+}
+
+pub fn slcmd_session_arg(args: str) -> str {
+    if args.len() == 0 { return "" }
+    let at: u64 = 0
+    let break_at: i64 = -1
+    while at < args.len() {
+        let decoded = std.text.decode_char(args, at)
+        if is_js_whitespace(decoded.c) {
+            break_at = at.to_i64()
+            break
+        }
+        at += decoded.len
+    }
+    let token: str = if break_at < 0 {
+        args.clone()
+    } else if break_at == 0 {
+        ""
+    } else {
+        args[0..break_at.to_u64()].clone()
+    }
+    clean_arg(token)
+}
+
+priv fn slcmd_all_digits(text: str) -> bool {
+    if text.len() == 0 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Quota error classification and command error reply
+
+pub fn slcmd_is_quota_related(message: str) -> bool {
+    let lower = std.text.ascii_lower_str(message)
+    if slcmd_contains_any(lower, ["quota", "billing", "credit", "budget"]) { return true }
+    let provider_needles: [str; 3] = ["key", "connect", "access"]
+    if slcmd_pattern_after(lower, "provider", provider_needles, 20) { return true }
+    let model_needles: [str; 2] = ["unavailable", "catalogue"]
+    slcmd_pattern_after(lower, "model", model_needles, 20)
+}
+
+priv fn slcmd_starts_any_at(text: str, pos: u64, needles: [str]) -> bool {
+    for needle in needles {
+        if pos + needle.len() <= text.len() {
+            let ok = for i in 0..needle.len() {
+                if text.byte(pos + i) != needle.byte(i) { break false }
+            } else { true }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+priv fn slcmd_is_line_terminator(c: u32) -> bool {
+    c == 0x0A || c == 0x0D || c == 0x2028 || c == 0x2029
+}
+
+priv fn slcmd_pattern_after(text: str, anchor: str, needles: [str], max_chars: u64) -> bool {
+    let mut_i: u64 = 0
+    while mut_i + anchor.len() <= text.len() {
+        if text[mut_i..mut_i + anchor.len()].clone() == anchor {
+            let start = mut_i + anchor.len()
+            let units: u64 = 0
+            while start <= text.len() && units <= max_chars {
+                if slcmd_starts_any_at(text, start, needles) { return true }
+                if start >= text.len() { break }
+                let decoded = std.text.decode_char(text, start)
+                if slcmd_is_line_terminator(decoded.c) { break }
+                units += if decoded.c > 0xFFFF { 2 } else { 1 }
+                start += decoded.len
+            }
+        }
+        mut_i += 1
+    }
+    false
+}
+
+pub fn slcmd_error_reply(name: str, message: str) -> str {
+    let setup = if slcmd_is_quota_related(message) { SLCMD_SETUP_GUIDANCE.clone() } else { "" }
+    "⚠️ Couldn't run `!${name}`: ${message}${setup}"
+}
+
+// ---------------------------------------------------------------------------
+// Runtime gates and simple command plans
+
+pub fn slcmd_runtime_required(action: str) -> str {
+    "⚠️ ${action} needs the code runtime, and none is running here. ${SLCMD_RUNTIME_REQUIRED_SUFFIX}"
+}
+
+pub fn slcmd_runtime_line(warm: bool) -> str {
+    if warm {
+        "Runtime: warm (code execution is available here)."
+    } else {
+        "Runtime: cold (harness mode) — state, queue and usage are answered without one; code work starts the runtime."
+    }
+}
+
+pub fn slcmd_new_plan(session_id: std.json.Value, warm: bool) -> SlcmdActionReplyOut {
+    if json_truthy(session_id) && !warm {
+        return SlcmdActionReplyOut {
+            action: "reply",
+            reply: slcmd_runtime_required("Starting a fresh session while one is mapped"),
+        }
+    }
+    SlcmdActionReplyOut { action: "new", reply: "🆕 Next message starts a fresh session." }
+}
+
+pub fn slcmd_steer_plan(args: str, warm: bool) -> SlcmdSteerPlanOut {
+    let guidance = trim_js(args)
+    if guidance.len() == 0 {
+        return SlcmdSteerPlanOut {
+            action: "reply",
+            guidance: "",
+            reply: "Use `!steer <text>` to add guidance to the active turn.",
+        }
+    }
+    if !warm {
+        return SlcmdSteerPlanOut {
+            action: "reply",
+            guidance: "",
+            reply: slcmd_runtime_required("Steering a running turn"),
+        }
+    }
+    SlcmdSteerPlanOut { action: "steer", guidance, reply: "" }
+}
+
+pub fn slcmd_stop_plan(args: str) -> SlcmdStopPlanOut {
+    let follow_up = trim_js(args)
+    if follow_up.len() > 0 {
+        SlcmdStopPlanOut { hasFollowUp: true, followUp: follow_up }
+    } else {
+        SlcmdStopPlanOut { hasFollowUp: false, followUp: "" }
+    }
+}
+
+pub fn slcmd_workspace_reply(failed: bool, reply: std.json.Value) -> str {
+    if failed { return SLCMD_WORKSPACE_FAILED.clone() }
+    match reply {
+        .Str { value: text } => text.clone(),
+        _ => SLCMD_WORKSPACE_UNAVAILABLE.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model command plans
+
+pub fn slcmd_preferred_model(model_override: std.json.Value) -> SlcmdPreferredModelOut {
+    match model_override {
+        .Str { value: text } => if text.len() > 0 {
+            return SlcmdPreferredModelOut { useDefault: false, model: text.clone() }
+        },
+        _ => {}
+    }
+    SlcmdPreferredModelOut { useDefault: true, model: "" }
+}
+
+pub fn slcmd_model_cold_reply(model: std.json.Value) -> str {
+    let first = slcmd_model_line(model)
+    let second = slcmd_runtime_required("Listing enabled models and switching to one")
+    "${first}\n\n${second}"
+}
+
+pub fn slcmd_models_plan(failed: bool, models: std.json.Value) -> SlcmdModelsPlanOut {
+    if failed {
+        return SlcmdModelsPlanOut {
+            ok: false,
+            reply: SLCMD_MODEL_UNAVAILABLE.clone(),
+            models: slcmd_list_value([]),
+        }
+    }
+    let usable = slcmd_usable_models_value(models)
+    if slcmd_list(usable).len() == 0 {
+        return SlcmdModelsPlanOut {
+            ok: false,
+            reply: SLCMD_MODELS_NONE.clone(),
+            models: usable,
+        }
+    }
+    SlcmdModelsPlanOut { ok: true, reply: "", models: usable }
+}
+
+pub fn slcmd_active_model(session_id: std.json.Value, session: std.json.Value, model_override: std.json.Value) -> SlcmdActiveModelOut {
+    if json_truthy(session_id) && session.is_object() {
+        let model_value = slcmd_field(session, "model")
+        if json_truthy(model_value) {
+            return SlcmdActiveModelOut { source: "session", model: slcmd_model_ref_from_value(model_value) }
+        }
+    }
+    let preferred = slcmd_preferred_model(model_override)
+    if !preferred.useDefault {
+        return SlcmdActiveModelOut { source: "override", model: preferred.model }
+    }
+    SlcmdActiveModelOut { source: "default", model: "" }
+}
+
+pub fn slcmd_model_view(models_value: std.json.Value, args: str, current: std.json.Value) -> SlcmdModelViewOut {
+    let items = slcmd_list(models_value)
+    let summaries: Vec<ModelSummaryIn> = []
+    for i in 0..items.len() { summaries.push(slcmd_model_summary_in(items[i].clone())) }
+    if args.len() == 0 {
+        let current_option: Option<str> = match current.clone() {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        }
+        let list = format_model_list_value(ModelListInput { models: summaries, current: current_option, limit: .None })
+        let reply = "${slcmd_model_line(current)}\n\n${list}"
+        return SlcmdModelViewOut { action: "reply", ref: "", reply }
+    }
+    let cleaned = clean_arg(args)
+    let parsed = match slcmd_parse_model_ref(cleaned) {
+        .Some(value) => value,
+        .None => return SlcmdModelViewOut { action: "reply", ref: "", reply: SLCMD_MODEL_BAD_REF.clone() },
+    }
+    let found = for i in 0..summaries.len() {
+        if summaries[i].providerID == parsed.providerID && summaries[i].id == parsed.id {
+            break true
+        }
+    } else { false }
+    if found {
+        let reference = slcmd_model_ref_json(parsed)
+        let reply = "🧠 This conversation now uses `${cleaned}`."
+        return SlcmdModelViewOut { action: "switch", ref: reference, reply }
+    }
+    let before_hash: str = for i in 0..cleaned.len() {
+        if cleaned.byte(i) == '#' { break cleaned[0..i].clone() }
+    } else { cleaned.clone() }
+    let suggestions = model_suggestions_value(SuggestionsInput {
+        models: summaries,
+        ref_text: before_hash,
+        limit: .None,
+    })
+    let first = "⚠️ `${cleaned}` is not an enabled chat model here."
+    let second: str = if suggestions.len() > 0 {
+        let rendered: Vec<str> = []
+        for i in 0..suggestions.len() { rendered.push("`${suggestions[i]}`") }
+        "Did you mean ${std.text.join(rendered, ", ")}?"
+    } else {
+        "Run `!model` to list available models."
+    }
+    SlcmdModelViewOut { action: "reply", ref: "", reply: "${first}\n${second}" }
+}
+
+// ---------------------------------------------------------------------------
+// Sessions command plans
+
+pub fn slcmd_sessions_gate(warm: bool, args: str) -> SlcmdActionReplyOut {
+    if !warm {
+        let action = if args.len() > 0 { "Inspecting another session" } else { "Listing sessions" }
+        return SlcmdActionReplyOut { action: "reply", reply: slcmd_runtime_required(action) }
+    }
+    SlcmdActionReplyOut { action: "proceed", reply: "" }
+}
+
+pub fn slcmd_session_target(
+    arg: str,
+    choice_kind: str,
+    choice_index: f64,
+    choice_message: str,
+    sessions_value: std.json.Value,
+) -> SlcmdSessionTargetJson {
+    let sessions = slcmd_list(sessions_value)
+    if choice_kind == "session" {
+        if choice_index >= 0.0 {
+            let index = choice_index.to_u64()
+            if index < sessions.len() {
+                return SlcmdSessionTargetJson {
+                    action: "listed",
+                    arg: arg.clone(),
+                    targetID: slcmd_str_field(sessions[index].clone(), "id"),
+                    lookupID: "",
+                    reply: "",
+                }
+            }
+        }
+    }
+    let starts_ses = arg.starts_with("ses_")
+    if arg.len() == 0 || slcmd_all_digits(arg) {
+        let reply: str = if choice_kind == "error" && !starts_ses {
+            choice_message.clone()
+        } else {
+            "No session matches `${arg}` in /workspace.".clone()
+        }
+        return SlcmdSessionTargetJson {
+            action: "reply",
+            arg: arg.clone(),
+            targetID: "",
+            lookupID: "",
+            reply,
+        }
+    }
+    let match_index: i64 = -1
+    let match_count: u64 = 0
+    for i in 0..sessions.len() {
+        let id = slcmd_str_field(sessions[i].clone(), "id")
+        if id.starts_with(arg) {
+            if match_count == 0 { match_index = i.to_i64() }
+            match_count += 1
+        }
+    }
+    if match_count == 1 && match_index >= 0 {
+        return SlcmdSessionTargetJson {
+            action: "listed",
+            arg: arg.clone(),
+            targetID: slcmd_str_field(sessions[match_index.to_u64()].clone(), "id"),
+            lookupID: "",
+            reply: "",
+        }
+    }
+    if match_count > 0 || !starts_ses {
+        let reply: str = if choice_kind == "error" && !starts_ses {
+            choice_message.clone()
+        } else {
+            "No session matches `${arg}` in /workspace.".clone()
+        }
+        return SlcmdSessionTargetJson {
+            action: "reply",
+            arg: arg.clone(),
+            targetID: "",
+            lookupID: "",
+            reply,
+        }
+    }
+    SlcmdSessionTargetJson {
+        action: "exact",
+        arg: arg.clone(),
+        targetID: "",
+        lookupID: arg.clone(),
+        reply: "",
+    }
+}
+
+pub fn slcmd_session_recheck(arg: str, target_id: str, session: std.json.Value) -> SlcmdSessionRecheckJson {
+    let matches = session.is_object() && json_truthy(session) &&
+        slcmd_str_field(session, "id") == target_id.clone() &&
+        slcmd_current_directory_session(session)
+    if !matches {
+        return SlcmdSessionRecheckJson {
+            ok: false,
+            selectedID: "",
+            reply: "No session matches `${arg}` in /workspace.",
+        }
+    }
+    let title = slcmd_opt_str_field(session, "title")
+    let title_part: str = match title {
+        .Some(text) => if text.len() > 0 { " — *${mrkdwn_escape(text)}*" } else { "" },
+        .None => "",
+    }
+    SlcmdSessionRecheckJson {
+        ok: true,
+        selectedID: target_id.clone(),
+        reply: "🔗 This conversation now continues `${target_id}`${title_part}.",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status lines
+
+pub fn slcmd_slack_date(at: f64) -> str fails { std.Malformed } {
+    let seconds = std.f64.floor(at / 1000.0)
+    if std.f64.abs(at) > WORKSPACE_REVIEW_SUMMARY_MAX_INSTANT { fail std.Malformed { at: 0 } }
+    let iso = review_summary_instant_number(std.f64.trunc(at))
+    "<!date^${js_number_to_string(seconds)}^{date_short} {time}|${iso}>"
+}
+
+pub fn slcmd_slack_time(at: f64) -> str fails { std.Malformed } {
+    let seconds = std.f64.floor(at / 1000.0)
+    if std.f64.abs(at) > WORKSPACE_REVIEW_SUMMARY_MAX_INSTANT { fail std.Malformed { at: 0 } }
+    let iso = review_summary_instant_number(std.f64.trunc(at))
+    "<!date^${js_number_to_string(seconds)}^{time}|${iso}>"
+}
+
+priv fn slcmd_workspace_line(state: std.json.Value) -> str {
+    if !slcmd_has_field(state, "workspaceRepository") { return SLCMD_WORKSPACE_GENERAL.clone() }
+    let value = slcmd_field(state, "workspaceRepository")
+    let encoded = std.json.encode<std.json.Value>(value)
+    let cursor = std.json.Cursor.new(std.bytes.of_str(encoded))
+    match workspace_repository_parse_binding_cursor(cursor) {
+        .Some(binding) => "Registered root (${binding.status}): ${mrkdwn_escape(binding.repository)}",
+        .None => SLCMD_WORKSPACE_ROOT_UNAVAILABLE.clone(),
+    }
+}
+
+priv fn slcmd_short_commit(value: std.json.Value) -> Option<str> {
+    let raw = short_commit_value(value)
+    if raw.len() < 2 || raw.byte(0) != '"' { return .None }
+    try { .Some(std.json.decode<str>(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn slcmd_checkpoint_failure_line(prefix: str, failure: std.json.Value) -> Option<str> fails { std.Malformed } {
+    let display_json = checkpoint_failure_display_value(failure)
+    if display_json == "null" { return .None }
+    let display = match read_json(std.bytes.of_str(display_json)) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let phase = slcmd_str_or_undefined(slcmd_field(display, "phase"))
+    let reason = slcmd_str_or_undefined(slcmd_field(display, "reason"))
+    let at = slcmd_number_field_or(display, "at", 0.0)
+    .Some("${prefix}${phase} ${reason} · ${slcmd_slack_date(at)?}")
+}
+
+priv fn slcmd_source_context_lines(state: std.json.Value) -> Vec<str> fails { std.Malformed } {
+    let lines: Vec<str> = []
+    let failure_value = slcmd_field(state, "sourceRestoreFailure")
+    let blocked_json = if json_truthy(failure_value) {
+        source_restore_failure_display_value(failure_value)
+    } else {
+        "null"
+    }
+    let blocked: Option<std.json.Value> = .None
+    if blocked_json != "null" {
+        match read_json(std.bytes.of_str(blocked_json)) {
+            .Some(value) => blocked = .Some(value),
+            .None => {}
+        }
+    }
+    match blocked {
+        .Some(display) => {
+            let label = slcmd_str_or_undefined(slcmd_field(display, "label"))
+            let next_step = slcmd_str_or_undefined(slcmd_field(display, "nextStep"))
+            let line = "${WSC_RECOVERY_TERM} blocked: ${label} Next: ${next_step}"
+            match slcmd_field(display, "detail") {
+                .Str { value: detail } => if detail.len() > 0 { line.push(" (${detail})") },
+                _ => {}
+            }
+            lines.push(line)
+        },
+        .None => {
+            if json_truthy(slcmd_field(state, "sourceCheckpoint")) {
+                let checkpoint = slcmd_field(state, "sourceCheckpoint")
+                let captured = slcmd_number_field_or(checkpoint, "capturedAt", 0.0)
+                let base_value = slcmd_field(checkpoint, "base")
+                let base = match slcmd_short_commit(base_value) {
+                    .Some(short) => short,
+                    .None => "unknown",
+                }
+                lines.push("Verified source checkpoint: ${slcmd_slack_date(captured)?} · base ${base}")
+            } else if json_truthy(slcmd_field(state, "checkpointPending")) {
+                lines.push("Source checkpoint: capturing…")
+            }
+        }
+    }
+    match slcmd_checkpoint_failure_line("Latest source capture: ", slcmd_field(state, "sourceCheckpointFailure"))? {
+        .Some(line) => lines.push(line),
+        .None => {}
+    }
+    match slcmd_checkpoint_failure_line("Full checkpoint failure: ", slcmd_field(state, "workspaceCheckpointFailure"))? {
+        .Some(line) => lines.push(line),
+        .None => {}
+    }
+    lines
+}

@@ -3,7 +3,7 @@ import type { Env } from "./env"
 import { admitSlackActor } from "./slack-actor"
 import { fetchChannelMembers } from "./slack-auth"
 import type { SlackPolicy } from "./slack-policy"
-import { backend } from "./blood/backend"
+import { slackAccessBackend as backend } from "./blood/api-slack-access"
 import { workspaceAction, workspaceDirectory } from "./workspace-team-store"
 
 export type ActorEnv = Pick<Env, "SLACK_TEAM_ID" | "SLACK_ALLOWED_USERS" | "SLACK_ALLOWED_CHANNELS" | "SLACK_BOT_TOKEN"> & Partial<Pick<Env, "SETTINGS">>

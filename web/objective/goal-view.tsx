@@ -2,7 +2,7 @@ import { useState } from "react"
 import { Button, Field, FieldDescription, FieldLabel, Input, Status, Textarea } from "@aboiteau/ui"
 import { objectivePath } from "../../src/objective-link"
 import type { ObjectiveRevision } from "../../src/objective-record"
-import { WORK_ORDER_DETAIL_LIMIT, WORK_ORDER_GOAL_LIMIT } from "../../src/work-order"
+import { WORK_ORDER_DETAIL_LIMIT, WORK_ORDER_GOAL_LIMIT } from "../../src/work-order-contract"
 import { workOrderFields } from "../workspace/work-order-fields"
 import type { Draft, Goal } from "./goal-data"
 

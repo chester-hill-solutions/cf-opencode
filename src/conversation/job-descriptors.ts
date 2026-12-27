@@ -46,7 +46,7 @@ interface ConversationJobIntent {
 }
 
 type JobDescriptor<K extends ConversationJobKind = ConversationJobKind> = {
-  [P in K]: { readonly id: P; readonly fn: JobFunctionByKind[P] }
+  [P in ConversationJobKind]: { readonly id: P; readonly fn: JobFunctionByKind[P] }
 }[K]
 
 // Preserve the original shared descriptor identity and ordinary object lookup.

@@ -3,7 +3,7 @@ import {
   Alert, AlertDescription, Button, Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
   LinkButton, Logo, Message, MessageScroller, Status, Typography, type MessageScrollerHandle,
 } from "@aboiteau/ui"
-import { workProgressLabel } from "../../src/work-progress"
+import { workProgressLabel } from "../shared/contracts/work-progress"
 import { useChatQuestions } from "./questions"
 import { WorkComposer } from "../workspace/work-composer"
 import { dateTime, type ListedTurn } from "../workspace/work-data"

@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
-import { backend } from "./blood/backend"
+import { workspaceCheckStreamBackend as backend } from "./blood/api-workspace-check-stream"
 import {
   WorkspaceCheckGraph, WorkspaceCheckSnapshotError,
   type VerifiedWorkspaceCheckSnapshot,

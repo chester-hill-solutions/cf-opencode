@@ -1,0 +1,607 @@
+namespace aboiteau.backend
+
+pub fn slack_workspace_discard_reply_value(
+    outcome: str,
+    prior_present: bool,
+    profile_retention: Option<str>,
+) -> SlackTextOut {
+    if outcome == "identity_invalid" {
+        return SlackTextOut { ok: true, error: "", value: SLACK_DISCARD_IDENTITY_INVALID.clone() }
+    }
+    if outcome == "prior_unavailable" {
+        return SlackTextOut { ok: true, error: "", value: SLACK_DISCARD_PRIOR_UNAVAILABLE.clone() }
+    }
+    if outcome == "prior_complete" {
+        return SlackTextOut { ok: true, error: "", value: SLACK_DISCARD_PRIOR_COMPLETE.clone() }
+    }
+    if outcome == "pending_unavailable" {
+        return SlackTextOut { ok: true, error: "", value: SLACK_DISCARD_PENDING_UNAVAILABLE.clone() }
+    }
+    if outcome == "not_confirmed" {
+        let persistent = !prior_present && profile_retention is .Some("persistent")
+        if persistent {
+            return SlackTextOut { ok: true, error: "", value: SLACK_DISCARD_NOT_CONFIRMED_PERSISTENT.clone() }
+        }
+        return SlackTextOut { ok: true, error: "", value: SLACK_DISCARD_NOT_CONFIRMED.clone() }
+    }
+    if outcome == "complete" {
+        return SlackTextOut { ok: true, error: "", value: SLACK_DISCARD_COMPLETE.clone() }
+    }
+    if outcome == "pending" {
+        return SlackTextOut { ok: true, error: "", value: SLACK_DISCARD_PENDING.clone() }
+    }
+    SlackTextOut { ok: false, error: "Unknown discard outcome.", value: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Repo command parsing and reply
+
+priv fn sw_parse_repo_selection(
+    repository_source: str,
+    base_branch: str,
+    working_branch: str,
+) -> Option<SlackRepoParseOut> {
+    let repository = match workspace_repository_parse_url(repository_source) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_repository_valid_branch_text(base_branch) { return .None }
+    if !workspace_repository_valid_branch_text(working_branch) { return .None }
+    if std.text.ascii_lower_str(base_branch) == std.text.ascii_lower_str(working_branch) { return .None }
+    .Some(SlackRepoParseOut {
+        kind: "selection",
+        repository,
+        baseBranch: base_branch.clone(),
+        workingBranch: working_branch.clone(),
+        message: "",
+    })
+}
+
+priv fn sw_repo_token_end(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if is_js_whitespace(decoded.c) || decoded.c == 0x3C || decoded.c == 0x3E {
+            break
+        }
+        at += decoded.len
+    }
+    at
+}
+
+priv fn sw_skip_js_whitespace(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if !is_js_whitespace(decoded.c) { break }
+        at += decoded.len
+    }
+    at
+}
+
+pub fn parse_slack_repo_command_value(raw_args: str) -> SlackRepoParseOut {
+    let args = trim_js(decode_slack_command_entities_text(raw_args))
+    if args.len() == 0 || args == "status" {
+        return SlackRepoParseOut {
+            kind: "inspect", repository: "", baseBranch: "", workingBranch: "", message: "",
+        }
+    }
+    let url_end: u64 = 0
+    let repository_source: str = ""
+    if args.byte(0) == '<' {
+        // <https://url|label>
+        if args.len() < 9 || args[0..9].clone() != "<https://" {
+            return SlackRepoParseOut {
+                kind: "usage", repository: "", baseBranch: "", workingBranch: "",
+                message: SLACK_REPO_USAGE.clone(),
+            }
+        }
+        let close: i64 = -1
+        for i in 1..args.len() {
+            if args.byte(i) == '>' {
+                close = i.to_i64()
+                break
+            }
+        }
+        if close < 0 {
+            return SlackRepoParseOut {
+                kind: "usage", repository: "", baseBranch: "", workingBranch: "",
+                message: SLACK_REPO_USAGE.clone(),
+            }
+        }
+        let inner_end = close.to_u64()
+        let inner = args[1..inner_end].clone()
+        let pipe: i64 = -1
+        for i in 0..inner.len() {
+            if inner.byte(i) == '|' {
+                pipe = i.to_i64()
+                break
+            }
+        }
+        let url_part: str = if pipe >= 0 { inner[0..pipe.to_u64()].clone() } else { inner.clone() }
+        if pipe >= 0 {
+            let label = inner[pipe.to_u64() + 1..inner.len()].clone()
+            if utf16_length(label) < 1 || utf16_length(label) > 200 {
+                return SlackRepoParseOut {
+                    kind: "usage", repository: "", baseBranch: "", workingBranch: "",
+                    message: SLACK_REPO_USAGE.clone(),
+                }
+            }
+            for c in label.chars() {
+                if c == 0x3C {
+                    return SlackRepoParseOut {
+                        kind: "usage", repository: "", baseBranch: "", workingBranch: "",
+                        message: SLACK_REPO_USAGE.clone(),
+                    }
+                }
+            }
+        }
+        for c in url_part.chars() {
+            if is_js_whitespace(c) || c == 0x3C || c == 0x3E || c == 0x7C {
+                return SlackRepoParseOut {
+                    kind: "usage", repository: "", baseBranch: "", workingBranch: "",
+                    message: SLACK_REPO_USAGE.clone(),
+                }
+            }
+        }
+        if url_part.len() <= 8 || url_part[0..8].clone() != "https://" {
+            return SlackRepoParseOut {
+                kind: "usage", repository: "", baseBranch: "", workingBranch: "",
+                message: SLACK_REPO_USAGE.clone(),
+            }
+        }
+        repository_source = url_part
+        url_end = inner_end + 1
+    } else {
+        if args.len() < 8 || args[0..8].clone() != "https://" {
+            return SlackRepoParseOut {
+                kind: "usage", repository: "", baseBranch: "", workingBranch: "",
+                message: SLACK_REPO_USAGE.clone(),
+            }
+        }
+        let end = sw_repo_token_end(args, 0)
+        if end <= 8 {
+            return SlackRepoParseOut {
+                kind: "usage", repository: "", baseBranch: "", workingBranch: "",
+                message: SLACK_REPO_USAGE.clone(),
+            }
+        }
+        repository_source = args[0..end].clone()
+        url_end = end
+    }
+    let after_url = sw_skip_js_whitespace(args, url_end)
+    if after_url == url_end || after_url >= args.len() {
+        return SlackRepoParseOut {
+            kind: "usage", repository: "", baseBranch: "", workingBranch: "",
+            message: SLACK_REPO_USAGE.clone(),
+        }
+    }
+    let base_end = sw_repo_token_end(args, after_url)
+    if base_end == after_url {
+        return SlackRepoParseOut {
+            kind: "usage", repository: "", baseBranch: "", workingBranch: "",
+            message: SLACK_REPO_USAGE.clone(),
+        }
+    }
+    let after_base = sw_skip_js_whitespace(args, base_end)
+    if after_base == base_end || after_base >= args.len() {
+        return SlackRepoParseOut {
+            kind: "usage", repository: "", baseBranch: "", workingBranch: "",
+            message: SLACK_REPO_USAGE.clone(),
+        }
+    }
+    let working_end = sw_repo_token_end(args, after_base)
+    if working_end == after_base || working_end != args.len() {
+        return SlackRepoParseOut {
+            kind: "usage", repository: "", baseBranch: "", workingBranch: "",
+            message: SLACK_REPO_USAGE.clone(),
+        }
+    }
+    let base_branch = args[after_url..base_end].clone()
+    let working_branch = args[after_base..working_end].clone()
+    match sw_parse_repo_selection(repository_source, base_branch, working_branch) {
+        .Some(parsed) => parsed,
+        .None => SlackRepoParseOut {
+            kind: "unsupported", repository: "", baseBranch: "", workingBranch: "",
+            message: "${SLACK_REPO_UNSUPPORTED_PREFIX}${SLACK_REPO_USAGE}",
+        },
+    }
+}
+
+priv fn sw_repo_binding_reply(binding: WorkspaceRepositoryBindingOut) -> str {
+    let base_line = "Base: `${mrkdwn_escape(binding.baseBranch)}`; working branch: `${mrkdwn_escape(binding.workingBranch)}`."
+    let tail: str = if binding.status == "pending" {
+        SLACK_REPO_PENDING.clone()
+    } else {
+        let base_commit = match binding.baseCommit {
+            .Some(v) => v,
+            .None => "null",
+        }
+        "${SLACK_REPO_MATERIALIZED_PREFIX}${base_commit}${SLACK_REPO_MATERIALIZED_SUFFIX}"
+    }
+    "Repository: ${binding.repository}\n${base_line}\n${tail}"
+}
+
+pub fn slack_workspace_repo_reply_value(input: SlackRepoReplyDecision) -> str {
+    if input.status == 409.0 {
+        return SLACK_REPO_CONFLICT.clone()
+    }
+    if !input.ok {
+        return SLACK_REPO_UNAVAILABLE.clone()
+    }
+    if !input.hasWorkspaceRepository {
+        return SLACK_REPO_UNVERIFIED.clone()
+    }
+    if input.bindingInvalid {
+        return SLACK_REPO_UNVERIFIED.clone()
+    }
+    let binding = input.binding.clone()
+    if input.selectionPresent {
+        if !input.selectionValid {
+            return SLACK_REPO_UNVERIFIED.clone()
+        }
+        match binding.clone() {
+            .Some(found) => {
+                if found.repository != input.selectionRepository ||
+                    found.baseBranch != input.selectionBaseBranch ||
+                    found.workingBranch != input.selectionWorkingBranch {
+                    return SLACK_REPO_UNVERIFIED.clone()
+                }
+            },
+            .None => { return SLACK_REPO_UNVERIFIED.clone() }
+        }
+    }
+    match binding {
+        .Some(found) => sw_repo_binding_reply(found),
+        .None => SLACK_REPO_UNBOUND.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Check command parsing
+
+priv fn sw_check_base_option_length(args: str) -> Option<u64> {
+    let prefix = "--base"
+    if args.len() < 6 { return .None }
+    for i in 0..6 {
+        if args.byte(i) != prefix.byte(i) { return .None }
+    }
+    if args.len() == 6 { return .Some(6) }
+    let decoded = std.text.decode_char(args, 6)
+    if !is_js_whitespace(decoded.c) { return .None }
+    .Some(sw_skip_js_whitespace(args, 6))
+}
+
+pub fn slack_check_default_argv() -> Vec<str> {
+    let argv: Vec<str> = []
+    argv.push("bun")
+    argv.push("--no-env-file")
+    argv.push("--no-install")
+    argv.push("test")
+    argv
+}
+
+pub fn parse_slack_check_command_value(name: str, raw_args: str) -> SlackCheckParseOut {
+    if name == "checks" {
+        if trim_js(raw_args).len() > 0 {
+            return SlackCheckParseOut {
+                kind: "checks_invalid", argv: [], target: "", message: SLACK_CHECKS_INVALID.clone(),
+            }
+        }
+        return SlackCheckParseOut { kind: "checks", argv: [], target: "", message: "" }
+    }
+    let args = trim_js(decode_slack_command_entities_text(raw_args))
+    let base_length = sw_check_base_option_length(args)
+    let command: str = match base_length {
+        .Some(length) => args[length..args.len()].clone(),
+        .None => args.clone(),
+    }
+    let invalid = SlackCheckParseOut {
+        kind: "check_invalid", argv: [], target: "", message: SLACK_CHECK_INVALID.clone(),
+    }
+    let argv: Vec<str> = if command.len() == 0 {
+        slack_check_default_argv()
+    } else {
+        let bytes = std.bytes.of_str(command)
+        match read_json(bytes) {
+            .Some(_) => {},
+            .None => { return invalid }
+        }
+        match parse_workspace_check_argv_cursor(std.json.Cursor.new(bytes)) {
+            .Some(parsed) => parsed,
+            .None => { return invalid }
+        }
+    }
+    let target = match base_length {
+        .Some(_) => "bound_base",
+        .None => "",
+    }
+    SlackCheckParseOut { kind: "check", argv, target: target.clone(), message: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Publication parsing and replies
+
+/// Route already decoded+trimmed publish args: status, preview, now or explicit.
+pub fn slack_workspace_publish_control_kind_text(raw_args: str) -> str {
+    let args = trim_js(decode_slack_command_entities_text(raw_args))
+    if args == "status" { return "status" }
+    if args.len() == 0 { return "preview" }
+    if args == "now" { return "now" }
+    "explicit"
+}
+
+pub fn safe_github_url_text(value: str) -> Option<str> {
+    let prefix = "https://github.com/"
+    if value.len() <= prefix.len() { return .None }
+    for i in 0..prefix.len() {
+        if value.byte(i) != prefix.byte(i) { return .None }
+    }
+    for c in value.chars() {
+        if is_js_whitespace(c) || c == 0x7C || c == 0x3C || c == 0x3E {
+            // Only characters after the prefix matter; all prefix chars are ASCII
+            // letters, ':', '/' and '.', none of which is refused.
+            return .None
+        }
+    }
+    .Some(value.clone())
+}
+
+pub fn publication_field(value: Option<std.json.Value>, key: str) -> str {
+    match value {
+        .Some(found) => match sw_string_field(found, key) {
+            .Some(text) => mrkdwn_escape(text),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn sw_failed_evidence_line(request_id: Option<str>) -> str {
+    match request_id {
+        .Some(id) => if is_publication_uuid(id) {
+            "${SLACK_EVIDENCE_FAILED_PREFIX} Use `!publish retry ${id}` to deliver it."
+        } else {
+            SLACK_EVIDENCE_FAILED_PREFIX.clone()
+        },
+        .None => SLACK_EVIDENCE_FAILED_PREFIX.clone(),
+    }
+}
+
+priv fn sw_delivered_evidence_line(pull_url: Option<str>, comment_url: Option<str>) -> str {
+    let url = match comment_url {
+        .Some(text) => match safe_github_url_text(text) {
+            .Some(safe) => safe,
+            .None => { return "" }
+        },
+        .None => { return "" }
+    }
+    let diff_text: str = match pull_url {
+        .Some(text) => match safe_github_url_text(text) {
+            .Some(diff) => " Diff: <${mrkdwn_escape(diff)}/files|Files changed>.",
+            .None => ""
+        },
+        .None => ""
+    }
+    "\nReview evidence: <${mrkdwn_escape(url)}|GitHub evidence>.${diff_text}"
+}
+
+priv fn sw_evidence_line(
+    pull_url: Option<str>,
+    request_id: Option<str>,
+    evidence: Option<std.json.Value>,
+) -> str {
+    let evidence_value = match evidence {
+        .Some(v) => v,
+        .None => { return "" }
+    }
+    let state: Option<str> = match sw_string_field(evidence_value, "state") {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let state_text = match state {
+        .Some(v) => v,
+        .None => { return "" }
+    }
+    if state_text == "delivered" {
+        let comment_url = sw_string_field(evidence_value, "commentURL")
+        return sw_delivered_evidence_line(pull_url, comment_url)
+    }
+    if state_text == "failed" { return sw_failed_evidence_line(request_id) }
+    if state_text == "pending" { return SLACK_EVIDENCE_PENDING.clone() }
+    ""
+}
+
+pub fn publication_refusal_reply(body: std.json.Value) -> str {
+    let reason = match sw_string_field(body, "error") {
+        .Some(text) => text,
+        .None => SLACK_PUBLICATION_REFUSED_FALLBACK.clone(),
+    }
+    let code = sw_string_field(body, "code")
+    let request_id = sw_string_field(body, "requestID")
+    if code == .Some("WORKSPACE_PUBLICATION_PENDING") {
+        match request_id {
+            .Some(id) => if is_publication_uuid(id) {
+                return "${reason} Use `!publish retry ${id}`."
+            },
+            .None => {}
+        }
+    }
+    "${reason} ${SLACK_PUBLISH_USAGE}"
+}
+
+pub fn describe_publication_reply_value(response_ok: bool, body: std.json.Value) -> str {
+    if !response_ok { return publication_refusal_reply(body) }
+    let publication = sw_get(body, "publication")
+    let pull: Option<std.json.Value> = match publication {
+        .Some(found) => sw_get(found, "pullRequest"),
+        .None => .None,
+    }
+    let pull_value = match pull {
+        .Some(v) => v,
+        .None => { return SLACK_PUBLISH_PR_UNVERIFIED.clone() }
+    }
+    let url = match sw_string_field(pull_value, "url") {
+        .Some(v) => v,
+        .None => { return SLACK_PUBLISH_PR_UNVERIFIED.clone() }
+    }
+    let number = match sw_number_field(pull_value, "number") {
+        .Some(v) => v,
+        .None => { return SLACK_PUBLISH_PR_UNVERIFIED.clone() }
+    }
+    let branch = publication_field(publication, "branch")
+    let commit = publication_field(publication, "commit")
+    let request_id: Option<str> = match publication {
+        .Some(found) => sw_string_field(found, "requestID"),
+        .None => .None,
+    }
+    let label = match sw_bool_field(pull_value, "draft") {
+        .Some(true) => "Draft pull request",
+        _ => "Pull request",
+    }
+    let evidence = sw_evidence_line(.Some(url.clone()), request_id, sw_get(body, "evidence"))
+    let number_text = js_number_to_string(number)
+    "${label} #${number_text}: ${url}\nBranch `${branch}`, commit `${commit}`. Check results are available separately.${evidence}"
+}
+
+pub fn slack_workspace_publish_status_reply_value(status_ok: bool, body: std.json.Value) -> str {
+    if !status_ok { return SLACK_PUBLISH_STATUS_UNAVAILABLE.clone() }
+    let pending = sw_get(body, "pending")
+    let pending_id: Option<str> = match pending {
+        .Some(found) => sw_string_field(found, "requestID"),
+        .None => .None,
+    }
+    match pending_id {
+        .Some(id) => if is_publication_uuid(id) {
+            return "Publication is pending. Use `!publish retry ${id}` to resume it."
+        },
+        .None => {}
+    }
+    let publication = sw_get(body, "publication") ?? std.json.Value.Null
+    if json_truthy(publication) {
+        return describe_publication_reply_value(true, body)
+    }
+    SLACK_PUBLISH_NO_RETAINED.clone()
+}
+
+pub fn slack_workspace_publish_now_reply_value(input: SlackPublishNowInput) -> str {
+    if !input.available { return SLACK_PUBLISH_UNAVAILABLE.clone() }
+    if !input.callOk { return SLACK_PUBLISH_UNCONFIRMED.clone() }
+    describe_publication_reply_value(input.responseOk, input.body)
+}
+
+// ---------------------------------------------------------------------------
+// Publication argument parsing
+
+priv fn sw_ws_at(text: str, at: u64) -> bool {
+    if at >= text.len() { return false }
+    let decoded = std.text.decode_char(text, at)
+    is_js_whitespace(decoded.c)
+}
+
+priv fn sw_next_token(text: str, start: u64) -> (str, u64) {
+    let end = start
+    while end < text.len() {
+        if sw_ws_at(text, end) { break }
+        let decoded = std.text.decode_char(text, end)
+        end += decoded.len
+    }
+    (text[start..end].clone(), end)
+}
+
+pub fn parse_slack_publication_value(raw_args: str) -> SlackPublicationParseEnvelope {
+    let args = trim_js(decode_slack_command_entities_text(raw_args))
+    let empty_value = SlackPublicationValueOut { requestID: .None, revision: .None, title: .None }
+    let invalid = SlackPublicationParseEnvelope {
+        ok: false, error: SLACK_PUBLISH_USAGE.clone(), value: empty_value,
+    }
+    if args.len() >= 5 && args[0..5].clone() == "retry" {
+        if sw_ws_at(args, 5) {
+            let token_start = sw_skip_js_whitespace(args, 5)
+            if token_start > 5 && token_start < args.len() {
+                let token_end = sw_next_token(args, token_start)
+                if token_end.1 == args.len() {
+                    if is_publication_uuid(token_end.0) {
+                        return SlackPublicationParseEnvelope {
+                            ok: true,
+                            error: "",
+                            value: SlackPublicationValueOut {
+                                requestID: .Some(token_end.0),
+                                revision: .None,
+                                title: .None,
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Five non-whitespace tokens, then an optional title (1..200 UTF-16 units).
+    let tokens: Vec<str> = []
+    let at: u64 = 0
+    for index in 0..5 {
+        if at >= args.len() || sw_ws_at(args, at) { return invalid }
+        let token = sw_next_token(args, at)
+        if token.0.len() == 0 { return invalid }
+        tokens.push(token.0)
+        at = token.1
+        if index < 4 {
+            if !sw_ws_at(args, at) { return invalid }
+            at = sw_skip_js_whitespace(args, at)
+        }
+    }
+    let title_value: Option<str> = .None
+    if at < args.len() {
+        if !sw_ws_at(args, at) { return invalid }
+        let ws_start = at
+        let ws_end = sw_skip_js_whitespace(args, ws_start)
+        if ws_end == ws_start { return invalid }
+        let content_len = args.len() - ws_end
+        if content_len == 0 {
+            // Only whitespace remains: JS regex needs at least one whitespace for
+            // \\s+ and one character for the title, and greedily leaves one unit.
+            let total = args.len() - ws_start
+            if total < 2 { return invalid }
+            title_value = .Some(args[args.len() - 1..args.len()].clone())
+        } else {
+            let title = args[ws_end..args.len()].clone()
+            if utf16_length(title) < 1 || utf16_length(title) > 200 { return invalid }
+            title_value = .Some(title)
+        }
+    }
+    let binding_id = tokens[0].clone()
+    let base = tokens[1].clone()
+    let commit = tokens[2].clone()
+    let tree = tokens[3].clone()
+    let remote = tokens[4].clone()
+    let remote_json = if remote == "none" {
+        "null"
+    } else {
+        std.json.encode<str>(remote)
+    }
+    let revision_json = "{\"bindingID\":${std.json.encode<str>(binding_id)},\"base\":${std.json.encode<str>(base)},\"commit\":${std.json.encode<str>(commit)},\"tree\":${std.json.encode<str>(tree)},\"remoteHead\":${remote_json}}"
+    let revision_value = match read_json(std.bytes.of_str(revision_json)) {
+        .Some(v) => v,
+        .None => { return invalid }
+    }
+    let revision = parse_workspace_revision_value(revision_value)
+    if !revision.ok { return invalid }
+    SlackPublicationParseEnvelope {
+        ok: true,
+        error: "",
+        value: SlackPublicationValueOut {
+            requestID: .None,
+            revision: .Some(PublicationRevisionOut {
+                bindingID: revision.bindingID,
+                base: revision.base,
+                commit: revision.commit,
+                tree: revision.tree,
+                remoteHead: revision.remoteHead,
+            }),
+            title: title_value,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Publish preview

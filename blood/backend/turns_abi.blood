@@ -1,0 +1,479 @@
+namespace aboiteau.backend
+
+priv fn turns_parse_object(input: [u8]) -> Option<std.json.Value> {
+    match read_json(input) {
+        .Some(value) => if value.is_object() { .Some(value) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn turns_required_string_ok(document: std.json.Value, key: str) -> bool {
+    match json_get(document, key) {
+        .Some(value) => match value {
+            .Str { .. } => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn turns_optional_string(document: std.json.Value, key: str) -> (bool, Option<str>) {
+    match json_get(document, key) {
+        .Some(value) => match value {
+            .Null => (true, .None),
+            .Str { value } => (true, .Some(value)),
+            _ => (false, .None),
+        },
+        .None => (true, .None),
+    }
+}
+
+priv fn turns_optional_number(document: std.json.Value, key: str) -> (bool, Option<f64>) {
+    match json_get(document, key) {
+        .Some(value) => match value {
+            .Null => (true, .None),
+            .Number { value } => match number_as_f64(value) {
+                .Some(number) => (true, .Some(number)),
+                .None => (false, .None),
+            },
+            _ => (false, .None),
+        },
+        .None => (true, .None),
+    }
+}
+
+priv fn turns_optional_bool(document: std.json.Value, key: str) -> (bool, Option<bool>) {
+    match json_get(document, key) {
+        .Some(value) => match value {
+            .Null => (true, .None),
+            .Bool { value } => (true, .Some(value)),
+            _ => (false, .None),
+        },
+        .None => (true, .None),
+    }
+}
+
+priv fn turns_write_value(value: std.json.Value, mut out: [u8]) -> i32 {
+    write_text(std.json.encode<std.json.Value>(value), mut out)
+}
+
+priv fn turns_optional_value(value: Option<std.json.Value>) -> std.json.Value {
+    match value {
+        .Some(found) => found.clone(),
+        .None => .Null,
+    }
+}
+
+@export("turn_retention_count")
+pub fn wasm_turn_retention_count() -> f64 { TURN_RETENTION_COUNT.to_f64() }
+
+@export("turn_retention_ms")
+pub fn wasm_turn_retention_ms() -> f64 { TURN_RETENTION_MS }
+
+@export("turn_key_window_ms")
+pub fn wasm_turn_key_window_ms() -> f64 { TURN_KEY_WINDOW_MS }
+
+@export("turn_key_limit")
+pub fn wasm_turn_key_limit() -> f64 { TURN_KEY_LIMIT.to_f64() }
+
+@export("terminal_turn_states")
+pub fn wasm_terminal_turn_states(mut out: [u8]) -> i32 {
+    let values: Vec<str> = []
+    for item in TERMINAL_TURN_STATES {
+        values.push(item.clone())
+    }
+    write_text(std.json.encode<Vec<str>>(values), mut out)
+}
+
+@export("is_terminal_turn")
+pub fn wasm_is_terminal_turn(input: [u8]) -> bool {
+    match json_string_value(input) {
+        .Some(state) => is_terminal_turn(state),
+        .None => false,
+    }
+}
+
+@export("has_verified_stop")
+pub fn wasm_has_verified_stop(input: [u8]) -> bool {
+    match read_json(input) {
+        .Some(turn) => has_verified_stop(turn),
+        .None => false,
+    }
+}
+
+@export("turn_digest_body")
+pub fn wasm_turn_digest_body(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "text") ||
+        !turns_required_string_ok(document, "delivery") {
+        return -2
+    }
+    write_text(turn_digest_body(document), mut out)
+}
+
+@export("new_turn")
+pub fn wasm_new_turn(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "id") ||
+        !turns_required_string_ok(document, "delivery") ||
+        !turns_required_string_ok(document, "digest") ||
+        !turns_required_string_ok(document, "state") {
+        return -2
+    }
+    turns_write_value(new_turn(document), mut out)
+}
+
+@export("retain_turns")
+pub fn wasm_retain_turns(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let (now_valid, now_value) = turns_optional_number(document, "now")
+    if !now_valid { return -2 }
+    let now: f64 = match now_value { .Some(v) => v, .None => 0.0 }
+    turns_write_value(turns_retained_value(retain_turns(state, now)), mut out)
+}
+
+@export("public_turn")
+pub fn wasm_public_turn(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let turn = match json_get(document, "turn") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let options: std.json.Value = match json_get(document, "options") {
+        .Some(value) => match value {
+            .Null => turns_empty_object(),
+            .Object { .. } => value,
+            _ => { return -2 }
+        },
+        .None => turns_empty_object(),
+    }
+    turns_write_value(public_turn(turn, options), mut out)
+}
+
+@export("waiting_key")
+pub fn wasm_waiting_key(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "key") {
+        return -2
+    }
+    let key: str = match turns_string(document, "key") { .Some(v) => v, .None => "" }
+    let (limit_valid, limit_value) = turns_optional_number(document, "limit")
+    if !limit_valid { return -2 }
+    let limit: f64 = match limit_value {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let (digest_valid, digest_value) = turns_optional_string(document, "digest")
+    if !digest_valid { return -2 }
+    let outcome = waiting_key(state, key, limit, digest_value)
+    turns_write_value(turns_optional_value(outcome), mut out)
+}
+
+@export("admit_turn")
+pub fn wasm_admit_turn(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let turn = match json_get(document, "turn") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let (key_valid, key_value) = turns_optional_string(document, "key")
+    if !key_valid { return -2 }
+    let (active_valid, active_value) = turns_optional_bool(document, "active")
+    if !active_valid { return -2 }
+    let active: bool = match active_value { .Some(v) => v, .None => false }
+    let (now_valid, now_value) = turns_optional_number(document, "now")
+    if !now_valid { return -2 }
+    let now: f64 = match now_value { .Some(v) => v, .None => 0.0 }
+    let outcome = admit_turn(state, turn, key_value, active, now)
+    turns_write_value(turns_admit_value(outcome), mut out)
+}
+
+@export("is_fresh_turn_state")
+pub fn wasm_is_fresh_turn_state(input: [u8]) -> bool {
+    match read_json(input) {
+        .Some(state) => is_fresh_turn_state(state),
+        .None => false,
+    }
+}
+
+@export("existing_turn_key")
+pub fn wasm_existing_turn_key(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "key") ||
+        !turns_required_string_ok(document, "digest") {
+        return -2
+    }
+    let key: str = match turns_string(document, "key") { .Some(v) => v, .None => "" }
+    let digest: str = match turns_string(document, "digest") { .Some(v) => v, .None => "" }
+    let (now_valid, now_value) = turns_optional_number(document, "now")
+    if !now_valid { return -2 }
+    let now: f64 = match now_value { .Some(v) => v, .None => 0.0 }
+    let outcome = existing_turn_key(state, key, .Some(digest), now)
+    turns_write_value(turns_optional_value(outcome), mut out)
+}
+
+@export("reconcile_lost_queue_turn")
+pub fn wasm_reconcile_lost_queue_turn(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let turn = match json_get(document, "turn") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    turns_write_value(reconcile_lost_queue_turn(state, turn), mut out)
+}
+
+@export("abandoned_turn")
+pub fn wasm_abandoned_turn(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "id") {
+        return -2
+    }
+    let id: str = match turns_string(document, "id") { .Some(v) => v, .None => "" }
+    let (key_valid, key_value) = turns_optional_string(document, "key")
+    if !key_valid { return -2 }
+    turns_write_value(turns_optional_value(abandoned_turn(state, id, key_value)), mut out)
+}
+
+@export("transitioned_turn")
+pub fn wasm_transitioned_turn(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "id") {
+        return -2
+    }
+    let id: str = match turns_string(document, "id") { .Some(v) => v, .None => "" }
+    let patch = match json_get(document, "patch") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let unset = match json_get(document, "unset") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    };
+    match transitioned_turn_unset(state, id, patch, unset) {
+        .Some(moved) => {
+            let result = turns_object_set(turns_empty_object(), "next", moved.next)
+            turns_write_value(turns_object_set(result, "turn", moved.turn), mut out)
+        },
+        .None => turns_write_value(.Null, mut out),
+    }
+}
+
+@export("turn_by_id")
+pub fn wasm_turn_by_id(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "id") {
+        return -2
+    }
+    let id: str = match turns_string(document, "id") { .Some(v) => v, .None => "" }
+    turns_write_value(turns_optional_value(turn_by_id(state, id)), mut out)
+}
+
+@export("claimed_queued_revision")
+pub fn wasm_claimed_queued_revision(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "queueID") {
+        return -2
+    }
+    let queue_id: str = match turns_string(document, "queueID") { .Some(v) => v, .None => "" }
+    match claimed_queued_revision(state, queue_id) {
+        .Some(claimed) => {
+            let result = turns_object_set(turns_empty_object(), "turn", claimed.turn)
+            turns_write_value(turns_object_set(result, "revision", claimed.revision), mut out)
+        },
+        .None => turns_write_value(.Null, mut out),
+    }
+}
+
+@export("blocked_queued_revision")
+pub fn wasm_blocked_queued_revision(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "queueID") ||
+        !turns_required_string_ok(document, "code") {
+        return -2
+    }
+    let queue_id: str = match turns_string(document, "queueID") { .Some(v) => v, .None => "" }
+    let code: str = match turns_string(document, "code") { .Some(v) => v, .None => "" }
+    let (now_valid, now_value) = turns_optional_number(document, "now")
+    if !now_valid { return -2 }
+    let now: f64 = match now_value { .Some(v) => v, .None => 0.0 }
+    turns_write_value(turns_optional_value(blocked_queued_revision(state, queue_id, code, now)), mut out)
+}
+
+@export("cancel_waiting_turns")
+pub fn wasm_cancel_waiting_turns(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let (now_valid, now_value) = turns_optional_number(document, "now")
+    if !now_valid { return -2 }
+    let now: f64 = match now_value { .Some(v) => v, .None => 0.0 }
+    turns_write_value(cancel_waiting_turns(state, now), mut out)
+}
+
+@export("has_interruption_evidence")
+pub fn wasm_has_interruption_evidence(input: [u8]) -> bool {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return false }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => value,
+        .None => { return false }
+    };
+    let turn = match json_get(document, "turn") {
+        .Some(value) => value,
+        .None => { return false }
+    };
+    if !state.is_object() || !turn.is_object() { return false }
+    has_interruption_evidence(state, turn)
+}
+
+@export("dispatch_conversation_turn")
+pub fn wasm_dispatch_conversation_turn(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let reservation = match json_get(document, "reservation") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let (baseline_valid, baseline_value) = turns_optional_string(document, "turnBaseline")
+    if !baseline_valid { return -2 }
+    let (queue_valid, queue_value) = turns_optional_string(document, "queueID")
+    if !queue_valid { return -2 }
+    let (model_valid, model_value) = turns_optional_string(document, "appliedModel")
+    if !model_valid { return -2 }
+    let turn: Option<std.json.Value> = match json_get(document, "turn") {
+        .Some(value) => match value {
+            .Null => .None,
+            .Object { .. } => .Some(value),
+            _ => { return -2 }
+        },
+        .None => .None,
+    }
+    let (now_valid, now_value) = turns_optional_number(document, "now")
+    if !now_valid { return -2 }
+    let now: f64 = match now_value { .Some(v) => v, .None => 0.0 }
+    let result = dispatch_conversation_turn(state, reservation, baseline_value, queue_value, turn, model_value, now)
+    turns_write_value(result, mut out)
+}
+
+@export("turn_list_view")
+pub fn wasm_turn_list_view(input: [u8], now: f64, mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } };
+    if !document.is_object() { return -2 }
+    write_text(turn_list_view_json(document, now), mut out)
+}
+
+@export("turn_list_turns")
+pub fn wasm_turn_list_turns(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } };
+    if !document.is_object() { return -2 }
+    turns_write_value(turn_list_turns_value(document), mut out)
+}
+
+@export("without_queue_entry")
+pub fn wasm_without_queue_entry(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let index: f64 = match turns_number(document, "index") {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    turns_write_value(without_queue_entry(state, index), mut out)
+}

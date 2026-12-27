@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 import type { WorkspacePatchRevision } from "./workspace-patch"
 
 export interface WorkspaceRevisionSelection extends WorkspacePatchRevision {

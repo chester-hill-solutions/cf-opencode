@@ -1,5 +1,5 @@
 import type { Env } from "../env"
-import { backend } from "../blood/backend"
+import { harnessFeedbackIntakeBackend as backend } from "../blood/api-harness-feedback-intake"
 import type { HarnessFeedbackIntakeResponsePlanJson } from "../blood/api-harness-feedback-intake"
 import { feedbackRepository } from "../harness-feedback-config"
 import { FEEDBACK_REPORT_BYTES, feedbackReport, type HarnessFeedbackReport } from "../harness-feedback-contract"

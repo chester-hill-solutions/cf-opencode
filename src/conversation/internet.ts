@@ -5,7 +5,7 @@ import { BROWSER_CONTAINER_ENV } from "../browser-mcp"
 import { internetPolicy, type InternetPolicy } from "../internet-policy"
 import type { HarnessSettings } from "../settings"
 import { policyHash, type WorkspaceEgressScope } from "../workspace-egress"
-import { backend } from "../blood/backend"
+import { conversationInternetBackend as backend } from "../blood/api-conversation-internet"
 
 type Container = NonNullable<DurableObjectState["container"]>
 type Binding = Pick<Container, "running" | "inspect">

@@ -1,5 +1,5 @@
 import { automationSource, AUTOMATION_PAGE_SIZE, forgetEmptyLegacySources } from "./automation-index"
-import { backend } from "./blood/backend"
+import { agentAutomationsBackend as backend } from "./blood/api-agent-automations"
 import type { Env } from "./env"
 import { agentKeyPrefix, type AgentRef } from "./tenancy"
 import { conversationStub, settingsDo } from "./worker-routes"

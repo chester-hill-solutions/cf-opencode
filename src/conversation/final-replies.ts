@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { finalReplies as backend } from "../blood/api-final-replies"
 import { sha256Hex } from "../control-auth"
 import type { ConversationEvent } from "../events"
 import type { ConversationStore, ConversationState, SlackTarget } from "../state"

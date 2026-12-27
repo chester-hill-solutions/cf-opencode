@@ -1,3 +1,10 @@
+import { feedbackReport } from "./api-harness-feedback-intake.js"
+import type {
+  WorkspaceCheckCollectorClaimRequest,
+  WorkspaceCheckCollectorClaim,
+  WorkspaceCheckCollectorCompletion,
+  WorkspaceCheckExecution,
+} from "../workspace-check-dispatch.js"
 import { jobDescriptors } from "./api-job-descriptors.js"
 import { checkerBackend } from "./api-snapshot-graph.js"
 import { transactionalEmail } from "./api-auth-email.js"
@@ -7,7 +14,6 @@ import type {
   CompareRetainedJson,
   ComparisonProfileJson,
   DecisionResultJson,
-  FeedbackReportJson,
   ImageModelCheckJson,
   MemoryActionJson,
   MemoryCheckOutJson,
@@ -44,6 +50,7 @@ import {
 } from "./runtime.js"
 
 export const workBackend = {
+  feedbackReport,
   ...checkerBackend,
   workspacePatchMaxBytes(): number {
     return wasm.workspace_patch_max_bytes()
@@ -53,10 +60,7 @@ export const workBackend = {
   },
   parseWorkspacePatchRevision(base: unknown, commit: unknown, tree: unknown): PatchRevisionJson | undefined {
     try {
-      const raw = callText((pointer, length, out, outLength) =>
-        wasm.parse_workspace_patch_revision(pointer, length, out, outLength),
-      jsonForBlood([base, commit, tree]))
-      return JSON.parse(raw) as PatchRevisionJson
+      return callJson([base, commit, tree], wasm.parse_workspace_patch_revision)
     } catch (error) {
       if (error instanceof BloodRefusalError && error.code === -2) return undefined
       throw error
@@ -118,20 +122,16 @@ export const workBackend = {
       pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength))
   },
   parseWorkspaceProfile(value: unknown): WorkspaceProfileParseJson {
-    return JSON.parse(callText((pointer, length, out, outLength) =>
-      wasm.parse_workspace_profile(pointer, length, out, outLength), jsonForBlood(value))) as WorkspaceProfileParseJson
+    return callJson(value, wasm.parse_workspace_profile)
   },
   parseWorkspaceDiscardRecord(value: unknown): WorkspaceDiscardParseJson {
-    return JSON.parse(callText((pointer, length, out, outLength) =>
-      wasm.parse_workspace_discard_record(pointer, length, out, outLength), jsonForBlood(value))) as WorkspaceDiscardParseJson
+    return callJson(value, wasm.parse_workspace_discard_record)
   },
   parseWorkspaceDiscardAlias(value: unknown): WorkspaceDiscardAliasParseJson {
-    return JSON.parse(callText((pointer, length, out, outLength) =>
-      wasm.parse_workspace_discard_alias(pointer, length, out, outLength), jsonForBlood(value))) as WorkspaceDiscardAliasParseJson
+    return callJson(value, wasm.parse_workspace_discard_alias)
   },
   parseWorkspaceControlEvent(value: unknown): WorkspaceControlEventParseJson {
-    return JSON.parse(callText((pointer, length, out, outLength) =>
-      wasm.parse_workspace_control_event(pointer, length, out, outLength), jsonForBlood(value))) as WorkspaceControlEventParseJson
+    return callJson(value, wasm.parse_workspace_control_event)
   },
   workspaceControlEventKey(eventID: string): string | undefined {
     try {
@@ -146,10 +146,6 @@ export const workBackend = {
     const pair = writePair(key, jsonForBlood(value))
     return bool(wasm.is_workspace_lifecycle_metadata(
       pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength))
-  },
-  feedbackReport(value: unknown): FeedbackReportJson {
-    const raw = callText((p, l, o, ol) => wasm.feedback_report(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as FeedbackReportJson
   },
   mrkdwnEscape(text: string): string {
     return callText((p, l, o, ol) => wasm.mrkdwn_escape(p, l, o, ol), text)
@@ -173,12 +169,10 @@ export const workBackend = {
   },
   ...transactionalEmail,
   parseSystemOne(body: unknown): DecisionResultJson {
-    const raw = callText((p, l, o, ol) => wasm.parse_system_one(p, l, o, ol), jsonForBlood(body))
-    return JSON.parse(raw) as DecisionResultJson
+    return callJson(body, wasm.parse_system_one)
   },
   memoryVerdict(result: unknown): MemoryVerdictJson {
-    const raw = callText((p, l, o, ol) => wasm.memory_verdict(p, l, o, ol), jsonForBlood(result))
-    return JSON.parse(raw) as MemoryVerdictJson
+    return callJson(result, wasm.memory_verdict)
   },
   hasMemoryMarker(text: string): boolean {
     const input = writeText(text)
@@ -192,9 +186,7 @@ export const workBackend = {
     return wasm.sniff_image_mime(input.pointer, input.length)
   },
   checkSlackImageModel(selected: unknown, models: unknown): ImageModelCheckJson {
-    const input = jsonForBlood({ selected: selected === undefined ? null : selected, models: models === undefined ? null : models })
-    const raw = callText((p, l, o, ol) => wasm.check_slack_image_model(p, l, o, ol), input)
-    return JSON.parse(raw) as ImageModelCheckJson
+    return callJson({ selected: selected === undefined ? null : selected, models: models === undefined ? null : models }, wasm.check_slack_image_model)
   },
   formatSlackImageModelSuggestions(models: unknown): string {
     return callText((p, l, o, ol) => wasm.format_slack_image_model_suggestions(p, l, o, ol), jsonForBlood(models))
@@ -209,8 +201,7 @@ export const workBackend = {
       out, outLength))
   },
   parseThreadRequest(input: unknown): ThreadRequestJson {
-    const raw = callText((p, l, o, ol) => wasm.parse_thread_request(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as ThreadRequestJson
+    return callJson(input, wasm.parse_thread_request)
   },
   validThreadRow(row: unknown, channel: string, threadTs: string): boolean {
     const input = writeText(jsonForBlood({ row, channel, threadTs }))
@@ -227,13 +218,10 @@ export const workBackend = {
     return isolatedJson(value, local => local.opencode_catalogue_result)
   },
   comparisonProfile(execution: unknown): ComparisonProfileJson {
-    return JSON.parse(callText((p, l, o, ol) => wasm.comparison_profile(p, l, o, ol),
-      jsonForBlood(execution))) as ComparisonProfileJson
+    return callJson(execution, wasm.comparison_profile)
   },
   compareRetainedChecks(rows: unknown, baseCommit: string, head: unknown): CompareRetainedJson {
-    const raw = callText((p, l, o, ol) => wasm.compare_retained_checks(p, l, o, ol),
-      jsonForBlood({ rows, baseCommit, head }))
-    return JSON.parse(raw) as CompareRetainedJson
+    return callJson({ rows, baseCommit, head }, wasm.compare_retained_checks)
   },
   memoryTeamChars(): number {
     return wasm.memory_team_chars()
@@ -256,33 +244,25 @@ export const workBackend = {
     return JSON.parse(raw) as CheckedTextJson
   },
   memoryScopeUser(scope: string, user: string | undefined): ScopeUserJson {
-    const raw = callText((p, l, o, ol) => wasm.memory_scope_user(p, l, o, ol),
-      jsonForBlood({ scope, user: user === undefined ? null : user }))
-    return JSON.parse(raw) as ScopeUserJson
+    return callJson({ scope, user: user === undefined ? null : user }, wasm.memory_scope_user)
   },
   memoryUsage(input: unknown): MemoryUsageOutJson {
-    const raw = callText((p, l, o, ol) => wasm.memory_usage(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as MemoryUsageOutJson
+    return callJson(input, wasm.memory_usage)
   },
   memoryRender(input: unknown): string {
     return callText((p, l, o, ol) => wasm.memory_render(p, l, o, ol), jsonForBlood(input))
   },
   memoryAddCheck(input: unknown): MemoryCheckOutJson {
-    const raw = callText((p, l, o, ol) => wasm.memory_add_check(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as MemoryCheckOutJson
+    return callJson(input, wasm.memory_add_check)
   },
   memoryParseAction(body: unknown): MemoryActionJson {
-    const raw = callText((p, l, o, ol) => wasm.memory_parse_action(p, l, o, ol), jsonForBlood(body))
-    return JSON.parse(raw) as MemoryActionJson
+    return callJson(body, wasm.memory_parse_action)
   },
   parseWorkspaceRevision(value: unknown): WorkspaceRevisionResultJson {
-    const raw = callText((p, l, o, ol) => wasm.parse_workspace_revision(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceRevisionResultJson
+    return callJson(value, wasm.parse_workspace_revision)
   },
   parseWorkspaceReviewChanges(value: unknown, expected: unknown): ReviewChangesResultJson {
-    const raw = callText((p, l, o, ol) => wasm.parse_workspace_review_changes(p, l, o, ol),
-      jsonForBlood({ value, expected }))
-    return JSON.parse(raw) as ReviewChangesResultJson
+    return callJson({ value, expected }, wasm.parse_workspace_review_changes)
   },
   isHiddenPathCharacter(character: string): boolean {
     const input = writeText(character)
@@ -293,198 +273,124 @@ export const workBackend = {
     return callOut((out, outLength) =>
       wasm.workspace_github_ci_run_url(input.pointer, input.length, runID, attempt, out, outLength))
   },
-  parseWorkspaceCheckCollectorClaimRequest<T>(value: unknown): WorkspaceCheckResultJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.parse_workspace_check_collector_claim_request(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
+  parseWorkspaceCheckCollectorClaimRequest<T = WorkspaceCheckCollectorClaimRequest>(value: unknown): WorkspaceCheckResultJson<T> {
+    return callJson(value, wasm.parse_workspace_check_collector_claim_request)
   },
-  parseWorkspaceCheckCollectorClaim<T>(value: unknown): WorkspaceCheckResultJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.parse_workspace_check_collector_claim(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
+  parseWorkspaceCheckCollectorClaim<T = WorkspaceCheckCollectorClaim>(value: unknown): WorkspaceCheckResultJson<T> {
+    return callJson(value, wasm.parse_workspace_check_collector_claim)
   },
-  parseWorkspaceCheckCollectorCompletion<T>(value: unknown): WorkspaceCheckResultJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.parse_workspace_check_collector_completion(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
+  parseWorkspaceCheckCollectorCompletion<T = WorkspaceCheckCollectorCompletion>(value: unknown): WorkspaceCheckResultJson<T> {
+    return callJson(value, wasm.parse_workspace_check_collector_completion)
   },
-  parseWorkspaceCheckExecution<T>(value: unknown): WorkspaceCheckResultJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.parse_workspace_check_execution(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
+  parseWorkspaceCheckExecution<T = WorkspaceCheckExecution>(value: unknown): WorkspaceCheckResultJson<T> {
+    return callJson(value, wasm.parse_workspace_check_execution)
   },
   workspaceProjectSetupInventory<T>(packages: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.workspace_project_setup_inventory(p, l, o, ol), jsonForBlood(packages))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson(packages, wasm.workspace_project_setup_inventory)
   },
   sameProjectSetupInventory(left: unknown, right: unknown): boolean {
     const encoded = writeText(jsonForBlood({ left: left ?? null, right }))
     return bool(wasm.same_project_setup_inventory(encoded.pointer, encoded.length))
   },
   parseWorkspaceProjectSetupApproval<T>(value: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.parse_workspace_project_setup_approval(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson(value, wasm.parse_workspace_project_setup_approval)
   },
   workspaceProjectSetupApprovalSha256Input(value: unknown): ValueEnvelopeJson<string> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.workspace_project_setup_approval_sha256_input(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as ValueEnvelopeJson<string>
+    return callJson(value, wasm.workspace_project_setup_approval_sha256_input)
   },
   workspaceProjectSetupArgv<T>(approvalSHA256: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.workspace_project_setup_argv(p, l, o, ol), jsonForBlood(approvalSHA256))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson(approvalSHA256, wasm.workspace_project_setup_argv)
   },
   isWorkspaceProjectSetupArgv(argv: unknown): boolean {
     const encoded = writeText(jsonForBlood(argv))
     return wasm.is_workspace_project_setup_argv(encoded.pointer, encoded.length) === 1
   },
   parseWorkspaceProjectSetupWorkReceipt<T>(value: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.parse_workspace_project_setup_work_receipt(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson(value, wasm.parse_workspace_project_setup_work_receipt)
   },
   parseWorkspaceProjectSetupReport<T>(value: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.parse_workspace_project_setup_report(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson(value, wasm.parse_workspace_project_setup_report)
   },
   workspaceProjectSetupReportSha256Input(value: unknown): ValueEnvelopeJson<string> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.workspace_project_setup_report_sha256_input(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as ValueEnvelopeJson<string>
+    return callJson(value, wasm.workspace_project_setup_report_sha256_input)
   },
   workspaceProjectSetupReview<T>(input: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.workspace_project_setup_review(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson(input, wasm.workspace_project_setup_review)
   },
   workspaceOfflineSetupEvidence<T>(input: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.workspace_offline_setup_evidence(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson(input, wasm.workspace_offline_setup_evidence)
   },
   parseWorkspaceOfflineSetupReport<T>(value: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.parse_workspace_offline_setup_report(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson(value, wasm.parse_workspace_offline_setup_report)
   },
   workspaceOfflineSetupReportSha256Input(value: unknown): ValueEnvelopeJson<string> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.workspace_offline_setup_report_sha256_input(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as ValueEnvelopeJson<string>
+    return callJson(value, wasm.workspace_offline_setup_report_sha256_input)
   },
   parseWorkspaceOfflineSetupReportAck<T>(value: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.parse_workspace_offline_setup_report_ack(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson(value, wasm.parse_workspace_offline_setup_report_ack)
   },
   parseWorkspaceOfflineSetupRecord<T>(value: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.parse_workspace_offline_setup_record(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson(value, wasm.parse_workspace_offline_setup_record)
   },
   workspaceOfflineSetupReview<T>(input: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.workspace_offline_setup_review(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson(input, wasm.workspace_offline_setup_review)
   },
   parseGitHubReviewProviderConfig<T>(raw: unknown): T | null {
-    const rawText = callText((p, l, o, ol) =>
-      wasm.parse_github_review_provider_config(p, l, o, ol), jsonForBlood(raw))
-    return JSON.parse(rawText) as T | null
+    return callJson(raw, wasm.parse_github_review_provider_config)
   },
   githubReviewReserveCost(config: unknown): number {
-    const raw = callText((p, l, o, ol) =>
-      wasm.github_review_reserve_cost(p, l, o, ol), jsonForBlood(config))
-    return JSON.parse(raw) as number
+    return callJson(config, wasm.github_review_reserve_cost)
   },
   githubReviewUsageCost<T>(config: unknown, usage: unknown): ValueEnvelopeJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.github_review_usage_cost(p, l, o, ol), jsonForBlood({ config, usage }))
-    return JSON.parse(raw) as ValueEnvelopeJson<T>
+    return callJson({ config, usage }, wasm.github_review_usage_cost)
   },
   githubReviewValidDate(date: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.github_review_valid_date(p, l, o, ol), jsonForBlood(date))
-    return JSON.parse(raw) as boolean
+    return callJson(date, wasm.github_review_valid_date)
   },
   githubReviewValidUsageAmounts(amounts: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.github_review_valid_usage_amounts(p, l, o, ol), jsonForBlood(amounts))
-    return JSON.parse(raw) as boolean
+    return callJson(amounts, wasm.github_review_valid_usage_amounts)
   },
   githubReviewUsageAcknowledged(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.github_review_usage_acknowledged(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as boolean
+    return callJson(input, wasm.github_review_usage_acknowledged)
   },
   githubReviewReleaseAcknowledged(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.github_review_release_acknowledged(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as boolean
+    return callJson(input, wasm.github_review_release_acknowledged)
   },
   githubReviewReserveResponse<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.github_review_reserve_response(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.github_review_reserve_response)
   },
   settingsReservationRetirementKey(input: unknown): string {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_reservation_retirement_key(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as string
+    return callJson(input, wasm.settings_reservation_retirement_key)
   },
   settingsLegacyUsageOwner(key: unknown): string | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_legacy_usage_owner(p, l, o, ol), jsonForBlood(key))
-    return JSON.parse(raw) as string | null
+    return callJson(key, wasm.settings_legacy_usage_owner)
   },
   settingsIsStoredUsageDate(value: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_is_stored_usage_date(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as boolean
+    return callJson(value, wasm.settings_is_stored_usage_date)
   },
   settingsPositiveUsageAmount(value: unknown): number {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_positive_usage_amount(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as number
+    return callJson(value, wasm.settings_positive_usage_amount)
   },
   settingsUsageHasPositiveAmounts(value: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_has_positive_amounts(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as boolean
+    return callJson(value, wasm.settings_usage_has_positive_amounts)
   },
   settingsParseReserveInput<T>(value: unknown): T | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_parse_reserve_input(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as T | null
+    return callJson(value, wasm.settings_parse_reserve_input)
   },
   settingsParseReleaseInput<T>(value: unknown): T | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_parse_release_input(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as T | null
+    return callJson(value, wasm.settings_parse_release_input)
   },
   settingsReservePrior<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_reserve_prior(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.settings_reserve_prior)
   },
   settingsReserveRows<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_reserve_rows(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.settings_reserve_rows)
   },
   settingsReserveFinal<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_reserve_final(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.settings_reserve_final)
   },
   settingsReleaseDecision<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_release_decision(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.settings_release_decision)
   },
   providerResponseMessages<T>(input: unknown, instructions: string | null | undefined): T[] {
     return isolatedJson({ input, instructions: instructions ?? null }, local => local.provider_response_messages)
@@ -515,19 +421,13 @@ export const workBackend = {
     return isolatedJson({ scope, input }, local => local.objective_message_digest_json)
   },
   objectiveAuthorityReason<T>(frozen: unknown): T | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.objective_authority_reason(p, l, o, ol), jsonForBlood(frozen))
-    return JSON.parse(raw) as T | null
+    return callJson(frozen, wasm.objective_authority_reason)
   },
   objectiveBudgetReason<T>(frozen: unknown): T | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.objective_budget_reason(p, l, o, ol), jsonForBlood(frozen))
-    return JSON.parse(raw) as T | null
+    return callJson(frozen, wasm.objective_budget_reason)
   },
   objectiveDecision<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.objective_decision(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.objective_decision)
   },
   exceedsObjectiveBudget(admitted: number, limit: number): boolean {
     return bool(wasm.exceeds_objective_budget(admitted, limit))
@@ -540,145 +440,90 @@ export const workBackend = {
       wasm.agent_name(p, l, Number(hasContent), maxLength, o, ol), nfc) || undefined
   },
   agentNameQuotaView<T>(stored: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.agent_name_quota_view(p, l, o, ol), jsonForBlood(stored))
-    return JSON.parse(raw) as T
+    return callJson(stored, wasm.agent_name_quota_view)
   },
   agentNameQuotaMutate<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.agent_name_quota_mutate(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.agent_name_quota_mutate)
   },
   jobFailureReason(message: string): string {
     return callText((p, l, o, ol) =>
       wasm.job_failure_reason(p, l, o, ol), jsonForBlood(message))
   },
   schedulerObservationRetry(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.scheduler_observation_retry(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as boolean
+    return callJson(input, wasm.scheduler_observation_retry)
   },
   schedulerOwnedWork<T>(state: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.scheduler_owned_work(p, l, o, ol), jsonForBlood(state))
-    return JSON.parse(raw) as T
+    return callJson(state, wasm.scheduler_owned_work)
   },
   schedulerNeedsObservation(state: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.scheduler_needs_observation(p, l, o, ol), jsonForBlood(state))
-    return JSON.parse(raw) as boolean
+    return callJson(state, wasm.scheduler_needs_observation)
   },
   schedulerObservationHasWork(state: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.scheduler_observation_has_work(p, l, o, ol), jsonForBlood(state))
-    return JSON.parse(raw) as boolean
+    return callJson(state, wasm.scheduler_observation_has_work)
   },
   settingsUsageValidDate(value: unknown, today: string, cutoff: string): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_valid_date(p, l, o, ol), jsonForBlood({ value, today, cutoff }))
-    return JSON.parse(raw) as boolean
+    return callJson({ value, today, cutoff }, wasm.settings_usage_valid_date)
   },
   settingsUsageHighWater<T>(current: unknown, next: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_high_water(p, l, o, ol), jsonForBlood({ current: current ?? null, next }))
-    return JSON.parse(raw) as T
+    return callJson({ current: current ?? null, next }, wasm.settings_usage_high_water)
   },
   settingsUsageReceiptKey(conversationID: string): string {
     return callText((p, l, o, ol) =>
       wasm.settings_usage_receipt_key(p, l, o, ol), jsonForBlood(conversationID))
   },
   settingsUsageActualKey<T>(key: string): T | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_actual_key(p, l, o, ol), jsonForBlood(key))
-    return JSON.parse(raw) as T | null
+    return callJson(key, wasm.settings_usage_actual_key)
   },
   settingsUsageKeys<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_keys(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.settings_usage_keys)
   },
   settingsUsageReceiptOutcome<T>(input: unknown, receipt: unknown): T | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_receipt_outcome(p, l, o, ol),
-    jsonForBlood({ input, receipt: receipt ?? null }))
-    return JSON.parse(raw) as T | null
+    return callJson({ input, receipt: receipt ?? null }, wasm.settings_usage_receipt_outcome)
   },
   settingsUsageCoverageConflict<T>(input: unknown): T | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_coverage_conflict(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T | null
+    return callJson(input, wasm.settings_usage_coverage_conflict)
   },
   settingsUsageUpdateConflict<T>(input: unknown): T | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_update_conflict(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T | null
+    return callJson(input, wasm.settings_usage_update_conflict)
   },
   settingsUsageAfterCoverage<T>(totals: unknown, coverage: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_after_coverage(p, l, o, ol),
-    jsonForBlood({ totals, coverage: coverage ?? null }))
-    return JSON.parse(raw) as T
+    return callJson({ totals, coverage: coverage ?? null }, wasm.settings_usage_after_coverage)
   },
   settingsUsageAggregate<T>(current: unknown, next: unknown, previous: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_aggregate(p, l, o, ol),
-    jsonForBlood({ current: current ?? null, next, previous: previous ?? null }))
-    return JSON.parse(raw) as T
+    return callJson({ current: current ?? null, next, previous: previous ?? null }, wasm.settings_usage_aggregate)
   },
   settingsUsageValidTotals(value: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_valid_totals(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as boolean
+    return callJson(value, wasm.settings_usage_valid_totals)
   },
   settingsUsagePositiveAmounts(value: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_positive_amounts(p, l, o, ol), jsonForBlood(value ?? null))
-    return JSON.parse(raw) as boolean
+    return callJson(value ?? null, wasm.settings_usage_positive_amounts)
   },
   settingsUsageSnapshotRows<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_snapshot_rows(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.settings_usage_snapshot_rows)
   },
   settingsUsageNewHold<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_new_hold(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.settings_usage_new_hold)
   },
   settingsUsageLegacyHold<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.settings_usage_legacy_hold(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.settings_usage_legacy_hold)
   },
   objectiveMailboxReceipt<T>(scope: unknown, entry: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.objective_mailbox_receipt(p, l, o, ol), jsonForBlood({ scope, entry }))
-    return JSON.parse(raw) as T
+    return callJson({ scope, entry }, wasm.objective_mailbox_receipt)
   },
   objectiveMailboxAccess(entry: unknown, now: number): { kind: string } {
-    const raw = callText((p, l, o, ol) =>
-      wasm.objective_mailbox_access(p, l, o, ol), jsonForBlood({ entry: entry ?? null, now }))
-    return JSON.parse(raw) as { kind: string }
+    return callJson({ entry: entry ?? null, now }, wasm.objective_mailbox_access)
   },
   objectiveMailboxAccept<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.objective_mailbox_accept(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.objective_mailbox_accept)
   },
   objectiveMailboxDeliverPrecheck<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.objective_mailbox_deliver_precheck(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.objective_mailbox_deliver_precheck)
   },
   objectiveMailboxDeliverApply<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.objective_mailbox_deliver_apply(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.objective_mailbox_deliver_apply)
   },
   objectiveMailboxIncorporate<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.objective_mailbox_incorporate(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.objective_mailbox_incorporate)
   },
   providerNormalizeRequest<T>(input: unknown): T {
     return isolatedJson(input, local => local.provider_normalize_request)
@@ -687,53 +532,33 @@ export const workBackend = {
     return isolatedJson(input, local => local.provider_serialize_reply)
   },
   usageExecutionTerminal<T>(input: unknown): T | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.usage_execution_terminal(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T | null
+    return callJson(input, wasm.usage_execution_terminal)
   },
   usageReplayPlan<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.usage_replay_plan(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.usage_replay_plan)
   },
   usageCursorDecision<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.usage_cursor_decision(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.usage_cursor_decision)
   },
   usageTerminalProof(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.usage_terminal_proof(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as boolean
+    return callJson(input, wasm.usage_terminal_proof)
   },
   cleanupUsageReplayPlan<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.cleanup_usage_replay_plan(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.cleanup_usage_replay_plan)
   },
   cleanupUsageExecutionUnsafe(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.cleanup_usage_execution_unsafe(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return callJson(input, wasm.cleanup_usage_execution_unsafe) === true
   },
   cleanupUsageError<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.cleanup_usage_error(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.cleanup_usage_error)
   },
   idleCloseParseMs<T>(input: unknown): T | null {
-    const raw = callText((p, l, o, ol) =>
-      wasm.idle_close_parse_ms(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T | null
+    return callJson(input, wasm.idle_close_parse_ms)
   },
   idleCloseIneligibleReason(input: unknown): string {
-    const raw = callText((p, l, o, ol) =>
-      wasm.idle_close_ineligible_reason(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as string
+    return callJson(input, wasm.idle_close_ineligible_reason)
   },
   idleCloseDeadline<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.idle_close_deadline(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.idle_close_deadline)
   },
 }

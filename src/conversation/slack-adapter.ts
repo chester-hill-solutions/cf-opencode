@@ -30,7 +30,7 @@ import type { DeliveryControlResult } from "./delivery-controls"
 import { readWorkspaceCheckBytes } from "./workspace-checks"
 import { workspaceURLFromSlack } from "../workspace-access"
 import { isWorkspaceRetry } from "./slack-workspace-context"
-import { backend } from "../blood/backend"
+import { slackAdapterBackend as backend } from "../blood/api-slack-adapter"
 
 type OpenCodeClient = ReturnType<typeof makeClient>
 type SlackPrecheck = ReturnType<typeof backend.slackAdapterPrecheck>

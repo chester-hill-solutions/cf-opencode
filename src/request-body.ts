@@ -1,15 +1,10 @@
-import { bodyPolicy, exceedsLimit, type BodyReply } from "./blood/api-request-body.js"
-import { backend } from "./blood/backend.js"
+import { bodyPolicy, exceedsLimit, maxJsonBytes, requestBodyLimit, type BodyReply } from "./blood/api-request-body.js"
 
 /** Cap ordinary API requests before parsing, cloning, authentication adapters
  * or forwarding to a Durable Object. Content-Type and Content-Length are
  * advisory. Signed deliveries and check collectors have separate protocols. */
-export const MAX_JSON_BYTES = backend.maxJsonBytes()
+export const MAX_JSON_BYTES = maxJsonBytes()
 const bounded = new WeakSet<Request>()
-
-function limitFor(path: string) {
-  return backend.requestBodyLimit(path)
-}
 
 function failure([status, error]: BodyReply) {
   return Response.json({ error }, { status, headers: { "cache-control": bodyPolicy.cache } })
@@ -57,7 +52,7 @@ function boundedBody(body: ReadableStream<Uint8Array>, limit: number, timeout: n
 
 export async function boundApiRequest(request: Request, timeout = bodyPolicy.timeout): Promise<Request | Response> {
   if (!request.body || bounded.has(request)) return request
-  const limit = limitFor(new URL(request.url).pathname)
+  const limit = requestBodyLimit(new URL(request.url).pathname)
   if (exceedsLimit(Number(request.headers.get("content-length")), limit)) {
     void request.body.cancel().catch(() => undefined)
     return exceeded()

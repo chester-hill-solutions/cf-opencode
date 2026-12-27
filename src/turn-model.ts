@@ -1,5 +1,5 @@
 /** Model reference validation; the grammar runs in blood/backend/turn_model.blood. */
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
 export function isTurnModel(value: unknown): value is string {
   return backend.isTurnModel(value)

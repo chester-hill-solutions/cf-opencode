@@ -4,7 +4,7 @@ import type { makeClient } from "../opencode"
 import type { ConversationState } from "../state"
 import type { EmbeddedNativeChecks } from "./turn-native-check"
 import { prepareWorkspaceRepositoryImport } from "./repository-import"
-import { backend } from "../blood/backend"
+import { sessionHostBackend as backend } from "../blood/api-session-host"
 
 /** Selected by the host at construction. HTTP callers cannot switch the owner of a session. */
 export interface EmbeddedSessionHost {

@@ -5,7 +5,8 @@
  * eventually a package. Kept dependency-free so they run in workerd.
  */
 
-import { backend } from "../blood/backend"
+import { workBackend } from "../blood/api-work"
+import { policyBackend } from "../blood/api-policy"
 import { constantTimeEqual } from "../control-auth"
 
 export const SLACK_ENGAGEMENT_PATH = "/slack/engagement"
@@ -78,7 +79,7 @@ export async function verifySlackSignature(options: {
 }
 
 export function parseInteractionBody(body: string): SlackInteractionPayload | undefined {
-  const raw = backend.parseInteractionBody(body)
+  const raw = workBackend.parseInteractionBody(body)
   if (raw === undefined) return undefined
   try {
     return JSON.parse(raw) as SlackInteractionPayload
@@ -89,11 +90,11 @@ export function parseInteractionBody(body: string): SlackInteractionPayload | un
 
 /** Split text into chunks no longer than `limit` UTF-16 code units, preferring line then word breaks. */
 export function chunkText(text: string, limit = 3900): string[] {
-  return backend.chunkText(text, limit)
+  return workBackend.chunkText(text, limit)
 }
 
 export function mrkdwnEscape(text: string): string {
-  return backend.mrkdwnEscape(text)
+  return workBackend.mrkdwnEscape(text)
 }
 
 export interface SlackContextMessage {
@@ -171,7 +172,7 @@ export interface SlackCommand {
 
 /** Parse a leading bang command; unknown names are retained for safe rejection. */
 export function parseSlackCommand(text: string): SlackCommand | undefined {
-  const command = backend.slackParseCommand(text)
+  const command = policyBackend.slackParseCommand(text)
   return command.valid ? { name: command.name, args: command.args } : undefined
 }
 

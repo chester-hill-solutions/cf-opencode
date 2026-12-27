@@ -1,5 +1,5 @@
 import type { ContainerPort } from "../opencode"
-import { backend } from "../blood/backend"
+import { runtimeAccessBackend as backend } from "../blood/api-runtime-access"
 import { RuntimeUseGate } from "./runtime-gate"
 
 export interface RuntimeIdentity {

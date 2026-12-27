@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { runtimeGateBackend as backend } from "../blood/api-runtime-gate"
 import type { RuntimeGateTransitionJson } from "../blood/api-runtime-gate"
 
 type Waiter = {

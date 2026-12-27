@@ -1,5 +1,5 @@
 /** Budget rules. The decision runs in blood/backend/budget.blood. */
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
 /**
  * A daily cap of 0 (or less) disables enforcement. Spend equal to the cap

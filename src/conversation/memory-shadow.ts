@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { memoryShadowBackend as backend } from "../blood/api-memory-shadow"
 import type { MemoryShadowRecordJson } from "../blood/types"
 import {
   memoryCandidateRequest,

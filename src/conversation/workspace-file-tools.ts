@@ -1,5 +1,5 @@
 import type { ConversationState } from "../conversation-state"
-import { backend } from "../blood/backend"
+import { workspaceFileToolsBackend as backend } from "../blood/api-workspace-file-tools"
 import type { WorkspaceFileResultPlanJson } from "../blood/api-workspace-file-tools"
 import { readBoundedJsonResponse } from "../http-json"
 import { WORKSPACE_TOOL_LIMITS } from "../workspace-file-limits"

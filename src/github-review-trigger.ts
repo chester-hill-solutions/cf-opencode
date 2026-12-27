@@ -1,6 +1,6 @@
 /** Pure parsing and matching for GitHub pull request review-request events. */
 
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
 export type GitHubReviewer = { kind: "user" | "team"; id: number }
 

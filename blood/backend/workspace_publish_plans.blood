@@ -1,0 +1,596 @@
+namespace aboiteau.backend
+
+priv fn wp_evidence_check_raw(check: std.json.Value) -> Option<str> {
+    if !check.is_object() { return .None }
+    let text: str = "{"
+    let written: bool = false
+    match wp_text(check, "requestID") {
+        .Some(value) => {
+            text.push("\"requestID\":")
+            text.push(wp_encode_text(value))
+            written = true
+        },
+        .None => {}
+    }
+    match json_property(check, "argv") {
+        .Some(argv) => match argv {
+            .List { .. } => {
+                if written { text.push(",") }
+                text.push("\"argv\":")
+                text.push(wp_encode_value(argv))
+                written = true
+            },
+            _ => { return .None }
+        },
+        .None => { return .None }
+    }
+    match wp_text(check, "status") {
+        .Some(value) => {
+            if written { text.push(",") }
+            text.push("\"status\":")
+            text.push(wp_encode_text(value))
+            written = true
+        },
+        .None => {}
+    }
+    if !wp_check_result_truthy(check) {
+        if written { text.push(",") }
+        text.push("\"outcome\":null,\"exitCode\":null,\"finishedAt\":null,\"provenance\":null,\"cleanup\":null")
+    } else {
+        let result_value: std.json.Value = match json_property(check, "result") { .Some(v) => v, .None => std.json.Value.Null }
+        if !result_value.is_object() { return .None }
+        let keys: [str; 5] = ["outcome", "exitCode", "finishedAt", "provenance", "cleanup"]
+        for key in keys {
+            match json_property(result_value, key) {
+                .Some(value) => {
+                    if written { text.push(",") }
+                    text.push(wp_encode_text(key))
+                    text.push(":")
+                    text.push(wp_encode_value(value))
+                    written = true
+                },
+                .None => {}
+            }
+        }
+    }
+    text.push("}")
+    .Some(text)
+}
+
+pub fn wp_evidence_check_value(check: std.json.Value) -> WpEvidenceCheckOut {
+    if !check.is_object() { return WpEvidenceCheckOut { ok: false, check: .Null } }
+    let request_id = wp_text(check, "requestID") ?? ""
+    let argv = match json_property(check, "argv") {
+        .Some(.List { items }) => items,
+        _ => { return WpEvidenceCheckOut { ok: false, check: .Null } }
+    }
+    let status = wp_text(check, "status") ?? ""
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    wp_set_field(mut keys, mut values, "requestID", .Str { value: request_id })
+    wp_set_field(mut keys, mut values, "argv", .List { items: argv })
+    wp_set_field(mut keys, mut values, "status", .Str { value: status })
+    if !wp_check_result_truthy(check) {
+        wp_set_field(mut keys, mut values, "outcome", .Null)
+        wp_set_field(mut keys, mut values, "exitCode", .Null)
+        wp_set_field(mut keys, mut values, "finishedAt", .Null)
+        wp_set_field(mut keys, mut values, "provenance", .Null)
+        wp_set_field(mut keys, mut values, "cleanup", .Null)
+    } else {
+        let result_value: std.json.Value = match json_property(check, "result") { .Some(v) => v, .None => std.json.Value.Null }
+        if !result_value.is_object() { return WpEvidenceCheckOut { ok: false, check: .Null } }
+        let names: [str; 5] = ["outcome", "exitCode", "finishedAt", "provenance", "cleanup"]
+        for key in names {
+            match json_property(result_value, key) {
+                .Some(value) => wp_set_field(mut keys, mut values, key, value),
+                .None => {}
+            }
+        }
+    }
+    WpEvidenceCheckOut { ok: true, check: .Object { keys, values } }
+}
+
+priv fn wp_compose_base_prefix(receipt: std.json.Value, revision: std.json.Value,
+    checks_state: str, checks_json: str, now: f64) -> str {
+    let text: str = "{\"requestID\":"
+    text.push(wp_raw_property(receipt, "requestID"))
+    text.push(",\"repository\":")
+    text.push(wp_raw_property(receipt, "repository"))
+    text.push(",\"branch\":")
+    text.push(wp_raw_property(receipt, "branch"))
+    text.push(",\"baseBranch\":")
+    text.push(wp_raw_property(receipt, "baseBranch"))
+    text.push(",\"base\":")
+    text.push(wp_raw_property(revision, "base"))
+    text.push(",\"commit\":")
+    text.push(wp_raw_property(revision, "commit"))
+    text.push(",\"tree\":")
+    text.push(wp_raw_property(revision, "tree"))
+    text.push(",\"pullRequest\":")
+    text.push(wp_raw_property(receipt, "pullRequest"))
+    text.push(",\"publishedAt\":")
+    text.push(wp_raw_property(receipt, "publishedAt"))
+    text.push(",\"checksState\":")
+    text.push(wp_encode_text(checks_state))
+    text.push(",\"checks\":")
+    text.push(checks_json)
+    text.push(",\"now\":")
+    text.push(js_number_to_string(now))
+    text.push("}")
+    text
+}
+
+priv fn wp_compose_attempt(receipt: std.json.Value, revision: std.json.Value,
+    retained_present: bool, retained: Vec<std.json.Value>, now: f64) -> Option<ReviewEvidenceRecordOut> {
+    let revision_commit = if revision.is_object() { wp_text(revision, "commit") ?? "" } else { "" }
+    let revision_tree = if revision.is_object() { wp_text(revision, "tree") ?? "" } else { "" }
+    let checks: str = "["
+    let count: u64 = 0
+    if retained_present {
+        for i in 0..retained.len() {
+            let check = retained[i].clone()
+            if !check.is_object() { continue }
+            let commit_matches = wp_option_text_equal(wp_text(check, "commit"), .Some(revision_commit.clone()))
+            let tree_matches = wp_option_text_equal(wp_text(check, "tree"), .Some(revision_tree.clone()))
+            if !commit_matches || !tree_matches { continue }
+            let row = match wp_evidence_check_raw(check) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            if count > 0 { checks.push(",") }
+            checks.push(row)
+            count += 1
+        }
+    }
+    checks.push("]")
+    let checks_state = if retained_present { "available" } else { "unavailable" }
+    let text = wp_compose_base_prefix(receipt, revision, checks_state, checks, now)
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    match review_evidence_compose_record_cursor(cursor) {
+        .Some(record) => .Some(record),
+        .None => {
+            let fallback = wp_compose_base_prefix(receipt, revision, "unavailable", "[]", now)
+            let fallback_cursor = std.json.Cursor.new(std.bytes.of_str(fallback))
+            review_evidence_compose_record_cursor(fallback_cursor)
+        },
+    }
+}
+
+pub fn wp_compose_evidence_value(receipt: std.json.Value, revision: std.json.Value,
+    retained_present: bool, retained: Vec<std.json.Value>, now: f64) -> WpEvidenceRecordPlanOut {
+    match wp_compose_attempt(receipt, revision, retained_present, retained, now) {
+        .Some(record) => WpEvidenceRecordPlanOut { ok: true, record: .Some(record) },
+        .None => WpEvidenceRecordPlanOut { ok: false, record: .None },
+    }
+}
+
+pub fn wp_evidence_attempt_value(record: ReviewEvidenceRecordOut, now: f64) -> ReviewEvidenceRecordOut {
+    let next = record.clone()
+    ReviewEvidenceRecordOut {
+        schemaVersion: next.schemaVersion,
+        requestID: next.requestID,
+        repository: next.repository,
+        branch: next.branch,
+        baseBranch: next.baseBranch,
+        base: next.base,
+        commit: next.commit,
+        tree: next.tree,
+        pullRequest: next.pullRequest,
+        publishedAt: next.publishedAt,
+        checksState: next.checksState,
+        checks: next.checks,
+        delivery: next.delivery,
+        commentID: next.commentID,
+        commentURL: next.commentURL,
+        attempts: next.attempts + 1.0,
+        updatedAt: now,
+    }
+}
+
+pub fn wp_evidence_delivery_value(record: ReviewEvidenceRecordOut, delivered: bool,
+    comment_id: Option<f64>, comment_url: Option<str>, now: f64) -> ReviewEvidenceRecordOut {
+    let next = record.clone()
+    if delivered {
+        return ReviewEvidenceRecordOut {
+            schemaVersion: next.schemaVersion,
+            requestID: next.requestID,
+            repository: next.repository,
+            branch: next.branch,
+            baseBranch: next.baseBranch,
+            base: next.base,
+            commit: next.commit,
+            tree: next.tree,
+            pullRequest: next.pullRequest,
+            publishedAt: next.publishedAt,
+            checksState: next.checksState,
+            checks: next.checks,
+            delivery: "delivered",
+            commentID: comment_id,
+            commentURL: comment_url.clone(),
+            attempts: next.attempts,
+            updatedAt: now,
+        }
+    }
+    ReviewEvidenceRecordOut {
+        schemaVersion: next.schemaVersion,
+        requestID: next.requestID,
+        repository: next.repository,
+        branch: next.branch,
+        baseBranch: next.baseBranch,
+        base: next.base,
+        commit: next.commit,
+        tree: next.tree,
+        pullRequest: next.pullRequest,
+        publishedAt: next.publishedAt,
+        checksState: next.checksState,
+        checks: next.checks,
+        delivery: "failed",
+        commentID: next.commentID,
+        commentURL: next.commentURL,
+        attempts: next.attempts,
+        updatedAt: now,
+    }
+}
+
+pub fn wp_evidence_save_value(records: Vec<ReviewEvidenceRecordOut>, next: ReviewEvidenceRecordOut) -> WpRecordsOut {
+    let out: Vec<ReviewEvidenceRecordOut> = []
+    out.push(next.clone())
+    for i in 0..records.len() {
+        if records[i].requestID == next.requestID { continue }
+        if out.len() >= WP_HISTORY_LIMIT { break }
+        out.push(records[i].clone())
+    }
+    WpRecordsOut { records: out }
+}
+
+// ---------------------------------------------------------------------------
+// Publish, start, resume and reconcile plans
+
+pub fn wp_publish_plan_value(history: Vec<std.json.Value>, binding: std.json.Value,
+    input: std.json.Value, legacy: std.json.Value) -> WpPublishPlanOut {
+    let request_id = if input.is_object() { wp_text(input, "requestID") ?? "" } else { "" }
+    let prior_idx: i64 = -1
+    for i in 0..history.len() {
+        let entry_id = wp_entry_request_id(history[i].clone())
+        if wp_option_text_equal(entry_id, .Some(request_id.clone())) {
+            prior_idx = i.to_i64()
+            break
+        }
+    }
+    if prior_idx >= 0 {
+        let prior = history[prior_idx.to_u64()].clone()
+        if wp_same_binding_value(prior, binding) {
+            return WpPublishPlanOut {
+                action: "resume", requestID: request_id, prior, publication: .Null,
+            }
+        }
+        return WpPublishPlanOut {
+            action: "conflict", requestID: request_id, prior: .Null, publication: .Null,
+        }
+    }
+    if !wp_is_null(legacy) && legacy.is_object() &&
+        wp_option_text_equal(wp_text(legacy, "requestID"), .Some(request_id.clone())) {
+        let has_revision = wp_property_present(input, "revision") && !wp_is_null(
+            json_property(input, "revision") ?? .Null)
+        if !has_revision && wp_legacy_matches_value(legacy, binding) {
+            return WpPublishPlanOut {
+                action: "legacy_replay", requestID: request_id, prior: .Null, publication: legacy.clone(),
+            }
+        }
+        return WpPublishPlanOut {
+            action: "conflict", requestID: request_id, prior: .Null, publication: .Null,
+        }
+    }
+    WpPublishPlanOut {
+        action: "start", requestID: request_id, prior: .Null, publication: .Null,
+    }
+}
+
+pub fn wp_journal_record_value(history: Vec<std.json.Value>, entry: std.json.Value) -> WpHistoryOut {
+    let next_id = wp_entry_request_id(entry)
+    let out: Vec<std.json.Value> = []
+    out.push(entry.clone())
+    for i in 0..history.len() {
+        let item = history[i].clone()
+        let item_id = wp_entry_request_id(item)
+        if wp_option_text_equal(item_id, next_id) { continue }
+        if out.len() >= WP_HISTORY_LIMIT { break }
+        out.push(item)
+    }
+    WpHistoryOut { history: out }
+}
+
+pub fn wp_start_plan_value(history: Vec<std.json.Value>, binding: std.json.Value,
+    input: std.json.Value) -> WpStartPlanOut {
+    let request_id = if input.is_object() { wp_text(input, "requestID") ?? "" } else { "" }
+    for i in 0..history.len() {
+        let entry = history[i].clone()
+        if wp_running_value(entry) && wp_same_binding_value(entry, binding) {
+            let active_id = wp_entry_request_id(entry) ?? ""
+            return WpStartPlanOut { action: "pending", requestID: active_id, intent: .Null }
+        }
+    }
+    let revision: std.json.Value = if input.is_object() { json_property(input, "revision") ?? std.json.Value.Null } else { std.json.Value.Null }
+    if wp_is_null(revision) {
+        return WpStartPlanOut { action: "review_required", requestID: request_id, intent: .Null }
+    }
+    if !revision.is_object() {
+        return WpStartPlanOut { action: "review_required", requestID: request_id, intent: .Null }
+    }
+    let rev_binding = wp_text(revision, "bindingID")
+    let rev_base = wp_text(revision, "base")
+    let rev_commit = wp_text(revision, "commit")
+    let binding_id = wp_binding_id(binding)
+    let base_commit = wp_binding_base_commit(binding)
+    let same_identity = wp_option_text_equal(rev_binding, binding_id) && wp_option_text_equal(rev_base, base_commit)
+    if !same_identity {
+        return WpStartPlanOut { action: "stale", requestID: request_id, intent: .Null }
+    }
+    let commit_text = rev_commit ?? ""
+    let base_text = rev_base ?? ""
+    if commit_text == base_text {
+        return WpStartPlanOut { action: "nothing_to_publish", requestID: request_id, intent: .Null }
+    }
+    let input_keys: buf<str> = std.buf.new<str>()
+    let input_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    wp_spread_into(input, mut input_keys, mut input_values)
+    wp_set_field(mut input_keys, mut input_values, "revision", revision)
+    let input_copy: std.json.Value = .Object { keys: input_keys, values: input_values }
+    let intent_keys: buf<str> = std.buf.new<str>()
+    let intent_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    wp_set_field(mut intent_keys, mut intent_values, "input", input_copy)
+    wp_set_field(mut intent_keys, mut intent_values, "binding", binding)
+    wp_set_field(mut intent_keys, mut intent_values, "stage", .Str { value: "prepared" })
+    WpStartPlanOut {
+        action: "proceed",
+        requestID: request_id,
+        intent: .Object { keys: intent_keys, values: intent_values },
+    }
+}
+
+pub fn wp_start_remote_plan_value(intent: std.json.Value, remote_known: bool,
+    remote: Option<str>) -> WpRemotePlanOut {
+    let request_id = wp_entry_request_id(intent) ?? ""
+    if !remote_known {
+        return WpRemotePlanOut { action: "github_unavailable", requestID: request_id, effect: .None }
+    }
+    let revision = wp_intent_revision(intent)
+    let expected = wp_revision_remote_head(revision)
+    if !wp_option_text_equal(remote, expected) {
+        return WpRemotePlanOut { action: "stale", requestID: request_id, effect: .None }
+    }
+    WpRemotePlanOut { action: "proceed", requestID: request_id, effect: .None }
+}
+
+pub fn wp_resume_plan_value(prior: std.json.Value, input: std.json.Value) -> WpResumePlanOut {
+    let input_id = if input.is_object() { wp_text(input, "requestID") ?? "" } else { "" }
+    let saved: std.json.Value = if prior.is_object() { json_property(prior, "input") ?? std.json.Value.Null } else { std.json.Value.Null }
+    if !wp_matches_request_value(saved, input) {
+        return WpResumePlanOut {
+            action: "conflict", requestID: input_id, effect: .None,
+            binding: .Null, revision: .Null, receipt: .Null, intent: .Null,
+        }
+    }
+    let stage = wp_stage(prior) ?? ""
+    if stage == "completed" {
+        let binding: std.json.Value = if prior.is_object() { json_property(prior, "binding") ?? std.json.Value.Null } else { std.json.Value.Null }
+        let prior_input: std.json.Value = if prior.is_object() { json_property(prior, "input") ?? std.json.Value.Null } else { std.json.Value.Null }
+        let revision: std.json.Value = if prior_input.is_object() { json_property(prior_input, "revision") ?? std.json.Value.Null } else { std.json.Value.Null }
+        let receipt: std.json.Value = if prior.is_object() { json_property(prior, "receipt") ?? std.json.Value.Null } else { std.json.Value.Null }
+        return WpResumePlanOut {
+            action: "completed", requestID: input_id, effect: .None,
+            binding, revision, receipt, intent: .Null,
+        }
+    }
+    if stage == "stale" {
+        let effect: Option<str> = if prior.is_object() {
+            match wp_text(prior, "effect") {
+                .Some(value) => .Some(value),
+                .None => .None,
+            }
+        } else { .None }
+        return WpResumePlanOut {
+            action: "stale", requestID: input_id, effect,
+            binding: .Null, revision: .Null, receipt: .Null, intent: .Null,
+        }
+    }
+    WpResumePlanOut {
+        action: "reconcile", requestID: input_id, effect: .None,
+        binding: .Null, revision: .Null, receipt: .Null, intent: prior.clone(),
+    }
+}
+
+pub fn wp_reconcile_plan_value(intent: std.json.Value, remote_known: bool,
+    remote: Option<str>) -> WpRemotePlanOut {
+    let request_id = wp_entry_request_id(intent) ?? ""
+    if !remote_known {
+        return WpRemotePlanOut { action: "pending", requestID: request_id, effect: .None }
+    }
+    let revision = wp_intent_revision(intent)
+    let commit = wp_text(revision, "commit") ?? ""
+    let remote_head = wp_revision_remote_head(revision)
+    let stage = wp_stage(intent) ?? ""
+    let remote_is_commit = wp_option_text_equal(remote, .Some(commit))
+    let attempting_advanced = stage == "attempting" && !wp_option_text_equal(remote, remote_head)
+    if remote_is_commit && (stage == "pushed" || attempting_advanced) {
+        return WpRemotePlanOut { action: "confirm", requestID: request_id, effect: .None }
+    }
+    if stage != "pushed" && wp_option_text_equal(remote, remote_head) {
+        return WpRemotePlanOut { action: "push", requestID: request_id, effect: .None }
+    }
+    let effect: Option<str> = if stage == "pushed" {
+        .Some("branch_verified")
+    } else if stage == "attempting" {
+        .Some("possible")
+    } else { .None }
+    WpRemotePlanOut { action: "stale", requestID: request_id, effect }
+}
+
+// ---------------------------------------------------------------------------
+// Entry transitions, push result and confirm plans
+
+pub fn wp_entry_stage_value(entry: std.json.Value, stage: str, effect: Option<str>,
+    receipt: std.json.Value, has_receipt: bool) -> WpEntryOut {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    wp_spread_into(entry, mut keys, mut values)
+    wp_set_field(mut keys, mut values, "stage", .Str { value: stage.clone() })
+    match effect {
+        .Some(value) => wp_set_field(mut keys, mut values, "effect", .Str { value: value.clone() }),
+        .None => {}
+    }
+    if has_receipt {
+        wp_set_field(mut keys, mut values, "receipt", receipt)
+    }
+    WpEntryOut { entry: .Object { keys, values } }
+}
+
+pub fn wp_control_push_value(status: f64, ok: bool, commit: str, body: std.json.Value) -> WpKindOut {
+    if status == 404.0 || status == 405.0 {
+        return WpKindOut { kind: "unsupported" }
+    }
+    let code: Option<str> = if body.is_object() { wp_text(body, "code") } else { .None }
+    if ok {
+        let reported: Option<str> = if body.is_object() { wp_text(body, "commit") } else { .None }
+        let pushed: Option<bool> = if body.is_object() { wp_bool_field(body, "pushed") } else { .None }
+        let matches = wp_option_text_equal(reported, .Some(commit.clone()))
+        match pushed {
+            .Some(_) => if matches {
+                return WpKindOut { kind: "verified" }
+            },
+            .None => {}
+        }
+        return WpKindOut { kind: "unknown" }
+    }
+    if status == 409.0 && wp_option_text_equal(code, .Some("WORKSPACE_PUBLICATION_STALE")) {
+        return WpKindOut { kind: "stale" }
+    }
+    if wp_option_text_equal(code, .Some("WORKSPACE_PUBLICATION_RESTORE_UNAVAILABLE")) {
+        return WpKindOut { kind: "restore-unavailable" }
+    }
+    WpKindOut { kind: "unknown" }
+}
+
+pub fn wp_push_result_plan_value(intent: std.json.Value, result: str) -> WpPushResultOut {
+    let request_id = wp_entry_request_id(intent) ?? ""
+    let stage = wp_stage(intent) ?? ""
+    if result == "stale" {
+        let effect: Option<str> = if stage == "attempting" {
+            .Some("possible")
+        } else { .None }
+        let next = wp_entry_stage_value(intent, "stale", effect, .Null, false)
+        return WpPushResultOut {
+            action: "stale", requestID: request_id, effect,
+            restoreUnavailable: false, recordEntry: next.entry, hasRecord: true,
+        }
+    }
+    let action: str = "confirm"
+    let restore: bool = false
+    let record_stage: bool = false
+    let record_entry: std.json.Value = .Null
+    if result == "unsupported" || result == "restore-unavailable" {
+        if stage == "prepared" {
+            record_stage = true
+            record_entry = intent.clone()
+        }
+        if result == "unsupported" {
+            action = "unsupported"
+        } else {
+            action = "pending"
+            restore = true
+        }
+    } else if result != "verified" {
+        action = "pending"
+    }
+    WpPushResultOut {
+        action,
+        requestID: request_id,
+        effect: .None,
+        restoreUnavailable: restore,
+        recordEntry: record_entry,
+        hasRecord: record_stage,
+    }
+}
+
+pub fn wp_confirm_gate_value(commit: str, remote_known: bool, remote: Option<str>,
+    effect: str) -> WpConfirmGateOut {
+    if !remote_known {
+        return WpConfirmGateOut { action: "pending", effect: .None }
+    }
+    if !wp_option_text_equal(remote, .Some(commit.clone())) {
+        return WpConfirmGateOut { action: "stale", effect: .Some(effect.clone()) }
+    }
+    WpConfirmGateOut { action: "proceed", effect: .None }
+}
+
+pub fn wp_pull_request_value(binding: std.json.Value, input: std.json.Value,
+    revision: std.json.Value) -> WpPullRequestOut {
+    let repository = wp_text(binding, "repository") ?? ""
+    let branch = wp_text(binding, "workingBranch") ?? ""
+    let base_branch = wp_text(binding, "baseBranch") ?? ""
+    let commit = wp_text(revision, "commit") ?? ""
+    let base = wp_text(revision, "base") ?? ""
+    let title = match wp_text(input, "title") {
+        .Some(value) => value,
+        .None => "Aboiteau: ${branch}",
+    }
+    let body = match wp_text(input, "body") {
+        .Some(value) => value,
+        .None => "Opened by Aboiteau from a reviewed workspace.\n\nBase: ${base}\nHead: ${commit}",
+    }
+    WpPullRequestOut {
+        repository,
+        branch,
+        baseBranch: base_branch,
+        commit,
+        title,
+        body,
+    }
+}
+
+pub fn wp_receipt_value(binding: std.json.Value, input: std.json.Value,
+    revision: std.json.Value, pull_request: std.json.Value, now: f64) -> WpReceiptOut {
+    WpReceiptOut {
+        schemaVersion: 1.0,
+        requestID: wp_text(input, "requestID") ?? "",
+        repository: wp_text(binding, "repository") ?? "",
+        branch: wp_text(binding, "workingBranch") ?? "",
+        baseBranch: wp_text(binding, "baseBranch") ?? "",
+        commit: wp_text(revision, "commit") ?? "",
+        pullRequest: pull_request.clone(),
+        publishedAt: now,
+    }
+}
+
+@derive(std.Json)
+pub struct WpJournalReceiptIn {
+    saved: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpJournalReceiptOut {
+    found: bool
+    receipt: std.json.Value = .Null
+}
+
+pub fn wp_journal_receipt_value(saved: std.json.Value) -> WpJournalReceiptOut {
+    match saved {
+        .List { items } => {
+            for i in 0..items.len() {
+                let entry = items[i].clone()
+                if wp_stage(entry) == .Some("completed") {
+                    let receipt: std.json.Value = match json_property(entry, "receipt") {
+                        .Some(value) => value,
+                        .None => .Null,
+                    }
+                    return WpJournalReceiptOut { found: true, receipt }
+                }
+            }
+        },
+        _ => {}
+    }
+    WpJournalReceiptOut { found: false, receipt: .Null }
+}
+
+// ---------------------------------------------------------------------------
+// Exported ABI entry points

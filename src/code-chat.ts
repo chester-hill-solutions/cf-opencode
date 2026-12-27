@@ -6,7 +6,7 @@
  * missing channel, or a Slack error never fails the publishing turn.
  * Comment conversion and channel classification run in blood/backend/code_chat.blood.
  */
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 
 export interface CodeChatEnv {
   CODE_CHAT_CHANNEL?: string

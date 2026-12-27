@@ -1,9 +1,7 @@
-import { KEY_PATTERN } from "../../src/conversation-key"
-import { agentKeyPrefix, parseConversationKey } from "../../src/tenancy"
-import {
-  parseWorkspaceRepositorySelection, sameWorkspaceRepositorySelection, type BranchReference,
-  type WorkspaceRepositoryBinding, type WorkspaceRepositorySelection,
-} from "../../src/workspace-repository"
+import { KEY_PATTERN } from "../../src/conversation-key-pattern"
+import { agentKeyPrefix, parseConversationKey } from "../shared/contracts/tenancy"
+import type { BranchReference, WorkspaceRepositoryBinding, WorkspaceRepositorySelection } from "../../src/workspace-repository"
+import { parseWorkspaceRepositorySelection, sameWorkspaceRepositorySelection } from "../shared/contracts/workspace-repository"
 
 export interface BranchAttempt { conversation: string; selection: WorkspaceRepositorySelection }
 

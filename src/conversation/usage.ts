@@ -1,6 +1,6 @@
 import { errorMessage } from "./error-message"
 import { DurableLogUnreplayable, DurableLogValidator, durableExecutionTerminal, type DurableLogEvent, type DurableLogSummary } from "../durable-event-contract"
-import { backend } from "../blood/backend"
+import { workBackend as backend } from "../blood/api-work"
 import { isBrokerTurn } from "../provider-channel/broker-key"
 import { ConversationStore, type ConversationState } from "../state"
 import { durableUsageEvent } from "../usage"

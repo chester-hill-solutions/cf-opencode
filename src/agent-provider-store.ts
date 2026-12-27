@@ -1,7 +1,7 @@
 import type { ProviderSnapshot } from "./blood/api-provider-keys"
 import { decrypt, deriveWorkspaceKey, encryptForWrite, keyFingerprint, parseCiphertext } from "@chester-hill-solutions/vault/core"
 import type { CredentialEntry } from "@opencode/client"
-import { backend } from "./blood/backend"
+import { agentProviderStoreBackend as backend } from "./blood/api-agent-provider-store"
 import type { HarnessSettings } from "./settings"
 import { agentVaultWorkspace, settingsAgent, vaultWriteMode, type SettingsHandle } from "./vault"
 import { conversationKey, parseConversationKey, type AgentRef } from "./tenancy"

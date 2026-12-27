@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { deliveryControlsBackend as backend } from "../blood/api-delivery-controls"
 import type { DeliveryControlResultJson, TurnCancellationResultJson } from "../blood/api-delivery-controls"
 import { fencePendingApprovals, INTERRUPT_INTENT_KEY } from "./permission-dispatch"
 import { recordAcceptedSteering } from "./turn-retry-state"

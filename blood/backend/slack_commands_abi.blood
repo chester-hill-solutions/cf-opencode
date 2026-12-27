@@ -1,0 +1,302 @@
+namespace aboiteau.backend
+
+pub fn slack_command_help_abi(input: [u8], mut out: [u8]) -> i32 {
+    write_text(SLCMD_HELP_TEXT.clone(), mut out)
+}
+
+pub fn slack_command_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdNameIn>(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(std.json.encode<SlcmdRouteOut>(slcmd_route(parsed.name)), mut out)
+}
+
+pub fn slack_command_error_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdErrorReplyIn>(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(slcmd_error_reply(parsed.name, parsed.message), mut out)
+}
+
+pub fn slack_command_setup_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdSetupReplyIn>(input) { .Some(v) => v, .None => { return -2 } }
+    write_text("Open account setup: ${slcmd_before_query_or_hash(parsed.raw)}", mut out)
+}
+
+pub fn slack_command_new_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdNewPlanIn>(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = slcmd_new_plan(parsed.sessionID, parsed.warm)
+    write_text(std.json.encode<SlcmdActionReplyJson>(SlcmdActionReplyJson { action: plan.action, reply: plan.reply }), mut out)
+}
+
+pub fn slack_command_steer_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdSteerPlanIn>(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = slcmd_steer_plan(parsed.args, parsed.warm)
+    write_text(std.json.encode<SlcmdSteerPlanOut>(plan), mut out)
+}
+
+pub fn slack_command_stop_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdStopPlanIn>(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(std.json.encode<SlcmdStopPlanOut>(slcmd_stop_plan(parsed.args)), mut out)
+}
+
+pub fn slack_command_workspace_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdWorkspaceReplyIn>(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(slcmd_workspace_reply(parsed.failed, parsed.reply), mut out)
+}
+
+pub fn slack_command_preferred_model_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdPreferredModelIn>(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = slcmd_preferred_model(parsed.modelOverride)
+    write_text(std.json.encode<SlcmdPreferredModelJson>(SlcmdPreferredModelJson { useDefault: plan.useDefault, model: plan.model }), mut out)
+}
+
+pub fn slack_command_model_cold_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdModelColdReplyIn>(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(slcmd_model_cold_reply(parsed.model), mut out)
+}
+
+pub fn slack_command_models_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdModelsPlanIn>(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = slcmd_models_plan(parsed.failed, parsed.models)
+    write_text(std.json.encode<SlcmdModelsPlanOut>(SlcmdModelsPlanOut { ok: plan.ok, reply: plan.reply, models: plan.models }), mut out)
+}
+
+pub fn slack_command_active_model_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdActiveModelIn>(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = slcmd_active_model(parsed.sessionID, parsed.session, parsed.modelOverride)
+    write_text(std.json.encode<SlcmdActiveModelJson>(SlcmdActiveModelJson { source: plan.source, model: plan.model }), mut out)
+}
+
+pub fn slack_command_model_view_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdModelViewIn>(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = slcmd_model_view(parsed.models, parsed.args, parsed.current)
+    write_text(std.json.encode<SlcmdModelViewJson>(SlcmdModelViewJson { action: plan.action, ref: plan.ref, reply: plan.reply }), mut out)
+}
+
+pub fn slack_command_sessions_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdSessionsGateIn>(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = slcmd_sessions_gate(parsed.warm, parsed.args)
+    write_text(std.json.encode<SlcmdActionReplyJson>(SlcmdActionReplyJson { action: plan.action, reply: plan.reply }), mut out)
+}
+
+pub fn slack_command_sessions_prepare_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdSessionsPrepareIn>(input) { .Some(v) => v, .None => { return -2 } }
+    let prepared = slcmd_sessions_prepare_value(parsed.sessions)
+    write_text(std.json.encode<SlcmdSessionsPrepareOut>(SlcmdSessionsPrepareOut { sessions: prepared }), mut out)
+}
+
+pub fn slack_command_session_arg_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdSessionArgIn>(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(slcmd_session_arg(parsed.args), mut out)
+}
+
+pub fn slack_command_session_target_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdSessionTargetIn>(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = slcmd_session_target(parsed.arg, parsed.choiceKind, parsed.choiceIndex, parsed.choiceMessage, parsed.sessions)
+    write_text(std.json.encode<SlcmdSessionTargetJson>(SlcmdSessionTargetJson {
+        action: plan.action, arg: plan.arg, targetID: plan.targetID, lookupID: plan.lookupID, reply: plan.reply,
+    }), mut out)
+}
+
+pub fn slack_command_session_recheck_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdSessionRecheckIn>(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = slcmd_session_recheck(parsed.arg, parsed.targetID, parsed.session)
+    write_text(std.json.encode<SlcmdSessionRecheckJson>(SlcmdSessionRecheckJson {
+        ok: plan.ok, selectedID: plan.selectedID, reply: plan.reply,
+    }), mut out)
+}
+
+pub fn slack_command_status_panel_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdStatusPanelIn>(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = try {
+        slcmd_status_panel(parsed.state, parsed.warm, parsed.model, parsed.retention)?
+    } catch {
+        std.Malformed { .. } => SlcmdStatusPanelOut { action: "invalidDate", text: "", lines: [], sessionID: "" }
+    }
+    write_text(std.json.encode<SlcmdStatusPanelOut>(plan), mut out)
+}
+
+pub fn slack_command_status_describe_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdStatusDescribeIn>(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(slcmd_status_describe(parsed.lines, parsed.sessionID, parsed.session, parsed.forms), mut out)
+}
+
+pub fn slack_command_memory_unavailable_abi(input: [u8], mut out: [u8]) -> i32 {
+    write_text(SLCMD_MEMORY_UNAVAILABLE.clone(), mut out)
+}
+
+pub fn slack_command_remember_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdRememberPlanIn>(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(std.json.encode<SlcmdRememberPlanJson>(slcmd_remember_scope(parsed.args)), mut out)
+}
+
+pub fn slack_command_remember_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdRememberResultIn>(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(slcmd_remember_result(parsed.scope, parsed.ok, parsed.entryText, parsed.error), mut out)
+}
+
+pub fn slack_command_forget_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdForgetPlanIn>(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(std.json.encode<SlcmdForgetPlanJson>(slcmd_forget_plan(parsed.args)), mut out)
+}
+
+pub fn slack_command_forget_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdForgetResultIn>(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(slcmd_forget_result(parsed.ok, parsed.entryText, parsed.error), mut out)
+}
+
+pub fn slack_command_memory_render_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdMemoryRenderIn>(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(slcmd_memory_render(parsed.team, parsed.user), mut out)
+}
+
+pub fn slack_command_form_precheck_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdFormPrecheckIn>(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = slcmd_form_precheck(parsed.sessionID, parsed.warm)
+    write_text(std.json.encode<SlcmdActionReplyJson>(SlcmdActionReplyJson { action: plan.action, reply: plan.reply }), mut out)
+}
+
+pub fn slack_command_form_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed = match slcmd_decode<SlcmdFormPlanIn>(input) { .Some(v) => v, .None => { return -2 } }
+    let plan = slcmd_form_plan(parsed.name, parsed.args, parsed.forms)
+    write_text(std.json.encode<SlcmdFormPlanOut>(SlcmdFormPlanOut {
+        action: plan.action, formID: plan.formID, reply: plan.reply, answer: plan.answer,
+    }), mut out)
+}
+
+@export("slack_command_help")
+pub fn wasm_slack_command_help(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_help_abi(input, mut out)
+}
+
+@export("slack_command_route")
+pub fn wasm_slack_command_route(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_route_abi(input, mut out)
+}
+
+@export("slack_command_error_reply")
+pub fn wasm_slack_command_error_reply(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_error_reply_abi(input, mut out)
+}
+
+@export("slack_command_setup_reply")
+pub fn wasm_slack_command_setup_reply(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_setup_reply_abi(input, mut out)
+}
+
+@export("slack_command_new_plan")
+pub fn wasm_slack_command_new_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_new_plan_abi(input, mut out)
+}
+
+@export("slack_command_steer_plan")
+pub fn wasm_slack_command_steer_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_steer_plan_abi(input, mut out)
+}
+
+@export("slack_command_stop_plan")
+pub fn wasm_slack_command_stop_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_stop_plan_abi(input, mut out)
+}
+
+@export("slack_command_workspace_reply")
+pub fn wasm_slack_command_workspace_reply(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_workspace_reply_abi(input, mut out)
+}
+
+@export("slack_command_preferred_model")
+pub fn wasm_slack_command_preferred_model(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_preferred_model_abi(input, mut out)
+}
+
+@export("slack_command_model_cold_reply")
+pub fn wasm_slack_command_model_cold_reply(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_model_cold_reply_abi(input, mut out)
+}
+
+@export("slack_command_models_plan")
+pub fn wasm_slack_command_models_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_models_plan_abi(input, mut out)
+}
+
+@export("slack_command_active_model")
+pub fn wasm_slack_command_active_model(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_active_model_abi(input, mut out)
+}
+
+@export("slack_command_model_view")
+pub fn wasm_slack_command_model_view(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_model_view_abi(input, mut out)
+}
+
+@export("slack_command_sessions_gate")
+pub fn wasm_slack_command_sessions_gate(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_sessions_gate_abi(input, mut out)
+}
+
+@export("slack_command_sessions_prepare")
+pub fn wasm_slack_command_sessions_prepare(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_sessions_prepare_abi(input, mut out)
+}
+
+@export("slack_command_session_arg")
+pub fn wasm_slack_command_session_arg(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_session_arg_abi(input, mut out)
+}
+
+@export("slack_command_session_target")
+pub fn wasm_slack_command_session_target(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_session_target_abi(input, mut out)
+}
+
+@export("slack_command_session_recheck")
+pub fn wasm_slack_command_session_recheck(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_session_recheck_abi(input, mut out)
+}
+
+@export("slack_command_status_panel")
+pub fn wasm_slack_command_status_panel(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_status_panel_abi(input, mut out)
+}
+
+@export("slack_command_status_describe")
+pub fn wasm_slack_command_status_describe(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_status_describe_abi(input, mut out)
+}
+
+@export("slack_command_memory_unavailable")
+pub fn wasm_slack_command_memory_unavailable(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_memory_unavailable_abi(input, mut out)
+}
+
+@export("slack_command_remember_plan")
+pub fn wasm_slack_command_remember_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_remember_plan_abi(input, mut out)
+}
+
+@export("slack_command_remember_result")
+pub fn wasm_slack_command_remember_result(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_remember_result_abi(input, mut out)
+}
+
+@export("slack_command_forget_plan")
+pub fn wasm_slack_command_forget_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_forget_plan_abi(input, mut out)
+}
+
+@export("slack_command_forget_result")
+pub fn wasm_slack_command_forget_result(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_forget_result_abi(input, mut out)
+}
+
+@export("slack_command_memory_render")
+pub fn wasm_slack_command_memory_render(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_memory_render_abi(input, mut out)
+}
+
+@export("slack_command_form_precheck")
+pub fn wasm_slack_command_form_precheck(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_form_precheck_abi(input, mut out)
+}
+
+@export("slack_command_form_plan")
+pub fn wasm_slack_command_form_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_form_plan_abi(input, mut out)
+}

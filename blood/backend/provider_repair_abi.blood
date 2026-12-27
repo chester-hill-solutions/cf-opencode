@@ -1,0 +1,367 @@
+namespace aboiteau.backend
+
+pub fn provider_repair_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(ca_raw_json(provider_repair_constants_value()), mut out)
+}
+
+pub fn provider_repair_stable_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_stable_value(value), mut out)
+}
+
+pub fn provider_repair_key_credential_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_key_credential_value(value), mut out)
+}
+
+pub fn provider_repair_parse_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_parse_request_value(value), mut out)
+}
+
+pub fn provider_repair_parse_repair_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_parse_repair_value(value), mut out)
+}
+
+pub fn provider_repair_selected_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "credentials").is_none() || ca_opt_field(document, "integration").is_none() { return -2 }
+    prr_write_envelope(provider_repair_selected_value(document), mut out)
+}
+
+pub fn provider_repair_source_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "value").is_none() || ca_opt_field(document, "id").is_none() { return -2 }
+    prr_write_envelope(provider_repair_source_value(document), mut out)
+}
+
+pub fn provider_repair_prior_selection_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "credentials").is_none() || ca_opt_field(document, "sourceCredentialID").is_none() { return -2 }
+    prr_write_envelope(provider_repair_prior_selection_value(document), mut out)
+}
+
+pub fn provider_repair_identity_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "state").is_none() { return -2 }
+    prr_write_envelope(provider_repair_identity_value(document), mut out)
+}
+
+pub fn provider_repair_preview_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_preview_plan_value(document), mut out)
+}
+
+pub fn provider_repair_capsule_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    let text = match provider_repair_capsule_key_text(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(prr_str(text)), mut out)
+}
+
+pub fn provider_repair_capsule_read_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "objectPresent").is_none() { return -2 }
+    prr_write_envelope(provider_repair_capsule_read_gate_value(document), mut out)
+}
+
+pub fn provider_repair_eligible_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "state").is_none() { return -2 }
+    prr_write_envelope(provider_repair_eligible_value(document), mut out)
+}
+
+pub fn provider_repair_capture_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_capture_gate_value(document), mut out)
+}
+
+pub fn provider_repair_checkpoint_verified_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "state").is_none() { return -2 }
+    prr_write_envelope(provider_repair_checkpoint_verified_value(document), mut out)
+}
+
+pub fn provider_repair_history_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_history_gate_value(document), mut out)
+}
+
+pub fn provider_repair_capsule_bundle_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_capsule_bundle_gate_value(document), mut out)
+}
+
+pub fn provider_repair_source_fingerprint_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_source_fingerprint_gate_value(document), mut out)
+}
+
+pub fn provider_repair_destination_fingerprint_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_destination_fingerprint_gate_value(document), mut out)
+}
+
+pub fn provider_repair_current_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_current_gate_value(document), mut out)
+}
+
+pub fn provider_repair_activation_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_activation_gate_value(document), mut out)
+}
+
+pub fn provider_repair_restored_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_restored_gate_value(document), mut out)
+}
+
+pub fn provider_repair_pending_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_pending_gate_value(document), mut out)
+}
+
+pub fn provider_repair_warm_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_warm_gate_value(document), mut out)
+}
+
+pub fn provider_repair_prepare_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_prepare_gate_value(document), mut out)
+}
+
+pub fn provider_repair_preview_match_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_preview_match_gate_value(document), mut out)
+}
+
+pub fn provider_repair_pending_limit_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_pending_limit_gate_value(document), mut out)
+}
+
+pub fn provider_repair_pending_changed_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_pending_changed_gate_value(document), mut out)
+}
+
+pub fn provider_repair_has_pending_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "pendingPresent").is_none() { return -2 }
+    prr_write_envelope(provider_repair_has_pending_value(document), mut out)
+}
+
+pub fn provider_repair_verify_row_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "rowPresent").is_none() { return -2 }
+    prr_write_envelope(provider_repair_verify_row_value(document), mut out)
+}
+
+pub fn provider_repair_existing_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_existing_plan_value(document), mut out)
+}
+
+pub fn provider_repair_source_select_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    prr_write_envelope(provider_repair_source_select_value(document), mut out)
+}
+
+pub fn provider_repair_get_request_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "requestID").is_none() { return -2 }
+    prr_write_envelope(provider_repair_get_request_gate_value(document), mut out)
+}
+
+pub fn provider_repair_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(provider_repair_route_value(document)), mut out)
+}
+
+pub fn provider_repair_new_repair_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "body").is_none() || ca_opt_field(document, "preview").is_none() { return -2 }
+    prr_write_envelope(provider_repair_new_repair_value(document), mut out)
+}
+
+pub fn provider_repair_complete_row_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    if ca_opt_field(document, "row").is_none() { return -2 }
+    write_text(ca_raw_json(provider_repair_complete_row_value(document)), mut out)
+}
+
+pub fn provider_repair_create_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(provider_repair_create_request_value(document)), mut out)
+}
+
+pub fn provider_repair_activate_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(provider_repair_activate_request_value(document)), mut out)
+}
+
+pub fn provider_repair_get_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(provider_repair_get_reply_value(document)), mut out)
+}
+
+pub fn provider_repair_preview_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(provider_repair_preview_reply_value(document)), mut out)
+}
+
+pub fn provider_repair_result_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(provider_repair_result_reply_value(document)), mut out)
+}
+
+pub fn provider_repair_error_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(provider_repair_error_reply_value(document)), mut out)
+}
+
+pub fn provider_repair_latest_truthy_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let document = match prr_wrapper(input) { .Some(v) => v, .None => { return -2 } }
+    let latest = prr_field_wrapper(document, "latest")
+    if json_truthy(latest) { 1 } else { 0 }
+}
+
+@export("provider_repair_constants")
+pub fn wasm_provider_repair_constants(input: [u8], mut out: [u8]) -> i32 { provider_repair_constants_abi(input, mut out) }
+
+@export("provider_repair_stable")
+pub fn wasm_provider_repair_stable(input: [u8], mut out: [u8]) -> i32 { provider_repair_stable_abi(input, mut out) }
+
+@export("provider_repair_key_credential")
+pub fn wasm_provider_repair_key_credential(input: [u8], mut out: [u8]) -> i32 { provider_repair_key_credential_abi(input, mut out) }
+
+@export("provider_repair_parse_request")
+pub fn wasm_provider_repair_parse_request(input: [u8], mut out: [u8]) -> i32 { provider_repair_parse_request_abi(input, mut out) }
+
+@export("provider_repair_parse_repair")
+pub fn wasm_provider_repair_parse_repair(input: [u8], mut out: [u8]) -> i32 { provider_repair_parse_repair_abi(input, mut out) }
+
+@export("provider_repair_selected")
+pub fn wasm_provider_repair_selected(input: [u8], mut out: [u8]) -> i32 { provider_repair_selected_abi(input, mut out) }
+
+@export("provider_repair_source")
+pub fn wasm_provider_repair_source(input: [u8], mut out: [u8]) -> i32 { provider_repair_source_abi(input, mut out) }
+
+@export("provider_repair_prior_selection")
+pub fn wasm_provider_repair_prior_selection(input: [u8], mut out: [u8]) -> i32 { provider_repair_prior_selection_abi(input, mut out) }
+
+@export("provider_repair_identity")
+pub fn wasm_provider_repair_identity(input: [u8], mut out: [u8]) -> i32 { provider_repair_identity_abi(input, mut out) }
+
+@export("provider_repair_preview_plan")
+pub fn wasm_provider_repair_preview_plan(input: [u8], mut out: [u8]) -> i32 { provider_repair_preview_plan_abi(input, mut out) }
+
+@export("provider_repair_capsule_key")
+pub fn wasm_provider_repair_capsule_key(input: [u8], mut out: [u8]) -> i32 { provider_repair_capsule_key_abi(input, mut out) }
+
+@export("provider_repair_capsule_read_gate")
+pub fn wasm_provider_repair_capsule_read_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_capsule_read_gate_abi(input, mut out) }
+
+@export("provider_repair_eligible")
+pub fn wasm_provider_repair_eligible(input: [u8], mut out: [u8]) -> i32 { provider_repair_eligible_abi(input, mut out) }
+
+@export("provider_repair_capture_gate")
+pub fn wasm_provider_repair_capture_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_capture_gate_abi(input, mut out) }
+
+@export("provider_repair_checkpoint_verified")
+pub fn wasm_provider_repair_checkpoint_verified(input: [u8], mut out: [u8]) -> i32 { provider_repair_checkpoint_verified_abi(input, mut out) }
+
+@export("provider_repair_history_gate")
+pub fn wasm_provider_repair_history_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_history_gate_abi(input, mut out) }
+
+@export("provider_repair_capsule_bundle_gate")
+pub fn wasm_provider_repair_capsule_bundle_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_capsule_bundle_gate_abi(input, mut out) }
+
+@export("provider_repair_source_fingerprint_gate")
+pub fn wasm_provider_repair_source_fingerprint_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_source_fingerprint_gate_abi(input, mut out) }
+
+@export("provider_repair_destination_fingerprint_gate")
+pub fn wasm_provider_repair_destination_fingerprint_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_destination_fingerprint_gate_abi(input, mut out) }
+
+@export("provider_repair_current_gate")
+pub fn wasm_provider_repair_current_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_current_gate_abi(input, mut out) }
+
+@export("provider_repair_activation_gate")
+pub fn wasm_provider_repair_activation_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_activation_gate_abi(input, mut out) }
+
+@export("provider_repair_restored_gate")
+pub fn wasm_provider_repair_restored_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_restored_gate_abi(input, mut out) }
+
+@export("provider_repair_pending_gate")
+pub fn wasm_provider_repair_pending_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_pending_gate_abi(input, mut out) }
+
+@export("provider_repair_warm_gate")
+pub fn wasm_provider_repair_warm_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_warm_gate_abi(input, mut out) }
+
+@export("provider_repair_prepare_gate")
+pub fn wasm_provider_repair_prepare_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_prepare_gate_abi(input, mut out) }
+
+@export("provider_repair_preview_match_gate")
+pub fn wasm_provider_repair_preview_match_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_preview_match_gate_abi(input, mut out) }
+
+@export("provider_repair_pending_limit_gate")
+pub fn wasm_provider_repair_pending_limit_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_pending_limit_gate_abi(input, mut out) }
+
+@export("provider_repair_pending_changed_gate")
+pub fn wasm_provider_repair_pending_changed_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_pending_changed_gate_abi(input, mut out) }
+
+@export("provider_repair_has_pending")
+pub fn wasm_provider_repair_has_pending(input: [u8], mut out: [u8]) -> i32 { provider_repair_has_pending_abi(input, mut out) }
+
+@export("provider_repair_verify_row")
+pub fn wasm_provider_repair_verify_row(input: [u8], mut out: [u8]) -> i32 { provider_repair_verify_row_abi(input, mut out) }
+
+@export("provider_repair_existing_plan")
+pub fn wasm_provider_repair_existing_plan(input: [u8], mut out: [u8]) -> i32 { provider_repair_existing_plan_abi(input, mut out) }
+
+@export("provider_repair_source_select")
+pub fn wasm_provider_repair_source_select(input: [u8], mut out: [u8]) -> i32 { provider_repair_source_select_abi(input, mut out) }
+
+@export("provider_repair_get_request_gate")
+pub fn wasm_provider_repair_get_request_gate(input: [u8], mut out: [u8]) -> i32 { provider_repair_get_request_gate_abi(input, mut out) }
+
+@export("provider_repair_route")
+pub fn wasm_provider_repair_route(input: [u8], mut out: [u8]) -> i32 { provider_repair_route_abi(input, mut out) }
+
+@export("provider_repair_new_repair")
+pub fn wasm_provider_repair_new_repair(input: [u8], mut out: [u8]) -> i32 { provider_repair_new_repair_abi(input, mut out) }
+
+@export("provider_repair_complete_row")
+pub fn wasm_provider_repair_complete_row(input: [u8], mut out: [u8]) -> i32 { provider_repair_complete_row_abi(input, mut out) }
+
+@export("provider_repair_create_request")
+pub fn wasm_provider_repair_create_request(input: [u8], mut out: [u8]) -> i32 { provider_repair_create_request_abi(input, mut out) }
+
+@export("provider_repair_activate_request")
+pub fn wasm_provider_repair_activate_request(input: [u8], mut out: [u8]) -> i32 { provider_repair_activate_request_abi(input, mut out) }
+
+@export("provider_repair_get_reply")
+pub fn wasm_provider_repair_get_reply(input: [u8], mut out: [u8]) -> i32 { provider_repair_get_reply_abi(input, mut out) }
+
+@export("provider_repair_preview_reply")
+pub fn wasm_provider_repair_preview_reply(input: [u8], mut out: [u8]) -> i32 { provider_repair_preview_reply_abi(input, mut out) }
+
+@export("provider_repair_result_reply")
+pub fn wasm_provider_repair_result_reply(input: [u8], mut out: [u8]) -> i32 { provider_repair_result_reply_abi(input, mut out) }
+
+@export("provider_repair_error_reply")
+pub fn wasm_provider_repair_error_reply(input: [u8], mut out: [u8]) -> i32 { provider_repair_error_reply_abi(input, mut out) }
+
+@export("provider_repair_latest_truthy")
+pub fn wasm_provider_repair_latest_truthy(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    provider_repair_latest_truthy_abi(input, mut out) == 1
+}

@@ -1,7 +1,7 @@
 import { z } from "zod"
 import { outputTokenLimit } from "./pricing"
 import { channelRoutes, messagePolicy as policy, requestOptions, requestRefusals } from "../blood/api-channel-routes"
-import { backend } from "../blood/backend"
+import { workBackend as backend } from "../blood/api-work"
 import { providerError, type ProviderInput, type ProviderKind, type ProviderTarget } from "./types"
 import {
   chatChoice, chatMessages, chatTools,

@@ -1,20 +1,10 @@
-import { backend } from "./blood/backend"
+import { workspaceCheckContract as backend } from "./blood/api-workspace-checks"
 import type { WorkspaceRepositoryReceipt } from "./workspace-repository"
+import { sha256Hex } from "./sha256"
+import { uuid, oid, digest, image } from "./workspace-fields"
+import { type WorkspaceCheckRequest, CHECK_OUTCOMES, WorkspaceCheckValidationError, invalid, localStdinPath, readLocalCheckRequest } from "./workspace-check-contract"
 
-/** Requested execution is immutable. Server records never claim that it ran. */
-export const DEFAULT_WORKSPACE_CHECK_ARGV = ["bun", "--no-env-file", "--no-install", "test"] as const
-
-export interface WorkspaceCheckRequest {
-  requestID: string
-  expectedBindingID: string
-  commitOID: string
-  argv: string[]
-  imageID: string
-  timeoutMs: number
-  target?: "bound_base"
-  /** Local Docker only: a bounded regular file from the verified snapshot. */
-  stdinPath?: string
-}
+export { type WorkspaceCheckRequest, CHECK_OUTCOMES, WorkspaceCheckValidationError, DEFAULT_WORKSPACE_CHECK_ARGV } from "./workspace-check-contract"
 
 export interface WorkspaceCheckIntent extends WorkspaceCheckRequest {
   schemaVersion: 1
@@ -39,7 +29,6 @@ export type WorkspaceCheckMachineExecution =
   | { state: "not_started"; machineIdentitySHA256: string }
   | { state: "measured"; startedAt: number; stoppedAt: number; machineIdentitySHA256: string; receiptSHA256: string }
 
-export const CHECK_OUTCOMES = ["passed", "failed", "timeout", "cancelled", "oom", "collector_error", "not_run", "cleanup_unknown"] as const
 
 export interface WorkspaceCheckLocalReceipt {
   schemaVersion: 1
@@ -122,13 +111,6 @@ export function workspaceCheckUnknownObservation(value: unknown): WorkspaceCheck
   }
 }
 
-export class WorkspaceCheckValidationError extends Error {
-  readonly code = "INVALID_WORKSPACE_CHECK"
-  constructor() { super("Workspace check metadata is invalid or unsupported."); this.name = "WorkspaceCheckValidationError" }
-}
-
-function invalid(): never { throw new WorkspaceCheckValidationError() }
-
 function unwrap<T>(result: { ok: boolean; value: T | null }): T {
   if (!result.ok || result.value === null) throw new WorkspaceCheckValidationError()
   return result.value
@@ -136,10 +118,10 @@ function unwrap<T>(result: { ok: boolean; value: T | null }): T {
 
 function namedPattern(pattern: RegExp): string | undefined {
   switch (pattern.source) {
-    case "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$": return "uuid"
-    case "^(?:[0-9a-f]{40}|[0-9a-f]{64})$": return "oid"
-    case "^[0-9a-f]{64}$": return "digest"
-    case "^sha256:[0-9a-f]{64}$": return "image"
+    case uuid.source: return "uuid"
+    case oid.source: return "oid"
+    case digest.source: return "digest"
+    case image.source: return "image"
     default: return undefined
   }
 }
@@ -150,7 +132,7 @@ export function workspaceCheckRecord(
   required: string[],
   optional: string[] = [],
 ): Record<string, unknown> {
-  unwrap(backend.workspaceCheckRecord<Record<string, unknown>>(value, required, optional))
+  unwrap(backend.workspaceCheckRecord(value, required, optional))
   return value as Record<string, unknown>
 }
 
@@ -166,36 +148,27 @@ export function workspaceCheckInteger(value: unknown, max = Number.MAX_SAFE_INTE
 }
 
 export function parseWorkspaceCheckArgv(value: unknown): string[] {
-  return unwrap(backend.parseWorkspaceCheckArgv<string[]>(value))
+  return unwrap(backend.parseWorkspaceCheckArgv(value))
 }
 
 export function parseWorkspaceCheckRequest(value: unknown): WorkspaceCheckRequest {
   if (value && typeof value === "object" && Object.hasOwn(value, "stdinPath")) return invalid()
-  return unwrap(backend.parseWorkspaceCheckRequest<WorkspaceCheckRequest>(value))
+  return unwrap(backend.parseWorkspaceCheckRequest(value))
 }
 
-function localStdinPath(value: unknown): string {
-  if (typeof value !== "string" || value.length > 240 ||
-    !value.split("/").every(part => /^[a-zA-Z0-9_.-]+$/.test(part) && part !== "." && part !== "..")) return invalid()
-  return value
-}
-
-/** Remote intents and grants keep their existing strict request shape. */
 export function parseLocalCheckRequest(value: unknown): WorkspaceCheckRequest {
-  if (!value || typeof value !== "object" || !Object.hasOwn(value, "stdinPath")) return parseWorkspaceCheckRequest(value)
-  const { stdinPath, ...request } = value as Record<string, unknown>
-  return { ...parseWorkspaceCheckRequest(request), stdinPath: localStdinPath(stdinPath) }
+  return readLocalCheckRequest(value, parseWorkspaceCheckRequest)
 }
 
 /** Project an extended intent down to the strict immutable request identity. */
 export function workspaceCheckRequestFrom(value: WorkspaceCheckRequest | Record<string, unknown>): WorkspaceCheckRequest {
-  const request = unwrap(backend.workspaceCheckRequestFrom<WorkspaceCheckRequest>(value))
+  const request: WorkspaceCheckRequest = unwrap(backend.workspaceCheckRequestFrom(value))
   if (Object.hasOwn(value, "stdinPath")) request.stdinPath = localStdinPath(value.stdinPath)
   return request
 }
 
 export function parseWorkspaceCheckIntent(value: unknown): WorkspaceCheckIntent {
-  return unwrap(backend.parseWorkspaceCheckIntent<WorkspaceCheckIntent>(value))
+  return unwrap(backend.parseWorkspaceCheckIntent(value))
 }
 
 export function sameWorkspaceCheckRequest(left: WorkspaceCheckRequest, right: WorkspaceCheckRequest): boolean {
@@ -205,8 +178,7 @@ export function sameWorkspaceCheckRequest(left: WorkspaceCheckRequest, right: Wo
 }
 
 export async function workspaceCheckRequestSHA256(value: WorkspaceCheckRequest): Promise<string> {
-  const bytes = new TextEncoder().encode(JSON.stringify(workspaceCheckRequestFrom(value)))
-  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), byte => byte.toString(16).padStart(2, "0")).join("")
+  return sha256Hex(JSON.stringify(workspaceCheckRequestFrom(value)))
 }
 
 export function parseWorkspaceCheckLocalReceipt(value: unknown): WorkspaceCheckLocalReceipt {
@@ -214,12 +186,12 @@ export function parseWorkspaceCheckLocalReceipt(value: unknown): WorkspaceCheckL
   const record = value as Record<string, unknown>
   const request = record.request
   const hasStdin = !!request && typeof request === "object" && Object.hasOwn(request, "stdinPath")
-  if (!hasStdin) return unwrap(backend.parseWorkspaceCheckLocalReceipt<WorkspaceCheckLocalReceipt>(value))
+  if (!hasStdin) return unwrap(backend.parseWorkspaceCheckLocalReceipt(value))
   if (record.machineExecution !== undefined) return invalid()
 
   // Only the local Docker runner accepts a committed file as stdin.
   const { stdinPath, ...common } = parseLocalCheckRequest(record.request)
-  const receipt = unwrap(backend.parseWorkspaceCheckLocalReceipt<WorkspaceCheckLocalReceipt>({
+  const receipt: WorkspaceCheckLocalReceipt = unwrap(backend.parseWorkspaceCheckLocalReceipt({
     ...record, request: common,
   }))
   if (stdinPath !== undefined) receipt.request.stdinPath = stdinPath

@@ -1,5 +1,5 @@
 import type { Env } from "./env"
-import { backend } from "./blood/backend"
+import { workspaceProjectSetupRoutesBackend as backend } from "./blood/api-workspace-project-setup-routes"
 import { parseWorkspaceProjectSetupApproval, workspaceProjectSetupApprovalSHA256, type WorkspaceProjectSetupApproval } from "./workspace-project-setup-report"
 
 export interface WorkspaceProjectSetupConfig { collectorID: string; approval: WorkspaceProjectSetupApproval; approvalSHA256: string }

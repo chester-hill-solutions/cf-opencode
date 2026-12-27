@@ -204,7 +204,7 @@ const cases = {
   },
   fileSize() {
     fixture(root => {
-      for(const dir of [...productionRoots,'scripts','tests','test','bench']) mkdirSync(join(root,dir),{recursive:true});
+      for(const dir of [...productionRoots,'scripts','tests','test','bench','blood/backend']) mkdirSync(join(root,dir),{recursive:true});
       const file=join(root,'src/a.ts');
       writeFileSync(file,'// line\n'.repeat(799));
       assert.deepEqual(fileSizeCounts(root),{});
@@ -215,6 +215,8 @@ const cases = {
       mkdirSync(join(root,'packages/ui/src/components/ui'),{recursive:true});
       writeFileSync(join(root,'packages/ui/src/components/ui/third-party.ts'),'// line\n'.repeat(900));
       assert.equal(Object.keys(fileSizeCounts(root)).length,1);
+      writeFileSync(join(root,'blood/backend/decision.blood'),'// line\n'.repeat(800));
+      assert.equal(fileSizeCounts(root)['blood/backend/decision.blood'],1);
     });
   },
   strictTypes() {

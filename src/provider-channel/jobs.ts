@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { channelJobsBackend as backend } from "../blood/api-channel-jobs"
 import type { ChannelJobPlan } from "../blood/api-channel-jobs"
 import type { Env } from "../env"
 import { agentSettingsName } from "../vault"

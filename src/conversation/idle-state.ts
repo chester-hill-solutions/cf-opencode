@@ -1,5 +1,5 @@
 /** Durable close intent. No prompts, credentials, or financial authority. The record guard runs in blood/backend/idle_state.blood. */
-import { backend } from "../blood/backend"
+import { workBackend as backend } from "../blood/api-work"
 
 export interface ContainerIdleRecord {
   version: 1

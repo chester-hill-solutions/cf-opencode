@@ -2,7 +2,7 @@
  * Automation Slack delivery text and reason advice. The advice table,
  * formatting and bounding run in blood/backend/automation_delivery.blood.
  */
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 import type { AutomationRun } from "./workspace-automation"
 
 /** Why a run (or its Slack delivery) did not produce a visible result, and the next authorized step. */

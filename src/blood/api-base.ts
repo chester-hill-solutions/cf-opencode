@@ -89,10 +89,7 @@ function strictStatus(status: number): number {
 
 export const baseBackend = {
   projectTurnObservation<T>(state: unknown, now: number, timeout: unknown): T {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.project_turn_observation(pointer, length, out, outLength),
-    jsonForBlood({ state, now, timeout: timeout ?? null }))
-    return JSON.parse(raw) as T
+    return callJson({ state, now, timeout: timeout ?? null }, wasm.project_turn_observation)
   },
   budgetExceeded(spentUsd: number, budgetUsd: number): boolean {
     return bool(wasm.budget_exceeded(spentUsd, budgetUsd))
@@ -236,18 +233,14 @@ export const baseBackend = {
       wasm.latest_assistant_reply(input, length, out, outLength), jsonForBlood(query))
   },
   lastTurnPair(query: unknown): TurnPairJson {
-    const raw = callText((input, length, out, outLength) =>
-      wasm.last_turn_pair(input, length, out, outLength), jsonForBlood(query))
-    return JSON.parse(raw) as TurnPairJson
+    return callJson(query, wasm.last_turn_pair)
   },
   isSettled(query: unknown): boolean {
     const input = writeText(jsonForBlood(query))
     return bool(wasm.is_settled(input.pointer, input.length))
   },
   turnFailure(query: unknown): TurnFailureJson {
-    const raw = callText((input, length, out, outLength) =>
-      wasm.turn_failure(input, length, out, outLength), jsonForBlood(query))
-    return JSON.parse(raw) as TurnFailureJson
+    return callJson(query, wasm.turn_failure)
   },
   latestToolActivityAt(query: unknown): number {
     const input = writeText(jsonForBlood(query))
@@ -259,37 +252,22 @@ export const baseBackend = {
       wasm.failure_key(atPresent ? 1 : 0, at, input.pointer, input.length, out, outLength))
   },
   durableUsageEvent(event: unknown, expected: string): UsageEventResultJson {
-    const text = jsonForBlood({ event: event === undefined ? null : event, expected })
-    const raw = callText((input, length, out, outLength) =>
-      wasm.durable_usage_event(input, length, out, outLength), text)
-    return JSON.parse(raw) as UsageEventResultJson
+    return callJson({ event: event === undefined ? null : event, expected }, wasm.durable_usage_event)
   },
   reconcileUsageCost(parts: unknown[]): ReconciledUsageCostJson {
-    const raw = callText((input, length, out, outLength) =>
-      wasm.reconcile_usage_cost(input, length, out, outLength), jsonForBlood(parts))
-    return JSON.parse(raw) as ReconciledUsageCostJson
+    return callJson(parts, wasm.reconcile_usage_cost)
   },
   parseGitHubReviewEvent(payload: unknown): ParseEventResultJson {
-    const raw = callText((input, length, out, outLength) =>
-      wasm.parse_github_review_event(input, length, out, outLength), jsonForBlood(payload))
-    return JSON.parse(raw) as ParseEventResultJson
+    return callJson(payload, wasm.parse_github_review_event)
   },
   matchGitHubReviewState(rule: unknown, state: unknown, requested: boolean): GitHubReviewMatchJson {
-    const raw = callText((input, length, out, outLength) =>
-      wasm.match_github_review_state(input, length, out, outLength),
-    jsonForBlood({ rule, state, requested }))
-    return JSON.parse(raw) as GitHubReviewMatchJson
+    return callJson({ rule, state, requested }, wasm.match_github_review_state)
   },
   matchGitHubReview(rule: unknown, event: unknown): GitHubReviewMatchJson {
-    const raw = callText((input, length, out, outLength) =>
-      wasm.match_github_review(input, length, out, outLength), jsonForBlood({ rule, event }))
-    return JSON.parse(raw) as GitHubReviewMatchJson
+    return callJson({ rule, event }, wasm.match_github_review)
   },
   revalidateGitHubReview(rule: unknown, event: unknown, currentState: unknown, requested: boolean): GitHubReviewMatchJson {
-    const raw = callText((input, length, out, outLength) =>
-      wasm.revalidate_github_review(input, length, out, outLength),
-    jsonForBlood({ rule, event, currentState, requested }))
-    return JSON.parse(raw) as GitHubReviewMatchJson
+    return callJson({ rule, event, currentState, requested }, wasm.revalidate_github_review)
   },
   githubReviewOccurrenceIdentity(ruleID: string, repositoryID: number, pullNumber: number, headSHA: string): string | undefined {
     try {
@@ -306,9 +284,8 @@ export const baseBackend = {
     return wasm.settlement_backoff_after_ms()
   },
   settlementStatus(input: unknown, now: number): SettlementStatusJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.settlement_status(pointer, length, now, out, outLength), jsonForBlood(input))
-    return JSON.parse(raw) as SettlementStatusJson
+    return callJson(input, (pointer, length, out, outLength) =>
+      wasm.settlement_status(pointer, length, now, out, outLength))
   },
   isBranchConversation(key: string | undefined): boolean {
     const input = writeText(key ?? "")
@@ -328,9 +305,7 @@ export const baseBackend = {
       wasm.publication_block_reason(pointer, length, out, outLength), jsonForBlood(blocked))
   },
   parsePublicationReceipt(value: unknown): PublicationReceiptResultJson {
-    const raw = callText((pointer, length, out, outLength) =>
-      wasm.parse_publication_receipt(pointer, length, out, outLength), jsonForBlood(value))
-    return JSON.parse(raw) as PublicationReceiptResultJson
+    return callJson(value, wasm.parse_publication_receipt)
   },
   validatePublicationString(value: unknown, pattern: number): string | undefined {
     try {
@@ -363,9 +338,7 @@ export const baseBackend = {
     return bool(wasm.stow_workspace_endpoint(pointer, length))
   },
   stowNativeWriterConfigValid(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.stow_native_writer_config_valid(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return callJson(input, wasm.stow_native_writer_config_valid) === true
   },
   stowNativeWriterValidNonce(input: unknown): boolean {
     return isolatedJson(input, local => local.stow_native_writer_valid_nonce) === true
@@ -380,17 +353,13 @@ export const baseBackend = {
     return isolatedJson(input, local => local.stow_native_writer_reservation)
   },
   stowNativeWriterParseOwner<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.stow_native_writer_parse_owner(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.stow_native_writer_parse_owner)
   },
   stowNativeWriterMatchesUnverifiedClaim(input: unknown): boolean {
     return isolatedJson(input, local => local.stow_native_writer_matches_unverified_claim) === true
   },
   stowNativeWriterComplete(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.stow_native_writer_complete(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return callJson(input, wasm.stow_native_writer_complete) === true
   },
   stowNativeWriterUnresolved<T>(input: unknown): T | null {
     return isolatedJson(input, local => local.stow_native_writer_unresolved)
@@ -399,9 +368,7 @@ export const baseBackend = {
     return isolatedJson(input, local => local.stow_native_writer_matches_machine_receipt) === true
   },
   stowNativeWriterCanSettle(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.stow_native_writer_can_settle(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return callJson(input, wasm.stow_native_writer_can_settle) === true
   },
   stowNativeWriterCanCancelPrepared(input: unknown): boolean {
     return isolatedJson(input, local => local.stow_native_writer_can_cancel_prepared) === true
@@ -410,14 +377,10 @@ export const baseBackend = {
     return isolatedJson(input, local => local.stow_native_writer_cancellation_claim)
   },
   stowNativeWriterCancelledPost(input: unknown): boolean {
-    const raw = callText((p, l, o, ol) =>
-      wasm.stow_native_writer_cancelled_post(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) === true
+    return callJson(input, wasm.stow_native_writer_cancelled_post) === true
   },
   nativeWriterProofParseRef<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.native_writer_proof_parse_ref(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.native_writer_proof_parse_ref)
   },
   recoveryActionGate,
   recoveryRetirement,
@@ -442,23 +405,15 @@ export const baseBackend = {
     return { event: "recovery.settled", result: code === 3 ? "succeeded" : "failed" } as const
   },
   recoveryOrphanFreeState<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.recovery_orphan_free_state(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.recovery_orphan_free_state)
   },
   recoveryMissingSessionConstants<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.recovery_missing_session_constants(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.recovery_missing_session_constants)
   },
   recoveryMissingSessionPlan<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.recovery_missing_session_plan(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.recovery_missing_session_plan)
   },
   recoveryMissingSessionReport<T>(input: unknown): T {
-    const raw = callText((p, l, o, ol) =>
-      wasm.recovery_missing_session_report(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as T
+    return callJson(input, wasm.recovery_missing_session_report)
   },
 }

@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { automationWebhookRouteBackend as backend } from "./blood/api-automation-webhook-route"
 import type {
   AutomationWebhookErrorKind,
   AutomationWebhookResponsePlan,

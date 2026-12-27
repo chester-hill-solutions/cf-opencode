@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { slackWorkspaceReviewBackend as backend } from "./blood/api-slack-workspace-review"
 import { mrkdwnEscape } from "./adapters/slack"
 import { PUBLICATION_COMMIT, type PublicationReceipt } from "./workspace-publication-contract"
 import { WORKSPACE_UUID } from "./workspace-profile"

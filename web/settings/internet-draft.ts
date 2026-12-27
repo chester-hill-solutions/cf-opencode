@@ -1,5 +1,6 @@
 import type { AgentPreferences } from "../../src/agent-preferences"
-import { allowsInternetHost, internetHostname, parseInternetPolicy, type InternetPolicy } from "../../src/internet-policy"
+import type { InternetPolicy } from "../../src/internet-policy"
+import { allowsInternetHost, internetHostname, parseInternetPolicy } from "../shared/contracts/internet-policy"
 
 export type InternetDraft = { internetMode: InternetPolicy["mode"]; internetHosts: string }
 

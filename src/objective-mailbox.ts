@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 import {
   digestFor, entrySchema, id, messageSchema, OBJECTIVE_MAILBOX_LIMITS, scopeSchema, time, validTimeline,
   type ObjectiveDeliveryReceipt, type ObjectiveMailboxScope, type ObjectiveMessage,

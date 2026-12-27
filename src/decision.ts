@@ -10,7 +10,7 @@
  * Envelope validation, memory verdicts and the rules marker run in
  * blood/backend/decision.blood.
  */
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 
 export type DecisionQuestion =
   | { type: "noul"; instructions: string; criteria?: { true?: string; false?: string } }

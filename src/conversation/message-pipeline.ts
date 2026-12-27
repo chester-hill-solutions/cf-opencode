@@ -28,7 +28,7 @@ import {
   turnConflictReceipt,
 } from "./turn-replies"
 
-import { backend } from "../blood/backend"
+import { messagePipelineBackend as backend } from "../blood/api-message-pipeline"
 import type { MessageEffectJson, MessageMaintenanceGateJson } from "../blood/api-message-pipeline"
 
 type EnqueueOptions = NonNullable<Parameters<ConversationAdmissions["enqueue"]>[2]>

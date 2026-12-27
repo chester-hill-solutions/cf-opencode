@@ -1,6 +1,6 @@
 import type { ConversationState } from "./state"
 import { previewTurnDeadline, type TurnDeadlineContext, type TurnDeadlinePreview } from "./turn-deadline"
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
 export interface PersistedTurnTimeout {
   sessionID?: string

@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { agentInternetBackend as backend } from "./blood/api-agent-internet-route"
 import { parseInternetPolicy } from "./internet-policy"
 import { readBoundedJsonResponse } from "./http-json"
 import { agentBelongsToTenant, type AgentRef, type TenancyDatabase } from "./tenancy"

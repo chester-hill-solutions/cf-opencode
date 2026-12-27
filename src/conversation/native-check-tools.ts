@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { nativeCheckToolsBackend as backend } from "../blood/api-native-check-tools"
 
 export interface ScopedTool {
   name: string

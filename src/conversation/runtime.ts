@@ -3,7 +3,7 @@ import type { ContainerPort } from "../opencode"
 import { logEvent } from "../log"
 import { traceId, withSpan } from "../telemetry"
 import { emitConversationTelemetry, type ConversationTelemetrySink } from "./telemetry"
-import { backend } from "../blood/backend"
+import { conversationRuntimeBackend as backend } from "../blood/api-conversation-runtime"
 import type {
   ConversationRuntimeStartFailurePlanJson,
   ConversationRuntimeStartSuccessPlanJson,

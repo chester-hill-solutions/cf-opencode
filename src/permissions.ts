@@ -8,7 +8,7 @@
  * The policy tables and rule ordering live in blood/backend/permissions.blood.
  */
 
-import { backend } from "./blood/backend"
+import { turnsBackend as backend } from "./blood/api-turns"
 
 export type PermissionEffect = "allow" | "ask" | "deny"
 

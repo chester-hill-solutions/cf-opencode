@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { conversationTelemetryBackend as backend } from "../blood/api-conversation-telemetry"
 import { logEvent } from "../log"
 
 export type ConversationTelemetryEventName =

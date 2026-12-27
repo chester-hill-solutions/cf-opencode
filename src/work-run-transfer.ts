@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { KEY_PATTERN } from "./conversation-key"
+import { KEY_PATTERN } from "./conversation-key-pattern"
 
 export const WORK_RUN_TRANSFER_PATH = "/api/work-run-transfers"
 export const WORK_RUN_TRANSFER_SOURCE_PATH = "/internal/work-run-transfer/source/"

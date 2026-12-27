@@ -1,0 +1,414 @@
+namespace aboiteau.backend
+
+pub fn slack_decode_entities_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let text = match document { .Str { value } => value, _ => { return -2 } }
+    write_text(std.json.encode<str>(decode_slack_command_entities_text(text)), mut out)
+}
+
+pub fn slack_command_entry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let name = match sw_string_field(document, "name") { .Some(v) => v, .None => { return -2 } }
+    let services = match sw_bool_field(document, "servicesAvailable") { .Some(v) => v, .None => { return -2 } }
+    let result = SlackCommandEntryEnvelope {
+        ok: true, error: "", value: slack_workspace_command_entry_value(name, services),
+    }
+    write_text(std.json.encode<SlackCommandEntryEnvelope>(result), mut out)
+}
+
+pub fn slack_command_request_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let command = match sw_string_field(document, "command") { .Some(v) => v, .None => { return -2 } }
+    let key = match sw_string_field(document, "conversationKey") { .Some(v) => v, .None => { return -2 } }
+    let event = match sw_string_field(document, "eventID") { .Some(v) => v, .None => { return -2 } }
+    let result = slack_workspace_command_request_input_value(command, key, event)
+    write_text(std.json.encode<SlackTextOut>(result), mut out)
+}
+
+pub fn slack_command_request_id_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let command = match sw_string_field(document, "command") { .Some(v) => v, .None => { return -2 } }
+    let key = match sw_string_field(document, "conversationKey") { .Some(v) => v, .None => { return -2 } }
+    let event = match sw_string_field(document, "eventID") { .Some(v) => v, .None => { return -2 } }
+    let result = slack_workspace_command_request_id_value(command, key, event)
+    write_text(std.json.encode<SlackTextOut>(result), mut out)
+}
+
+pub fn slack_discard_request_id_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let key = match sw_string_field(document, "conversationKey") { .Some(v) => v, .None => { return -2 } }
+    let event = match sw_string_field(document, "eventID") { .Some(v) => v, .None => { return -2 } }
+    let result = slack_workspace_command_request_id_value("discard", key, event)
+    write_text(std.json.encode<SlackTextOut>(result), mut out)
+}
+
+pub fn slack_publish_request_id_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let key = match sw_string_field(document, "conversationKey") { .Some(v) => v, .None => { return -2 } }
+    let event = match sw_string_field(document, "eventID") { .Some(v) => v, .None => { return -2 } }
+    let result = slack_workspace_command_request_id_value("publish", key, event)
+    write_text(std.json.encode<SlackTextOut>(result), mut out)
+}
+
+pub fn slack_describe_profile_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    if (std.json.Cursor.new(input).kind() ?? .Null) != .Object { return -2 }
+    let parsed = parse_profile_text(input)
+    if !parsed.ok {
+        let result = SlackTextOut { ok: false, error: parsed.error, value: "" }
+        return write_text(std.json.encode<SlackTextOut>(result), mut out)
+    }
+    let result = SlackTextOut {
+        ok: true, error: "", value: describe_workspace_profile_text(parsed.profile),
+    }
+    write_text(std.json.encode<SlackTextOut>(result), mut out)
+}
+
+pub fn slack_status_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    if (std.json.Cursor.new(input).kind() ?? .Null) != .Object { return -2 }
+    let parsed = parse_profile_text(input)
+    if !parsed.ok {
+        let result = SlackTextOut { ok: false, error: parsed.error, value: "" }
+        return write_text(std.json.encode<SlackTextOut>(result), mut out)
+    }
+    let result = SlackTextOut {
+        ok: true, error: "", value: slack_workspace_status_reply_text(parsed.profile),
+    }
+    write_text(std.json.encode<SlackTextOut>(result), mut out)
+}
+
+pub fn slack_retention_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    if (std.json.Cursor.new(input).kind() ?? .Null) != .Object { return -2 }
+    let parsed = parse_profile_text(input)
+    if !parsed.ok {
+        let result = SlackTextOut { ok: false, error: parsed.error, value: "" }
+        return write_text(std.json.encode<SlackTextOut>(result), mut out)
+    }
+    let result = SlackTextOut {
+        ok: true, error: "", value: slack_workspace_retention_reply_text(parsed.profile),
+    }
+    write_text(std.json.encode<SlackTextOut>(result), mut out)
+}
+
+pub fn slack_parse_workspace_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let raw = match document { .Str { value } => value, _ => { return -2 } }
+    let result = SlackWorkspaceParseEnvelope {
+        ok: true, error: "", value: parse_slack_workspace_command_value(raw),
+    }
+    write_text(std.json.encode<SlackWorkspaceParseEnvelope>(result), mut out)
+}
+
+pub fn slack_discard_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let outcome = match sw_string_field(document, "outcome") { .Some(v) => v, .None => { return -2 } }
+    let prior_present = match sw_bool_field(document, "priorPresent") { .Some(v) => v, .None => false }
+    let profile_retention = sw_string_field(document, "profileRetention")
+    let result = slack_workspace_discard_reply_value(outcome, prior_present, profile_retention)
+    write_text(std.json.encode<SlackTextOut>(result), mut out)
+}
+
+pub fn slack_publish_control_kind_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let raw = match document { .Str { value } => value, _ => { return -2 } }
+    let kind = slack_workspace_publish_control_kind_text(raw)
+    write_text(std.json.encode<str>(kind), mut out)
+}
+
+pub fn slack_parse_repo_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let raw = match document { .Str { value } => value, _ => { return -2 } }
+    let result = SlackRepoParseEnvelope {
+        ok: true, error: "", value: parse_slack_repo_command_value(raw),
+    }
+    write_text(std.json.encode<SlackRepoParseEnvelope>(result), mut out)
+}
+
+pub fn slack_repo_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return -2 }
+    let status = match cursor_field(root, "status") {
+        .Some(v) => match cursor_as_number(v) { .Some(n) => n, .None => { return -2 } },
+        .None => { return -2 }
+    }
+    let ok = match cursor_bool(root, "ok") { .Some(v) => v, .None => { return -2 } }
+    let has_workspace_repository = match cursor_bool(root, "hasWorkspaceRepository") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let found_binding: Option<WorkspaceRepositoryBindingOut> = .None
+    let binding_invalid: bool = false
+    let binding_field = cursor_field(root, "workspaceRepository")
+    match binding_field {
+        .Some(field) => match field.kind() ?? .Null {
+            .Null => {},
+            .Object => match workspace_repository_parse_binding_cursor(field) {
+                .Some(binding) => { found_binding = .Some(binding) },
+                .None => { binding_invalid = true },
+            },
+            _ => { binding_invalid = true },
+        },
+        .None => {}
+    }
+    let selection_present: bool = false
+    let selection_valid: bool = false
+    let selection_repository: str = ""
+    let selection_base: str = ""
+    let selection_working: str = ""
+    match cursor_field(root, "selection") {
+        .Some(field) => match field.kind() ?? .Null {
+            .Null => {},
+            .Object => {
+                selection_present = true
+                let repo = cursor_string(field, "repository")
+                let base = cursor_string(field, "baseBranch")
+                let working = cursor_string(field, "workingBranch")
+                match repo {
+                    .Some(r) => match base {
+                        .Some(b) => match working {
+                            .Some(w) => {
+                                selection_valid = true
+                                selection_repository = r
+                                selection_base = b
+                                selection_working = w
+                            },
+                            .None => {}
+                        },
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            },
+            _ => { selection_present = true },
+        },
+        .None => {}
+    }
+    let reply = slack_workspace_repo_reply_value(SlackRepoReplyDecision {
+        status,
+        ok,
+        hasWorkspaceRepository: has_workspace_repository,
+        binding: found_binding,
+        bindingInvalid: binding_invalid,
+        selectionPresent: selection_present,
+        selectionValid: selection_valid,
+        selectionRepository: selection_repository,
+        selectionBaseBranch: selection_base,
+        selectionWorkingBranch: selection_working,
+    })
+    let result = SlackTextOut { ok: true, error: "", value: reply }
+    write_text(std.json.encode<SlackTextOut>(result), mut out)
+}
+
+pub fn slack_parse_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let name = match sw_string_field(document, "name") { .Some(v) => v, .None => { return -2 } }
+    if name != "check" && name != "checks" { return -2 }
+    let raw_args = match sw_string_field(document, "rawArgs") { .Some(v) => v, .None => { return -2 } }
+    let result = SlackCheckParseEnvelope {
+        ok: true, error: "", value: parse_slack_check_command_value(name, raw_args),
+    }
+    write_text(std.json.encode<SlackCheckParseEnvelope>(result), mut out)
+}
+
+pub fn slack_parse_publication_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let args = match document { .Str { value } => value, _ => { return -2 } }
+    let result = parse_slack_publication_value(args)
+    write_text(std.json.encode<SlackPublicationParseEnvelope>(result), mut out)
+}
+
+pub fn slack_publication_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let ok = match sw_bool_field(document, "ok") { .Some(v) => v, .None => { return -2 } }
+    let body = sw_get(document, "body") ?? std.json.Value.Null
+    let result = SlackTextOut {
+        ok: true, error: "", value: describe_publication_reply_value(ok, body),
+    }
+    write_text(std.json.encode<SlackTextOut>(result), mut out)
+}
+
+pub fn slack_publish_status_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let ok = match sw_bool_field(document, "statusOk") { .Some(v) => v, .None => { return -2 } }
+    let body = sw_get(document, "body") ?? std.json.Value.Null
+    let result = SlackTextOut {
+        ok: true, error: "", value: slack_workspace_publish_status_reply_value(ok, body),
+    }
+    write_text(std.json.encode<SlackTextOut>(result), mut out)
+}
+
+pub fn slack_publish_preview_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: SlackPreviewInput = try {
+        std.json.decode_bytes<SlackPreviewInput>(input)?
+    } catch { std.json.Bad { .. } => { return -2 } }
+    if parsed.reviewReadOk && parsed.review is .None { return -2 }
+    if !parsed.reviewAvailable && parsed.review is .None {
+        let result = SlackTextOut { ok: true, error: "", value: SLACK_PUBLISH_UNAVAILABLE.clone() }
+        return write_text(std.json.encode<SlackTextOut>(result), mut out)
+    }
+    if !parsed.reviewAvailable {
+        let result = SlackTextOut { ok: true, error: "", value: SLACK_PUBLISH_UNAVAILABLE.clone() }
+        return write_text(std.json.encode<SlackTextOut>(result), mut out)
+    }
+    if !parsed.reviewReadOk {
+        let result = SlackTextOut { ok: true, error: "", value: SLACK_PUBLISH_READ_FAILED.clone() }
+        return write_text(std.json.encode<SlackTextOut>(result), mut out)
+    }
+    let result = slack_workspace_publish_preview_reply_value(parsed)
+    write_text(std.json.encode<SlackTextOut>(result), mut out)
+}
+
+pub fn slack_publish_now_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let available = match sw_bool_field(document, "available") { .Some(v) => v, .None => { return -2 } }
+    let call_ok = match sw_bool_field(document, "callOk") { .Some(v) => v, .None => { return -2 } }
+    let response_ok = match sw_bool_field(document, "responseOk") { .Some(v) => v, .None => { return -2 } }
+    let body = sw_get(document, "body") ?? std.json.Value.Null
+    let result = SlackTextOut {
+        ok: true,
+        error: "",
+        value: slack_workspace_publish_now_reply_value(SlackPublishNowInput {
+            available, callOk: call_ok, responseOk: response_ok, body,
+        }),
+    }
+    write_text(std.json.encode<SlackTextOut>(result), mut out)
+}
+
+pub fn slack_profile_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let ok = match sw_bool_field(document, "ok") { .Some(v) => v, .None => { return -2 } }
+    let body = sw_get(document, "body") ?? std.json.Value.Null
+    let result = slack_workspace_profile_response_value(ok, body)
+    write_text(std.json.encode<SlackProfileResponseEnvelope>(result), mut out)
+}
+
+pub fn slack_message_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let key = match document { .Str { value } => value, _ => { return -2 } }
+    let result = slack_workspace_message_text(key)
+    write_text(std.json.encode<SlackTextOut>(result), mut out)
+}
+
+@export("decode_slack_command_entities")
+pub fn wasm_decode_slack_command_entities(input: [u8], mut out: [u8]) -> i32 {
+    slack_decode_entities_abi(input, mut out)
+}
+
+@export("slack_workspace_command_entry")
+pub fn wasm_slack_workspace_command_entry(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_entry_abi(input, mut out)
+}
+
+@export("slack_workspace_command_request_input")
+pub fn wasm_slack_workspace_command_request_input(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_request_input_abi(input, mut out)
+}
+
+@export("slack_workspace_command_request_id")
+pub fn wasm_slack_workspace_command_request_id(input: [u8], mut out: [u8]) -> i32 {
+    slack_command_request_id_abi(input, mut out)
+}
+
+@export("slack_workspace_discard_request_id")
+pub fn wasm_slack_workspace_discard_request_id(input: [u8], mut out: [u8]) -> i32 {
+    slack_discard_request_id_abi(input, mut out)
+}
+
+@export("slack_workspace_publish_request_id")
+pub fn wasm_slack_workspace_publish_request_id(input: [u8], mut out: [u8]) -> i32 {
+    slack_publish_request_id_abi(input, mut out)
+}
+
+@export("describe_workspace_profile")
+pub fn wasm_describe_workspace_profile(input: [u8], mut out: [u8]) -> i32 {
+    slack_describe_profile_abi(input, mut out)
+}
+
+@export("slack_workspace_status_reply")
+pub fn wasm_slack_workspace_status_reply(input: [u8], mut out: [u8]) -> i32 {
+    slack_status_reply_abi(input, mut out)
+}
+
+@export("slack_workspace_retention_reply")
+pub fn wasm_slack_workspace_retention_reply(input: [u8], mut out: [u8]) -> i32 {
+    slack_retention_reply_abi(input, mut out)
+}
+
+@export("parse_slack_workspace_command")
+pub fn wasm_parse_slack_workspace_command(input: [u8], mut out: [u8]) -> i32 {
+    slack_parse_workspace_abi(input, mut out)
+}
+
+@export("slack_workspace_publish_control_kind")
+pub fn wasm_slack_workspace_publish_control_kind(input: [u8], mut out: [u8]) -> i32 {
+    slack_publish_control_kind_abi(input, mut out)
+}
+
+@export("slack_workspace_discard_reply")
+pub fn wasm_slack_workspace_discard_reply(input: [u8], mut out: [u8]) -> i32 {
+    slack_discard_reply_abi(input, mut out)
+}
+
+@export("parse_slack_repo_command")
+pub fn wasm_parse_slack_repo_command(input: [u8], mut out: [u8]) -> i32 {
+    slack_parse_repo_abi(input, mut out)
+}
+
+@export("slack_workspace_repo_reply")
+pub fn wasm_slack_workspace_repo_reply(input: [u8], mut out: [u8]) -> i32 {
+    slack_repo_reply_abi(input, mut out)
+}
+
+@export("parse_slack_check_command")
+pub fn wasm_parse_slack_check_command(input: [u8], mut out: [u8]) -> i32 {
+    slack_parse_check_abi(input, mut out)
+}
+
+@export("parse_slack_publication")
+pub fn wasm_parse_slack_publication(input: [u8], mut out: [u8]) -> i32 {
+    slack_parse_publication_abi(input, mut out)
+}
+
+@export("describe_publication_reply")
+pub fn wasm_describe_publication_reply(input: [u8], mut out: [u8]) -> i32 {
+    slack_publication_reply_abi(input, mut out)
+}
+
+@export("slack_workspace_publish_status_reply")
+pub fn wasm_slack_workspace_publish_status_reply(input: [u8], mut out: [u8]) -> i32 {
+    slack_publish_status_reply_abi(input, mut out)
+}
+
+@export("slack_workspace_publish_preview_reply")
+pub fn wasm_slack_workspace_publish_preview_reply(input: [u8], mut out: [u8]) -> i32 {
+    slack_publish_preview_reply_abi(input, mut out)
+}
+
+@export("slack_workspace_publish_now_reply")
+pub fn wasm_slack_workspace_publish_now_reply(input: [u8], mut out: [u8]) -> i32 {
+    slack_publish_now_reply_abi(input, mut out)
+}
+
+@export("slack_workspace_profile_response")
+pub fn wasm_slack_workspace_profile_response(input: [u8], mut out: [u8]) -> i32 {
+    slack_profile_response_abi(input, mut out)
+}
+
+@export("slack_workspace_message")
+pub fn wasm_slack_workspace_message(input: [u8], mut out: [u8]) -> i32 {
+    slack_message_abi(input, mut out)
+}

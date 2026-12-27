@@ -1,7 +1,5 @@
 import { z } from "zod"
-import {
-  WORK_RUN_TRANSFER_ID, WORK_RUN_TRANSFER_PATH, workRunTransferSnapshot, type WorkRunTransferResult,
-} from "../../src/work-run-transfer"
+import { WORK_RUN_TRANSFER_ID, WORK_RUN_TRANSFER_PATH, workRunTransferSnapshot, type WorkRunTransferResult } from "../../src/work-run-transfer"
 import { api, ApiError } from "../shared/api"
 
 export type WorkRunTarget = { kind: "offer" | "result"; id: string | null }

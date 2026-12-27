@@ -1,5 +1,5 @@
 import type { ConversationState, QueuedMessage } from "../conversation-state"
-import { backend } from "../blood/backend"
+import { startupContextBackend as backend } from "../blood/api-startup-context"
 import type { HarnessSettings } from "../settings"
 import type { StartupObservationJson } from "../blood/api-startup-context"
 

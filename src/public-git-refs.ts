@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
 const contentType = "application/x-git-upload-pack-advertisement"
 const maxBytes = 512 * 1024

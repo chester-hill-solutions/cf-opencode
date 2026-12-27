@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { workspaceAccessIngressBackend as backend } from "./blood/api-workspace-access-ingress"
 import { readBoundedJsonResponse } from "./http-json"
 
 /** Private messages in the same Slack thread as the consent request. */

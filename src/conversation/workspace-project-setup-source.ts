@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
-import { backend } from "../blood/backend"
+import { workspaceProjectSetupSourceBackend as backend } from "../blood/api-workspace-project-setup-source"
 import { WorkspaceCheckValidationError, type WorkspaceCheckIntent } from "../workspace-check"
 import { workspaceCheckObjectOID, type VerifiedWorkspaceCheckSnapshot, type WorkspaceCheckGitObject, type WorkspaceCheckSnapshotIdentity } from "../workspace-check-snapshot"
 import type { WorkspaceProjectSetupApproval, WorkspaceProjectSetupReport } from "../workspace-project-setup-report"

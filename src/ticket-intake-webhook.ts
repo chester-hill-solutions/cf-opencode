@@ -1,12 +1,13 @@
 /** Bounded public ingress for GitHub `issues.opened` deliveries. */
 
-import { backend } from "./blood/backend"
+import { ticketIntakeBackend } from "./blood/api-ticket-intake"
+import { githubReviewWebhookBackend } from "./blood/api-github-review-webhook"
 import { readBoundedResponseBytes } from "./http-json"
 import { verifyGitHubReviewSignature } from "./github-review-trigger"
 import { parseTicketIntake, type TicketIntake } from "./ticket-intake"
 
-const policy = backend.ticketWebhookPolicy()
-const { bodyReadTimeoutMs } = backend.githubReviewWebhookConstants()
+const policy = ticketIntakeBackend.ticketWebhookPolicy()
+const { bodyReadTimeoutMs } = githubReviewWebhookBackend.githubReviewWebhookConstants()
 const encoder = new TextEncoder()
 
 export type TicketDelivery = { intake: TicketIntake }
@@ -31,8 +32,8 @@ const empty = (status: number) => new Response(null, { status })
 
 function requestProblem(request: Request): Response | undefined {
   if (request.method !== policy.method) return empty(policy.badMethod)
-  if (!backend.githubReviewWebhookContentTypeValid(request.headers.get("content-type"))) return empty(policy.invalid)
-  return backend.githubReviewWebhookSignatureValid(request.headers.get("x-hub-signature-256")) ? undefined : empty(policy.unauthorized)
+  if (!githubReviewWebhookBackend.githubReviewWebhookContentTypeValid(request.headers.get("content-type"))) return empty(policy.invalid)
+  return githubReviewWebhookBackend.githubReviewWebhookSignatureValid(request.headers.get("x-hub-signature-256")) ? undefined : empty(policy.unauthorized)
 }
 
 async function authenticate(request: Request, ports: TicketWebhookPorts): Promise<Uint8Array | Response> {
@@ -68,6 +69,6 @@ export async function handleTicketWebhook(request: Request, ports: TicketWebhook
   }
   try {
     const response = await ports.forward(intake)
-    return empty(backend.githubReviewWebhookForwardStatus(Boolean(response.ok)))
+    return empty(githubReviewWebhookBackend.githubReviewWebhookForwardStatus(Boolean(response.ok)))
   } catch { return empty(policy.unavailable) }
 }

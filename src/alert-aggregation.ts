@@ -16,7 +16,7 @@ import {
 } from "./tenancy"
 import { agentSettingsName, type SettingsEnv, type SettingsHandle } from "./vault"
 import { settingsDo } from "./worker-routes"
-import { backend } from "./blood/backend"
+import { alertAggregationBackend as backend } from "./blood/api-alert-aggregation"
 
 const ALERT_AGGREGATION = backend.alertAggregationConstants()
 

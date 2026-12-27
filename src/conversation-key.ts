@@ -1,7 +1,7 @@
 /** Tenant-namespaced conversation keys, including Slack channel:thread pairs. The branch-key rule and percent decoding run in blood/backend/conversation_key.blood. */
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
-export const KEY_PATTERN = /^[A-Za-z0-9:.\\_-]{1,256}$/
+export { KEY_PATTERN } from "./conversation-key-pattern"
 
 /** Reserved names for operator-delegated work. Keep the restriction across cold starts and token rotation. */
 export function isBranchConversation(key: string | undefined): boolean {

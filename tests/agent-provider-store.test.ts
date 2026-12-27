@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
-import { backend } from "../src/blood/backend"
+import { agentProviderStoreBackend as backend } from "../src/blood/api-agent-provider-store"
 
 interface Entry {
   id: string

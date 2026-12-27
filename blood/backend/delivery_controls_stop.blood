@@ -1,0 +1,610 @@
+namespace aboiteau.backend
+
+pub fn delivery_stop_text_value(document: std.json.Value) -> Option<str> {
+    let follow_up: std.json.Value = match dc_opt_field(document, "followUp") {
+        .None => .Null,
+        .Some(.Null) => .Null,
+        .Some(.Str { value }) => {
+            let trimmed = trim_js(value)
+            if trimmed.len() == 0 { .Null } else { .Str { value: trimmed } }
+        },
+        .Some(_) => { return .None }
+    }
+    if follow_up == .Null {
+        return .Some("{\"text\":null}")
+    }
+    match follow_up {
+        .Str { value } => .Some("{\"text\":${dc_str_json(value)}}"),
+        _ => .Some("{\"text\":null}"),
+    }
+}
+
+pub fn delivery_stop_decision_value(document: std.json.Value) -> Option<str> {
+    let state = match dc_opt_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !state.is_object() { return .None }
+    let options = dc_default_object(document, "options")
+    let option_turn = dc_opt_field(options, "turnID")
+    if dc_truthy_option(option_turn) {
+        if !dc_strict_option_eq(option_turn, dc_opt_field(state, "turnID")) {
+            return .Some("{\"action\":\"refuse\",\"result\":${dc_failure("interrupt", 409.0, DC_CANNOT_TARGET)}}")
+        }
+    }
+    if dc_phase_is(state, "admitting") {
+        return .Some("{\"action\":\"refuse\",\"result\":${dc_failure("interrupt", 409.0, DC_ADMISSION)}}")
+    }
+    let active = dc_is_active(state)
+    if dc_truthy_option(dc_opt_field(options, "requireActive")) && !active {
+        return .Some("{\"action\":\"refuse\",\"result\":${dc_failure("interrupt", 409.0, DC_NO_ACTIVE_TURN)}}")
+    }
+    if !active && !dc_phase_is(state, "idle") && !dc_phase_is(state, "queued") {
+        return .Some("{\"action\":\"refuse\",\"result\":${dc_failure("interrupt", 409.0, DC_NO_ACTIVE_TURN)}}")
+    }
+    if active { return .Some("{\"action\":\"interrupt\"}") }
+    .Some("{\"action\":\"queue\"}")
+}
+
+// ---------------------------------------------------------------------------
+// Interrupt target and intent preparation
+
+pub fn delivery_interrupt_target_value(document: std.json.Value) -> Option<str> {
+    let state = match dc_opt_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !state.is_object() { return .None }
+    let now = match dc_field_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let out = "{"
+    match dc_opt_field(state, "turnID") {
+        .Some(value) => {
+            if json_truthy(value) {
+                out = dc_member(out, "turnID", dc_raw_json(value))
+            }
+        },
+        .None => {}
+    }
+    match dc_opt_field(state, "sessionID") {
+        .Some(value) => { out = dc_member(out, "sessionID", dc_raw_json(value)) },
+        .None => {}
+    }
+    match dc_valid_time_raw(dc_opt_field(state, "runStartedAt")) {
+        .Some(value) => { out = dc_member(out, "runStartedAt", dc_raw_json(value)) },
+        .None => { out = dc_member(out, "runStartedAt", "null") }
+    }
+    match dc_state_reservation_id(state) {
+        .Some(.Null) => { out = dc_member(out, "reservationID", "null") },
+        .Some(value) => { out = dc_member(out, "reservationID", dc_raw_json(value)) },
+        .None => { out = dc_member(out, "reservationID", "null") }
+    }
+    out = dc_member(out, "requestedAt", dc_num_json(now))
+    out.push("}")
+    .Some(out)
+}
+
+pub fn delivery_interrupt_defer_value(document: std.json.Value) -> Option<str> {
+    let deferred = match dc_field_bool(document, "deferred") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let target = match dc_opt_field(document, "target") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !target.is_object() { return .None }
+    let options = dc_default_object(document, "options")
+    let text_truthy = dc_truthy_option(dc_opt_field(document, "text"))
+    let option_turn = dc_truthy_option(dc_opt_field(options, "turnID"))
+    let target_marker = dc_truthy_option(dc_opt_field(target, "turnID")) ||
+        dc_truthy_option(dc_opt_field(target, "reservationID")) ||
+        match dc_opt_field(target, "runStartedAt") {
+            .Some(.Null) => false,
+            _ => true,
+        }
+    let can_defer = !text_truthy && !option_turn && target_marker
+    if deferred && !can_defer {
+        return .Some("{\"action\":\"refuse\",\"result\":${dc_failure("interrupt", 409.0, "runtime_unavailable")}}")
+    }
+    let status: str = if deferred { "waiting_for_runtime" } else { "requested" }
+    let intent = dc_object_set(target, "status", .Str { value: status })
+    let intent_json = dc_raw_json(intent)
+    .Some("{\"action\":\"continue\",\"deferred\":${dc_bool_json(deferred)},\"intent\":${intent_json}}")
+}
+
+pub fn delivery_prepare_gate_value(document: std.json.Value) -> Option<str> {
+    let state = match dc_opt_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let target = match dc_opt_field(document, "target") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let admitting = match dc_field_bool(document, "admitting") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if admitting || dc_phase_is(state, "admitting") {
+        return .Some("{\"action\":\"refuse\",\"result\":${dc_failure("interrupt", 409.0, DC_ADMISSION)}}")
+    }
+    if !dc_matches_live_turn(state, target) {
+        return .Some("{\"action\":\"refuse\",\"result\":${dc_failure("interrupt", 409.0, "active turn changed; retry status")}}")
+    }
+    .Some("{\"action\":\"continue\"}")
+}
+
+pub fn delivery_prepare_pending_value(document: std.json.Value) -> Option<str> {
+    let target = match dc_opt_field(document, "target") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !target.is_object() { return .None }
+    let existing: std.json.Value = match dc_opt_field(document, "existing") {
+        .Some(value) => value,
+        .None => .Null,
+    }
+    if json_truthy(existing) && dc_same_turn(existing, target) {
+        return .Some("{\"action\":\"refuse\",\"result\":${dc_failure("interrupt", 409.0, "interrupt_pending")}}")
+    }
+    .Some("{\"action\":\"continue\"}")
+}
+
+pub fn delivery_prepare_mark_value(document: std.json.Value) -> Option<str> {
+    let marked = match dc_field_bool(document, "marked") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let options = dc_default_object(document, "options")
+    if dc_truthy_option(dc_opt_field(options, "turnID")) && !marked {
+        return .Some("{\"action\":\"refuse\",\"result\":${dc_failure("interrupt", 409.0, DC_CANNOT_TARGET)}}")
+    }
+    .Some("{\"action\":\"continue\"}")
+}
+
+// ---------------------------------------------------------------------------
+// Queue planning and entry construction
+
+priv fn dc_queue_replace(options: std.json.Value) -> bool {
+    let replace_flag = match dc_opt_field(options, "replaceQueue") {
+        .Some(.Bool { value: true }) => true,
+        _ => false,
+    }
+    let slack_present = match dc_opt_field(options, "slack") {
+        .Some(_) => true,
+        .None => false,
+    }
+    replace_flag || slack_present
+}
+
+priv fn dc_queue_source(options: std.json.Value) -> str {
+    if dc_truthy_option(dc_opt_field(options, "slack")) { "slack" } else { "http" }
+}
+
+pub fn delivery_queue_plan_value(document: std.json.Value) -> Option<str> {
+    let state = match dc_opt_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !state.is_object() { return .None }
+    let options = dc_default_object(document, "options")
+    let active = match dc_field_bool(document, "active") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let queue_limit = match dc_field_number(document, "queueLimit") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let text: Option<str> = match dc_opt_field(document, "text") {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(.Str { value }) => if value.len() == 0 { .None } else { .Some(value) },
+        .Some(_) => { return .None }
+    }
+    let text_value = match text {
+        .Some(value) => value,
+        .None => {
+            let patch_idle = !active && dc_phase_is(state, "queued")
+            return .Some("{\"kind\":\"cleared\",\"patchIdle\":${dc_bool_json(patch_idle)}}")
+        }
+    }
+    let current_length = dc_queue_length(state)
+    let replace = dc_queue_replace(options)
+    if !replace && current_length >= queue_limit {
+        return .Some("{\"kind\":\"full\",\"depth\":${dc_num_json(current_length)}}")
+    }
+    let source = dc_queue_source(options)
+    .Some("{\"kind\":\"enqueue\",\"replace\":${dc_bool_json(replace)},\"limit\":${dc_num_json(queue_limit)},\"source\":${dc_str_json(source)},\"text\":${dc_str_json(text_value)}}")
+}
+
+pub fn delivery_queue_entry_value(document: std.json.Value) -> Option<str> {
+    let plan = match dc_opt_field(document, "plan") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !plan.is_object() { return .None }
+    let options = dc_default_object(document, "options")
+    let id = match dc_field_string(document, "id") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let turn_id = match dc_field_string(document, "turnID") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let enqueued_at = match dc_field_number(document, "enqueuedAt") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let now = match dc_field_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let source = match dc_field_string(plan, "source") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let text = match dc_field_string(plan, "text") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let out = "{"
+    out = dc_member(out, "id", dc_str_json(id))
+    out = dc_member(out, "enqueuedAt", dc_num_json(enqueued_at))
+    out = dc_member(out, "turnID", dc_str_json(turn_id))
+    out = dc_member(out, "source", dc_str_json(source))
+    out = dc_member(out, "text", dc_str_json(text))
+    match dc_opt_field(options, "idempotencyKey") {
+        .Some(value) => {
+            if json_truthy(value) {
+                out = dc_member(out, "idempotencyKey", dc_raw_json(value))
+            }
+        },
+        .None => {}
+    }
+    match dc_opt_field(options, "slack") {
+        .Some(value) => {
+            if json_truthy(value) {
+                out = dc_member(out, "slack", dc_raw_json(value))
+            }
+        },
+        .None => {}
+    }
+    out = dc_member(out, "attempts", "0")
+    out = dc_member(out, "nextAttemptAt", dc_num_json(now + DC_QUEUE_RETRY_MS))
+    out.push("}")
+    .Some(out)
+}
+
+pub fn delivery_queue_outcome_value(document: std.json.Value) -> Option<str> {
+    let result = match dc_opt_field(document, "result") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !result.is_object() { return .None }
+    let kind = dc_field_string(result, "kind")
+    if kind == .Some("enqueued") {
+        let id = match dc_opt_field(result, "id") {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        let position = match dc_opt_field(result, "position") {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        let depth = match dc_opt_field(result, "depth") {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        let queue = "{\"id\":${dc_raw_json(id)},\"position\":${dc_raw_json(position)},\"depth\":${dc_raw_json(depth)}}"
+        return .Some("{\"kind\":\"queued\",\"queue\":${queue}}")
+    }
+    let depth = match dc_opt_field(result, "depth") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    .Some("{\"kind\":\"full\",\"depth\":${dc_raw_json(depth)}}")
+}
+
+pub fn delivery_queue_write_check_value(document: std.json.Value) -> Option<str> {
+    let queue_write = match dc_opt_field(document, "queueWrite") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !queue_write.is_object() { return .None }
+    if dc_field_string(queue_write, "kind") == .Some("full") {
+        return .Some("{\"ok\":false,\"result\":${dc_failure("interrupt", 429.0, DC_QUEUE_FULL)}}")
+    }
+    .Some("{\"ok\":true}")
+}
+
+pub fn delivery_stop_queue_result_value(document: std.json.Value) -> Option<str> {
+    let queue_write = match dc_opt_field(document, "queueWrite") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !queue_write.is_object() { return .None }
+    let queued = dc_field_string(queue_write, "kind") == .Some("queued")
+    let out = "{\"ok\":true,\"status\":${if queued { "202" } else { "200" }},\"delivery\":\"interrupt\",\"stopRequested\":false"
+    let with_queue = out
+    if queued {
+        let queue = match dc_opt_field(queue_write, "queue") {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        with_queue = dc_member(with_queue, "queue", dc_raw_json(queue))
+    }
+    let finished = with_queue
+    finished.push("}")
+    .Some(finished)
+}
+
+// ---------------------------------------------------------------------------
+// Intent persistence and interrupt outcomes
+
+pub fn delivery_intent_waiting_value(document: std.json.Value) -> Option<bool> {
+    let intent: std.json.Value = match dc_opt_field(document, "intent") {
+        .Some(value) => value,
+        .None => .Null,
+    }
+    .Some(dc_field_string(intent, "status") == .Some("waiting_for_runtime"))
+}
+
+pub fn delivery_interrupt_outcome_value(document: std.json.Value) -> Option<str> {
+    let failed = match dc_field_bool(document, "failed") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if failed { .Some("{\"outcome\":\"ambiguous\"}") } else { .Some("{\"outcome\":\"acknowledged\"}") }
+}
+
+pub fn delivery_record_intent_value(document: std.json.Value) -> Option<str> {
+    let target = match dc_opt_field(document, "target") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !target.is_object() { return .None }
+    let status = match dc_field_string(document, "status") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let current: std.json.Value = match dc_opt_field(document, "current") {
+        .Some(value) => value,
+        .None => .Null,
+    }
+    if !json_truthy(current) {
+        return .Some("{\"write\":false}")
+    }
+    if !dc_same_turn(current, target) {
+        return .Some("{\"write\":false}")
+    }
+    if !dc_strict_option_eq(dc_opt_field(current, "requestedAt"), dc_opt_field(target, "requestedAt")) {
+        return .Some("{\"write\":false}")
+    }
+    let intent = dc_object_set(current, "status", .Str { value: status })
+    let intent_json = dc_raw_json(intent)
+    .Some("{\"write\":true,\"intent\":${intent_json}}")
+}
+
+pub fn delivery_interrupt_response_value(document: std.json.Value) -> Option<str> {
+    let outcome = match dc_field_string(document, "outcome") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let status: f64 = if outcome == "waiting_for_runtime" {
+        202.0
+    } else if outcome == "acknowledged" {
+        200.0
+    } else if outcome == "ambiguous" {
+        502.0
+    } else {
+        return .None
+    }
+    let queue_write = match dc_opt_field(document, "queueWrite") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !queue_write.is_object() { return .None }
+    let out = "{\"ok\":${dc_bool_json(outcome != "ambiguous")},\"status\":${dc_num_json(status)}"
+    let with_error = out
+    if outcome == "ambiguous" {
+        with_error = dc_member(with_error, "error", dc_str_json("interrupt outcome is unknown"))
+    }
+    let next = with_error
+    next = dc_member(next, "delivery", dc_str_json("interrupt"))
+    next = dc_member(next, "outcome", dc_str_json(outcome))
+    let with_queue = next
+    if dc_field_string(queue_write, "kind") == .Some("queued") {
+        let queue = match dc_opt_field(queue_write, "queue") {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        with_queue = dc_member(with_queue, "queue", dc_raw_json(queue))
+    }
+    let with_stop = with_queue
+    with_stop = dc_member(with_stop, "stopRequested", "true")
+    let with_turn = with_stop
+    match dc_opt_field(document, "turnID") {
+        .Some(.Str { value }) => { with_turn = dc_member(with_turn, "turnID", dc_str_json(value)) },
+        .Some(.Null) => {}
+        .Some(value) => { with_turn = dc_member(with_turn, "turnID", dc_raw_json(value)) },
+        .None => {}
+    }
+    let with_observed = with_turn
+    with_observed = dc_member(with_observed, "observedStop", "null")
+    with_observed = dc_member(with_observed, "settled", "false")
+    with_observed.push("}")
+    .Some(with_observed)
+}
+
+pub fn delivery_interrupt_unavailable_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    .Some(dc_failure("interrupt", 503.0, DC_UNAVAILABLE))
+}
+
+// ---------------------------------------------------------------------------
+// Turn cancellation decisions
+
+pub fn delivery_cancel_decision_value(document: std.json.Value) -> Option<str> {
+    let turn: std.json.Value = match dc_opt_field(document, "turn") {
+        .Some(value) => value,
+        .None => .Null,
+    }
+    if !json_truthy(turn) {
+        return .Some("{\"action\":\"respond\",\"result\":${dc_cancel_failure(404.0, "unknown_turn")}}")
+    }
+    let state = dc_field_string(turn, "state")
+    let state_text = match state.clone() {
+        .Some(value) => value,
+        .None => "",
+    }
+    if is_terminal_turn(state_text) {
+        return .Some("{\"action\":\"respond\",\"result\":${dc_cancel_failure(409.0, "already_terminal")}}")
+    }
+    if state == .Some("queued") {
+        return .Some("{\"action\":\"queued\"}")
+    }
+    .Some("{\"action\":\"stop\"}")
+}
+
+pub fn delivery_cancel_removed_value(document: std.json.Value) -> Option<str> {
+    let removed = match dc_field_string(document, "removed") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if removed == "not_queued" {
+        return .Some("{\"action\":\"refuse\",\"result\":${dc_cancel_failure(409.0, DC_CANNOT_TARGET)}}")
+    }
+    if removed == "removed_head" {
+        return .Some("{\"action\":\"removed_head\"}")
+    }
+    .Some("{\"action\":\"response\",\"result\":${dc_cancel_success(true)}}")
+}
+
+pub fn delivery_cancel_removed_head_value(document: std.json.Value) -> Option<str> {
+    let state = match dc_opt_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let schedule = match dc_opt_field(state, "queue") {
+        .Some(.List { items }) => items.len() > 0,
+        .Some(.Str { value }) => value.len() > 0,
+        _ => false,
+    }
+    .Some("{\"schedule\":${dc_bool_json(schedule)},\"result\":${dc_cancel_success(true)}}")
+}
+
+pub fn delivery_cancel_unavailable_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    .Some(dc_cancel_failure(503.0, DC_UNAVAILABLE))
+}
+
+pub fn delivery_cancel_stop_result_value(document: std.json.Value) -> Option<str> {
+    let result = match dc_opt_field(document, "result") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !result.is_object() { return .None }
+    if dc_field_truthy(result, "ok") {
+        return .Some(dc_cancel_success(false))
+    }
+    let out = "{\"ok\":false"
+    match dc_opt_field(result, "status") {
+        .Some(value) => { out = dc_member(out, "status", dc_raw_json(value)) },
+        .None => {}
+    }
+    match dc_opt_field(result, "error") {
+        .Some(value) => { out = dc_member(out, "error", dc_raw_json(value)) },
+        .None => {}
+    }
+    out.push("}")
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Deferred stop claim and recovery
+
+pub fn delivery_claim_deferred_value(document: std.json.Value) -> Option<str> {
+    let state = match dc_opt_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !state.is_object() { return .None }
+    let deferred = match dc_opt_field(document, "deferred") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !deferred.is_object() { return .None }
+    let current: std.json.Value = match dc_opt_field(document, "current") {
+        .Some(value) => value,
+        .None => .Null,
+    }
+    if dc_field_string(current, "status") != .Some("waiting_for_runtime") {
+        return .Some("{\"claim\":false}")
+    }
+    if !dc_strict_option_eq(dc_opt_field(current, "requestedAt"), dc_opt_field(deferred, "requestedAt")) {
+        return .Some("{\"claim\":false}")
+    }
+    if !dc_same_turn(current, deferred) {
+        return .Some("{\"claim\":false}")
+    }
+    if !dc_matches_live_turn(state, current) {
+        return .Some("{\"claim\":false}")
+    }
+    if dc_has_verified_cancellation(state, current) {
+        return .Some("{\"claim\":false}")
+    }
+    let intent = dc_object_set(current, "status", .Str { value: "requested" })
+    let intent_json = dc_raw_json(intent)
+    .Some("{\"claim\":true,\"intent\":${intent_json}}")
+}
+
+// ---------------------------------------------------------------------------
+// User-facing stop message
+
+priv fn dc_template_error(result: std.json.Value) -> str {
+    match dc_opt_field(result, "error") {
+        .None => "undefined",
+        .Some(.Null) => "null",
+        .Some(.Str { value }) => value.clone(),
+        .Some(.Bool { value }) => if value { "true" } else { "false" },
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => js_number_to_string(parsed),
+            .None => "NaN",
+        },
+        .Some(other) => dc_raw_json(other),
+    }
+}
+
+pub fn delivery_stop_message_value(document: std.json.Value) -> Option<str> {
+    let result = match dc_opt_field(document, "result") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !result.is_object() { return .None }
+    let follow_up = dc_truthy_option(dc_opt_field(document, "followUp"))
+    if !dc_field_truthy(result, "ok") {
+        let prefix = if dc_field_string(result, "outcome") == .Some("ambiguous") {
+            "outcome is unknown; the hold and follow-up are retained"
+        } else {
+            "was refused"
+        }
+        return .Some("Stop ${prefix}: ${dc_template_error(result)}")
+    }
+    if dc_field_string(result, "outcome") == .Some("waiting_for_runtime") {
+        return .Some("Stop requested. Waiting to reconnect to the runtime. Queued follow-ups stay in place until usage settles.")
+    }
+    if dc_field_truthy(result, "stopRequested") {
+        let suffix = if follow_up { "the queued follow-up" } else { "another turn" }
+        return .Some("Stop requested; runtime stop is unconfirmed. Usage settlement must finish before ${suffix}.")
+    }
+    if follow_up { .Some("Follow-up queued; no active turn needed interruption.") }
+    else { .Some("Queued follow-ups cleared; no active turn needed interruption.") }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers

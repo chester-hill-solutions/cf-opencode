@@ -1,5 +1,5 @@
 import type { ConversationState, ConversationStore } from "../state"
-import { backend } from "../blood/backend"
+import { conversationTurnObservationBackend as backend } from "../blood/api-conversation-turn-observation"
 import { logEvent } from "../log"
 import type { HarnessSettings } from "../settings"
 import type { PersistedTurnTimeout } from "../turn-observation"

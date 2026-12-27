@@ -1,5 +1,6 @@
 /** Message-shape helpers shared by the reply pump and its tests. The parsing and selection run in blood/backend/messages.blood. */
-import { backend } from "./blood/backend"
+import { policyBackend } from "./blood/api-policy"
+import { baseBackend } from "./blood/api-base"
 import type { TurnFailureJson } from "./blood/types"
 
 export interface MessageInfo {
@@ -80,7 +81,7 @@ export interface ObserveTurnOptions {
 export function observeTurnMessages(messages: MessageInfo[], options: ObserveTurnOptions): TurnObservation {
   const baseline = options.baseline
   const replyBaseline = options.replyBaseline === undefined ? baseline : options.replyBaseline
-  const result = backend.observeMessages({
+  const result = policyBackend.observeMessages({
     has_after: baseline !== null,
     after_id: baseline ?? "",
     reply_has_after: replyBaseline !== null,
@@ -104,12 +105,12 @@ export function observeTurnMessages(messages: MessageInfo[], options: ObserveTur
  * Unix seconds. Normalise before comparing with `Date.now()`.
  */
 export function toMillis(value: number): number {
-  return backend.toMillis(value)
+  return baseBackend.toMillis(value)
 }
 
 /** Most recent bounded timestamp from a tool part in the current turn. */
 export function latestToolActivityAt(messages: MessageInfo[], afterID?: string, now = Date.now()): number | undefined {
-  const at = backend.latestToolActivityAt(query(messages, afterID, undefined, now))
+  const at = baseBackend.latestToolActivityAt(query(messages, afterID, undefined, now))
   return Number.isNaN(at) ? undefined : at
 }
 
@@ -119,24 +120,24 @@ export function latestToolActivityAt(messages: MessageInfo[], afterID?: string, 
  * Otherwise fall back to everything after the latest user message.
  */
 export function turnMessages(messages: MessageInfo[], afterID?: string): MessageInfo[] {
-  const start = backend.turnMessagesStart(query(messages, afterID))
+  const start = baseBackend.turnMessagesStart(query(messages, afterID))
   return messages.slice(start)
 }
 
 /** All assistant text emitted during the current turn. */
 export function latestAssistantReply(messages: MessageInfo[], afterID?: string): string {
-  return backend.latestAssistantReply(query(messages, afterID))
+  return baseBackend.latestAssistantReply(query(messages, afterID))
 }
 
 /** The user prompt and the assistant reply that belong to the latest turn. */
 export function lastTurnPair(messages: MessageInfo[]): { user: string; assistant: string } | undefined {
-  const pair = backend.lastTurnPair(query(messages))
+  const pair = baseBackend.lastTurnPair(query(messages))
   return pair.present ? { user: pair.user, assistant: pair.assistant } : undefined
 }
 
 /** A run is settled once the current turn's latest assistant step completed. */
 export function isSettled(messages: MessageInfo[], afterID?: string): boolean {
-  return backend.isSettled(query(messages, afterID))
+  return baseBackend.isSettled(query(messages, afterID))
 }
 
 export type TurnFailureKind = "denied_tool" | "intentional_end" | "transient_interruption" | "failure"
@@ -262,11 +263,11 @@ export function turnFailure(
   runStartedAt?: number,
 ): TurnFailure | undefined {
   const input = query(messages, afterID, runStartedAt)
-  const result = backend.turnFailure(input)
-  return result.present ? projectFailure(messages, backend.turnMessagesStart(input), result) : undefined
+  const result = baseBackend.turnFailure(input)
+  return result.present ? projectFailure(messages, baseBackend.turnMessagesStart(input), result) : undefined
 }
 
 /** Stable identity for a failure, so a redelivered poll does not repeat it. */
 export function failureKey(failure: TurnFailure): string {
-  return backend.failureKey(failure.at !== undefined, failure.at ?? 0, failure.message)
+  return baseBackend.failureKey(failure.at !== undefined, failure.at ?? 0, failure.message)
 }

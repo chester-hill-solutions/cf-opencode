@@ -1,5 +1,5 @@
 /** Host effects for the shared Worker route decisions in worker_routes.blood. */
-import { backend } from "./blood/backend"
+import { workerRoutesBackend as backend } from "./blood/api-worker-routes"
 import { conversationPath, interactionPlan } from "./blood/api-worker-routes"
 import { extensionOwnerHeader, extensionPrefix } from "./conversation/work-extension"
 import { BROWSER_QUESTIONS_HEADER, type BrowserQuestionAccess } from "./questions"

@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { agentPreferencesBackend as backend } from "./blood/api-agent-preferences"
 import { parseInternetPolicy } from "./internet-policy"
 import type { AgentPreferences } from "./agent-preferences"
 import { changedPolicy, parseOwnerPolicy } from "./agent-policy"

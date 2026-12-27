@@ -1,5 +1,5 @@
 import type { KeyValueStorage } from "./state"
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 import { defaultSettings, normalizeSettings, type HarnessSettings, type SettingsDefaults } from "./settings"
 import { settingsInventoryPages, SettingsInventoryUnavailable, type SettingsInventoryReader } from "./settings-inventory-pages"
 import { holdPricingCoversCost, parseHoldPricing, sameHoldPricing, validHoldPricing, type HoldPricing } from "./spend-catalog"

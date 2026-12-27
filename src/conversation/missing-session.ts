@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { baseBackend as backend } from "../blood/api-base"
 import { ClientError } from "@opencode/client"
 import type { ConversationEvent } from "../events"
 import { logEvent } from "../log"

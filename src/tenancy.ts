@@ -11,7 +11,7 @@
  * Pure decisions run in blood/backend/tenancy.blood.
  */
 
-import { backend } from "./blood/backend"
+import { turnsBackend as backend } from "./blood/api-turns"
 import { logEvent } from "./log"
 
 export interface AgentRef {

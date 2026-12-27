@@ -1,0 +1,636 @@
+namespace aboiteau.backend
+
+priv fn wp_bool_field(value: std.json.Value, key: str) -> Option<bool> {
+    match json_property(value, key) {
+        .Some(v) => match v {
+            .Bool { value: flag } => .Some(flag),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn wp_option_text_equal(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .None => match right { .None => true, .Some(_) => false },
+        .Some(a) => match right { .Some(b) => a == b, .None => false },
+    }
+}
+
+priv fn wp_encode_value(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value.clone())
+}
+
+priv fn wp_encode_text(text: str) -> str {
+    std.json.encode<str>(text.clone())
+}
+
+priv fn wp_decode_value(text: str) -> std.json.Value {
+    try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn wp_raw_property(value: std.json.Value, key: str) -> str {
+    match json_property(value, key) {
+        .Some(v) => wp_encode_value(v),
+        .None => "null",
+    }
+}
+
+priv fn wp_property_present(value: std.json.Value, key: str) -> bool {
+    match json_property(value, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn wp_set_field(mut keys: buf<str>, mut values: buf<std.json.Value>, key: str, value: std.json.Value) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            values[i] = value.clone()
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(value.clone())
+}
+
+priv fn wp_spread_into(source: std.json.Value, mut keys: buf<str>, mut values: buf<std.json.Value>) {
+    match source {
+        .Object { keys: source_keys, values: source_values } => {
+            let n = std.num.min<u64>(source_keys.len(), source_values.len())
+            for i in 0..n {
+                wp_set_field(mut keys, mut values, source_keys[i].clone(), source_values[i].clone())
+            }
+        },
+        _ => {}
+    }
+}
+
+priv fn wp_parse_binding_receipt(value: std.json.Value) -> Option<WorkspaceRepositoryBindingOut> {
+    let encoded = wp_encode_value(value)
+    let cursor = std.json.Cursor.new(std.bytes.of_str(encoded))
+    workspace_repository_parse_receipt_cursor(cursor)
+}
+
+priv fn wp_parse_publication_receipt(value: std.json.Value) -> Option<PublicationReceiptOut> {
+    let result = parse_receipt_value(value)
+    if result.ok { .Some(result.receipt) } else { .None }
+}
+
+priv fn wp_parse_publication_request(value: std.json.Value) -> Option<PublicationRequestOut> {
+    let encoded = wp_encode_value(value)
+    let parsed = parse_publication_request_bytes(std.bytes.of_str(encoded))
+    if parsed.ok { .Some(parsed) } else { .None }
+}
+
+priv fn wp_parse_evidence_record(value: std.json.Value) -> Option<ReviewEvidenceRecordOut> {
+    review_evidence_parse_record_value(value)
+}
+
+priv fn wp_stage(value: std.json.Value) -> Option<str> {
+    if !value.is_object() { return .None }
+    wp_text(value, "stage")
+}
+
+priv fn wp_stage_in(stage: str, allowed: [str]) -> bool {
+    for entry in allowed {
+        if stage == entry { return true }
+    }
+    false
+}
+
+priv fn wp_running_value(entry: std.json.Value) -> bool {
+    let stage = match wp_stage(entry) { .Some(v) => v, .None => { return false } }
+    stage == "prepared" || stage == "attempting" || stage == "pushed"
+}
+
+priv fn wp_entry_request_id(entry: std.json.Value) -> Option<str> {
+    if !entry.is_object() { return .None }
+    let input = match json_property(entry, "input") { .Some(v) => v, .None => { return .None } }
+    if !input.is_object() { return .None }
+    wp_text(input, "requestID")
+}
+
+priv fn wp_same_binding_value(entry: std.json.Value, binding: std.json.Value) -> bool {
+    if !entry.is_object() { return false }
+    let left = match json_property(entry, "binding") { .Some(v) => v, .None => { return false } }
+    wp_encode_value(left) == wp_encode_value(binding)
+}
+
+priv fn wp_legacy_matches_value(legacy: std.json.Value, binding: std.json.Value) -> bool {
+    if !legacy.is_object() || !binding.is_object() { return false }
+    let repository = wp_option_text_equal(wp_text(legacy, "repository"), wp_text(binding, "repository"))
+    let branch = wp_option_text_equal(wp_text(legacy, "branch"), wp_text(binding, "workingBranch"))
+    let base_branch = wp_option_text_equal(wp_text(legacy, "baseBranch"), wp_text(binding, "baseBranch"))
+    repository && branch && base_branch
+}
+
+priv fn wp_binding_id(binding: std.json.Value) -> Option<str> {
+    if !binding.is_object() { return .None }
+    wp_text(binding, "bindingID")
+}
+
+priv fn wp_binding_base_commit(binding: std.json.Value) -> Option<str> {
+    if !binding.is_object() { return .None }
+    wp_text(binding, "baseCommit")
+}
+
+priv fn wp_revision_remote_head(revision: std.json.Value) -> Option<str> {
+    if !revision.is_object() { return .None }
+    match json_property(revision, "remoteHead") {
+        .Some(v) => match v {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn wp_intent_revision(intent: std.json.Value) -> std.json.Value {
+    if !intent.is_object() { return .Null }
+    let input = match json_property(intent, "input") { .Some(v) => v, .None => { return .Null } }
+    if !input.is_object() { return .Null }
+    match json_property(input, "revision") { .Some(v) => v, .None => .Null }
+}
+
+priv fn wp_resume_only(input: std.json.Value) -> bool {
+    if !input.is_object() { return false }
+    !wp_property_present(input, "revision") &&
+        !wp_property_present(input, "title") &&
+        !wp_property_present(input, "body")
+}
+
+pub fn wp_matches_request_value(saved: std.json.Value, input: std.json.Value) -> bool {
+    if wp_resume_only(input) { return true }
+    wp_encode_value(saved) == wp_encode_value(input)
+}
+
+pub fn wp_is_publication_entry_value(entry: std.json.Value) -> bool {
+    if !entry.is_object() { return false }
+    let stage = match wp_stage(entry) { .Some(v) => v, .None => { return false } }
+    let allowed: [str; 5] = ["prepared", "attempting", "pushed", "stale", "completed"]
+    if !wp_stage_in(stage, allowed) { return false }
+    let input_value = match json_property(entry, "input") { .Some(v) => v, .None => { return false } }
+    let input = match wp_parse_publication_request(input_value) { .Some(v) => v, .None => { return false } }
+    let binding_value = match json_property(entry, "binding") { .Some(v) => v, .None => { return false } }
+    let binding = match wp_parse_binding_receipt(binding_value) { .Some(v) => v, .None => { return false } }
+    let revision = match input.revision.clone() { .Some(v) => v, .None => { return false } }
+    let base_commit = match binding.baseCommit { .Some(v) => v, .None => { return false } }
+    if revision.bindingID != binding.bindingID || revision.base != base_commit { return false }
+    if stage != "completed" { return true }
+    let receipt_value = match json_property(entry, "receipt") { .Some(v) => v, .None => { return false } }
+    let receipt = match wp_parse_publication_receipt(receipt_value) { .Some(v) => v, .None => { return false } }
+    receipt.requestID == input.requestID
+}
+
+pub fn wp_retained_metadata_value(key: str, value: std.json.Value) -> bool {
+    if key == WP_PUBLICATION_KEY {
+        return match wp_parse_publication_receipt(value) { .Some(_) => true, .None => false }
+    }
+    if key == WP_EVIDENCE_KEY {
+        match value {
+            .List { items } => {
+                if items.len() > WP_HISTORY_LIMIT { return false }
+                for i in 0..items.len() {
+                    match wp_parse_evidence_record(items[i].clone()) {
+                        .Some(_) => {}
+                        .None => { return false }
+                    }
+                }
+                return true
+            },
+            _ => return false,
+        }
+    }
+    if key == WP_JOURNAL_KEY {
+        match value {
+            .List { items } => {
+                if items.len() > WP_HISTORY_LIMIT { return false }
+                for i in 0..items.len() {
+                    if !wp_is_publication_entry_value(items[i].clone()) { return false }
+                }
+                return true
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Route, error and reply plans
+
+pub fn wp_request_plan_value(method: str) -> WpRequestPlanOut {
+    if method == "GET" {
+        return WpRequestPlanOut { action: "status", status: 0.0, message: "", allow: "" }
+    }
+    if method == "POST" {
+        return WpRequestPlanOut { action: "publish", status: 0.0, message: "", allow: "" }
+    }
+    WpRequestPlanOut {
+        action: "method_not_allowed", status: 405.0, message: "method not allowed", allow: "GET, POST",
+    }
+}
+
+priv fn wp_stale_error(effect: Option<str>) -> str {
+    match effect {
+        .Some(value) => {
+            if value == "pull_request_verified" { return WP_STALE_PR.clone() }
+            if value == "branch_verified" { return WP_STALE_BRANCH.clone() }
+            if value == "possible" { return WP_STALE_POSSIBLE.clone() }
+            WP_STALE_ERROR.clone()
+        },
+        .None => WP_STALE_ERROR.clone(),
+    }
+}
+
+priv fn wp_error_body(code: str, error: str, request_id: Option<str>, effect: Option<str>) -> str {
+    let text: str = "{\"error\":"
+    text.push(wp_encode_text(error))
+    text.push(",\"code\":")
+    text.push(wp_encode_text(code))
+    match request_id {
+        .Some(value) => {
+            text.push(",\"requestID\":")
+            text.push(wp_encode_text(value))
+        },
+        .None => {}
+    }
+    match effect {
+        .Some(value) => if value.len() > 0 {
+            text.push(",\"effect\":")
+            text.push(wp_encode_text(value))
+        },
+        .None => {}
+    }
+    text.push("}")
+    text
+}
+
+pub fn wp_error_plan_value(kind: str, request_id: Option<str>, effect: Option<str>,
+    blocked: Option<str>, restore_unavailable: bool) -> WpReplyOut {
+    if kind == "invalid_publication" {
+        return WpReplyOut {
+            status: 400.0, cacheControl: WP_NO_STORE.clone(),
+            body: "{\"error\":${wp_encode_text(WP_INVALID_ERROR.clone())},\"code\":${wp_encode_text(WP_INVALID_CODE.clone())}}",
+        }
+    }
+    if kind == "not_bound" {
+        return WpReplyOut {
+            status: 409.0, cacheControl: WP_NO_STORE.clone(),
+            body: wp_error_body(WP_NOT_BOUND_CODE.clone(), WP_NOT_BOUND_ERROR.clone(), .None, .None),
+        }
+    }
+    if kind == "review_required" {
+        return WpReplyOut {
+            status: 409.0, cacheControl: WP_NO_STORE.clone(),
+            body: wp_error_body(WP_REVIEW_REQUIRED_CODE.clone(), WP_REVIEW_REQUIRED_ERROR.clone(), .None, .None),
+        }
+    }
+    if kind == "nothing_to_publish" {
+        return WpReplyOut {
+            status: 409.0, cacheControl: WP_NO_STORE.clone(),
+            body: wp_error_body(WP_NOTHING_CODE.clone(), WP_NOTHING_ERROR.clone(), .None, .None),
+        }
+    }
+    if kind == "conflict" {
+        return WpReplyOut {
+            status: 409.0, cacheControl: WP_NO_STORE.clone(),
+            body: wp_error_body(WP_CONFLICT_CODE.clone(), WP_CONFLICT_ERROR.clone(), request_id, .None),
+        }
+    }
+    if kind == "pending" {
+        let error = if restore_unavailable { WP_RESTORE_PENDING_ERROR.clone() } else { WP_PENDING_ERROR.clone() }
+        return WpReplyOut {
+            status: 503.0, cacheControl: WP_NO_STORE.clone(),
+            body: wp_error_body(WP_PENDING_CODE.clone(), error, request_id, .None),
+        }
+    }
+    if kind == "stale" {
+        let error_text = wp_stale_error(effect)
+        return WpReplyOut {
+            status: 409.0, cacheControl: WP_NO_STORE.clone(),
+            body: wp_error_body(WP_STALE_CODE.clone(), error_text, request_id, effect),
+        }
+    }
+    if kind == "unsupported" {
+        return WpReplyOut {
+            status: 503.0, cacheControl: WP_NO_STORE.clone(),
+            body: wp_error_body(WP_PENDING_CODE.clone(), WP_UNSUPPORTED_ERROR.clone(), request_id, .None),
+        }
+    }
+    if kind == "github_unavailable" {
+        return WpReplyOut {
+            status: 502.0, cacheControl: WP_NO_STORE.clone(),
+            body: wp_error_body(WP_GITHUB_UNAVAILABLE_CODE.clone(), WP_REMOTE_UNAVAILABLE_ERROR.clone(), .None, .None),
+        }
+    }
+    if kind == "binding_changed" {
+        return WpReplyOut {
+            status: 409.0, cacheControl: WP_NO_STORE.clone(),
+            body: "{\"code\":${wp_encode_text(WP_BINDING_CHANGED_CODE.clone())},\"error\":${wp_encode_text(WP_BINDING_CHANGED_ERROR.clone())}}",
+        }
+    }
+    if kind == "blocked" {
+        let code = match blocked { .Some(v) => v, .None => "" }
+        let reason = publication_block_reason_value(.Str { value: code.clone() })
+        return WpReplyOut {
+            status: 409.0, cacheControl: WP_NO_STORE.clone(),
+            body: "{\"code\":${wp_encode_text(code)},\"error\":${wp_encode_text(reason)}}",
+        }
+    }
+    if kind == "restore_unavailable" {
+        return WpReplyOut {
+            status: 503.0, cacheControl: WP_NO_STORE.clone(),
+            body: "{\"code\":${wp_encode_text(WP_RESTORE_UNAVAILABLE_CODE.clone())}}",
+        }
+    }
+    WpReplyOut { status: 500.0, cacheControl: WP_NO_STORE.clone(), body: "{}" }
+}
+
+pub fn wp_status_reply_value(selection: std.json.Value, pending: std.json.Value,
+    publication: std.json.Value, blocked: Option<str>, evidence: std.json.Value) -> WpReplyOut {
+    let body: str = "{\"selection\":"
+    body.push(wp_encode_value(selection))
+    body.push(",\"pending\":")
+    body.push(wp_encode_value(pending))
+    body.push(",\"publication\":")
+    body.push(wp_encode_value(publication))
+    match blocked {
+        .Some(value) => {
+            body.push(",\"blocked\":")
+            body.push(wp_encode_text(value))
+        },
+        .None => {}
+    }
+    if !wp_is_null(evidence) {
+        body.push(",\"evidence\":")
+        body.push(wp_encode_value(evidence))
+    }
+    body.push("}")
+    WpReplyOut { status: 200.0, cacheControl: WP_NO_STORE.clone(), body }
+}
+
+pub fn wp_publication_reply_value(receipt: std.json.Value, evidence: std.json.Value) -> WpReplyOut {
+    let body: str = "{\"publication\":"
+    body.push(wp_encode_value(receipt))
+    if !wp_is_null(evidence) {
+        body.push(",\"evidence\":")
+        body.push(wp_encode_value(evidence))
+    }
+    body.push("}")
+    WpReplyOut { status: 200.0, cacheControl: WP_NO_STORE.clone(), body }
+}
+
+// ---------------------------------------------------------------------------
+// Binding, access and selection
+
+pub fn wp_binding_value(present: bool, value: std.json.Value) -> WpBindingOut {
+    if !present { return WpBindingOut { kind: "none", binding: .Null } }
+    let binding = match wp_parse_binding_receipt(value) {
+        .Some(v) => v,
+        .None => { return WpBindingOut { kind: "none", binding: .Null } }
+    }
+    WpBindingOut {
+        kind: "binding",
+        binding: wp_decode_value(workspace_repository_binding_json(binding)),
+    }
+}
+
+pub fn wp_publication_access_value(idle: bool, token: Option<str>) -> WpAccessOut {
+    if !idle {
+        let reason = publication_block_reason_value(.Str { value: WP_BUSY_CODE.clone() })
+        return WpAccessOut { blocked: .Some(WP_BUSY_CODE.clone()), error: reason, token: .None }
+    }
+    let token_text = match token {
+        .Some(value) => value.clone(),
+        .None => {
+            let reason = publication_block_reason_value(.Str { value: WP_CREDENTIAL_CODE.clone() })
+            return WpAccessOut { blocked: .Some(WP_CREDENTIAL_CODE.clone()), error: reason, token: .None }
+        }
+    }
+    if trim_js(token_text).len() == 0 {
+        let reason = publication_block_reason_value(.Str { value: WP_CREDENTIAL_CODE.clone() })
+        return WpAccessOut { blocked: .Some(WP_CREDENTIAL_CODE.clone()), error: reason, token: .None }
+    }
+    WpAccessOut { blocked: .None, error: "", token: .Some(token_text) }
+}
+
+pub fn wp_selection_plan_value(binding: std.json.Value, head: std.json.Value,
+    remote_known: bool, remote: Option<str>) -> WpSelectionOut {
+    if !head.is_object() { return WpSelectionOut { kind: "none", selection: .None } }
+    let commit = match wp_text(head, "commit") { .Some(v) => v, .None => { return WpSelectionOut { kind: "none", selection: .None } } }
+    let base = match wp_binding_base_commit(binding) { .Some(v) => v, .None => { return WpSelectionOut { kind: "none", selection: .None } } }
+    if commit == base { return WpSelectionOut { kind: "none", selection: .None } }
+    if !remote_known { return WpSelectionOut { kind: "observe", selection: .None } }
+    let tree = wp_text(head, "tree") ?? ""
+    let binding_id = wp_binding_id(binding) ?? ""
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    wp_set_field(mut keys, mut values, "bindingID", .Str { value: binding_id })
+    wp_set_field(mut keys, mut values, "base", .Str { value: base })
+    wp_set_field(mut keys, mut values, "commit", .Str { value: commit })
+    wp_set_field(mut keys, mut values, "tree", .Str { value: tree })
+    let remote_value: std.json.Value = match remote {
+        .Some(value) => .Str { value: value.clone() },
+        .None => .Null,
+    }
+    wp_set_field(mut keys, mut values, "remoteHead", remote_value)
+    WpSelectionOut { kind: "selection", selection: .Some(.Object { keys, values }) }
+}
+
+// ---------------------------------------------------------------------------
+// Publication review projection
+
+priv fn wp_request_ref_value(entry: std.json.Value) -> std.json.Value {
+    if !entry.is_object() { return .Null }
+    let input = match json_property(entry, "input") { .Some(v) => v, .None => { return .Null } }
+    if !input.is_object() { return .Null }
+    let request_id = wp_text(input, "requestID") ?? ""
+    let text: str = "{\"requestID\":"
+    text.push(wp_encode_text(request_id))
+    match json_property(input, "revision") {
+        .Some(revision) => {
+            text.push(",\"revision\":")
+            text.push(wp_encode_value(revision))
+        },
+        .None => {}
+    }
+    text.push("}")
+    wp_decode_value(text)
+}
+
+pub fn wp_review_projection_value(saved: std.json.Value, legacy: std.json.Value,
+    binding: std.json.Value) -> WpReviewProjectionOut {
+    let history: Vec<std.json.Value> = []
+    match saved {
+        .List { items } => {
+            for i in 0..items.len() {
+                let entry = items[i].clone()
+                if wp_same_binding_value(entry, binding) {
+                    history.push(entry)
+                }
+            }
+        },
+        _ => {}
+    }
+    let active_idx: i64 = -1
+    let completed_idx: i64 = -1
+    for i in 0..history.len() {
+        let stage = wp_stage(history[i].clone()) ?? ""
+        if active_idx < 0 && wp_running_value(history[i].clone()) { active_idx = i.to_i64() }
+        if completed_idx < 0 && stage == "completed" { completed_idx = i.to_i64() }
+    }
+    let pending: std.json.Value = if active_idx >= 0 {
+        wp_request_ref_value(history[active_idx.to_u64()].clone())
+    } else { .Null }
+    let publication: std.json.Value = .Null
+    let present: bool = false
+    if completed_idx >= 0 {
+        match json_property(history[completed_idx.to_u64()].clone(), "receipt") {
+            .Some(receipt) => {
+                publication = receipt.clone()
+                present = true
+            },
+            .None => {}
+        }
+    } else if !wp_is_null(legacy) && legacy.is_object() && wp_legacy_matches_value(legacy, binding) {
+        publication = legacy.clone()
+        present = true
+    }
+    let stale: std.json.Value = if history.len() > 0 &&
+        (wp_stage(history[0].clone()) ?? "") == "stale" {
+        wp_request_ref_value(history[0].clone())
+    } else { .Null }
+    WpReviewProjectionOut {
+        pending,
+        publication,
+        stale,
+        publicationPresent: present,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evidence plans
+
+priv fn wp_records_from_saved(saved: std.json.Value) -> Vec<ReviewEvidenceRecordOut> {
+    let records: Vec<ReviewEvidenceRecordOut> = []
+    match saved {
+        .List { items } => {
+            for i in 0..items.len() {
+                match wp_parse_evidence_record(items[i].clone()) {
+                    .Some(record) => records.push(record),
+                    .None => {}
+                }
+            }
+        },
+        _ => {}
+    }
+    records
+}
+
+pub fn wp_evidence_records_value(saved: std.json.Value) -> WpRecordsOut {
+    WpRecordsOut { records: wp_records_from_saved(saved) }
+}
+
+pub fn wp_evidence_binding_matches_value(binding: std.json.Value, receipt: std.json.Value) -> bool {
+    if !binding.is_object() || !receipt.is_object() { return false }
+    let repository = wp_option_text_equal(wp_text(receipt, "repository"), wp_text(binding, "repository"))
+    let branch = wp_option_text_equal(wp_text(receipt, "branch"), wp_text(binding, "workingBranch"))
+    let base_branch = wp_option_text_equal(wp_text(receipt, "baseBranch"), wp_text(binding, "baseBranch"))
+    repository && branch && base_branch
+}
+
+priv fn wp_pull_number(value: std.json.Value) -> Option<f64> {
+    if !value.is_object() { return .None }
+    let pull = match json_property(value, "pullRequest") { .Some(v) => v, .None => { return .None } }
+    wp_number(pull, "number")
+}
+
+priv fn wp_pull_url(value: std.json.Value) -> Option<str> {
+    if !value.is_object() { return .None }
+    let pull = match json_property(value, "pullRequest") { .Some(v) => v, .None => { return .None } }
+    if !pull.is_object() { return .None }
+    wp_text(pull, "url")
+}
+
+pub fn wp_evidence_record_matches_value(record: std.json.Value, receipt: std.json.Value) -> bool {
+    if wp_is_null(record) || !record.is_object() || !receipt.is_object() { return false }
+    if !wp_option_text_equal(wp_text(record, "commit"), wp_text(receipt, "commit")) { return false }
+    if !wp_option_text_equal(wp_text(record, "repository"), wp_text(receipt, "repository")) { return false }
+    if !wp_option_text_equal(wp_text(record, "branch"), wp_text(receipt, "branch")) { return false }
+    if !wp_option_text_equal(wp_text(record, "baseBranch"), wp_text(receipt, "baseBranch")) { return false }
+    match wp_pull_number(record) {
+        .Some(left) => match wp_pull_number(receipt) {
+            .Some(right) => if left != right { return false },
+            .None => { return false }
+        },
+        .None => { return false }
+    }
+    wp_option_text_equal(wp_pull_url(record), wp_pull_url(receipt))
+}
+
+priv fn wp_record_matches_typed_receipt(record: ReviewEvidenceRecordOut, receipt: std.json.Value) -> bool {
+    if !receipt.is_object() { return false }
+    if record.commit != (wp_text(receipt, "commit") ?? "") { return false }
+    if record.repository != (wp_text(receipt, "repository") ?? "") { return false }
+    if record.branch != (wp_text(receipt, "branch") ?? "") { return false }
+    if record.baseBranch != (wp_text(receipt, "baseBranch") ?? "") { return false }
+    let receipt_number = wp_pull_number(receipt) ?? -1.0
+    let receipt_url = wp_pull_url(receipt) ?? ""
+    record.pullRequest.number == receipt_number && record.pullRequest.url == receipt_url
+}
+
+pub fn wp_evidence_summary_value(receipt: std.json.Value, records: Vec<ReviewEvidenceRecordOut>) -> WpEvidenceSummaryOut {
+    let target_id = if receipt.is_object() { wp_text(receipt, "requestID") ?? "" } else { "" }
+    for i in 0..records.len() {
+        if records[i].requestID != target_id { continue }
+        if !wp_record_matches_typed_receipt(records[i], receipt) {
+            return WpEvidenceSummaryOut { found: false, summary: .None }
+        }
+        return WpEvidenceSummaryOut {
+            found: true,
+            summary: .Some(review_evidence_summarize(records[i].clone())),
+        }
+    }
+    WpEvidenceSummaryOut { found: false, summary: .None }
+}
+
+pub fn wp_evidence_selection_value(records: Vec<ReviewEvidenceRecordOut>, receipt: std.json.Value,
+    revision: std.json.Value) -> WpEvidenceSelectionOut {
+    let target_id = if receipt.is_object() { wp_text(receipt, "requestID") ?? "" } else { "" }
+    let revision_commit = if revision.is_object() { wp_text(revision, "commit") ?? "" } else { "" }
+    let revision_tree = if revision.is_object() { wp_text(revision, "tree") ?? "" } else { "" }
+    let existing_idx: i64 = -1
+    for i in 0..records.len() {
+        if records[i].requestID == target_id {
+            existing_idx = i.to_i64()
+            break
+        }
+    }
+    if existing_idx < 0 {
+        return WpEvidenceSelectionOut {
+            existingFound: false, existing: .None, reusable: false, delivered: false, deliveredSummary: .None,
+        }
+    }
+    let existing = records[existing_idx.to_u64()].clone()
+    let matches_revision = existing.commit == revision_commit && existing.tree == revision_tree
+    let delivered = existing.delivery == "delivered" && matches_revision
+    let delivered_summary: Option<ReviewEvidenceSummaryOut> = if delivered {
+        .Some(review_evidence_summarize(existing))
+    } else { .None }
+    WpEvidenceSelectionOut {
+        existingFound: true,
+        existing: .Some(existing),
+        reusable: matches_revision,
+        delivered,
+        deliveredSummary: delivered_summary,
+    }
+}
+
+priv fn wp_check_result_truthy(check: std.json.Value) -> bool {
+    match json_property(check, "result") {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+}

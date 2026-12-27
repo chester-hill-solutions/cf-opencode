@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { workspacePublishBackend as backend } from "../blood/api-workspace-publish"
 import { DRAFT_REJECTION_RESOLVED, isDraftRejectionStatus, type DraftRejectionStatus } from "../workspace-publication-contract"
 import type { ConversationState } from "../state"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../workspace-repository"

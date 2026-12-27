@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { runtimeQuiescenceBackend as backend } from "./blood/api-runtime-quiescence"
 import type { makeClient } from "./opencode"
 import { hashOperatorQuiescence, type OperatorQuiescenceProof } from "./operator-reconciliation"
 

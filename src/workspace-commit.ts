@@ -6,7 +6,7 @@
  * in blood/backend/workspace_commit.blood.
  */
 import { PUBLICATION_COMMIT } from "./workspace-publication-contract"
-import { backend } from "./blood/backend"
+import { turnsBackend as backend } from "./blood/api-turns"
 
 export const COMMIT_MESSAGE_LIMIT = 200
 export const COMMIT_PATHS_LIMIT = 50

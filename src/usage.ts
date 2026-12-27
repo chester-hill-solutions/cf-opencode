@@ -1,5 +1,5 @@
 import { validateDurableEvent } from "./durable-event-contract"
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
 /** A billable provider event arrived without a price. The amount is unknown, not zero. */
 export class UnknownUsagePriceError extends Error {

@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { channelModelBackend as backend } from "../blood/api-channel-model"
 import type { HarnessSettings } from "../settings"
 import { exceedsObjectiveBudget } from "../objective-authority"
 import type { Env } from "../env"

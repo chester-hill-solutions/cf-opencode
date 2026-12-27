@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { workspaceSourceCheckpointBackend as backend } from "./blood/api-workspace-source-checkpoint"
 import type { WorkspacePatchRevision } from "./workspace-patch"
 
 const CONSTANTS = backend.workspaceSourceCheckpointConstants()

@@ -1,5 +1,5 @@
 import { readBoundedJsonResponse } from "./http-json"
-import { backend } from "./blood/backend"
+import { githubReviewSourceBackend as backend } from "./blood/api-github-review-source"
 import type {
   GitHubReviewSourceDiffJson,
   GitHubReviewSourcePatchJson,

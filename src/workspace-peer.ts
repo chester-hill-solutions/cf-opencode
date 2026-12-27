@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { workspaceFileToolsBackend as backend } from "./blood/api-workspace-file-tools"
 import { bearerAuthorized } from "./control-auth"
 import { readBoundedResponseBytes } from "./http-json"
 import { MAX_WORKSPACE_REQUEST_BYTES } from "./workspace-file-limits"

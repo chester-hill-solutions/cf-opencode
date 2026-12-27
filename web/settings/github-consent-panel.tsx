@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react"
 import { Button, Status } from "@aboiteau/ui"
-import { githubConsentDecisionPath, githubConsentPath, type GithubConsentView } from "../../src/agent-credential-consent"
+import type { GithubConsentView } from "../../src/agent-credential-consent"
+import { githubConsentDecisionPath, githubConsentPath } from "../shared/contracts/agent-credential-consent"
 import { ApiError } from "../shared/api"
 import { agentApi } from "./agent-api"
 import {

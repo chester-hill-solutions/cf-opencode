@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { workspaceLifecycleBackend as backend } from "../blood/api-workspace-lifecycle"
 import { parseWorkspaceDiscardRecord, parseWorkspaceDiscardAlias, parseWorkspaceProfile, WORKSPACE_DISCARD_ALIAS_PREFIX, WORKSPACE_DISCARD_PREFIX, WORKSPACE_PROFILE_KEY,
   WORKSPACE_PENDING_DISCARD_KEY as PENDING, WORKSPACE_LEGACY_CLEANUP_KEY as LEGACY,
   type WorkspaceDiscardRecord, type WorkspaceDiscardAliasRecord, type WorkspaceProfile } from "../workspace-profile"

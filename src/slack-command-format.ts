@@ -5,7 +5,7 @@
  * resolution can be unit-tested without booting Slack or OpenCode. Every
  * formatter and parser delegates to blood/backend/slack_command_format.blood.
  */
-import { backend } from "./blood/backend.js"
+import { policyBackend as backend } from "./blood/api-policy.js"
 
 export interface ModelSummary {
   providerID: string

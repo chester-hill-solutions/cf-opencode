@@ -1,7 +1,8 @@
 import { useId, useState, type ReactNode } from "react"
 import { SecretInput } from "@aboiteau/ui"
 import type { QuestionField } from "../../src/questions"
-import { isSecretField, type FormValue } from "../../src/slack-forms"
+import type { FormValue } from "../../src/slack-forms"
+import { isSecretField } from "../shared/contracts/slack-forms"
 
 type Choice = { value: string; label: string }
 type SetValue = (value: FormValue | undefined) => void

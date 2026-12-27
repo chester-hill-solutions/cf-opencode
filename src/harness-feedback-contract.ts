@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend.js"
+import { feedbackReport as parseReport } from "./blood/api-harness-feedback-intake.js"
 
 export const HARNESS_FEEDBACK_REPORT_PATH = "/api/harness-feedback/report"
 export const HARNESS_FEEDBACK_WEBHOOK_PATH = "/api/webhooks/harness-feedback"
@@ -25,7 +25,7 @@ export interface HarnessFeedbackReport {
 }
 
 export function feedbackReport(value: unknown): HarnessFeedbackReport | undefined {
-  const result = backend.feedbackReport(value)
+  const result = parseReport(value)
   if (!result.present) return undefined
   const category = FEEDBACK_CATEGORIES.find(item => item === result.category)
   if (!category) return undefined

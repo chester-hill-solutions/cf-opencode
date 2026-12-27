@@ -1,0 +1,484 @@
+namespace aboiteau.backend
+
+pub fn images_container_instance_abi(mut out: [u8]) -> i32 {
+    write_text(img_container_instance_json(), mut out)
+}
+
+pub fn images_instance_profile_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let present = match img_required_bool(document, "profilePresent") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let profile = img_field(document, "profile")
+    write_text(img_profile_json(img_profile_decision(present, profile)), mut out)
+}
+
+pub fn images_settings_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let keys: [str; 3] = ["EVENTED_CANARY_KEY", "EVENTED_FRESH_CONVERSATIONS", "CONTAINER_INSTANCE_PROFILE"]
+    let result: str = "{"
+    for key in keys {
+        match img_field(document, key) {
+            .Some(value) => {
+                if result.len() > 1 { result.push(",") }
+                result.push(img_str_json(key))
+                result.push(":")
+                result.push(img_raw(value))
+            },
+            .None => {}
+        }
+    }
+    result.push("}")
+    write_text(result, mut out)
+}
+
+pub fn images_canary_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let evented = img_canary_doc(document)
+    write_text("{\"evented\":${img_bool_json(evented)}}", mut out)
+}
+
+pub fn images_start_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let evented = img_canary_doc(document)
+    let images = img_field(document, "images")
+    let field: str = if evented { "evented" } else { "base" }
+    let selected: Option<std.json.Value> = match images {
+        .Some(value) => match value {
+            .Object { .. } => img_field(value, field),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let truthy = match selected.clone() {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+    if !truthy {
+        let error = if evented { IMG_EVENTED_IMAGE_MISSING } else { IMG_BASE_IMAGE_MISSING }
+        return write_text("{\"ok\":false,\"error\":${img_str_json(error)}}", mut out)
+    }
+    let raw = img_option_raw(selected)
+    write_text("{\"ok\":true,\"eventedCanary\":${img_bool_json(evented)},\"image\":${raw}}", mut out)
+}
+
+pub fn images_start_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let profile_present = match img_required_bool(document, "profilePresent") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let has_startup_env = match img_required_bool(document, "hasStartupEnv") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let profile = img_field(document, "profile")
+    let decision = img_profile_decision(profile_present, profile)
+    if decision.kind == "unsupported" {
+        return write_text("{\"ok\":false,\"error\":${img_str_json(IMG_UNSUPPORTED_PROFILE)}}", mut out)
+    }
+    let image = img_field_raw(document, "image")
+    let include = img_bool_json(has_startup_env)
+    if decision.kind == "container" {
+        write_text("{\"ok\":true,\"image\":${image},\"instanceKind\":\"container\",\"includeEnv\":${include}}", mut out)
+    } else if decision.kind == "custom" {
+        write_text("{\"ok\":true,\"image\":${image},\"instanceKind\":\"custom\",\"instance\":{\"vcpu\":1,\"memoryMib\":3072,\"diskMb\":8192},\"includeEnv\":${include}}", mut out)
+    } else {
+        write_text("{\"ok\":true,\"image\":${image},\"instanceKind\":\"standard\",\"profile\":${img_str_json(decision.profile)},\"includeEnv\":${include}}", mut out)
+    }
+}
+
+pub fn images_snapshot_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let binding_evented = match img_field(document, "binding") {
+        .Some(.Str { value }) => value == "evented",
+        _ => false,
+    }
+    let skip = binding_evented || img_canary_doc(document)
+    write_text("{\"skip\":${img_bool_json(skip)}}", mut out)
+}
+
+pub fn images_snapshot_resume_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let snapshot_truthy = match img_field(document, "snapshot") {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+    if !snapshot_truthy {
+        return write_text("{\"ok\":true}", mut out)
+    }
+    let key = img_string_field(document, "key")
+    if broker_turn_key(key) {
+        write_text("{\"ok\":false,\"error\":${img_str_json(IMG_SNAPSHOT_BROKER_ERROR)}}", mut out)
+    } else {
+        write_text("{\"ok\":true}", mut out)
+    }
+}
+
+pub fn images_broker_turn_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let key = img_string_field(document, "key")
+    write_text("{\"broker\":${img_bool_json(broker_turn_key(key))}}", mut out)
+}
+
+pub fn images_prepare_stored_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let present = match img_required_bool(document, "storedPresent") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    if !present {
+        return write_text("{\"ok\":true,\"action\":\"evaluate\"}", mut out)
+    }
+    let evented = match img_field(document, "stored") {
+        .Some(.Str { value }) => value == "evented",
+        _ => false,
+    }
+    if evented {
+        write_text("{\"ok\":true,\"action\":\"bind_evented\"}", mut out)
+    } else {
+        write_text("{\"ok\":false,\"error\":${img_str_json(IMG_UNKNOWN_BINDING)}}", mut out)
+    }
+}
+
+pub fn images_prepare_select_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let canary_key = img_string_field(document, "canaryKey")
+    let key = img_string_field(document, "key")
+    let explicit = img_canary_match(canary_key, key)
+    let fresh_routing = match img_field(document, "freshConversations") {
+        .Some(.Str { value }) => value == "true",
+        _ => false,
+    }
+    if explicit {
+        write_text("{\"action\":\"canary_evented\"}", mut out)
+    } else if !fresh_routing {
+        write_text("{\"action\":\"bind_base\"}", mut out)
+    } else {
+        write_text("{\"action\":\"check_fresh\"}", mut out)
+    }
+}
+
+pub fn images_prepare_fresh_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let fresh = match img_required_bool(document, "fresh") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    if fresh {
+        write_text("{\"action\":\"bind_evented\"}", mut out)
+    } else {
+        write_text("{\"action\":\"bind_base\"}", mut out)
+    }
+}
+
+pub fn images_fresh_container_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let running = match img_field(document, "running") {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+    write_text("{\"eligible\":${img_bool_json(!running)}}", mut out)
+}
+
+pub fn images_fresh_entry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let key = match img_required_string(document, "key") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let value = img_field(document, "value")
+    let action: str = if img_lifecycle_metadata(key, value) {
+        "continue"
+    } else if key == "state" {
+        "continue"
+    } else if key == "conversationJobEpoch" {
+        "fetch_epoch"
+    } else if key == IMG_LEGACY_ALARM_KEY {
+        "fetch_legacy"
+    } else if img_valid_tombstone_key(key) {
+        "continue"
+    } else {
+        "reject"
+    }
+    write_text("{\"action\":\"${action}\"}", mut out)
+}
+
+pub fn images_fresh_fetched_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let kind = match img_required_string(document, "kind") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let value = img_field(document, "value")
+    let ok = if kind == "epoch" {
+        match img_safe_integer_option(value) {
+            .Some(number) => number >= 1.0,
+            .None => false,
+        }
+    } else if kind == "legacy" {
+        img_legacy_fresh(value)
+    } else {
+        return -2
+    }
+    write_text("{\"ok\":${img_bool_json(ok)}}", mut out)
+}
+
+pub fn images_fresh_state_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let present = match img_required_bool(document, "statePresent") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    if !present {
+        return write_text("{\"fresh\":true}", mut out)
+    }
+    let state = match img_field(document, "state") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let fresh = if !json_truthy(state) {
+        false
+    } else if !state.is_object() {
+        false
+    } else {
+        img_fresh_state_value(state)
+    }
+    write_text("{\"fresh\":${img_bool_json(fresh)}}", mut out)
+}
+
+pub fn images_canary_entry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let key = match img_required_string(document, "key") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let value = img_field(document, "value")
+    if img_lifecycle_metadata(key, value) {
+        write_text("{\"action\":\"continue\"}", mut out)
+    } else if key == "state" {
+        write_text("{\"action\":\"continue\"}", mut out)
+    } else if key == "conversationJobEpoch" {
+        write_text("{\"action\":\"fetch_epoch\"}", mut out)
+    } else if key == IMG_LEGACY_ALARM_KEY {
+        write_text("{\"action\":\"fetch_legacy\"}", mut out)
+    } else {
+        write_text("{\"action\":\"throw\",\"error\":${img_str_json(IMG_CANARY_FRESH_ERROR)}}", mut out)
+    }
+}
+
+pub fn images_canary_fetched_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let kind = match img_required_string(document, "kind") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let value = img_field(document, "value")
+    let ok = if kind == "epoch" {
+        match img_safe_integer_option(value) {
+            .Some(number) => number > 0.0,
+            .None => false,
+        }
+    } else if kind == "legacy" {
+        img_legacy_fresh(value)
+    } else {
+        return -2
+    }
+    if ok {
+        write_text("{\"ok\":true,\"error\":\"\"}", mut out)
+    } else {
+        write_text("{\"ok\":false,\"error\":${img_str_json(IMG_CANARY_FRESH_ERROR)}}", mut out)
+    }
+}
+
+pub fn images_canary_state_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let state = match img_field(document, "state") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    match img_canary_state_error(state) {
+        .Some(error) => write_text("{\"ok\":false,\"error\":${img_str_json(error)}}", mut out),
+        .None => write_text("{\"ok\":true}", mut out),
+    }
+}
+
+pub fn images_load_variant_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let present = match img_required_bool(document, "storedPresent") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    if present {
+        let evented = match img_field(document, "stored") {
+            .Some(.Str { value }) => value == "evented",
+            _ => false,
+        }
+        if !evented {
+            return write_text("{\"ok\":false,\"error\":${img_str_json(IMG_UNKNOWN_BINDING)}}", mut out)
+        }
+        let image = match img_field(document, "containerEventedImage") {
+            .Some(value) => json_truthy(value),
+            .None => false,
+        }
+        if !image {
+            return write_text("{\"ok\":false,\"error\":${img_str_json(IMG_EVENTED_IMAGE_MISSING)}}", mut out)
+        }
+        return write_text("{\"ok\":true,\"bind\":\"evented\"}", mut out)
+    }
+    let canary_key = img_string_field(document, "canaryKey")
+    let key = img_string_field(document, "key")
+    let canary = img_canary_match(canary_key, key)
+    let running = match img_field(document, "containerRunning") {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+    if canary && running {
+        write_text("{\"ok\":false,\"error\":\"running evented canary container has no durable image binding\"}", mut out)
+    } else {
+        write_text("{\"ok\":true,\"bind\":null}", mut out)
+    }
+}
+
+pub fn images_snapshot_clear_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let cleared = match img_field(document, "existing") {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+    write_text("{\"cleared\":${img_bool_json(cleared)}}", mut out)
+}
+
+pub fn images_snapshot_capture_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
+    let snapshot = match img_field(document, "snapshot") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let save = json_truthy(snapshot)
+    if !save {
+        return write_text("{\"save\":false,\"bytes\":null}", mut out)
+    }
+    let size_value = match snapshot {
+        .Object { .. } => match img_field(snapshot, "size") {
+            .Some(found) => img_raw(found),
+            .None => "null",
+        },
+        _ => "null",
+    }
+    write_text("{\"save\":true,\"bytes\":${size_value}}", mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Wasm exports
+
+@export("images_container_instance")
+pub fn wasm_images_container_instance(mut out: [u8]) -> i32 {
+    images_container_instance_abi(mut out)
+}
+
+@export("images_instance_profile")
+pub fn wasm_images_instance_profile(input: [u8], mut out: [u8]) -> i32 {
+    images_instance_profile_abi(input, mut out)
+}
+
+@export("images_settings")
+pub fn wasm_images_settings(input: [u8], mut out: [u8]) -> i32 {
+    images_settings_abi(input, mut out)
+}
+
+@export("images_canary")
+pub fn wasm_images_canary(input: [u8], mut out: [u8]) -> i32 {
+    images_canary_abi(input, mut out)
+}
+
+@export("images_start_gate")
+pub fn wasm_images_start_gate(input: [u8], mut out: [u8]) -> i32 {
+    images_start_gate_abi(input, mut out)
+}
+
+@export("images_start_plan")
+pub fn wasm_images_start_plan(input: [u8], mut out: [u8]) -> i32 {
+    images_start_plan_abi(input, mut out)
+}
+
+@export("images_snapshot_gate")
+pub fn wasm_images_snapshot_gate(input: [u8], mut out: [u8]) -> i32 {
+    images_snapshot_gate_abi(input, mut out)
+}
+
+@export("images_snapshot_resume")
+pub fn wasm_images_snapshot_resume(input: [u8], mut out: [u8]) -> i32 {
+    images_snapshot_resume_abi(input, mut out)
+}
+
+@export("images_broker_turn")
+pub fn wasm_images_broker_turn(input: [u8], mut out: [u8]) -> i32 {
+    images_broker_turn_abi(input, mut out)
+}
+
+@export("images_prepare_stored")
+pub fn wasm_images_prepare_stored(input: [u8], mut out: [u8]) -> i32 {
+    images_prepare_stored_abi(input, mut out)
+}
+
+@export("images_prepare_select")
+pub fn wasm_images_prepare_select(input: [u8], mut out: [u8]) -> i32 {
+    images_prepare_select_abi(input, mut out)
+}
+
+@export("images_prepare_fresh_result")
+pub fn wasm_images_prepare_fresh_result(input: [u8], mut out: [u8]) -> i32 {
+    images_prepare_fresh_result_abi(input, mut out)
+}
+
+@export("images_fresh_container")
+pub fn wasm_images_fresh_container(input: [u8], mut out: [u8]) -> i32 {
+    images_fresh_container_abi(input, mut out)
+}
+
+@export("images_fresh_entry")
+pub fn wasm_images_fresh_entry(input: [u8], mut out: [u8]) -> i32 {
+    images_fresh_entry_abi(input, mut out)
+}
+
+@export("images_fresh_fetched")
+pub fn wasm_images_fresh_fetched(input: [u8], mut out: [u8]) -> i32 {
+    images_fresh_fetched_abi(input, mut out)
+}
+
+@export("images_fresh_state")
+pub fn wasm_images_fresh_state(input: [u8], mut out: [u8]) -> i32 {
+    images_fresh_state_abi(input, mut out)
+}
+
+@export("images_canary_entry")
+pub fn wasm_images_canary_entry(input: [u8], mut out: [u8]) -> i32 {
+    images_canary_entry_abi(input, mut out)
+}
+
+@export("images_canary_fetched")
+pub fn wasm_images_canary_fetched(input: [u8], mut out: [u8]) -> i32 {
+    images_canary_fetched_abi(input, mut out)
+}
+
+@export("images_canary_state")
+pub fn wasm_images_canary_state(input: [u8], mut out: [u8]) -> i32 {
+    images_canary_state_abi(input, mut out)
+}
+
+@export("images_load_variant")
+pub fn wasm_images_load_variant(input: [u8], mut out: [u8]) -> i32 {
+    images_load_variant_abi(input, mut out)
+}
+
+@export("images_snapshot_clear")
+pub fn wasm_images_snapshot_clear(input: [u8], mut out: [u8]) -> i32 {
+    images_snapshot_clear_abi(input, mut out)
+}
+
+@export("images_snapshot_capture")
+pub fn wasm_images_snapshot_capture(input: [u8], mut out: [u8]) -> i32 {
+    images_snapshot_capture_abi(input, mut out)
+}

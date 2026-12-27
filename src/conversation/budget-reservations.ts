@@ -1,5 +1,5 @@
 import type { BudgetReservationReleaseRequestJson } from "../blood/api-budget-reservations"
-import { backend } from "../blood/backend"
+import { budgetReservationsBackend as backend } from "../blood/api-budget-reservations"
 import { ConversationStore, type BudgetReservation, type KeyValueStorage } from "../state"
 import { mutateConversation, type ConversationTransactionStorage } from "./mutation"
 import { errorMessage } from "./error-message"

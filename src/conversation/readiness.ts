@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { readinessBackend as backend } from "../blood/api-readiness"
 import type { ArchiveObject } from "./archive-repository"
 import { brokerAccess, brokerModel, eligibleBroker } from "../provider-channel/broker"
 import { isBrokerTurn } from "../provider-channel/broker-key"

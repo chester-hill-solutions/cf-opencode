@@ -5,7 +5,7 @@
  * posts messages, HTTP streams them as SSE. The slow-subscriber threshold and
  * SSE framing come from blood/backend/events.blood.
  */
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
 type ConversationEventBody =
   | { type: "assistant"; text: string }

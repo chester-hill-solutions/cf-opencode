@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { slackCommandsBackend as backend } from "./blood/api-slack-commands"
 import type { DeliveryControlResult } from "./conversation/delivery-controls"
 import type { TurnRecord } from "./turns"
 

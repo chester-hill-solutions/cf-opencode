@@ -2,7 +2,7 @@ import { recheckGitHubReviewSource, runGitHubReviewReport, type GitHubReviewRepo
 import { GitHubReviewAccounting, gitHubReviewPricing, gitHubReviewUsageCost, type GitHubReviewProviderConfig, type GitHubReviewUsage } from "./github-review-accounting"
 import { GitHubReviewJournal, type PendingReview, type ReviewReceipt, type ReviewScope } from "./github-review-journal"
 import { reservationUSDForBound, type HoldPricing } from "../spend-catalog"
-import { backend } from "../blood/backend"
+import { githubReviewRunnerBackend as backend } from "../blood/api-github-review-runner"
 
 export interface GitHubReviewRunnerOptions {
   conversationID: string

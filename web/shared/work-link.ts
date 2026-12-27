@@ -1,5 +1,5 @@
-import { KEY_PATTERN } from "../../src/conversation-key"
-import { readWorkTurnLink } from "../../src/work-turn-link"
+import { KEY_PATTERN } from "../../src/conversation-key-pattern"
+import { readWorkTurnLink } from "./contracts/work-turn-link"
 
 export function conversationLink(conversation: string) {
   return "/workspace/?" + new URLSearchParams({ conversation })

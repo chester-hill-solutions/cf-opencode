@@ -1,0 +1,234 @@
+namespace aboiteau.backend
+
+/// Pure reply fit: nonblank after JavaScript whitespace trim and at most
+/// 65,536 UTF-8 bytes. Surrogate validity is checked at the JSON boundary.
+pub fn tr_transfer_reply_fits_text(text: str) -> bool {
+    if text.len() > TR_TRANSFER_REPLY_LIMIT { return false }
+    trim_js(text).len() > 0
+}
+
+pub fn tr_transfer_reply_fits_json(input: [u8]) -> bool {
+    let cursor = std.json.Cursor.new(input)
+    let kind: std.json.Kind = try { cursor.kind()? } catch { std.json.Bad { .. } => { return false } }
+    if kind != .Str { return false }
+    let raw: [u8] = try { cursor.raw()? } catch { std.json.Bad { .. } => { return false } }
+    if !workspace_check_json_surrogates_valid(raw) { return false }
+    let text: str = try { cursor.as_str()? } catch { std.json.Bad { .. } => { return false } }
+    tr_transfer_reply_fits_text(text)
+}
+
+pub fn tr_transfer_source_plan_value(input: TrTransferIn) -> TrTransferOut {
+    if !input.retained {
+        return TrTransferOut {
+            ok: false,
+            status: 404.0,
+            body: tr_error_body("unknown_turn"),
+            source: .Null,
+        }
+    }
+    let turn = input.turn
+    let state = input.state
+    let completed = (tr_string(turn, "state") ?? "") == "completed"
+    let finished = tr_field(turn, "finishedAt")
+    let finished_defined = finished.is_some()
+    if !completed || !finished_defined || tr_owns_settlement(state, turn) || tr_github_review_held(turn) {
+        return TrTransferOut {
+            ok: false,
+            status: 409.0,
+            body: tr_error_body("transfer_source_not_settled"),
+            source: .Null,
+        }
+    }
+    let reply_is_string = match input.reply {
+        .Str { .. } => true,
+        _ => false,
+    }
+    if !reply_is_string || !input.replyFits {
+        return TrTransferOut {
+            ok: false,
+            status: 409.0,
+            body: tr_error_body("transfer_reply_unavailable"),
+            source: .Null,
+        }
+    }
+    let source = tr_empty_object()
+    let source = match tr_field(turn, "id") {
+        .Some(value) => tr_object_set(source, "turnID", value),
+        .None => source,
+    }
+    let source = match finished {
+        .Some(value) => tr_object_set(source, "finishedAt", value),
+        .None => source,
+    }
+    TrTransferOut { ok: true, status: 200.0, body: .Null, source }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn turn_queue_entry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrQueuedEntryIn = try { std.json.decode_bytes<TrQueuedEntryIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    match tr_queue_entry_value(parsed) {
+        .Some(value) => write_text(std.json.encode<TrQueuedEntry>(value), mut out),
+        .None => write_text("null", mut out),
+    }
+}
+
+pub fn turn_queue_receipt_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrQueuedEntryReceiptIn = try { std.json.decode_bytes<TrQueuedEntryReceiptIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(tr_queue_entry_receipt_value(parsed.entry)), mut out)
+}
+
+pub fn turn_receipt_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrReceiptIn = try { std.json.decode_bytes<TrReceiptIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrResponsePlan>(tr_receipt_plan_value(parsed)), mut out)
+}
+
+pub fn turn_refused_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrRefusedIn = try { std.json.decode_bytes<TrRefusedIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrRefusedOut>(tr_refused_plan_value(parsed)), mut out)
+}
+
+pub fn turn_replay_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrReplayIn = try { std.json.decode_bytes<TrReplayIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrReplayOut>(tr_replay_plan_value(parsed)), mut out)
+}
+
+pub fn turn_queue_refusal_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<TrResponsePlan>(tr_queue_refusal_value(document)), mut out)
+}
+
+pub fn turn_queue_accepted_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrQueueAcceptedIn = try { std.json.decode_bytes<TrQueueAcceptedIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrResponsePlan>(tr_queue_accepted_value(parsed)), mut out)
+}
+
+pub fn turn_cancel_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<TrResponsePlan>(tr_cancel_plan_value(document)), mut out)
+}
+
+pub fn turn_reply_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrReplyIn = try { std.json.decode_bytes<TrReplyIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrReplyOut>(tr_reply_plan_value(parsed)), mut out)
+}
+
+pub fn turn_id_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrIdIn = try { std.json.decode_bytes<TrIdIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrIdOut>(tr_id_plan_value(parsed)), mut out)
+}
+
+pub fn turn_status_projection_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrStatusIn = try { std.json.decode_bytes<TrStatusIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrStatusOut>(tr_status_projection_value(parsed)), mut out)
+}
+
+pub fn turn_route_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrRouteIn = try { std.json.decode_bytes<TrRouteIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrRouteOut>(tr_route_plan_value(parsed)), mut out)
+}
+
+pub fn turn_transfer_source_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrTransferIn = try { std.json.decode_bytes<TrTransferIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrTransferOut>(tr_transfer_source_plan_value(parsed)), mut out)
+}
+
+@export("turn_queue_entry")
+pub fn wasm_turn_queue_entry(input: [u8], mut out: [u8]) -> i32 {
+    turn_queue_entry_abi(input, mut out)
+}
+
+@export("turn_queue_receipt")
+pub fn wasm_turn_queue_receipt(input: [u8], mut out: [u8]) -> i32 {
+    turn_queue_receipt_abi(input, mut out)
+}
+
+@export("turn_receipt_plan")
+pub fn wasm_turn_receipt_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_receipt_plan_abi(input, mut out)
+}
+
+@export("turn_refused_plan")
+pub fn wasm_turn_refused_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_refused_plan_abi(input, mut out)
+}
+
+@export("turn_replay_plan")
+pub fn wasm_turn_replay_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_replay_plan_abi(input, mut out)
+}
+
+@export("turn_queue_refusal")
+pub fn wasm_turn_queue_refusal(input: [u8], mut out: [u8]) -> i32 {
+    turn_queue_refusal_abi(input, mut out)
+}
+
+@export("turn_queue_accepted")
+pub fn wasm_turn_queue_accepted(input: [u8], mut out: [u8]) -> i32 {
+    turn_queue_accepted_abi(input, mut out)
+}
+
+@export("turn_cancel_plan")
+pub fn wasm_turn_cancel_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_cancel_plan_abi(input, mut out)
+}
+
+@export("turn_reply_plan")
+pub fn wasm_turn_reply_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_reply_plan_abi(input, mut out)
+}
+
+@export("turn_id_plan")
+pub fn wasm_turn_id_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_id_plan_abi(input, mut out)
+}
+
+@export("turn_status_projection")
+pub fn wasm_turn_status_projection(input: [u8], mut out: [u8]) -> i32 {
+    turn_status_projection_abi(input, mut out)
+}
+
+@export("turn_route_plan")
+pub fn wasm_turn_route_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_route_plan_abi(input, mut out)
+}
+
+@export("turn_transfer_reply_fits")
+pub fn wasm_turn_transfer_reply_fits(input: [u8]) -> bool {
+    tr_transfer_reply_fits_json(input)
+}
+
+@export("turn_transfer_reply_check")
+pub fn wasm_turn_transfer_reply_check(input: [u8], mut out: [u8]) -> i32 {
+    write_text(if tr_transfer_reply_fits_json(input) { "true" } else { "false" }, mut out)
+}
+
+@export("turn_transfer_source_plan")
+pub fn wasm_turn_transfer_source_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_transfer_source_plan_abi(input, mut out)
+}

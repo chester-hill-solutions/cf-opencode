@@ -3,7 +3,7 @@
  * The pure verdicts run in blood/backend/slack_auth.blood; fetching channel
  * membership stays here because it is network I/O.
  */
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 
 export interface SlackMembersPage {
   ok?: boolean

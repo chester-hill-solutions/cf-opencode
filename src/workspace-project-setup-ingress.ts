@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { workspaceProjectSetupIngressBackend as backend } from "./blood/api-workspace-project-setup-ingress"
 import { reply } from "./workspace-collector-reply"
 import type { Env } from "./env"
 import { bearerAuthorized } from "./control-auth"

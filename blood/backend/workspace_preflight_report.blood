@@ -1,0 +1,315 @@
+namespace aboiteau.backend
+
+priv fn wpf_parse_preflight(root: std.json.Value) -> Result<WpfReport, str> {
+    let body = match wpf_record(.Some(root.clone())) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let repo = match wpf_record(json_get(body, "repository")) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let project = match wpf_record(json_get(body, "project")) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let verification = match wpf_record(json_get(body, "verification")) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    if !wpf_schema_one(json_get(body, "schemaVersion")) ||
+        !wpf_string_equals(json_get(body, "mode"), "read_only") ||
+        !wpf_string_equals(json_get(verification, "setup"), "not_run") ||
+        !wpf_string_equals(json_get(verification, "checks"), "not_run") {
+        return .Err(WPF_ERROR_UNVERIFIED.clone())
+    }
+
+    let head = match wpf_nullable_text(json_get(repo, "head"), 64) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let branch = match wpf_nullable_text(json_get(repo, "branch"), 200) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let head_valid = match head {
+        .Some(text) => workspace_repository_commit_text(text),
+        .None => true,
+    }
+    let branch_valid = match branch {
+        .Some(text) => wpf_branch_text(text),
+        .None => true,
+    }
+    if !head_valid || !branch_valid {
+        return .Err(WPF_ERROR_REPOSITORY.clone())
+    }
+    let dirty: Option<bool> = match json_get(repo, "dirty") {
+        .Some(.Null) => .None,
+        .Some(.Bool { value: flag }) => .Some(flag),
+        _ => { return .Err(WPF_ERROR_REPOSITORY.clone()) }
+    }
+
+    let scripts = match wpf_names(json_get(project, "scripts"), 0) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let package_manager = match wpf_nullable_choice(
+        json_get(project, "packageManager"),
+        ["bun", "npm", "pnpm", "yarn"],
+    ) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+
+    let finding_items = match wpf_list(json_get(body, "findings"), 64) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let findings: Vec<WpfFinding> = []
+    for i in 0..finding_items.len() {
+        let entry = match wpf_record(.Some(finding_items[i].clone())) {
+            .Ok(v) => v,
+            .Err(error) => { return .Err(error) }
+        }
+        let code = match wpf_text(json_get(entry, "code"), 64) {
+            .Ok(v) => v,
+            .Err(error) => { return .Err(error) }
+        }
+        if !wpf_code_text(code) { return .Err(WPF_ERROR_CODE.clone()) }
+        let severity = match wpf_choice(json_get(entry, "severity"), ["blocker", "warning", "info"]) {
+            .Ok(v) => v,
+            .Err(error) => { return .Err(error) }
+        }
+        let message = match wpf_text(json_get(entry, "message"), 240) {
+            .Ok(v) => v,
+            .Err(error) => { return .Err(error) }
+        }
+        findings.push(WpfFinding { code, severity, message })
+    }
+
+    let status = match wpf_choice(json_get(body, "status"), ["blocked", "needs_verification"]) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let has_blocker: bool = false
+    for i in 0..findings.len() {
+        if findings[i].severity == "blocker" { has_blocker = true }
+    }
+    if (status == "blocked") != has_blocker {
+        return .Err(WPF_ERROR_STATUS.clone())
+    }
+
+    // Returned object literal evaluation order: repository.kind, tools,
+    // project.manifests, project.guidance, project.dependencies, suggestions,
+    // then feedback.
+    let kind = match wpf_choice(json_get(repo, "kind"), ["git", "none", "unavailable"]) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let repository = WpfRepository { kind, head, branch, dirty }
+
+    let tool_items = match wpf_list(json_get(body, "tools"), 16) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let tools: Vec<WpfTool> = []
+    for i in 0..tool_items.len() {
+        let entry = match wpf_record(.Some(tool_items[i].clone())) {
+            .Ok(v) => v,
+            .Err(error) => { return .Err(error) }
+        }
+        let name = match wpf_text(json_get(entry, "name"), 32) {
+            .Ok(v) => v,
+            .Err(error) => { return .Err(error) }
+        }
+        if !wpf_tool_name_text(name) { return .Err(WPF_ERROR_TOOL.clone()) }
+        let available = match json_get(entry, "available") {
+            .Some(.Bool { value: flag }) => flag,
+            _ => { return .Err(WPF_ERROR_TOOL.clone()) }
+        }
+        tools.push(WpfTool { name, available })
+    }
+
+    let manifests = match wpf_names(json_get(project, "manifests"), 2) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let guidance = match wpf_names(json_get(project, "guidance"), 2) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let dependencies = match wpf_choice(json_get(project, "dependencies"), ["present", "missing", "unknown"]) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let project_out = WpfProject {
+        packageManager: package_manager.clone(),
+        scripts: scripts.clone(),
+        manifests,
+        guidance,
+        dependencies,
+    }
+
+    let suggestion_items = match wpf_list(json_get(body, "suggestions"), 16) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+    let suggestions: Vec<WpfSuggestion> = []
+    for i in 0..suggestion_items.len() {
+        let suggestion = match wpf_suggestion(
+            suggestion_items[i].clone(),
+            package_manager,
+            scripts,
+        ) {
+            .Ok(v) => v,
+            .Err(error) => { return .Err(error) }
+        }
+        suggestions.push(suggestion)
+    }
+
+    let feedback = match wpf_feedback(json_get(body, "feedback")) {
+        .Ok(v) => v,
+        .Err(error) => { return .Err(error) }
+    }
+
+    .Ok(WpfReport {
+        status,
+        repository,
+        tools,
+        project: project_out,
+        suggestions,
+        findings,
+        feedback,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Exact JSON projection (key order matches the TypeScript object literals)
+
+pub fn workspace_preflight_report_json(report: WpfReport) -> str {
+    let out: str = "{\"schemaVersion\":1,\"mode\":\"read_only\",\"status\":"
+    out.push(wpf_json_str(report.status))
+    out.push(",\"repository\":{\"kind\":")
+    out.push(wpf_json_str(report.repository.kind))
+    out.push(",\"head\":")
+    out.push(wpf_opt_str_json(report.repository.head))
+    out.push(",\"branch\":")
+    out.push(wpf_opt_str_json(report.repository.branch))
+    out.push(",\"dirty\":")
+    out.push(wpf_opt_bool_json(report.repository.dirty))
+    out.push("},\"tools\":[")
+    for i in 0..report.tools.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":")
+        out.push(wpf_json_str(report.tools[i].name.clone()))
+        out.push(",\"available\":")
+        out.push(wpf_bool_text(report.tools[i].available))
+        out.push("}")
+    }
+    out.push("],\"project\":{\"packageManager\":")
+    out.push(wpf_opt_str_json(report.project.packageManager))
+    out.push(",\"scripts\":")
+    out.push(wpf_str_list_json(report.project.scripts))
+    out.push(",\"manifests\":")
+    out.push(wpf_str_list_json(report.project.manifests))
+    out.push(",\"guidance\":")
+    out.push(wpf_str_list_json(report.project.guidance))
+    out.push(",\"dependencies\":")
+    out.push(wpf_json_str(report.project.dependencies))
+    out.push("},\"suggestions\":[")
+    for i in 0..report.suggestions.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"purpose\":")
+        out.push(wpf_json_str(report.suggestions[i].purpose.clone()))
+        out.push(",\"argv\":")
+        out.push(wpf_str_list_json(report.suggestions[i].argv))
+        out.push(",\"requiresApproval\":true}")
+    }
+    out.push("],\"findings\":[")
+    for i in 0..report.findings.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"code\":")
+        out.push(wpf_json_str(report.findings[i].code.clone()))
+        out.push(",\"severity\":")
+        out.push(wpf_json_str(report.findings[i].severity.clone()))
+        out.push(",\"message\":")
+        out.push(wpf_json_str(report.findings[i].message.clone()))
+        out.push("}")
+    }
+    out.push("],\"verification\":{\"setup\":\"not_run\",\"checks\":\"not_run\"},\"feedback\":")
+    match report.feedback {
+        .None => out.push("null"),
+        .Some(feedback) => {
+            out.push("{\"reporting\":")
+            out.push(wpf_json_str(feedback.reporting))
+            out.push(",\"reason\":")
+            out.push(wpf_json_str(feedback.reason))
+            out.push(",\"supervisor\":")
+            match feedback.supervisor {
+                .None => out.push("null"),
+                .Some(supervisor) => {
+                    out.push("{\"path\":")
+                    out.push(wpf_json_str(supervisor.path))
+                    out.push(",\"receipts\":{\"created\":")
+                    out.push(wpf_json_str(supervisor.created))
+                    out.push(",\"unconfirmed\":")
+                    out.push(wpf_json_str(supervisor.unconfirmed))
+                    out.push("}}")
+                },
+            }
+            out.push(",\"optIn\":")
+            match feedback.optIn {
+                .None => out.push("null"),
+                .Some(opt_in) => {
+                    out.push("{\"variable\":")
+                    out.push(wpf_json_str(opt_in.variable))
+                    out.push(",\"conversationKey\":")
+                    out.push(wpf_json_str(opt_in.conversationKey))
+                    out.push(",\"missing\":")
+                    out.push(wpf_str_list_json(opt_in.missing))
+                    out.push("}")
+                },
+            }
+            out.push("}")
+        },
+    }
+    out.push("}")
+    out
+}
+
+pub fn workspace_preflight_success_json(value_json: str) -> str {
+    "{\"ok\":true,\"error\":\"\",\"value\":${value_json}}"
+}
+
+pub fn workspace_preflight_failure_json(message: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode<str>(message)},\"value\":null}"
+}
+
+/// Validate and project a decoded preflight value, returning the canonical
+/// report JSON or the exact rejection message. Shared with the route wrapper.
+pub fn workspace_preflight_validate_value(value: std.json.Value) -> Result<str, str> {
+    match wpf_parse_preflight(value) {
+        .Ok(report) => .Ok(workspace_preflight_report_json(report)),
+        .Err(error) => .Err(error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI export
+
+pub fn workspace_preflight_parse_abi(input: [u8], mut out: [u8]) -> i32 {
+    let value = match read_json(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let result = match workspace_preflight_validate_value(value) {
+        .Ok(report) => workspace_preflight_success_json(report),
+        .Err(error) => workspace_preflight_failure_json(error),
+    }
+    write_text(result, mut out)
+}
+
+@export("workspace_preflight_parse")
+pub fn wasm_workspace_preflight_parse(input: [u8], mut out: [u8]) -> i32 {
+    workspace_preflight_parse_abi(input, mut out)
+}

@@ -9,7 +9,7 @@ import type { EmbeddedSessionHost } from "./session-host"
 import { TurnNativeChecks } from "./turn-native-check"
 import { TurnNativeWriter } from "./turn-native-writer"
 import { OperatorNativeCheckGrants } from "./native-check-grants"
-import { backend } from "../blood/backend"
+import { nativeCheckRegistrationBackend as backend } from "../blood/api-native-check-registration"
 import type { NativeCheckMaintenanceProbe } from "../blood/api-native-check-registration"
 
 export function createOperatorNativeCheckGrants(input: {

@@ -3,7 +3,7 @@
  * Durable Object. The DO applies the action the rules return. The timing rules
  * run in blood/backend/lifecycle.blood.
  */
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 import type { ConversationState } from "./state"
 
 /**

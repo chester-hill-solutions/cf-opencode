@@ -1,5 +1,5 @@
 /** Workspace sync value guards; the checks run in blood/backend/workspace_sync.blood. */
-import { backend } from "./blood/backend"
+import { workspaceSyncBackend as backend } from "./blood/api-workspace-sync"
 
 export type WorkspaceSyncMode = "manual" | "keep-synced"
 export type WorkspaceSyncOutcome = "synced" | "current" | "no-branch" | "local-ahead" | "diverged" | "dirty" | "changed" | "unavailable"

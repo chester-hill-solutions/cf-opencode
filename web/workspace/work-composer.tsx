@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode, type Ref } from "react"
 import { Button, FieldError } from "@aboiteau/ui"
 import type { WorkOrderDetails } from "../../src/work-order"
-import { parseConversationKey } from "../../src/tenancy"
+import { parseConversationKey } from "../shared/contracts/tenancy"
 import { ChatInput } from "../chat/composer"
 import { ApiError } from "../shared/api"
 import { sameBinding, scopeKey, trackWrite } from "../shared/agent-scope"

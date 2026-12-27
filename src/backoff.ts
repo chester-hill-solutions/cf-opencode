@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
 /** Parse a Retry-After header into seconds, bounded. */
 export function retryAfterSeconds(value: string | null, max = 30): number {

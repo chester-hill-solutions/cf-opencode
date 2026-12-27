@@ -13,7 +13,8 @@ import type { SettlementStatus, TurnRetryStatus, WorkAttention, WorkProgress } f
 import { handleSlackWorkspaceCommand, readSlackWorkspaceProfile, type SlackWorkspaceCommandServices } from "./slack-workspace-commands"
 import { slackWorkspaceReview } from "./slack-workspace-review"
 import type { CheckpointFailure, SourceRestoreFailureValue } from "./workspace-source-checkpoint"
-import { backend } from "./blood/backend"
+import { slackCommandsBackend } from "./blood/api-slack-commands"
+import { policyBackend } from "./blood/api-policy"
 
 export interface SlackTurnObservation extends TurnObservation {
   extension?: Pick<WorkExtension, "minutes" | "status">
@@ -92,7 +93,7 @@ async function savedModel(services: SlackCommandServices): Promise<string | unde
 async function activeModel(state: ConversationState, services: SlackCommandServices): Promise<string | undefined> {
   let session: SessionDetail | undefined
   if (state.sessionID) session = await services.getSession(state.sessionID).catch(() => undefined)
-  const plan = backend.slackCommandActiveModel({
+  const plan = slackCommandsBackend.slackCommandActiveModel({
     sessionID: state.sessionID ?? null,
     session: session ?? null,
     modelOverride: state.modelOverride ?? null,
@@ -105,9 +106,9 @@ async function replyModel(args: string, services: SlackCommandServices, reply: R
   const state = await services.getState()
   const warm = services.runtime().warm
   if (!warm) {
-    const preference = backend.slackCommandPreferredModel(state.modelOverride ?? null)
+    const preference = slackCommandsBackend.slackCommandPreferredModel(state.modelOverride ?? null)
     const current = preference.useDefault ? await savedModel(services) : preference.model
-    await reply(backend.slackCommandModelColdReply(current ?? null))
+    await reply(slackCommandsBackend.slackCommandModelColdReply(current ?? null))
     return
   }
   let models: unknown = []
@@ -117,13 +118,13 @@ async function replyModel(args: string, services: SlackCommandServices, reply: R
   } catch {
     failed = true
   }
-  const catalogue = backend.slackCommandModelsPlan({ failed, models })
+  const catalogue = slackCommandsBackend.slackCommandModelsPlan({ failed, models })
   if (!catalogue.ok) {
     await reply(catalogue.reply)
     return
   }
   const current = await activeModel(state, services)
-  const view = backend.slackCommandModelView({ models: catalogue.models, args, current: current ?? null })
+  const view = slackCommandsBackend.slackCommandModelView({ models: catalogue.models, args, current: current ?? null })
   if (view.action === "switch") {
     await services.switchModel(view.ref)
     await reply(view.reply)
@@ -138,9 +139,9 @@ async function selectSession(
   services: SlackCommandServices,
   reply: Reply,
 ): Promise<void> {
-  const arg = backend.slackCommandSessionArg(args)
-  const choice = backend.slackResolveSessionChoice(allSessions.slice(0, SESSION_LIMIT), arg)
-  const target = backend.slackCommandSessionTarget({
+  const arg = slackCommandsBackend.slackCommandSessionArg(args)
+  const choice = policyBackend.slackResolveSessionChoice(allSessions.slice(0, SESSION_LIMIT), arg)
+  const target = slackCommandsBackend.slackCommandSessionTarget({
     arg,
     choiceKind: choice.kind,
     choiceIndex: choice.kind === "session" ? choice.index : -1,
@@ -154,7 +155,7 @@ async function selectSession(
   let targetID = target.targetID
   if (target.action === "exact") {
     const detail = await services.getSession(target.lookupID).catch(() => undefined)
-    const check = backend.slackCommandSessionRecheck({
+    const check = slackCommandsBackend.slackCommandSessionRecheck({
       arg: target.arg,
       targetID: target.lookupID,
       session: detail ?? null,
@@ -167,7 +168,7 @@ async function selectSession(
   }
   // Recheck even list-provided entries before passing a selection to the lifecycle callback.
   const detail = await services.getSession(targetID)
-  const check = backend.slackCommandSessionRecheck({ arg: target.arg, targetID, session: detail })
+  const check = slackCommandsBackend.slackCommandSessionRecheck({ arg: target.arg, targetID, session: detail })
   if (!check.ok) {
     await reply(check.reply)
     return
@@ -177,14 +178,14 @@ async function selectSession(
 }
 
 async function replySessions(args: string, services: SlackCommandServices, reply: Reply): Promise<void> {
-  const gate = backend.slackCommandSessionsGate({ warm: services.runtime().warm, args })
+  const gate = slackCommandsBackend.slackCommandSessionsGate({ warm: services.runtime().warm, args })
   if (gate.action === "reply") {
     await reply(gate.reply)
     return
   }
   // Supply host collation for ties before Blood applies its stable recency sort.
   const rawSessions = [...await services.listSessions()].sort((a, b) => a.id.localeCompare(b.id))
-  const allSessions = backend.slackCommandSessionsPrepare(rawSessions) as SessionRow[]
+  const allSessions = slackCommandsBackend.slackCommandSessionsPrepare(rawSessions) as SessionRow[]
   if (!args) {
     const current = (await services.getState()).sessionID
     await reply(formatSessionList(allSessions, { limit: SESSION_LIMIT, current }))
@@ -266,16 +267,16 @@ function statusPanelInput(state: ConversationState) {
 async function replyStatus(services: SlackCommandServices, reply: Reply): Promise<void> {
   const state = await services.getState()
   const warm = services.runtime().warm
-  const preference = backend.slackCommandPreferredModel(state.modelOverride ?? null)
+  const preference = slackCommandsBackend.slackCommandPreferredModel(state.modelOverride ?? null)
   const model = preference.useDefault ? await savedModel(services) : preference.model
   const { lines, panelState } = statusPanelInput(state)
   const input = { state: panelState, warm, model: model ?? null }
   const workspace = services.workspace?.workspace
-  let panel = backend.slackCommandStatusPanel({ ...input, retention: { pending: !!workspace } })
+  let panel = slackCommandsBackend.slackCommandStatusPanel({ ...input, retention: { pending: !!workspace } })
   // Realize the engine's native RangeError before any profile or session I/O.
   if (panel.action === "invalidDate") new Date(NaN).toISOString()
   if (panel.action === "retention" && workspace) {
-    panel = backend.slackCommandStatusPanel({ ...input, retention: await readRetention(workspace) })
+    panel = slackCommandsBackend.slackCommandStatusPanel({ ...input, retention: await readRetention(workspace) })
   }
   if (panel.action === "reply") {
     await reply([panel.text, ...lines].join("\n"))
@@ -285,7 +286,7 @@ async function replyStatus(services: SlackCommandServices, reply: Reply): Promis
     services.getSession(panel.sessionID).catch(() => undefined),
     services.listForms(panel.sessionID).catch(() => []),
   ])
-  await reply(backend.slackCommandStatusDescribe({
+  await reply(slackCommandsBackend.slackCommandStatusDescribe({
     lines: [...panel.lines, ...lines],
     sessionID: panel.sessionID,
     session: session ?? null,
@@ -297,7 +298,7 @@ const PERSONAL_DM = "Use a one-to-one DM for personal notes."
 
 async function requireMemory(services: SlackCommandServices, reply: Reply, scope: MemoryScope) {
   const memory = services.memory
-  if (!memory) await reply(backend.slackCommandMemoryUnavailable())
+  if (!memory) await reply(slackCommandsBackend.slackCommandMemoryUnavailable())
   else if (scope === "user" && !memory.personal) {
     await reply(PERSONAL_DM)
     return
@@ -306,7 +307,7 @@ async function requireMemory(services: SlackCommandServices, reply: Reply, scope
 }
 
 async function replyRemember(args: string, services: SlackCommandServices, reply: Reply): Promise<void> {
-  const plan = backend.slackCommandRememberPlan(args)
+  const plan = slackCommandsBackend.slackCommandRememberPlan(args)
   const memory = await requireMemory(services, reply, plan.scope as MemoryScope)
   if (!memory) return
   if (plan.action === "reply") {
@@ -314,7 +315,7 @@ async function replyRemember(args: string, services: SlackCommandServices, reply
     return
   }
   const result = await memory.remember(plan.scope as MemoryScope, plan.text)
-  await reply(backend.slackCommandRememberResult({
+  await reply(slackCommandsBackend.slackCommandRememberResult({
     scope: plan.scope,
     ok: result.ok,
     entryText: result.ok ? result.entry.text : null,
@@ -359,7 +360,7 @@ async function replyForget(args: string, services: SlackCommandServices, reply: 
     return reply(`Remove this ${scope === "team" ? "team" : "personal"} note? ${mrkdwnEscape(entry.text)}\nTo confirm, send \`${command}\`.`)
   }
   const result = await memory.forget({ scope, index, expectedId })
-  await reply(backend.slackCommandForgetResult({
+  await reply(slackCommandsBackend.slackCommandForgetResult({
     ok: result.ok,
     entryText: result.ok ? result.entry.text : null,
     error: result.ok ? "" : result.error,
@@ -381,7 +382,7 @@ async function replyForm(
   reply: Reply,
 ): Promise<void> {
   const state = await services.getState()
-  const precheck = backend.slackCommandFormPrecheck({
+  const precheck = slackCommandsBackend.slackCommandFormPrecheck({
     sessionID: state.sessionID ?? null,
     warm: services.runtime().warm,
   })
@@ -391,7 +392,7 @@ async function replyForm(
   }
   const sessionID = state.sessionID ?? ""
   const forms = await services.listForms(sessionID)
-  const plan = backend.slackCommandFormPlan({ name, args, forms })
+  const plan = slackCommandsBackend.slackCommandFormPlan({ name, args, forms })
   if (plan.action === "reply") {
     await reply(plan.reply)
     return
@@ -413,9 +414,9 @@ async function replyWorkspace(
 ): Promise<void> {
   try {
     const result = await handleSlackWorkspaceCommand(name, args, services.workspace)
-    await reply(backend.slackCommandWorkspaceReply({ failed: false, reply: result ?? null }))
+    await reply(slackCommandsBackend.slackCommandWorkspaceReply({ failed: false, reply: result ?? null }))
   } catch {
-    await reply(backend.slackCommandWorkspaceReply({ failed: true, reply: null }))
+    await reply(slackCommandsBackend.slackCommandWorkspaceReply({ failed: true, reply: null }))
   }
 }
 
@@ -423,19 +424,19 @@ type CommandAction = (name: string, args: string, services: SlackCommandServices
 
 async function commandNew(services: SlackCommandServices, reply: Reply): Promise<void> {
   const state = await services.getState()
-  const plan = backend.slackCommandNewPlan({ sessionID: state.sessionID ?? null, warm: services.runtime().warm })
+  const plan = slackCommandsBackend.slackCommandNewPlan({ sessionID: state.sessionID ?? null, warm: services.runtime().warm })
   if (plan.action === "new") await services.newSession()
   await reply(plan.reply)
 }
 
 async function commandSteer(args: string, services: SlackCommandServices, reply: Reply): Promise<void> {
-  const plan = backend.slackCommandSteerPlan({ args, warm: services.runtime().warm })
+  const plan = slackCommandsBackend.slackCommandSteerPlan({ args, warm: services.runtime().warm })
   if (plan.action === "steer") await reply(await services.steer(plan.guidance))
   else await reply(plan.reply)
 }
 
 async function commandStop(args: string, services: SlackCommandServices, reply: Reply): Promise<void> {
-  const plan = backend.slackCommandStopPlan(args)
+  const plan = slackCommandsBackend.slackCommandStopPlan(args)
   const message = await (plan.hasFollowUp ? services.stop(plan.followUp) : services.stop())
   if (message) await reply(message)
 }
@@ -474,7 +475,7 @@ const HELP = [
 ].join("\n")
 
 const replyHelp: CommandAction = (_name, _args, _services, reply) => reply(HELP)
-const replySetup: CommandAction = (_name, _args, services, reply) => reply(backend.slackCommandSetupReply(services.setupUrl))
+const replySetup: CommandAction = (_name, _args, services, reply) => reply(slackCommandsBackend.slackCommandSetupReply(services.setupUrl))
 const sessions: CommandAction = (_name, args, services, reply) => replySessions(args, services, reply)
 
 // Keep every public spelling visible to the workflow inventory.
@@ -509,13 +510,13 @@ export async function handleSlackCommand(text: string, services: SlackCommandSer
   const command = parseSlackCommand(text)
   if (!command) return false
   const reply: Reply = (message) => services.reply(message)
-  const route = backend.slackCommandRoute(command.name)
+  const route = slackCommandsBackend.slackCommandRoute(command.name)
   try {
     const handler = route.handler && COMMANDS[command.name]
     if (handler) await handler(command.name, command.args, services, reply)
     else await reply(route.reply)
   } catch (error) {
-    await reply(backend.slackCommandErrorReply(command.name, errorMessage(error)))
+    await reply(slackCommandsBackend.slackCommandErrorReply(command.name, errorMessage(error)))
   }
   return true
 }

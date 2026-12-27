@@ -1,5 +1,5 @@
 /** Legacy alarm migration record. The guard runs in blood/backend/job_state.blood. */
-import { backend } from "../blood/backend"
+import { workBackend as backend } from "../blood/api-work"
 import { isWorkspaceLifecycleMetadata } from "../workspace-profile"
 
 export interface LegacyAlarmMigration {

@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 import type { AgentPolicy, AgentPolicyBounds } from "./agent-preferences"
 import type { HarnessSettings } from "./settings"
 

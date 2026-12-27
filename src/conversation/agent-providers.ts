@@ -7,7 +7,7 @@ import { attachConnections, ProviderCatalogCache } from "./provider-catalog-cach
 import { providerRevisionHeader, providerPath, type ProviderCommand } from "../agent-provider-route"
 import type { AgentIntegration, AgentModel } from "../agent-providers"
 import { renewDevice } from "./opencode-device"
-import { backend } from "../blood/backend"
+import { agentProvidersBackend as backend } from "../blood/api-agent-providers"
 import type { CredentialEntry } from "@opencode/client"
 
 const location = { directory: "/workspace" }

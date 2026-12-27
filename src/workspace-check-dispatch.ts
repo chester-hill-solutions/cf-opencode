@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { workBackend } from "./blood/api-work"
 import { WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckLocalReceipt } from "./workspace-check"
 import type { SlackTarget } from "./state"
 
@@ -40,17 +40,17 @@ function unwrap<T>(result: { ok: boolean; code: string; value: T | null }): T {
 }
 
 export function parseWorkspaceCheckCollectorClaimRequest(value: unknown): WorkspaceCheckCollectorClaimRequest {
-  return unwrap(backend.parseWorkspaceCheckCollectorClaimRequest<WorkspaceCheckCollectorClaimRequest>(value))
+  return unwrap(workBackend.parseWorkspaceCheckCollectorClaimRequest(value))
 }
 
 export function parseWorkspaceCheckCollectorClaim(value: unknown): WorkspaceCheckCollectorClaim {
-  return unwrap(backend.parseWorkspaceCheckCollectorClaim<WorkspaceCheckCollectorClaim>(value))
+  return unwrap(workBackend.parseWorkspaceCheckCollectorClaim(value))
 }
 
 export function parseWorkspaceCheckCollectorCompletion(value: unknown): WorkspaceCheckCollectorCompletion {
-  return unwrap(backend.parseWorkspaceCheckCollectorCompletion<WorkspaceCheckCollectorCompletion>(value))
+  return unwrap(workBackend.parseWorkspaceCheckCollectorCompletion(value))
 }
 
 export function parseWorkspaceCheckExecution(value: unknown): WorkspaceCheckExecution {
-  return unwrap(backend.parseWorkspaceCheckExecution<WorkspaceCheckExecution>(value))
+  return unwrap(workBackend.parseWorkspaceCheckExecution(value))
 }

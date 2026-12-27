@@ -1,7 +1,7 @@
 import { accepted, admittedPath, needsBody, advance, effect, wizard, wizardFailure, wizardRoute } from "./blood/wasm-worker-onboarding.js"
 import { onboarding as github } from "./blood/api-onboarding.js"
 import { conversationEffects, workerDestination, workerReadiness } from "./blood/api-worker-routes"
-import { backend } from "./blood/backend"
+import { workerRoutesBackend as backend } from "./blood/api-worker-routes"
 import { routeConversation, routeFetch } from "./fetch-router"
 import { githubCallback } from "./agent-github"
 import { boundApiRequest } from "./request-body"

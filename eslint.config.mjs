@@ -76,6 +76,15 @@ export default [
     },
   },
   {
+    files: ['src/**/*.ts', 'stow-workspace.ts', 'runtime/**/*.ts', 'web/**/*.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': ['error', { patterns: [{
+        regex: '^(?:.*/blood/|\\./)backend(?:\\.[jt]s)?$',
+        message: 'Import the owning Blood portal directly; the aggregate is for compatibility.',
+      }] }],
+    },
+  },
+  {
     // Console is the interface of scripts/benchmarks, and test callbacks are fixtures.
     files: ['scripts/**/*.{ts,mjs}', 'bench/**/*.ts', '**/*.test.ts', 'test/**/*.ts', 'tests/**/*.ts'],
     rules: { 'no-console': 'off', 'max-lines-per-function': 'off' },

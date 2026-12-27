@@ -4,7 +4,7 @@
  * blood/backend/automation_cron.blood; the parsed masks are cached here so date
  * matching crosses the ABI with scalars only.
  */
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 
 export function parseCron(expression: string) {
   const result = backend.cronParse(expression)

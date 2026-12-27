@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 import { WorkspaceCheckValidationError, type WorkspaceCheckRequest } from "./workspace-check"
 
 type IntentResult = { ok: true; value: string } | { ok: false }

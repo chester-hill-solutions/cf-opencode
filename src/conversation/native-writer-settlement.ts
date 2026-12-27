@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { policyBackend as backend } from "../blood/api-policy"
 import { normalizeNativeWriterEdits } from "../native-writer-edits"
 import type { NativeExecutionSample } from "./native-execution-usage"
 import type { NativeWriterJob, NativeWriterObservation } from "./turn-native-writer"

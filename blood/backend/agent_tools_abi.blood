@@ -1,0 +1,408 @@
+namespace aboiteau.backend
+
+pub fn agent_tools_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(ca_raw_json(agent_tools_constants_value()), mut out)
+}
+
+@export("agent_tools_constants")
+pub fn wasm_agent_tools_constants(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_constants_abi(input, mut out)
+}
+
+pub fn agent_tools_path_abi(input: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let path = match ca_field_string(document, "path") { .Some(v) => v, .None => { return -2 } }
+    if agent_tools_path_value(path) { 1 } else { 0 }
+}
+
+@export("agent_tools_path")
+pub fn wasm_agent_tools_path(input: [u8]) -> i32 {
+    agent_tools_path_abi(input)
+}
+
+pub fn agent_tools_dispatch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let method = match ca_field_string(document, "method") { .Some(v) => v, .None => { return -2 } }
+    let path = match ca_field_string(document, "path") { .Some(v) => v, .None => { return -2 } }
+    let authorized = match ca_field_bool(document, "authorized") { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(agent_tools_dispatch_value(method, path, authorized)), mut out)
+}
+
+@export("agent_tools_dispatch")
+pub fn wasm_agent_tools_dispatch(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_dispatch_abi(input, mut out)
+}
+
+pub fn agent_tools_publish_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(ca_raw_json(agent_tools_publish_plan_value()), mut out)
+}
+
+@export("agent_tools_publish_plan")
+pub fn wasm_agent_tools_publish_plan(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_publish_plan_abi(input, mut out)
+}
+
+pub fn agent_tools_commit_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let bytes = match ca_field_number(document, "bodyBytes") { .Some(v) => v, .None => { return -2 } }
+    if !std.f64.is_finite(bytes) { return -2 }
+    write_text(ca_raw_json(agent_tools_commit_plan_value(bytes.to_i64())), mut out)
+}
+
+@export("agent_tools_commit_plan")
+pub fn wasm_agent_tools_commit_plan(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_commit_plan_abi(input, mut out)
+}
+
+pub fn agent_tools_credential_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let available = match ca_field_bool(document, "available") { .Some(v) => v, .None => { return -2 } }
+    let bytes = match ca_field_number(document, "bodyBytes") { .Some(v) => v, .None => { return -2 } }
+    if !std.f64.is_finite(bytes) { return -2 }
+    write_text(ca_raw_json(agent_tools_credential_plan_value(available, bytes.to_i64())), mut out)
+}
+
+@export("agent_tools_credential_plan")
+pub fn wasm_agent_tools_credential_plan(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_credential_plan_abi(input, mut out)
+}
+
+pub fn agent_tools_code_chat_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "input") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(ca_raw_json(agent_tools_code_chat_plan_value(value)), mut out)
+}
+
+@export("agent_tools_code_chat_plan")
+pub fn wasm_agent_tools_code_chat_plan(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_code_chat_plan_abi(input, mut out)
+}
+
+pub fn agent_tools_github_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let method = match ca_field_string(document, "method") { .Some(v) => v, .None => { return -2 } }
+    let url = match ca_field_string(document, "url") { .Some(v) => v, .None => { return -2 } }
+    let token = match ca_field_string(document, "token") { .Some(v) => v, .None => { return -2 } }
+    let has_body = match ca_field_bool(document, "hasBody") { .Some(v) => v, .None => { return -2 } }
+    let body = match ca_opt_field(document, "body") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(ca_raw_json(agent_tools_github_request_value(method, url, token, has_body, body)), mut out)
+}
+
+@export("agent_tools_github_request")
+pub fn wasm_agent_tools_github_request(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_github_request_abi(input, mut out)
+}
+
+pub fn agent_tools_tree_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let repository = match ca_field_string(document, "repository") { .Some(v) => v, .None => { return -2 } }
+    let ref = match ca_field_string(document, "ref") { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(agent_tools_tree_plan_value(repository, ref)), mut out)
+}
+
+@export("agent_tools_tree_plan")
+pub fn wasm_agent_tools_tree_plan(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_tree_plan_abi(input, mut out)
+}
+
+pub fn agent_tools_tree_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let ok = match ca_field_bool(document, "ok") { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(ca_raw_json(agent_tools_tree_result_value(ok, value)), mut out)
+}
+
+@export("agent_tools_tree_result")
+pub fn wasm_agent_tools_tree_result(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_tree_result_abi(input, mut out)
+}
+
+pub fn agent_tools_line_count_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let repository = match ca_field_string(document, "repository") { .Some(v) => v, .None => { return -2 } }
+    let ref = match ca_field_string(document, "ref") { .Some(v) => v, .None => { return -2 } }
+    let path = match ca_field_string(document, "path") { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(agent_tools_line_count_plan_value(repository, ref, path)), mut out)
+}
+
+@export("agent_tools_line_count_plan")
+pub fn wasm_agent_tools_line_count_plan(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_line_count_plan_abi(input, mut out)
+}
+
+pub fn agent_tools_line_count_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let ok = match ca_field_bool(document, "ok") { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(ca_raw_json(agent_tools_line_count_result_value(ok, value)), mut out)
+}
+
+@export("agent_tools_line_count_result")
+pub fn wasm_agent_tools_line_count_result(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_line_count_result_abi(input, mut out)
+}
+
+pub fn agent_tools_viewer_login_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(ca_raw_json(agent_tools_viewer_login_value(value)), mut out)
+}
+
+@export("agent_tools_viewer_login")
+pub fn wasm_agent_tools_viewer_login(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_viewer_login_abi(input, mut out)
+}
+
+pub fn agent_tools_comment_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let repository = match ca_field_string(document, "repository") { .Some(v) => v, .None => { return -2 } }
+    let issue = match ca_field_number(document, "issue") { .Some(v) => v, .None => { return -2 } }
+    let login = match ca_field_string(document, "login") { .Some(v) => v, .None => { return -2 } }
+    let listed = match ca_opt_field(document, "listedValue") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(ca_raw_json(agent_tools_comment_plan_value(repository, issue, login, listed)), mut out)
+}
+
+@export("agent_tools_comment_plan")
+pub fn wasm_agent_tools_comment_plan(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_comment_plan_abi(input, mut out)
+}
+
+pub fn agent_tools_comment_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(ca_raw_json(agent_tools_comment_result_value(value)), mut out)
+}
+
+@export("agent_tools_comment_result")
+pub fn wasm_agent_tools_comment_result(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_comment_result_abi(input, mut out)
+}
+
+pub fn agent_tools_triage_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(ca_raw_json(agent_tools_triage_request_value(value)), mut out)
+}
+
+@export("agent_tools_triage_request")
+pub fn wasm_agent_tools_triage_request(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_triage_request_abi(input, mut out)
+}
+
+pub fn agent_tools_verify_first_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: AtVerifyFirstIn = try { std.json.decode_bytes<AtVerifyFirstIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(ca_raw_json(agent_tools_verify_first_value(parsed)), mut out)
+}
+
+@export("agent_tools_verify_first")
+pub fn wasm_agent_tools_verify_first(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_verify_first_abi(input, mut out)
+}
+
+pub fn agent_tools_verify_second_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: AtVerifySecondIn = try { std.json.decode_bytes<AtVerifySecondIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(ca_raw_json(agent_tools_verify_second_value(parsed)), mut out)
+}
+
+@export("agent_tools_verify_second")
+pub fn wasm_agent_tools_verify_second(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_verify_second_abi(input, mut out)
+}
+
+pub fn agent_tools_priority_ids_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let repository = match ca_field_string(document, "repository") { .Some(v) => v, .None => { return -2 } }
+    let issue = match ca_field_number(document, "issue") { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(agent_tools_priority_ids_plan_value(repository, issue)), mut out)
+}
+
+@export("agent_tools_priority_ids_plan")
+pub fn wasm_agent_tools_priority_ids_plan(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_priority_ids_plan_abi(input, mut out)
+}
+
+pub fn agent_tools_stored_priority_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let repository = match ca_field_string(document, "repository") { .Some(v) => v, .None => { return -2 } }
+    let issue = match ca_field_number(document, "issue") { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(agent_tools_stored_priority_plan_value(repository, issue)), mut out)
+}
+
+@export("agent_tools_stored_priority_plan")
+pub fn wasm_agent_tools_stored_priority_plan(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_stored_priority_plan_abi(input, mut out)
+}
+pub fn agent_tools_priority_ids_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => std.json.Value.Null }
+    let priority = match ca_field_string(document, "priority") { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(agent_tools_priority_ids_result_value(value, priority)), mut out)
+}
+
+@export("agent_tools_priority_ids_result")
+pub fn wasm_agent_tools_priority_ids_result(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_priority_ids_result_abi(input, mut out)
+}
+
+pub fn agent_tools_stored_priority_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let value = match ca_opt_field(document, "value") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(ca_raw_json(agent_tools_stored_priority_result_value(value)), mut out)
+}
+
+@export("agent_tools_stored_priority_result")
+pub fn wasm_agent_tools_stored_priority_result(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_stored_priority_result_abi(input, mut out)
+}
+
+pub fn agent_tools_priority_start_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let priority: Option<str> = match ca_opt_field(document, "priority") {
+        .Some(.Str { value: text }) => .Some(text),
+        .Some(.Null) => .None,
+        .Some(_) => { return -2 },
+        .None => .None
+    }
+    write_text(ca_raw_json(agent_tools_priority_start_value(priority)), mut out)
+}
+
+@export("agent_tools_priority_start")
+pub fn wasm_agent_tools_priority_start(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_priority_start_abi(input, mut out)
+}
+
+pub fn agent_tools_priority_failure_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(ca_raw_json(agent_tools_priority_failure_value()), mut out)
+}
+
+@export("agent_tools_priority_failure")
+pub fn wasm_agent_tools_priority_failure(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_priority_failure_abi(input, mut out)
+}
+
+pub fn agent_tools_priority_after_write_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let suggest = match ca_field_bool(document, "suggest") { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(agent_tools_priority_after_write_value(suggest)), mut out)
+}
+
+@export("agent_tools_priority_after_write")
+pub fn wasm_agent_tools_priority_after_write(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_priority_after_write_abi(input, mut out)
+}
+
+pub fn agent_tools_priority_outcome_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let target = match ca_field_string(document, "target") { .Some(v) => v, .None => { return -2 } }
+    let stored: Option<str> = match ca_opt_field(document, "stored") {
+        .Some(.Str { value: text }) => .Some(text),
+        .Some(.Null) => .None,
+        .Some(_) => { return -2 },
+        .None => .None
+    }
+    write_text(ca_raw_json(agent_tools_priority_outcome_value(target, stored)), mut out)
+}
+
+@export("agent_tools_priority_outcome")
+pub fn wasm_agent_tools_priority_outcome(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_priority_outcome_abi(input, mut out)
+}
+
+pub fn agent_tools_publish_binding_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let present = match ca_field_bool(document, "bindingPresent") { .Some(v) => v, .None => { return -2 } }
+    let binding_repo: Option<str> = match ca_opt_field(document, "bindingRepository") {
+        .Some(.Str { value: text }) => .Some(text),
+        .Some(.Null) => .None,
+        .Some(_) => .None,
+        .None => .None
+    }
+    let request_repo = match ca_field_string(document, "requestRepository") { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(agent_tools_publish_binding_value(present, binding_repo, request_repo)), mut out)
+}
+
+@export("agent_tools_publish_binding")
+pub fn wasm_agent_tools_publish_binding(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_publish_binding_abi(input, mut out)
+}
+
+pub fn agent_tools_publish_token_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let present = match ca_field_bool(document, "tokenPresent") { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(agent_tools_publish_token_value(present)), mut out)
+}
+
+@export("agent_tools_publish_token")
+pub fn wasm_agent_tools_publish_token(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_publish_token_abi(input, mut out)
+}
+
+pub fn agent_tools_publish_ref_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let request_ref: Option<str> = match ca_opt_field(document, "requestRef") {
+        .Some(.Str { value: text }) => .Some(text),
+        .Some(.Null) => .None,
+        .Some(_) => .None,
+        .None => .None
+    }
+    let base_commit: Option<str> = match ca_opt_field(document, "baseCommit") {
+        .Some(.Str { value: text }) => .Some(text),
+        .Some(.Null) => .None,
+        .Some(_) => .None,
+        .None => .None
+    }
+    write_text(ca_raw_json(agent_tools_publish_ref_value(request_ref, base_commit)), mut out)
+}
+
+@export("agent_tools_publish_ref")
+pub fn wasm_agent_tools_publish_ref(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_publish_ref_abi(input, mut out)
+}
+
+pub fn agent_tools_publish_tree_missing_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(ca_raw_json(agent_tools_publish_tree_missing_value()), mut out)
+}
+
+@export("agent_tools_publish_tree_missing")
+pub fn wasm_agent_tools_publish_tree_missing(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_publish_tree_missing_abi(input, mut out)
+}
+
+pub fn agent_tools_publish_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match at_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let comment: Option<str> = match ca_opt_field(document, "comment") {
+        .Some(.Str { value: text }) => .Some(text),
+        .Some(.Null) => .None,
+        .Some(_) => .None,
+        .None => .None
+    }
+    let priority = match ca_field_string(document, "priority") { .Some(v) => v, .None => { return -2 } }
+    let dropped = match at_string_array_field(document, "dropped") { .Some(v) => v, .None => { return -2 } }
+    let truncated = match ca_field_bool(document, "truncated") { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(agent_tools_publish_result_value(comment, priority, dropped, truncated)), mut out)
+}
+
+@export("agent_tools_publish_result")
+pub fn wasm_agent_tools_publish_result(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_publish_result_abi(input, mut out)
+}
+
+pub fn agent_tools_triage_notice_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: AtNoticeIn = try { std.json.decode_bytes<AtNoticeIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(agent_tools_triage_notice_value(parsed), mut out)
+}
+
+@export("agent_tools_triage_notice")
+pub fn wasm_agent_tools_triage_notice(input: [u8], mut out: [u8]) -> i32 {
+    agent_tools_triage_notice_abi(input, mut out)
+}

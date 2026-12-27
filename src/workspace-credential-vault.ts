@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { workspaceCredentialVaultBackend as backend } from "./blood/api-workspace-credential-vault"
 import { sha256Hex } from "./control-auth"
 import type { Env } from "./env"
 import { logEvent } from "./log"

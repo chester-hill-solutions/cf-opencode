@@ -1,0 +1,466 @@
+namespace aboiteau.backend
+
+pub fn readiness_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(readiness_constants_value(), mut out)
+}
+
+pub fn readiness_workspace_restore_query_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdWorkspaceRestoreQueryIn = try { std.json.decode_bytes<RdWorkspaceRestoreQueryIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(rd_workspace_restore_query_value(parsed)), mut out)
+}
+
+pub fn readiness_source_restore_transport_code_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdTransportCodeIn = try { std.json.decode_bytes<RdTransportCodeIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(rd_transport_code_value(parsed)), mut out)
+}
+
+pub fn readiness_source_restore_failure_detail_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdFailureDetailIn = try { std.json.decode_bytes<RdFailureDetailIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_failure_detail_value(parsed.proof)), mut out)
+}
+
+pub fn readiness_source_checkpoint_failure_code_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSourceCheckpointCodeIn = try { std.json.decode_bytes<RdSourceCheckpointCodeIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(source_checkpoint_failure_code_value(parsed)), mut out)
+}
+
+pub fn readiness_source_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSourceFailurePlanIn = try { std.json.decode_bytes<RdSourceFailurePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_source_failure_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_source_reconcile_result_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSourceReconcileIn = try { std.json.decode_bytes<RdSourceReconcileIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(source_reconcile_result_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_restore_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdRestoreFailureIn = try { std.json.decode_bytes<RdRestoreFailureIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(restore_failure_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_restore_success_log_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdRestoreSuccessLogIn = try { std.json.decode_bytes<RdRestoreSuccessLogIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(restore_success_log_value(parsed)), mut out)
+}
+
+pub fn readiness_account_renew_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdAccountRenewIn = try { std.json.decode_bytes<RdAccountRenewIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_account_renew_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_account_refresh_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdAccountRefreshGateIn = try { std.json.decode_bytes<RdAccountRefreshGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_account_refresh_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_account_refresh_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdAccountRefreshResultIn = try { std.json.decode_bytes<RdAccountRefreshResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_account_refresh_result_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_settings_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSettingsIn = try { std.json.decode_bytes<RdProviderSettingsIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_settings_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_container_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderContainerGateIn = try { std.json.decode_bytes<RdProviderContainerGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_container_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_isolated_settings_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdIsolatedGateIn = try { std.json.decode_bytes<RdIsolatedGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_isolated_settings_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_isolated_settings_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdIsolatedResultIn = try { std.json.decode_bytes<RdIsolatedResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_isolated_settings_result_value(parsed)), mut out)
+}
+
+pub fn readiness_configuration_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdConfigurationGateIn = try { std.json.decode_bytes<RdConfigurationGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_configuration_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_configuration_broker_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdConfigurationBrokerGateIn = try { std.json.decode_bytes<RdConfigurationBrokerGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_configuration_broker_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_isolation_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdIsolationGateIn = try { std.json.decode_bytes<RdIsolationGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_isolation_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_sync_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSyncPlanIn = try { std.json.decode_bytes<RdProviderSyncPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_sync_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_sync_settings_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSyncSettingsGateIn = try { std.json.decode_bytes<RdProviderSyncSettingsGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_sync_settings_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_sync_revision_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSyncRevisionGateIn = try { std.json.decode_bytes<RdProviderSyncRevisionGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_sync_revision_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_sync_failure_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    write_text(std.json.encode<str>(readiness_provider_sync_failure_value()), mut out)
+}
+
+pub fn readiness_provider_setup_failure_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    write_text(std.json.encode<str>(readiness_provider_setup_failure_value()), mut out)
+}
+
+pub fn readiness_provider_setup_source_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSetupSourceGateIn = try { std.json.decode_bytes<RdProviderSetupSourceGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_setup_source_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_setup_create_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSetupCreateIn = try { std.json.decode_bytes<RdProviderSetupCreateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_setup_create_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_prepare_container_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdPrepareContainerGateIn = try { std.json.decode_bytes<RdPrepareContainerGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_prepare_container_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_prepare_image_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdPrepareImageGateIn = try { std.json.decode_bytes<RdPrepareImageGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_prepare_image_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_busy_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdBusyIn = try { std.json.decode_bytes<RdBusyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if rd_busy_value(parsed) { 1 } else { 0 }
+}
+
+pub fn readiness_changes_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdChangesIn = try { std.json.decode_bytes<RdChangesIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_changes_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_identity_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdIdentityGateIn = try { std.json.decode_bytes<RdIdentityGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_identity_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_container_bound_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdContainerBoundGateIn = try { std.json.decode_bytes<RdContainerBoundGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_container_bound_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_settings_restart_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSettingsRestartPlanIn = try { std.json.decode_bytes<RdSettingsRestartPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_settings_restart_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_settings_restart_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSettingsRestartErrorIn = try { std.json.decode_bytes<RdSettingsRestartErrorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(rd_settings_restart_error_value(parsed)), mut out)
+}
+
+pub fn readiness_fast_path_gate_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdFastPathIn = try { std.json.decode_bytes<RdFastPathIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if rd_fast_path_value(parsed) { 1 } else { 0 }
+}
+
+pub fn readiness_running_internet_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdRunningInternetGateIn = try { std.json.decode_bytes<RdRunningInternetGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_running_internet_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_configure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdConfigurePlanIn = try { std.json.decode_bytes<RdConfigurePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_configure_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_configure_body_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdConfigureBodyIn = try { std.json.decode_bytes<RdConfigureBodyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_configure_body_value(parsed)), mut out)
+}
+
+pub fn readiness_start_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdStartFailurePlanIn = try { std.json.decode_bytes<RdStartFailurePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_start_failure_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_container_start_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdContainerStartErrorIn = try { std.json.decode_bytes<RdContainerStartErrorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(rd_container_start_error_value(parsed)), mut out)
+}
+
+pub fn readiness_start_proof_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdStartProofIn = try { std.json.decode_bytes<RdStartProofIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_start_proof_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_upgrade_image_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdUpgradeImageGateIn = try { std.json.decode_bytes<RdUpgradeImageGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_upgrade_image_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_upgrade_quiescence_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdUpgradeQuiescenceGateIn = try { std.json.decode_bytes<RdUpgradeQuiescenceGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_upgrade_quiescence_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_upgrade_transaction_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdUpgradeTransactionIn = try { std.json.decode_bytes<RdUpgradeTransactionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_upgrade_transaction_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_sync_setup_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSyncSetupIn = try { std.json.decode_bytes<RdProviderSyncSetupIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_sync_setup_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_sync_after_start_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSyncAfterIn = try { std.json.decode_bytes<RdProviderSyncAfterIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_sync_after_value(parsed)), mut out)
+}
+
+pub fn readiness_restore_fetch_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdRestoreFetchIn = try { std.json.decode_bytes<RdRestoreFetchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_restore_fetch_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_restore_branch_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdRestoreBranchIn = try { std.json.decode_bytes<RdRestoreBranchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_restore_branch_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_seed_body_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSeedBodyIn = try { std.json.decode_bytes<RdSeedBodyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_seed_body_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_seed_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSeedFailureIn = try { std.json.decode_bytes<RdSeedFailureIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_seed_failure_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_settings_version_patch_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSettingsVersionPatchIn = try { std.json.decode_bytes<RdSettingsVersionPatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_settings_version_patch_value(parsed)), mut out)
+}
+
+pub fn readiness_container_ready_log_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdContainerReadyLogIn = try { std.json.decode_bytes<RdContainerReadyLogIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_container_ready_log_value(parsed)), mut out)
+}
+
+@export("readiness_constants")
+pub fn wasm_readiness_constants(input: [u8], mut out: [u8]) -> i32 { readiness_constants_abi(input, mut out) }
+
+@export("readiness_workspace_restore_query")
+pub fn wasm_readiness_workspace_restore_query(input: [u8], mut out: [u8]) -> i32 { readiness_workspace_restore_query_abi(input, mut out) }
+
+@export("readiness_source_restore_transport_code")
+pub fn wasm_readiness_source_restore_transport_code(input: [u8], mut out: [u8]) -> i32 { readiness_source_restore_transport_code_abi(input, mut out) }
+
+@export("readiness_source_restore_failure_detail")
+pub fn wasm_readiness_source_restore_failure_detail(input: [u8], mut out: [u8]) -> i32 { readiness_source_restore_failure_detail_abi(input, mut out) }
+
+@export("readiness_source_checkpoint_failure_code")
+pub fn wasm_readiness_source_checkpoint_failure_code(input: [u8], mut out: [u8]) -> i32 { readiness_source_checkpoint_failure_code_abi(input, mut out) }
+
+@export("readiness_source_failure_plan")
+pub fn wasm_readiness_source_failure_plan(input: [u8], mut out: [u8]) -> i32 { readiness_source_failure_plan_abi(input, mut out) }
+
+@export("readiness_source_reconcile_result_plan")
+pub fn wasm_readiness_source_reconcile_result_plan(input: [u8], mut out: [u8]) -> i32 { readiness_source_reconcile_result_plan_abi(input, mut out) }
+
+@export("readiness_restore_failure_plan")
+pub fn wasm_readiness_restore_failure_plan(input: [u8], mut out: [u8]) -> i32 { readiness_restore_failure_plan_abi(input, mut out) }
+
+@export("readiness_restore_success_log")
+pub fn wasm_readiness_restore_success_log(input: [u8], mut out: [u8]) -> i32 { readiness_restore_success_log_abi(input, mut out) }
+
+@export("readiness_account_renew_plan")
+pub fn wasm_readiness_account_renew_plan(input: [u8], mut out: [u8]) -> i32 { readiness_account_renew_plan_abi(input, mut out) }
+
+@export("readiness_account_refresh_gate")
+pub fn wasm_readiness_account_refresh_gate(input: [u8], mut out: [u8]) -> i32 { readiness_account_refresh_gate_abi(input, mut out) }
+
+@export("readiness_account_refresh_result")
+pub fn wasm_readiness_account_refresh_result(input: [u8], mut out: [u8]) -> i32 { readiness_account_refresh_result_abi(input, mut out) }
+
+@export("readiness_provider_settings_plan")
+pub fn wasm_readiness_provider_settings_plan(input: [u8], mut out: [u8]) -> i32 { readiness_provider_settings_plan_abi(input, mut out) }
+
+@export("readiness_provider_container_gate")
+pub fn wasm_readiness_provider_container_gate(input: [u8], mut out: [u8]) -> i32 { readiness_provider_container_gate_abi(input, mut out) }
+
+@export("readiness_isolated_settings_gate")
+pub fn wasm_readiness_isolated_settings_gate(input: [u8], mut out: [u8]) -> i32 { readiness_isolated_settings_gate_abi(input, mut out) }
+
+@export("readiness_isolated_settings_result")
+pub fn wasm_readiness_isolated_settings_result(input: [u8], mut out: [u8]) -> i32 { readiness_isolated_settings_result_abi(input, mut out) }
+
+@export("readiness_configuration_gate")
+pub fn wasm_readiness_configuration_gate(input: [u8], mut out: [u8]) -> i32 { readiness_configuration_gate_abi(input, mut out) }
+
+@export("readiness_configuration_broker_gate")
+pub fn wasm_readiness_configuration_broker_gate(input: [u8], mut out: [u8]) -> i32 { readiness_configuration_broker_gate_abi(input, mut out) }
+
+@export("readiness_isolation_gate")
+pub fn wasm_readiness_isolation_gate(input: [u8], mut out: [u8]) -> i32 { readiness_isolation_gate_abi(input, mut out) }
+
+@export("readiness_provider_sync_plan")
+pub fn wasm_readiness_provider_sync_plan(input: [u8], mut out: [u8]) -> i32 { readiness_provider_sync_plan_abi(input, mut out) }
+
+@export("readiness_provider_sync_settings_gate")
+pub fn wasm_readiness_provider_sync_settings_gate(input: [u8], mut out: [u8]) -> i32 { readiness_provider_sync_settings_gate_abi(input, mut out) }
+
+@export("readiness_provider_sync_revision_gate")
+pub fn wasm_readiness_provider_sync_revision_gate(input: [u8], mut out: [u8]) -> i32 { readiness_provider_sync_revision_gate_abi(input, mut out) }
+
+@export("readiness_provider_sync_failure")
+pub fn wasm_readiness_provider_sync_failure(input: [u8], mut out: [u8]) -> i32 { readiness_provider_sync_failure_abi(input, mut out) }
+
+@export("readiness_provider_setup_failure")
+pub fn wasm_readiness_provider_setup_failure(input: [u8], mut out: [u8]) -> i32 { readiness_provider_setup_failure_abi(input, mut out) }
+
+@export("readiness_provider_setup_source_gate")
+pub fn wasm_readiness_provider_setup_source_gate(input: [u8], mut out: [u8]) -> i32 { readiness_provider_setup_source_gate_abi(input, mut out) }
+
+@export("readiness_provider_setup_create_plan")
+pub fn wasm_readiness_provider_setup_create_plan(input: [u8], mut out: [u8]) -> i32 { readiness_provider_setup_create_plan_abi(input, mut out) }
+
+@export("readiness_prepare_container_gate")
+pub fn wasm_readiness_prepare_container_gate(input: [u8], mut out: [u8]) -> i32 { readiness_prepare_container_gate_abi(input, mut out) }
+
+@export("readiness_prepare_image_gate")
+pub fn wasm_readiness_prepare_image_gate(input: [u8], mut out: [u8]) -> i32 { readiness_prepare_image_gate_abi(input, mut out) }
+
+@export("readiness_busy")
+pub fn wasm_readiness_busy(input: [u8]) -> i32 { readiness_busy_abi(input) }
+
+@export("readiness_changes_plan")
+pub fn wasm_readiness_changes_plan(input: [u8], mut out: [u8]) -> i32 { readiness_changes_plan_abi(input, mut out) }
+
+@export("readiness_identity_gate")
+pub fn wasm_readiness_identity_gate(input: [u8], mut out: [u8]) -> i32 { readiness_identity_gate_abi(input, mut out) }
+
+@export("readiness_container_bound_gate")
+pub fn wasm_readiness_container_bound_gate(input: [u8], mut out: [u8]) -> i32 { readiness_container_bound_gate_abi(input, mut out) }
+
+@export("readiness_settings_restart_plan")
+pub fn wasm_readiness_settings_restart_plan(input: [u8], mut out: [u8]) -> i32 { readiness_settings_restart_plan_abi(input, mut out) }
+
+@export("readiness_settings_restart_error")
+pub fn wasm_readiness_settings_restart_error(input: [u8], mut out: [u8]) -> i32 { readiness_settings_restart_error_abi(input, mut out) }
+
+@export("readiness_fast_path_gate")
+pub fn wasm_readiness_fast_path_gate(input: [u8]) -> i32 { readiness_fast_path_gate_abi(input) }
+
+@export("readiness_running_internet_gate")
+pub fn wasm_readiness_running_internet_gate(input: [u8], mut out: [u8]) -> i32 { readiness_running_internet_gate_abi(input, mut out) }
+
+@export("readiness_configure_plan")
+pub fn wasm_readiness_configure_plan(input: [u8], mut out: [u8]) -> i32 { readiness_configure_plan_abi(input, mut out) }
+
+@export("readiness_configure_body")
+pub fn wasm_readiness_configure_body(input: [u8], mut out: [u8]) -> i32 { readiness_configure_body_abi(input, mut out) }
+
+@export("readiness_start_failure_plan")
+pub fn wasm_readiness_start_failure_plan(input: [u8], mut out: [u8]) -> i32 { readiness_start_failure_plan_abi(input, mut out) }
+
+@export("readiness_container_start_error")
+pub fn wasm_readiness_container_start_error(input: [u8], mut out: [u8]) -> i32 { readiness_container_start_error_abi(input, mut out) }
+
+@export("readiness_start_proof_plan")
+pub fn wasm_readiness_start_proof_plan(input: [u8], mut out: [u8]) -> i32 { readiness_start_proof_plan_abi(input, mut out) }
+
+@export("readiness_upgrade_image_gate")
+pub fn wasm_readiness_upgrade_image_gate(input: [u8], mut out: [u8]) -> i32 { readiness_upgrade_image_gate_abi(input, mut out) }
+
+@export("readiness_upgrade_quiescence_gate")
+pub fn wasm_readiness_upgrade_quiescence_gate(input: [u8], mut out: [u8]) -> i32 { readiness_upgrade_quiescence_gate_abi(input, mut out) }
+
+@export("readiness_upgrade_transaction_plan")
+pub fn wasm_readiness_upgrade_transaction_plan(input: [u8], mut out: [u8]) -> i32 { readiness_upgrade_transaction_plan_abi(input, mut out) }
+
+@export("readiness_provider_sync_setup")
+pub fn wasm_readiness_provider_sync_setup(input: [u8], mut out: [u8]) -> i32 { readiness_provider_sync_setup_abi(input, mut out) }
+
+@export("readiness_provider_sync_after_start")
+pub fn wasm_readiness_provider_sync_after_start(input: [u8], mut out: [u8]) -> i32 { readiness_provider_sync_after_start_abi(input, mut out) }
+
+@export("readiness_restore_fetch_plan")
+pub fn wasm_readiness_restore_fetch_plan(input: [u8], mut out: [u8]) -> i32 { readiness_restore_fetch_plan_abi(input, mut out) }
+
+@export("readiness_restore_branch_plan")
+pub fn wasm_readiness_restore_branch_plan(input: [u8], mut out: [u8]) -> i32 { readiness_restore_branch_plan_abi(input, mut out) }
+
+@export("readiness_seed_body_plan")
+pub fn wasm_readiness_seed_body_plan(input: [u8], mut out: [u8]) -> i32 { readiness_seed_body_plan_abi(input, mut out) }
+
+@export("readiness_seed_failure_plan")
+pub fn wasm_readiness_seed_failure_plan(input: [u8], mut out: [u8]) -> i32 { readiness_seed_failure_plan_abi(input, mut out) }
+
+@export("readiness_settings_version_patch")
+pub fn wasm_readiness_settings_version_patch(input: [u8], mut out: [u8]) -> i32 { readiness_settings_version_patch_abi(input, mut out) }
+
+@export("readiness_container_ready_log")
+pub fn wasm_readiness_container_ready_log(input: [u8], mut out: [u8]) -> i32 { readiness_container_ready_log_abi(input, mut out) }

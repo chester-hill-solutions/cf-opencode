@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { nameQuota } from "./blood/api-agent-name-quota"
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 import { liveModelHeader, providerRevisionHeader } from "./agent-provider-route"
 import type { HarnessSettings } from "./settings"
 import { settingsAgent } from "./vault"

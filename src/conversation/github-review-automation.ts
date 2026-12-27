@@ -10,7 +10,8 @@ import { deriveGitHubReviewWebhookSecret, githubReviewWebhookPath } from "../git
 import { GitHubReviewAccounting, parseGitHubReviewProviderConfig } from "./github-review-accounting"
 import { GitHubReviewJournal, sameReviewScope, type ReviewDelivery, type ReviewScope, type ReviewSettings } from "./github-review-journal"
 import { GitHubReviewRunner } from "./github-review-runner"
-import { backend } from "../blood/backend"
+import { githubReviewAutomationBackend } from "../blood/api-github-review-automation"
+import { automationsBackend } from "../blood/api-automations"
 
 type RuleInput = {
   reviewer: { kind: "user" | "team"; id: number }
@@ -38,16 +39,16 @@ function reply(body: unknown, status = 200): Response {
 }
 
 function errorResponse(kind: string): Response {
-  const plan = backend.githubReviewAutomationErrorPlan(kind)
+  const plan = githubReviewAutomationBackend.githubReviewAutomationErrorPlan(kind)
   return Response.json({ error: plan.error }, { status: plan.status, headers: { "cache-control": plan.cacheControl } })
 }
 
 export function isGitHubReviewRead(request: Request, path: string): boolean {
-  return backend.githubReviewAutomationIsRead(request.method, path)
+  return githubReviewAutomationBackend.githubReviewAutomationIsRead(request.method, path)
 }
 
 export function isGitHubReviewPath(path: string): boolean {
-  return backend.githubReviewAutomationIsPath(path)
+  return githubReviewAutomationBackend.githubReviewAutomationIsPath(path)
 }
 
 export class GitHubReviewAutomation {
@@ -82,9 +83,9 @@ export class GitHubReviewAutomation {
 
   private async scope(): Promise<ReviewScope | undefined> {
     const scope = await this.options.scope()
-    if (!scope || !backend.automationsReviewScopeReady(scope) || !scope.bindingID) return undefined
+    if (!scope || !automationsBackend.automationsReviewScopeReady(scope) || !scope.bindingID) return undefined
     const binding = (await this.options.store.get()).workspaceRepository
-    if (!binding || !backend.automationsReviewBindingMatches(scope, binding)) return undefined
+    if (!binding || !automationsBackend.automationsReviewBindingMatches(scope, binding)) return undefined
     return { profileID: scope.profileID, bindingID: scope.bindingID, repository: new URL(binding.repository).pathname.slice(1) }
   }
 
@@ -99,7 +100,7 @@ export class GitHubReviewAutomation {
   hasUnresolved() { return this.journal.hasUnresolved() }
 
   fetch(request: Request, path: string): Promise<Response> {
-    const route = backend.githubReviewAutomationRoute(request.method, path)
+    const route = githubReviewAutomationBackend.githubReviewAutomationRoute(request.method, path)
     if (route.action === "not_found") return Promise.resolve(reply({ error: route.error }, route.status))
     if (route.action === "method_not_allowed") {
       return Promise.resolve(new Response(route.message, { status: route.status, headers: { allow: route.allow } }))
@@ -112,30 +113,30 @@ export class GitHubReviewAutomation {
   }
 
   private async read(): Promise<Response> {
-    return reply(backend.githubReviewAutomationReadView(await this.journal.get()))
+    return reply(githubReviewAutomationBackend.githubReviewAutomationReadView(await this.journal.get()))
   }
 
   private async connection(): Promise<Response> {
     const { rule } = await this.journal.get()
     const key = this.options.key()
     const master = this.options.env.GITHUB_REVIEW_WEBHOOK_KEY
-    if (!rule || !key || !backend.githubReviewAutomationConnectionPrecheck(rule, key)) return errorResponse("rule_unavailable")
+    if (!rule || !key || !githubReviewAutomationBackend.githubReviewAutomationConnectionPrecheck(rule, key)) return errorResponse("rule_unavailable")
     const scope = await this.scope()
-    const gate = backend.githubReviewAutomationConnectionGate({ rule, key, scope: scope ?? null, master: master ?? null })
+    const gate = githubReviewAutomationBackend.githubReviewAutomationConnectionGate({ rule, key, scope: scope ?? null, master: master ?? null })
     if (gate !== "derive" || !master) return errorResponse(gate === "derive" ? "webhooks_unconfigured" : gate)
     const secret = await deriveGitHubReviewWebhookSecret(master, key, rule.ruleID).catch(() => undefined)
     return this.connectionReply(rule, key, secret)
   }
 
   private connectionReply(rule: ReviewSettings, key: string, secret: string | undefined): Response {
-    if (!secret || !backend.githubReviewAutomationConnectionSecretGate(secret)) return errorResponse("webhooks_unconfigured")
+    if (!secret || !githubReviewAutomationBackend.githubReviewAutomationConnectionSecretGate(secret)) return errorResponse("webhooks_unconfigured")
     const replyPath = githubReviewWebhookPath(key, rule.ruleID)
-    return reply(backend.githubReviewAutomationConnectionReply(replyPath, secret))
+    return reply(githubReviewAutomationBackend.githubReviewAutomationConnectionReply(replyPath, secret))
   }
 
   private async save(request: Request): Promise<Response> {
     const body = await readBoundedJsonResponse(new Response(request.body, { headers: request.headers }), 16 * 1024, 5000).catch(() => null)
-    const parsed = backend.githubReviewAutomationParseRuleInput<RuleInput>(body)
+    const parsed = githubReviewAutomationBackend.githubReviewAutomationParseRuleInput<RuleInput>(body)
     if (!parsed.ok || parsed.value === null) return errorResponse("invalid_settings")
     const input = parsed.value
     const next = await this.prepareRule(input)
@@ -144,27 +145,27 @@ export class GitHubReviewAutomation {
       if (!sameReviewScope(next.scope, await this.scope())) return false
       return this.journal.save(input.expectedRevision, next)
     })
-    return backend.githubReviewAutomationSaveOutcome(saved) === "read" ? this.read() : errorResponse("save_conflict")
+    return githubReviewAutomationBackend.githubReviewAutomationSaveOutcome(saved) === "read" ? this.read() : errorResponse("save_conflict")
   }
 
   private async prepareRule(input: RuleInput): Promise<ReviewSettings | Response> {
     if (input.enabled && !await this.available()) return errorResponse("provider_unconfigured")
     const scope = await this.scope()
-    if (!scope || !backend.automationsVerifyBinding(scope, input.expectedBindingID)) return errorResponse("repository_changed")
+    if (!scope || !automationsBackend.automationsVerifyBinding(scope, input.expectedBindingID)) return errorResponse("repository_changed")
     const { rule: previous } = await this.journal.get()
-    if (!backend.githubReviewAutomationRevisionMatches(previous ?? null, input.expectedRevision)) return errorResponse("settings_changed")
+    if (!githubReviewAutomationBackend.githubReviewAutomationRevisionMatches(previous ?? null, input.expectedRevision)) return errorResponse("settings_changed")
     return this.buildRule(input, scope, previous)
   }
 
   private async buildRule(input: RuleInput, scope: ReviewScope, previous: ReviewSettings | null): Promise<ReviewSettings | Response> {
-    const basis = backend.githubReviewAutomationRuleBasis(previous ?? null, scope)
+    const basis = githubReviewAutomationBackend.githubReviewAutomationRuleBasis(previous ?? null, scope)
     let repositoryID = basis.repositoryID
     if (repositoryID === null) {
       repositoryID = (await readGitHubReviewRepository({ repository: scope.repository, token: await this.token(scope.repository) }).catch(() => null))?.repositoryID ?? null
     }
-    if (!backend.githubReviewAutomationRepositoryGate(repositoryID)) return errorResponse("repository_unverified")
+    if (!githubReviewAutomationBackend.githubReviewAutomationRepositoryGate(repositoryID)) return errorResponse("repository_unverified")
     const newRuleID = basis.ruleID === null ? crypto.randomUUID() : null
-    return backend.githubReviewAutomationBuildRule<ReviewSettings>({ input, scope, basis, repositoryID, newRuleID })
+    return githubReviewAutomationBackend.githubReviewAutomationBuildRule<ReviewSettings>({ input, scope, basis, repositoryID, newRuleID })
   }
 
   private async available(): Promise<boolean> {
@@ -172,8 +173,8 @@ export class GitHubReviewAutomation {
     const key = this.options.key()
     if (!master || !key) return false
     const provider = await this.providerCredential()
-    if (!backend.githubReviewAutomationAvailableCredentials(master, key, provider ?? null)) return false
-    if (!backend.githubReviewAutomationAvailableConfig(this.providerConfig() ?? null)) return false
+    if (!githubReviewAutomationBackend.githubReviewAutomationAvailableCredentials(master, key, provider ?? null)) return false
+    if (!githubReviewAutomationBackend.githubReviewAutomationAvailableConfig(this.providerConfig() ?? null)) return false
     return Boolean(await deriveGitHubReviewWebhookSecret(master, key, "00000000-0000-4000-8000-000000000000").catch(() => undefined))
   }
 
@@ -183,7 +184,7 @@ export class GitHubReviewAutomation {
       const scope = await this.scope()
       if (!scope) return new Response(null, { status: 204 })
       const accepted = await this.journal.deliver(body, scope)
-      return new Response(null, { status: backend.githubReviewAutomationDeliveryStatus(accepted) })
+      return new Response(null, { status: githubReviewAutomationBackend.githubReviewAutomationDeliveryStatus(accepted) })
     })
   }
 }

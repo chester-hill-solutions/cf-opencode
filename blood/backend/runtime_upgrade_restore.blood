@@ -1,0 +1,383 @@
+namespace aboiteau.backend
+
+/// Math.min(timeoutMs ?? 10000, 10000) with JS ToNumber for number, string
+/// and boolean; arrays/objects are non-finite/invalid.
+pub fn runtime_upgrade_timeout_cursor(cursor: std.json.Cursor) -> Option<f64> {
+    let value: f64 = match (cursor.kind() ?? .Null) {
+        .Null => RUNTIME_UPGRADE_DEFAULT_TIMEOUT_MS,
+        .Number => match cursor_as_number(cursor) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .Str => match runtime_upgrade_cursor_string(cursor) {
+            .Some(text) => js_number(text),
+            .None => { return .None }
+        },
+        .Bool => if cursor.as_bool() ?? false { 1.0 } else { 0.0 },
+        .Array | .Object => { return .None },
+    }
+    let capped: f64 = if std.f64.is_nan(value) {
+        value
+    } else if value < RUNTIME_UPGRADE_DEFAULT_TIMEOUT_MS {
+        value
+    } else {
+        RUNTIME_UPGRADE_DEFAULT_TIMEOUT_MS
+    }
+    if !std.f64.is_finite(capped) || capped <= 0.0 { return .None }
+    .Some(capped)
+}
+
+pub fn runtime_upgrade_timeout_field(root: std.json.Cursor) -> Option<f64> {
+    match runtime_upgrade_field(root, "timeoutMs") {
+        .Some(value) => runtime_upgrade_timeout_cursor(value),
+        .None => .Some(RUNTIME_UPGRADE_DEFAULT_TIMEOUT_MS),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Restore barrier decisions
+
+pub fn runtime_upgrade_verify_cursor(root: std.json.Cursor, completed_at: f64) -> RuntimeUpgradeVerifyResult {
+    let failed_malformed = RuntimeUpgradeVerifyResult {
+        ok: false,
+        error: RUNTIME_UPGRADE_MALFORMED_ERROR.clone(),
+        completion: runtime_upgrade_empty_completion(),
+    }
+    if (root.kind() ?? .Null) != .Object { return failed_malformed }
+    let pending_cursor = match cursor_field(root, "pending") {
+        .Some(v) => v,
+        .None => { return failed_malformed }
+    }
+    let parsed = parse_runtime_upgrade_pending_cursor(pending_cursor)
+    if !parsed.ok {
+        return RuntimeUpgradeVerifyResult {
+            ok: false,
+            error: parsed.error,
+            completion: runtime_upgrade_empty_completion(),
+        }
+    }
+    let pending = parsed.pending
+    let actual_image = match runtime_upgrade_field_string(root, "actualTargetImage") {
+        .Some(v) => v,
+        .None => {
+            return RuntimeUpgradeVerifyResult {
+                ok: false,
+                error: RUNTIME_UPGRADE_TARGET_IMAGE_ERROR.clone(),
+                completion: runtime_upgrade_empty_completion(),
+            }
+        }
+    }
+    if actual_image != pending.targetImage {
+        return RuntimeUpgradeVerifyResult {
+            ok: false,
+            error: RUNTIME_UPGRADE_TARGET_IMAGE_ERROR.clone(),
+            completion: runtime_upgrade_empty_completion(),
+        }
+    }
+    let event_persistence = match runtime_upgrade_field(root, "eventPersistence") {
+        .Some(value) => match runtime_upgrade_cursor_bool(value) {
+            .Some(flag) => flag,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !event_persistence {
+        return RuntimeUpgradeVerifyResult {
+            ok: false,
+            error: RUNTIME_UPGRADE_EVENTS_ERROR.clone(),
+            completion: runtime_upgrade_empty_completion(),
+        }
+    }
+    let current_generation = match runtime_upgrade_field_string(root, "currentGeneration") {
+        .Some(v) => v,
+        .None => {
+            return RuntimeUpgradeVerifyResult {
+                ok: false,
+                error: RUNTIME_UPGRADE_GENERATION_ERROR.clone(),
+                completion: runtime_upgrade_empty_completion(),
+            }
+        }
+    }
+    if !runtime_upgrade_bounded_text(current_generation) ||
+        current_generation == pending.sourceGeneration {
+        return RuntimeUpgradeVerifyResult {
+            ok: false,
+            error: RUNTIME_UPGRADE_GENERATION_ERROR.clone(),
+            completion: runtime_upgrade_empty_completion(),
+        }
+    }
+    match runtime_upgrade_timeout_field(root) {
+        .Some(_) => {},
+        .None => {
+            return RuntimeUpgradeVerifyResult {
+                ok: false,
+                error: RUNTIME_UPGRADE_TIMEOUT_ERROR.clone(),
+                completion: runtime_upgrade_empty_completion(),
+            }
+        }
+    }
+    let session_cursor = match cursor_field(root, "session") {
+        .Some(v) => v,
+        .None => {
+            return RuntimeUpgradeVerifyResult {
+                ok: false,
+                error: RUNTIME_UPGRADE_SESSION_ERROR.clone(),
+                completion: runtime_upgrade_empty_completion(),
+            }
+        }
+    }
+    if (session_cursor.kind() ?? .Null) != .Object {
+        return RuntimeUpgradeVerifyResult {
+            ok: false,
+            error: RUNTIME_UPGRADE_SESSION_ERROR.clone(),
+            completion: runtime_upgrade_empty_completion(),
+        }
+    }
+    let session_id = match runtime_upgrade_field_string(session_cursor, "id") {
+        .Some(v) => v,
+        .None => {
+            return RuntimeUpgradeVerifyResult {
+                ok: false,
+                error: RUNTIME_UPGRADE_SESSION_ERROR.clone(),
+                completion: runtime_upgrade_empty_completion(),
+            }
+        }
+    }
+    if session_id != pending.sessionID {
+        return RuntimeUpgradeVerifyResult {
+            ok: false,
+            error: RUNTIME_UPGRADE_SESSION_ERROR.clone(),
+            completion: runtime_upgrade_empty_completion(),
+        }
+    }
+    let context_cursor = match cursor_field(root, "context") {
+        .Some(v) => v,
+        .None => {
+            return RuntimeUpgradeVerifyResult {
+                ok: false,
+                error: RUNTIME_UPGRADE_CONTEXT_ERROR.clone(),
+                completion: runtime_upgrade_empty_completion(),
+            }
+        }
+    }
+    if (context_cursor.kind() ?? .Null) != .Array {
+        return RuntimeUpgradeVerifyResult {
+            ok: false,
+            error: RUNTIME_UPGRADE_CONTEXT_ERROR.clone(),
+            completion: runtime_upgrade_empty_completion(),
+        }
+    }
+    let context_digest = match runtime_upgrade_field_string(root, "contextDigest") {
+        .Some(v) => v,
+        .None => {
+            return RuntimeUpgradeVerifyResult {
+                ok: false,
+                error: RUNTIME_UPGRADE_HISTORY_ERROR.clone(),
+                completion: runtime_upgrade_empty_completion(),
+            }
+        }
+    }
+    if context_digest != pending.contextDigest {
+        return RuntimeUpgradeVerifyResult {
+            ok: false,
+            error: RUNTIME_UPGRADE_HISTORY_ERROR.clone(),
+            completion: runtime_upgrade_empty_completion(),
+        }
+    }
+    RuntimeUpgradeVerifyResult {
+        ok: true,
+        error: "",
+        completion: RuntimeUpgradeCompletionOut {
+            pending,
+            targetGeneration: current_generation,
+            completedAt: completed_at,
+        },
+    }
+}
+
+/// Maps a failed async restore step to the RuntimeUpgradeError message.
+pub fn runtime_upgrade_restore_error(aborted: bool, own_error: Option<str>) -> str {
+    if aborted { return RUNTIME_UPGRADE_ABORT_ERROR.clone() }
+    match own_error {
+        .Some(message) => message.clone(),
+        .None => RUNTIME_UPGRADE_UNVERIFIED_ERROR.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Envelope encoding
+
+pub fn runtime_upgrade_failure_json(message: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode<str>(message)}}"
+}
+
+pub fn runtime_upgrade_archive_json(archive: RuntimeUpgradeArchiveOut) -> str {
+    let text: str = "{\"key\":"
+    text.push(std.json.encode<str>(archive.key.clone()))
+    text.push(",\"size\":")
+    text.push(js_number_to_string(archive.size))
+    text.push(",\"encrypted\":")
+    text.push(if archive.encrypted { "true" } else { "false" })
+    text.push("}")
+    text
+}
+
+pub fn runtime_upgrade_manifest_json(manifest: RuntimeUpgradeManifestOut) -> str {
+    let text: str = "{\"workspace\":"
+    text.push(runtime_upgrade_archive_json(manifest.workspace))
+    text.push(",\"state\":")
+    text.push(runtime_upgrade_archive_json(manifest.state))
+    match manifest.fingerprint {
+        .Some(value) => {
+            text.push(",\"fingerprint\":")
+            text.push(std.json.encode<str>(value))
+        },
+        .None => {}
+    }
+    match manifest.stateFingerprint {
+        .Some(value) => {
+            text.push(",\"stateFingerprint\":")
+            text.push(std.json.encode<str>(value))
+        },
+        .None => {}
+    }
+    text.push(",\"createdAt\":")
+    text.push(js_number_to_string(manifest.createdAt))
+    text.push("}")
+    text
+}
+
+/// Pending object fields without the surrounding braces.
+priv fn runtime_upgrade_pending_body(pending: RuntimeUpgradePendingOut) -> str {
+    let text: str = "\"planID\":"
+    text.push(std.json.encode<str>(pending.planID.clone()))
+    text.push(",\"conversationID\":")
+    text.push(std.json.encode<str>(pending.conversationID.clone()))
+    text.push(",\"sessionID\":")
+    text.push(std.json.encode<str>(pending.sessionID.clone()))
+    text.push(",\"contextDigest\":")
+    text.push(std.json.encode<str>(pending.contextDigest.clone()))
+    text.push(",\"sourceGeneration\":")
+    text.push(std.json.encode<str>(pending.sourceGeneration.clone()))
+    text.push(",\"targetImage\":")
+    text.push(std.json.encode<str>(pending.targetImage.clone()))
+    text.push(",\"checkpointManifest\":")
+    text.push(runtime_upgrade_manifest_json(pending.checkpointManifest))
+    text.push(",\"startedAt\":")
+    text.push(js_number_to_string(pending.startedAt))
+    text
+}
+
+pub fn runtime_upgrade_pending_json(pending: RuntimeUpgradePendingOut) -> str {
+    let text: str = "{"
+    text.push(runtime_upgrade_pending_body(pending))
+    text.push("}")
+    text
+}
+
+pub fn runtime_upgrade_completion_json(completion: RuntimeUpgradeCompletionOut) -> str {
+    let text: str = "{"
+    text.push(runtime_upgrade_pending_body(completion.pending))
+    text.push(",\"targetGeneration\":")
+    text.push(std.json.encode<str>(completion.targetGeneration.clone()))
+    text.push(",\"completedAt\":")
+    text.push(js_number_to_string(completion.completedAt))
+    text.push("}")
+    text
+}
+
+// ---------------------------------------------------------------------------
+// ABI helpers (tests call these directly; the @export functions wrap them)
+
+pub fn runtime_upgrade_parse_pending_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = parse_runtime_upgrade_pending_cursor(root)
+    if result.ok {
+        write_text("{\"ok\":true,\"value\":${runtime_upgrade_pending_json(result.pending)}}", mut out)
+    } else {
+        write_text(runtime_upgrade_failure_json(result.error), mut out)
+    }
+}
+
+pub fn runtime_upgrade_timeout_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    match runtime_upgrade_timeout_cursor(root) {
+        .Some(ms) => write_text("{\"ok\":true,\"value\":${js_number_to_string(ms)}}", mut out),
+        .None => write_text(runtime_upgrade_failure_json(RUNTIME_UPGRADE_TIMEOUT_ERROR), mut out),
+    }
+}
+
+pub fn runtime_upgrade_verify_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return -2 }
+    let completed_cursor = match cursor_field(root, "completedAt") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    if (completed_cursor.kind() ?? .Null) != .Number { return -2 }
+    let completed_at = match cursor_as_number(completed_cursor) {
+        .Some(n) => n,
+        .None => { return -2 }
+    }
+    if !std.f64.is_finite(completed_at) { return -2 }
+    let result = runtime_upgrade_verify_cursor(root, completed_at)
+    if result.ok {
+        write_text("{\"ok\":true,\"value\":${runtime_upgrade_completion_json(result.completion)}}", mut out)
+    } else {
+        write_text(runtime_upgrade_failure_json(result.error), mut out)
+    }
+}
+
+/// JSON {aborted?: any, ownError?: any} -> envelope with the error message.
+pub fn runtime_upgrade_restore_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let aborted: bool = match runtime_upgrade_field(root, "aborted") {
+        .Some(value) => match runtime_upgrade_cursor_bool(value) {
+            .Some(flag) => flag,
+            .None => false,
+        },
+        .None => false,
+    }
+    let own_error: Option<str> = runtime_upgrade_field_string(root, "ownError")
+    let message = runtime_upgrade_restore_error(aborted, own_error)
+    write_text("{\"ok\":true,\"value\":${std.json.encode<str>(message)}}", mut out)
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("parse_runtime_upgrade_pending")
+pub fn wasm_parse_runtime_upgrade_pending(input: [u8], mut out: [u8]) -> i32 {
+    runtime_upgrade_parse_pending_abi(input, mut out)
+}
+
+@export("runtime_upgrade_timeout_ms")
+pub fn wasm_runtime_upgrade_timeout_ms(input: [u8], mut out: [u8]) -> i32 {
+    runtime_upgrade_timeout_abi(input, mut out)
+}
+
+@export("verify_restored_runtime_upgrade")
+pub fn wasm_verify_restored_runtime_upgrade(input: [u8], mut out: [u8]) -> i32 {
+    runtime_upgrade_verify_abi(input, mut out)
+}
+
+@export("runtime_upgrade_restore_error")
+pub fn wasm_runtime_upgrade_restore_error(input: [u8], mut out: [u8]) -> i32 {
+    runtime_upgrade_restore_error_abi(input, mut out)
+}

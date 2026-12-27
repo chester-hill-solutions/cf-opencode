@@ -1,5 +1,6 @@
+import type { TreeEntry, WorkspaceCheckSnapshotHeader, VerifiedWorkspaceCheckSnapshot } from "../workspace-check-snapshot.js"
 import type { WorkspaceCheckResultJson } from "./types.js"
-import { bool, callOut, callText, jsonForBlood, wasm, writeText } from "./runtime.js"
+import { bool, callJson, callOut, jsonForBlood, wasm, writeText } from "./runtime.js"
 
 interface SnapshotGraphPolicy {
   objects: 4096
@@ -67,20 +68,14 @@ const offlineFileStages = { count: 0, regular: 1, symlink: 2, encoded: 3, canoni
 
 export const checkerBackend = {
   workspaceCheckGraph,
-  workspaceCheckTreeEntries<T>(dataBase64: string, oidLength: number): WorkspaceCheckResultJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.workspace_check_tree_entries(p, l, o, ol), jsonForBlood({ dataBase64, oidLength }))
-    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
+  workspaceCheckTreeEntries<T = TreeEntry[]>(dataBase64: string, oidLength: number): WorkspaceCheckResultJson<T> {
+    return callJson({ dataBase64, oidLength }, wasm.workspace_check_tree_entries)
   },
-  parseWorkspaceCheckSnapshotHeader<T>(value: unknown): WorkspaceCheckResultJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.parse_workspace_check_snapshot_header(p, l, o, ol), jsonForBlood(value))
-    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
+  parseWorkspaceCheckSnapshotHeader<T = WorkspaceCheckSnapshotHeader>(value: unknown): WorkspaceCheckResultJson<T> {
+    return callJson(value, wasm.parse_workspace_check_snapshot_header)
   },
-  verifyWorkspaceCheckSnapshot<T>(input: unknown): WorkspaceCheckResultJson<T> {
-    const raw = callText((p, l, o, ol) =>
-      wasm.verify_workspace_check_snapshot(p, l, o, ol), jsonForBlood(input))
-    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
+  verifyWorkspaceCheckSnapshot<T = VerifiedWorkspaceCheckSnapshot>(input: unknown): WorkspaceCheckResultJson<T> {
+    return callJson(input, wasm.verify_workspace_check_snapshot)
   },
   workspaceOfflineFileGate(...fact:
     | [stage: "count", count: number]

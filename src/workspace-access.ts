@@ -1,6 +1,6 @@
 import { bytesToHex } from "./control-auth"
 import { readBoundedResponseBytes } from "./http-json"
-import { backend } from "./blood/backend"
+import { workspaceAccessRootBackend as backend } from "./blood/api-workspace-access-root"
 
 const CONSTANTS = backend.workspaceAccessRootConstants()
 

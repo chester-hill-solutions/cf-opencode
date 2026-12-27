@@ -7,7 +7,7 @@ import type { ConversationCheckpoints } from "./checkpoints"
 import { archiveMetadata } from "../archive-metadata"
 import { encryptBytes } from "../archive-crypto"
 import { readWorkspaceCheckBytes } from "./workspace-checks"
-import { backend } from "../blood/backend"
+import { providerRepairBackend as backend } from "../blood/api-provider-repair"
 import type { ProviderRepairDecisionJson, ProviderRepairPreviewFieldsJson } from "../blood/api-provider-repair"
 
 const PR = backend.providerRepairConstants()

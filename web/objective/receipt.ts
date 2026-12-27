@@ -1,8 +1,9 @@
 import { z } from "zod"
 import { objective, origin, slots } from "../../integrations/harness/objective-spec"
-import { prepareObjective } from "../../src/objective-plan"
-import { reviewObjectiveIntegration, type ObjectiveCheck } from "../../src/objective-integration"
-import { workTurnURL } from "../../src/work-turn-link"
+import { receiptPlan } from "../shared/contracts/objective-plan"
+import type { ObjectiveCheck } from "../../src/objective-integration"
+import { reviewObjectiveIntegration } from "../shared/contracts/objective-integration"
+import { workTurnURL } from "../shared/contracts/work-turn-link"
 
 import { digest, execution, recovery, sessionID, toolCallID, turn, validateExecution } from "./execution"
 
@@ -48,14 +49,14 @@ const receipt = z.discriminatedUnion("kind", [pilot, pilot.extend({
 
 export type LocalReceipt = z.infer<typeof receipt>
 export type Check = LocalReceipt["integration"]
-type Prepared = Awaited<ReturnType<typeof prepareObjective>>
+type Prepared = Awaited<ReturnType<typeof receiptPlan>>
 
 function boundWorker(data: LocalReceipt, plan: Prepared, index: 0 | 1) {
   const row = data.workers[index]
   const slot = slots[index]
-  const target = plan.tasks[slot].target
+  const target = plan.targets[index]
   return row.slot === slot && row.paths[0] === slot + ".json" && row.turnID === data.coordination.turns[index] &&
-    row.workingBranch === target.selection.workingBranch && row.workURL === workTurnURL(new URL(origin), target.key, row.turnID)
+    row.workingBranch === target.workingBranch && row.workURL === workTurnURL(new URL(origin), target.key, row.turnID)
 }
 
 function matchesPlan(data: LocalReceipt, plan: Prepared) {
@@ -112,7 +113,7 @@ export type ObjectiveReview = Awaited<ReturnType<typeof reviewReceipt>>
 /** Local consistency checks only. A JSON file cannot prove origin or authorize a command. */
 export async function reviewReceipt(value: unknown) {
   const data = receipt.parse(value)
-  if (!matchesPlan(data, await prepareObjective(objective))) throw new Error("Objective identity mismatch")
+  if (!matchesPlan(data, await receiptPlan())) throw new Error("Objective identity mismatch")
   const checks = assess(data)
   return { data, checks, problems: blockers(data, checks) }
 }
@@ -129,7 +130,7 @@ export type Snapshot = z.infer<typeof snapshot>
 export async function openObjective(value: unknown) {
   if (value && typeof value === "object" && "profile" in value) {
     const state = snapshot.parse(value)
-    if (state.planSHA256 !== (await prepareObjective(objective)).fingerprint) throw new Error("Plan mismatch")
+    if (state.planSHA256 !== (await receiptPlan()).fingerprint) throw new Error("Plan mismatch")
     if (!state.result) return { snapshot: state }
     if (state.state !== "completed") throw new Error("Premature receipt")
     if (state.result.kind !== "local-objective-" + state.profile) throw new Error("Profile mismatch")

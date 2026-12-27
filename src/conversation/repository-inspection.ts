@@ -7,7 +7,7 @@ import {
 } from "../repository-inspection"
 import type { ConversationState, ConversationStore, KeyValueStorage } from "../state"
 import type { makeClient } from "../opencode"
-import { backend } from "../blood/backend"
+import { repositoryInspectionBackend as backend } from "../blood/api-repository-inspection"
 
 type Client = ReturnType<typeof makeClient>
 type Owner = { sessionID: string; turnID: string; browser?: boolean }

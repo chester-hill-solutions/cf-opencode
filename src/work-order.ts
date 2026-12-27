@@ -2,19 +2,17 @@
  * Work order parsing and prompt assembly. Every validation and formatting
  * decision runs in blood/backend/work_order.blood.
  */
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
+import {
+  WORK_ORDER_DETAIL_LIMIT, WORK_ORDER_GOAL_LIMIT, type WorkOrder, type WorkOrderDetails, type WorkOrderParse,
+} from "./work-order-contract"
 
-export const WORK_ORDER_DETAIL_LIMIT = backend.workOrderDetailLimit() as 1200
-export const WORK_ORDER_GOAL_LIMIT = backend.workOrderGoalLimit() as 2000
+export { WORK_ORDER_DETAIL_LIMIT, WORK_ORDER_GOAL_LIMIT }
+export type { WorkOrder, WorkOrderDetails, WorkOrderError, WorkOrderInput } from "./work-order-contract"
 
-export type WorkOrderDetails = Partial<Record<"context" | "constraints" | "acceptanceCriteria", string>>
-/** Explicit opt-in for a transcript without extra prompt instructions. */
-export type WorkOrderInput = WorkOrderDetails | { retainGoal: true }
-export type WorkOrder = WorkOrderDetails & { goal: string }
-
-export type WorkOrderError = "invalid_work_order" | "work_order_goal_too_long"
-
-type WorkOrderParse = { order?: WorkOrder; error?: never } | { error: WorkOrderError; order?: never }
+if (backend.workOrderDetailLimit() !== WORK_ORDER_DETAIL_LIMIT || backend.workOrderGoalLimit() !== WORK_ORDER_GOAL_LIMIT) {
+  throw new Error("Work order limits disagree with Blood")
+}
 
 function fromBlood(result: ReturnType<typeof backend.parseWorkOrder>): WorkOrderParse {
   if (result.error === "work_order_goal_too_long") return { error: "work_order_goal_too_long" }

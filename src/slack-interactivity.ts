@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { slackInteractivityBackend as backend } from "./blood/api-slack-interactivity"
 import { slackAccess, type ActorEnv } from "./slack-access"
 import type { SlackInteractionPayload } from "./adapters/slack"
 import { mrkdwnEscape } from "./adapters/slack"

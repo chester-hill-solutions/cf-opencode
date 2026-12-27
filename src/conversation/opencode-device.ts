@@ -1,7 +1,7 @@
 import type { CredentialEntry } from "@opencode/client"
 import { readBoundedJsonResponse } from "../http-json"
 import { refreshMargin, type AgentProviderStore, type ProviderSnapshot } from "../agent-provider-store"
-import { backend } from "../blood/backend"
+import { opencodeDeviceBackend as backend } from "../blood/api-opencode-device"
 
 // Matches @opencode/core 2.6.4, plugin/provider/opencode.
 // Device grant policy lives in blood/backend/opencode_device.blood. The native

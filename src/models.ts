@@ -8,7 +8,7 @@
  *
  * Selection runs in blood/backend/models.blood; this module owns the curated data.
  */
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 
 export interface ModelOption {
   providerID: string

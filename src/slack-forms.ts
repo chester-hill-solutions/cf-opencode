@@ -7,7 +7,7 @@
  * so the card and the `!answer` parser can be tested without Slack/OpenCode.
  * The decisions run in blood/backend/slack_forms.blood.
  */
-import { backend } from "./blood/backend.js"
+import { turnsBackend as backend } from "./blood/api-turns.js"
 
 export interface FormOption {
   value: string

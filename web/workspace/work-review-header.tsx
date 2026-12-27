@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { Button } from "@aboiteau/ui"
 import type { WorkspacePatchRevision } from "../../src/workspace-patch"
-import { workspaceReviewSummaryFilename } from "../../src/workspace-review-summary"
+import { workspaceReviewSummaryFilename } from "../shared/contracts/workspace-review-summary"
 import { ApiError } from "../shared/api"
 import { saveDownload } from "./save-download"
 import { errorMessage, readReviewSummary } from "./work-data"

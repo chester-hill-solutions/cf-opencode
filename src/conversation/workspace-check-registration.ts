@@ -6,7 +6,7 @@ import type { ConversationWorkspaceChecks } from "./workspace-checks"
 import { workspaceOfflineSetupReportRequest } from "./workspace-offline-setup-reports"
 import { createProjectSetupIntent, retainProjectSetupReport } from "./workspace-project-setup-routes"
 import { workspaceProjectSetupConfig } from "../workspace-project-setup-policy"
-import { backend } from "../blood/backend"
+import { workspaceCheckRegistrationBackend as backend } from "../blood/api-workspace-check-registration"
 
 export function workspaceGitHubCISettings(env: Env, key: string | undefined) {
   return conversationSettings(env, key)

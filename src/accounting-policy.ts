@@ -1,6 +1,6 @@
 /** Runtime OpenCode settings required for trustworthy foreground usage replay. */
 import runtimePackage from "../runtime/opencode/package.json" with { type: "json" }
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 
 export const ACCOUNTING_POLICY_ID = "foreground-usage-v1"
 

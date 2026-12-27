@@ -3,7 +3,7 @@ import {
   Alert, AlertDescription, Button, InputGroup, InputGroupAddon, InputGroupButton, InputGroupText, InputGroupTextarea, Kbd,
 } from "@aboiteau/ui"
 import type { FormEvent, ReactNode, Ref } from "react"
-import { WORK_ORDER_GOAL_LIMIT } from "../../src/work-order"
+import { WORK_ORDER_GOAL_LIMIT } from "../../src/work-order-contract"
 
 interface InputProps {
   controls?: ReactNode

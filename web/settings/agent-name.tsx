@@ -1,6 +1,6 @@
 import { useRef, useState } from "react"
 import { Button, Field, FieldDescription, FieldLabel, Input } from "@aboiteau/ui"
-import { MAX_AGENT_NAME_LENGTH, normalizeAgentName } from "../../src/agent-name"
+import { MAX_AGENT_NAME_LENGTH, normalizeAgentName } from "../shared/contracts/agent-name"
 import { notifyTabs, sameBinding, scopeKey } from "../shared/agent-scope"
 import { ApiError } from "../shared/api"
 import { refreshSession, useSession, type BrowserAgent } from "../shared/session"

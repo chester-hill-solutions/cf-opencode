@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { policyBackend as backend } from "../blood/api-policy"
 import type { WorkspaceCheckTurnOwner } from "./workspace-check-source"
 import type { ConversationTransactionStorage } from "./mutation"
 import type { NativeExecutionSample, NativeExecutionSummary } from "../native-execution"

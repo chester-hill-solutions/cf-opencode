@@ -1,5 +1,5 @@
 import type { Env } from "../env"
-import { backend } from "../blood/backend"
+import { workspaceProjectSetupRoutesBackend as backend } from "../blood/api-workspace-project-setup-routes"
 import type { WorkspaceProjectSetupRoutesGateJson, WorkspaceProjectSetupRoutesMethodJson } from "../blood/api-workspace-project-setup-routes"
 import { readProjectSetupReportBody } from "../workspace-project-setup-ingress"
 import { workspaceProjectSetupConfig, type WorkspaceProjectSetupConfig } from "../workspace-project-setup-policy"

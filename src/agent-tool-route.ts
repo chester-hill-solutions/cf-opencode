@@ -6,7 +6,7 @@
 
 import { agentCredentialConsentApiPath } from "./agent-credential-consent"
 import { githubConsentMode, githubConsentPausedResponse, requestUsesGithubCredential } from "./github-consent-mode"
-import { backend } from "./blood/backend"
+import { agentToolsBackend as backend } from "./blood/api-agent-tools"
 import type { Env } from "./env"
 import { conversationStub } from "./worker-routes"
 import { WORKSPACE_STATUS_AGENT_PATH } from "./workspace-access"

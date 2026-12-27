@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 import type { SettingsDefaults } from "./settings"
 import {
   handleSettingsReservationRequest,

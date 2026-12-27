@@ -3,7 +3,7 @@
  * finish gate can be tested without a Worker or container. The allowlist and
  * connection check run in blood/backend/onboarding.blood.
  */
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 
 /**
  * The onboarding proxy may only reach the control-server endpoints the setup

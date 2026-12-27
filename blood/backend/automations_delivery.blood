@@ -1,0 +1,414 @@
+namespace aboiteau.backend
+
+pub fn automations_destination_fence_value(document: std.json.Value) -> Option<bool> {
+    let input = match ca_opt_field(document, "input") { .Some(v) if v.is_object() => v, _ => { return .None } }
+    let scope = am_prop(document, "scope")
+    let stored = am_prop(document, "stored")
+    let url = match ca_field_string(document, "url") { .Some(v) => v, .None => { return .None } }
+    let expected = ca_empty_object()
+    let expected = am_copy_as(expected, input, "expectedProfileID", "profileID")
+    let expected = am_copy_as(expected, input, "expectedBindingID", "bindingID")
+    if !automations_same_scope_values(scope, expected) { return .Some(false) }
+    if json_truthy(stored) && !automations_same_scope_values(scope, am_prop(stored, "scope")) {
+        return .Some(false)
+    }
+    let stored_rule: std.json.Value = if stored.is_object() { am_prop(stored, "rule") } else { .Null }
+    let stored_rule_id: std.json.Value = match ca_opt_field(stored_rule, "ruleID") {
+        .Some(value) => if am_is_null(value) { .Null } else { value },
+        .None => .Null,
+    }
+    let stored_revision: std.json.Value = match ca_opt_field(stored_rule, "revision") {
+        .Some(value) => if am_is_null(value) { .Null } else { value },
+        .None => .Null,
+    }
+    if !ca_strict_option_eq(.Some(stored_rule_id), ca_opt_field(input, "expectedRuleID")) { return .Some(false) }
+    if !ca_strict_option_eq(.Some(stored_revision), ca_opt_field(input, "expectedRevision")) { return .Some(false) }
+    if !ca_strict_option_eq(.Some(am_str(url)), ca_opt_field(input, "expectedDestinationURL")) { return .Some(false) }
+    .Some(true)
+}
+
+pub fn automations_destination_current_value(document: std.json.Value) -> Option<bool> {
+    let current = am_prop(document, "current")
+    let destination = am_prop(document, "destination")
+    .Some(ca_strict_option_eq(am_chain_url(current), ca_opt_field(destination, "url")))
+}
+
+pub fn automations_destination_configured_value(document: std.json.Value) -> Option<bool> {
+    let configured_url = match ca_field_string(document, "configuredURL") { .Some(v) => v, .None => { return .None } }
+    let destination = am_prop(document, "destination")
+    let scope = am_prop(document, "scope")
+    let stored_scope = am_prop(document, "storedScope")
+    if !ca_strict_option_eq(.Some(am_str(configured_url)), ca_opt_field(destination, "url")) { return .Some(false) }
+    .Some(automations_same_scope_values(scope, stored_scope))
+}
+
+pub fn automations_destination_result_value(document: std.json.Value) -> Option<std.json.Value> {
+    if ca_truthy_field(document, "verified") { return .Some(am_str("ok")) }
+    .Some(am_str("slack_unverified"))
+}
+
+priv fn am_nested_prop(root: std.json.Value, parent: str, key: str) -> Option<std.json.Value> {
+    match ca_opt_field(root, parent) {
+        .Some(inner) => if inner.is_object() { ca_opt_field(inner, key) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn automations_destination_same_value(document: std.json.Value) -> Option<bool> {
+    let before = am_prop(document, "before")
+    let after = am_prop(document, "after")
+    if !ca_strict_option_eq(am_nested_prop(before, "target", "teamID"), am_nested_prop(after, "target", "teamID")) {
+        return .Some(false)
+    }
+    if !ca_strict_option_eq(ca_opt_field(before, "token"), ca_opt_field(after, "token")) { return .Some(false) }
+    .Some(ca_strict_option_eq(ca_opt_field(before, "botUserID"), ca_opt_field(after, "botUserID")))
+}
+
+pub fn automations_ready_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let run = am_prop(document, "run")
+    let out = ca_empty_object()
+    if !run.is_object() {
+        let out = ca_set(out, "action", am_str("ready"))
+        let out = ca_set(out, "hasText", am_bool(false))
+        let out = ca_set(out, "text", am_str(""))
+        return .Some(ca_set(out, "turnID", am_str("")))
+    }
+    let queued = am_str_prop(run, "status") == .Some("queued")
+    let has_delivery_text = am_truthy_prop(run, "deliveryText")
+    if !queued || has_delivery_text {
+        let text = am_str_prop(run, "deliveryText")
+        let out = ca_set(out, "action", am_str("ready"))
+        let out = match text {
+            .Some(value) => {
+                let out = ca_set(out, "hasText", am_bool(true))
+                ca_set(out, "text", am_str(value))
+            },
+            .None => {
+                let out = ca_set(out, "hasText", am_bool(false))
+                ca_set(out, "text", am_str(""))
+            },
+        }
+        return .Some(ca_set(out, "turnID", am_str("")))
+    }
+    if am_truthy_prop(run, "turnID") {
+        let turn_id = match am_str_prop(run, "turnID") { .Some(v) => v, .None => "" }
+        let out = ca_set(out, "action", am_str("check_outcome"))
+        let out = ca_set(out, "hasText", am_bool(false))
+        let out = ca_set(out, "text", am_str(""))
+        return .Some(ca_set(out, "turnID", am_str(turn_id)))
+    }
+    let out = ca_set(out, "action", am_str("ready"))
+    let out = ca_set(out, "hasText", am_bool(false))
+    let out = ca_set(out, "text", am_str(""))
+    .Some(ca_set(out, "turnID", am_str("")))
+}
+
+pub fn automations_outcome_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let has_outcome = ca_truthy_field(document, "hasOutcome")
+    let outcome = am_prop(document, "outcome")
+    let has_turn = ca_truthy_field(document, "hasTurnID")
+    let active = match outcome.clone() {
+        .Str { value } => value == "active",
+        _ => false,
+    }
+    let ready = !(active || (!has_outcome && has_turn))
+    let out = ca_empty_object()
+    let out = ca_set(out, "ready", am_bool(ready))
+    let delay = if ready { 0.0 } else { AM_DELIVERY_WAIT_MS }
+    .Some(ca_set(out, "delayMs", am_number(delay)))
+}
+
+pub fn automations_run_pending_value(document: std.json.Value) -> Option<bool> {
+    let stored = am_prop(document, "stored")
+    if !stored.is_object() { return .Some(false) }
+    let runs = am_list_items(am_prop(stored, "runs"))
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if !run.is_object() { continue }
+        if !ca_strict_option_eq(ca_opt_field(run, "runID"), ca_opt_field(document, "runID")) { continue }
+        if am_str_prop(run, "slackDelivery") == .Some("pending") { return .Some(true) }
+    }
+    .Some(false)
+}
+
+// ---------------------------------------------------------------------------
+// Run mutation plans
+
+pub fn automations_note_settled_gate_value(document: std.json.Value) -> Option<bool> {
+    .Some(am_truthy_prop(document, "turnID") && am_truthy_prop(document, "text"))
+}
+
+priv fn am_no_change_plan(schedule: bool) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "changed", am_bool(false))
+    let out = ca_set(out, "index", am_number(-1.0))
+    let out = ca_set(out, "run", .Null)
+    let out = ca_set(out, "exhausted", am_bool(false))
+    let out = ca_set(out, "scheduleDelivery", am_bool(schedule))
+    ca_set(out, "delayMs", am_number(0.0))
+}
+
+priv fn am_changed_plan(index: u64, run: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "changed", am_bool(true))
+    let out = ca_set(out, "index", am_number(index.to_f64()))
+    let out = ca_set(out, "run", run)
+    let out = ca_set(out, "exhausted", am_bool(false))
+    let out = ca_set(out, "scheduleDelivery", am_bool(false))
+    ca_set(out, "delayMs", am_number(0.0))
+}
+
+pub fn automations_mark_blocked_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let stored = am_prop(document, "stored")
+    let run_id = match ca_field_string(document, "runID") { .Some(v) => v, .None => { return .None } }
+    let reason = match ca_field_string(document, "reason") { .Some(v) => v, .None => { return .None } }
+    if !stored.is_object() { return .Some(am_no_change_plan(false)) }
+    let runs = am_list_items(am_prop(stored, "runs"))
+    let index: i64 = -1
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if run.is_object() && am_str_prop(run, "runID") == .Some(run_id.clone()) {
+            index = i.to_i64()
+            break
+        }
+    }
+    if index < 0 { return .Some(am_no_change_plan(false)) }
+    let current = runs[index.to_u64()].clone()
+    if am_str_prop(current, "status") != .Some("queued") {
+        return .Some(am_no_change_plan(false))
+    }
+    let updated = ca_set(current, "status", am_str("blocked"))
+    let updated = ca_set(updated, "reason", am_str(reason))
+    let schedule = am_str_prop(current, "slackDelivery") == .Some("pending")
+    let out = ca_empty_object()
+    let out = ca_set(out, "changed", am_bool(true))
+    let out = ca_set(out, "index", am_number(index.to_f64()))
+    let out = ca_set(out, "run", updated)
+    let out = ca_set(out, "exhausted", am_bool(false))
+    let out = ca_set(out, "scheduleDelivery", am_bool(schedule))
+    .Some(ca_set(out, "delayMs", am_number(0.0)))
+}
+
+pub fn automations_note_settled_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let stored = am_prop(document, "stored")
+    let text = match ca_field_string(document, "text") { .Some(v) => v, .None => { return .None } }
+    if !stored.is_object() { return .Some(am_no_change_plan(false)) }
+    let runs = am_list_items(am_prop(stored, "runs"))
+    let index: i64 = -1
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if !run.is_object() { continue }
+        if !ca_strict_option_eq(ca_opt_field(run, "turnID"), ca_opt_field(document, "turnID")) { continue }
+        if am_str_prop(run, "slackDelivery") != .Some("pending") { continue }
+        if am_truthy_prop(run, "deliveryText") { continue }
+        index = i.to_i64()
+        break
+    }
+    if index < 0 { return .Some(am_no_change_plan(false)) }
+    let current = runs[index.to_u64()].clone()
+    let bounded = review_evidence_slice_utf16(text, AM_DELIVERY_TEXT_LIMIT)
+    let updated = ca_set(current, "deliveryText", am_str(bounded))
+    .Some(am_changed_plan(index.to_u64(), updated))
+}
+
+pub fn automations_mark_delivery_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let stored = am_prop(document, "stored")
+    let run_id = match ca_field_string(document, "runID") { .Some(v) => v, .None => { return .None } }
+    let slack_delivery = match ca_field_string(document, "slackDelivery") { .Some(v) => v, .None => { return .None } }
+    if !stored.is_object() { return .Some(am_no_change_plan(false)) }
+    let runs = am_list_items(am_prop(stored, "runs"))
+    let index: i64 = -1
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if !run.is_object() { continue }
+        if am_str_prop(run, "runID") != .Some(run_id.clone()) { continue }
+        if am_str_prop(run, "slackDelivery") != .Some("pending") { continue }
+        index = i.to_i64()
+        break
+    }
+    if index < 0 { return .Some(am_no_change_plan(false)) }
+    let current = runs[index.to_u64()].clone()
+    let updated = ca_set(current, "slackDelivery", am_str(slack_delivery))
+    let updated = if am_truthy_prop(document, "reason") {
+        ca_set(updated, "slackDeliveryReason", am_prop(document, "reason"))
+    } else {
+        updated
+    }
+    .Some(am_changed_plan(index.to_u64(), updated))
+}
+
+pub fn automations_delivery_failure_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let stored = am_prop(document, "stored")
+    let run_id = match ca_field_string(document, "runID") { .Some(v) => v, .None => { return .None } }
+    if !stored.is_object() { return .Some(am_no_change_plan(false)) }
+    let runs = am_list_items(am_prop(stored, "runs"))
+    let index: i64 = -1
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if !run.is_object() { continue }
+        if am_str_prop(run, "runID") != .Some(run_id.clone()) { continue }
+        if am_str_prop(run, "slackDelivery") != .Some("pending") { continue }
+        index = i.to_i64()
+        break
+    }
+    if index < 0 { return .Some(am_no_change_plan(false)) }
+    let current = runs[index.to_u64()].clone()
+    let base: f64 = 0.0
+    match ca_opt_field(current, "deliveryAttempts") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => base = parsed,
+            .None => {}
+        },
+        _ => {}
+    }
+    let attempts = base + 1.0
+    let exhausted = attempts >= AM_DELIVERY_ATTEMPTS
+    let updated = ca_set(current, "deliveryAttempts", am_number(attempts))
+    if exhausted {
+        updated = ca_set(updated, "slackDelivery", am_str("blocked"))
+        updated = ca_set(updated, "slackDeliveryReason", am_str("delivery_failed"))
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "changed", am_bool(true))
+    let out = ca_set(out, "index", am_number(index.to_f64()))
+    let out = ca_set(out, "run", updated)
+    let out = ca_set(out, "exhausted", am_bool(exhausted))
+    let out = ca_set(out, "scheduleDelivery", am_bool(!exhausted))
+    .Some(ca_set(out, "delayMs", am_number(AM_DELIVERY_RETRY_MS)))
+}
+
+// ---------------------------------------------------------------------------
+// Status views
+
+priv fn am_run_at(run: std.json.Value) -> Option<f64> {
+    match ca_opt_field(run, "at") {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn am_sort_runs(runs: buf<std.json.Value>) -> buf<std.json.Value> {
+    let sorted: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..runs.len() { sorted.push(runs[i].clone()) }
+    for i in 1..sorted.len() {
+        let key = sorted[i].clone()
+        let key_at = am_run_at(key)
+        let j = i
+        while j > 0 {
+            let prev_at = am_run_at(sorted[j - 1])
+            let move_left: bool = false
+            match prev_at {
+                .Some(left) => match key_at {
+                    .Some(right) => if left < right { move_left = true },
+                    .None => {}
+                },
+                .None => {}
+            }
+            if !move_left { break }
+            sorted[j] = sorted[j - 1].clone()
+            j -= 1
+        }
+        sorted[j] = key
+    }
+    sorted
+}
+
+pub fn automations_empty_view_value(document: std.json.Value) -> Option<std.json.Value> {
+    let scope = am_prop(document, "scope")
+    let destination = am_prop(document, "destination")
+    let out = ca_empty_object()
+    let out = ca_set(out, "rule", .Null)
+    let out = ca_set(out, "scope", scope)
+    let out = ca_set(out, "nextRun", .Null)
+    let empty_runs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let out = ca_set(out, "runs", .List { items: empty_runs })
+    let out = ca_set(out, "slackDelivery", am_bool(false))
+    if json_truthy(destination) {
+        .Some(ca_set(out, "slackDestination", destination))
+    } else {
+        .Some(out)
+    }
+}
+
+priv fn am_state_lookup(state_items: buf<std.json.Value>, turn_id: str) -> Option<std.json.Value> {
+    for i in 0..state_items.len() {
+        let pair = am_list_items(state_items[i].clone())
+        if pair.len() < 2 { continue }
+        match am_string_list_item(pair[0].clone()) {
+            .Some(key) => if key == turn_id { return .Some(pair[1].clone()) },
+            .None => {}
+        }
+    }
+    .None
+}
+
+pub fn automations_view_status_value(document: std.json.Value) -> Option<std.json.Value> {
+    let stored = am_prop(document, "stored")
+    if !stored.is_object() { return .None }
+    let destination = am_prop(document, "destination")
+    let index = ca_truthy_field(document, "index")
+    let next_run = am_prop(document, "nextRun")
+    let state_items = am_list_items(am_prop(document, "turnStates"))
+    let conversation_key = am_str_prop(document, "conversationKey")
+    let runs = am_sort_runs(am_list_items(am_prop(stored, "runs")))
+    let limit: u64 = if index { 1 } else { runs.len() }
+    let out_runs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let count = std.num.min<u64>(runs.len(), limit)
+    for i in 0..count {
+        let run = runs[i].clone()
+        let decorated = am_public_run(run)
+        let turn_truthy = am_truthy_prop(run, "turnID")
+        if turn_truthy {
+            let turn_id = match am_str_prop(run, "turnID") { .Some(v) => v, .None => "" }
+            let state_value = am_state_lookup(state_items, turn_id)
+            let has_state = match state_value { .Some(_) => true, .None => false }
+            match state_value {
+                .Some(value) => {
+                    let exec_state = if am_is_null(value) { am_str("unknown") } else { value.clone() }
+                    decorated = ca_set(decorated, "executionState", exec_state)
+                },
+                .None => {
+                    decorated = ca_set(decorated, "executionState", am_str("unknown"))
+                }
+            }
+            match conversation_key {
+                .Some(key) => if key.len() > 0 && has_state && turn_id.len() > 0 {
+                    match work_turn_path(key, turn_id) {
+                        .Some(path) => { decorated = ca_set(decorated, "turnHistoryPath", am_str(path)) },
+                        .None => {}
+                    }
+                },
+                .None => {}
+            }
+        }
+        out_runs.push(decorated)
+    }
+    let status = ca_empty_object()
+    let status = am_copy_field(status, stored, "rule")
+    let status = am_copy_field(status, stored, "scope")
+    let status = ca_set(status, "nextRun", next_run)
+    let status = if json_truthy(destination) {
+        ca_set(status, "slackDestination", destination)
+    } else {
+        status
+    }
+    let status = ca_set(status, "slackDelivery", am_bool(json_truthy(am_prop(stored, "slackDestination"))))
+    .Some(ca_set(status, "runs", .List { items: out_runs }))
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+priv fn am_write_value(value: Option<std.json.Value>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(encoded) => write_text(std.json.encode<std.json.Value>(encoded), mut out),
+        .None => -2
+    }
+}
+
+priv fn am_write_bool(value: Option<bool>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(flag) => write_text(if flag { "true" } else { "false" }, mut out),
+        .None => -2
+    }
+}

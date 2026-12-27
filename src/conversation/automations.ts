@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { automationsBackend as backend } from "../blood/api-automations"
 import type { AutomationsReplyPlan, AutomationsRoute } from "../blood/api-automations"
 import {
   archiveManual, automationResponse as response, bounded, clearManualHistory, lookupManualRun,

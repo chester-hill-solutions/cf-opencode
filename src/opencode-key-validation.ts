@@ -1,5 +1,5 @@
 import { validProviderKeyShape } from "./blood/api-provider-keys"
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 
 export type OpencodeKeyValidation = { ok: true } | { ok: false; status: 400 | 503; code: "OPENCODE_KEY_REJECTED" | "OPENCODE_KEY_UNAVAILABLE"; error: string }
 export interface OpencodeKeyValidationOptions { fetcher?: (request: Request) => Promise<Response>; timeoutMs?: number }

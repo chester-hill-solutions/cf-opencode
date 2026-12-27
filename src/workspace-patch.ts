@@ -2,21 +2,21 @@
  * Workspace patch metadata. Validation, header parsing and byte-count checks
  * run in blood/backend/workspace_patch.blood.
  */
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
+import {
+  type ParseWorkspacePatch, type WorkspacePatchRevision, patchError,
+  WORKSPACE_PATCH_HEADER_MAX_BYTES, WORKSPACE_PATCH_MAX_BYTES,
+} from "./workspace-patch-contract"
 
-export const WORKSPACE_PATCH_MAX_BYTES = backend.workspacePatchMaxBytes()
-export const WORKSPACE_PATCH_HEADER_MAX_BYTES = backend.workspacePatchHeaderMaxBytes() as 1024
+export { type WorkspacePatchRevision, WORKSPACE_PATCH_HEADER_MAX_BYTES, WORKSPACE_PATCH_MAX_BYTES }
 
-export interface WorkspacePatchRevision {
-  base: string
-  commit: string
-  tree: string
-}
+if (backend.workspacePatchHeaderMaxBytes() !== WORKSPACE_PATCH_HEADER_MAX_BYTES ||
+    backend.workspacePatchMaxBytes() !== WORKSPACE_PATCH_MAX_BYTES) throw new Error("Patch limits disagree with Blood")
 
 export function parseWorkspacePatchRevision(base: unknown, commit: unknown, tree: unknown): WorkspacePatchRevision {
   const revision = backend.parseWorkspacePatchRevision(base, commit, tree)
   if (revision === undefined) {
-    throw new Error("A patch requires the full reviewed base, commit and tree IDs.")
+    throw new Error(patchError.revision)
   }
   return { base: revision.base, commit: revision.commit, tree: revision.tree }
 }
@@ -29,22 +29,17 @@ export function workspacePatchHeader(repository: string, revision: WorkspacePatc
   return backend.workspacePatchHeader(repository, revision, diffBytes)
 }
 
-/** Read only the metadata as text. The Git patch itself may have non-UTF-8 bytes. */
-export function parseWorkspacePatch(
-  bytes: Uint8Array<ArrayBuffer>,
-  expectedRepository?: string,
-  options?: { requireDiffBytes: boolean },
-): { revision: WorkspacePatchRevision; diff: Uint8Array<ArrayBuffer> } {
+export const parseWorkspacePatch: ParseWorkspacePatch = (bytes, expectedRepository, options) => {
   const result = backend.parseWorkspacePatch(bytes, expectedRepository)
-  if (result.code === 1) throw new Error("The file has no Aboiteau patch metadata.")
-  if (result.code === 2) throw new Error("The patch belongs to a different repository.")
-  if (result.code === 3) throw new Error("The patch exceeds the 4 MiB size limit.")
+  if (result.code === 1) throw new Error(patchError.metadata)
+  if (result.code === 2) throw new Error(patchError.repository)
+  if (result.code === 3) throw new Error(patchError.size)
   if (result.code === 4 || invalidRequiredCount(bytes, result, options)) {
-    throw new Error("The patch byte count does not match its header. Refresh Review and download the patch again.")
+    throw new Error(patchError.count)
   }
-  if (result.code === 5) throw new Error("A patch requires the full reviewed base, commit and tree IDs.")
+  if (result.code === 5) throw new Error(patchError.revision)
   if (result.code === 6) throw new TypeError("The encoded data was not valid for encoding utf-8")
-  if (result.code !== 0) throw new Error("The file has no Aboiteau patch metadata.")
+  if (result.code !== 0) throw new Error(patchError.metadata)
   return {
     revision: { base: result.base, commit: result.commit, tree: result.tree },
     diff: bytes.subarray(result.diff_offset),

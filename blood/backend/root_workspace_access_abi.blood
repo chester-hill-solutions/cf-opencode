@@ -1,0 +1,107 @@
+namespace aboiteau.backend
+
+pub fn workspace_access_root_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(war_constants_value()), mut out)
+}
+
+pub fn workspace_access_root_slack_environment_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(war_slack_environment_value()), mut out)
+}
+
+pub fn workspace_access_root_providers_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let raw = match war_field(document, "raw") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(std.json.encode<std.json.Value>(war_providers_value(raw)), mut out)
+}
+
+pub fn workspace_access_root_connections_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let raw = match war_field(document, "raw") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(std.json.encode<std.json.Value>(war_connections_value(raw)), mut out)
+}
+
+pub fn workspace_access_root_resolve_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let lookup = match war_str_field(document, "lookup") { .Some(v) => v, .None => "" }
+    let connections = match war_field(document, "connections") { .Some(v) => v, .None => std.json.Value.Null }
+    let providers = match war_field(document, "providers") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(std.json.encode<std.json.Value>(war_resolve_value(lookup, connections, providers)), mut out)
+}
+
+pub fn workspace_access_root_url_from_slack_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let text = match war_str_field(document, "text") { .Some(v) => v, .None => "" }
+    let catalog = match war_field(document, "catalog") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(std.json.encode<std.json.Value>(war_url_result(war_slack_url(text, war_slack_providers(catalog)))), mut out)
+}
+
+pub fn workspace_access_root_valid_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let key = match war_str_field(document, "key") { .Some(v) => v, .None => "" }
+    if valid_workspace_access_key(key) { 1 } else { 0 }
+}
+
+pub fn workspace_access_root_status_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let connection = match war_field(document, "connection") { .Some(v) => v, .None => std.json.Value.Null }
+    let key = match war_str_field(document, "key") { .Some(v) => v, .None => "" }
+    write_text(std.json.encode<std.json.Value>(war_status_plan_value(connection, key)), mut out)
+}
+
+pub fn workspace_access_root_status_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaRootStatusResponseIn = try { std.json.decode_bytes<WaRootStatusResponseIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(war_status_response_value(parsed.ok, parsed.status)), mut out)
+}
+
+pub fn workspace_access_root_status_body_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let text = match war_str_field(document, "text") { .Some(v) => v, .None => "" }
+    let key = match war_str_field(document, "key") { .Some(v) => v, .None => "" }
+    let projection = match war_field(document, "projection") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(std.json.encode<std.json.Value>(war_status_body_value(text, key, projection)), mut out)
+}
+
+@export("workspace_access_root_constants")
+pub fn wasm_workspace_access_root_constants(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_constants_abi(input, mut out) }
+
+@export("workspace_access_root_slack_environment")
+pub fn wasm_workspace_access_root_slack_environment(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_slack_environment_abi(input, mut out) }
+
+@export("workspace_access_root_providers")
+pub fn wasm_workspace_access_root_providers(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_providers_abi(input, mut out) }
+
+@export("workspace_access_root_connections")
+pub fn wasm_workspace_access_root_connections(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_connections_abi(input, mut out) }
+
+@export("workspace_access_root_resolve")
+pub fn wasm_workspace_access_root_resolve(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_resolve_abi(input, mut out) }
+
+@export("workspace_access_root_url_from_slack")
+pub fn wasm_workspace_access_root_url_from_slack(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_url_from_slack_abi(input, mut out) }
+
+@export("workspace_access_root_valid_key")
+pub fn wasm_workspace_access_root_valid_key(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    workspace_access_root_valid_key_abi(input, mut out) == 1
+}
+
+@export("workspace_access_root_status_plan")
+pub fn wasm_workspace_access_root_status_plan(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_status_plan_abi(input, mut out) }
+
+@export("workspace_access_root_status_response")
+pub fn wasm_workspace_access_root_status_response(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_status_response_abi(input, mut out) }
+
+@export("workspace_access_root_status_body")
+pub fn wasm_workspace_access_root_status_body(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_status_body_abi(input, mut out) }

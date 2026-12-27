@@ -1,6 +1,6 @@
 import type { WorkspaceReview, WorkspaceReviewCheck, WorkspaceReviewHead } from "../workspace-review"
 import type { WorkspaceCheckExecution } from "../workspace-check-dispatch"
-import { backend } from "../blood/backend"
+import { workBackend as backend } from "../blood/api-work"
 
 export interface RetainedReviewCheck {
   check: WorkspaceReviewCheck

@@ -5,7 +5,7 @@
  * JavaScript string lengths, slicing, surrogate boundaries and CRLF handling
  * are preserved exactly.
  */
-import { backend } from "../blood/backend"
+import { policyBackend as backend } from "../blood/api-policy"
 
 export const MAX_SLACK_REPLY_BYTES = backend.slackMaxReplyBytes()
 export const MAX_SLACK_REPLY_SEGMENT_CHARS = backend.slackMaxSegmentChars() as 3900

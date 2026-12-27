@@ -1,10 +1,19 @@
-import { backend } from "./blood/backend"
 import {
-  invalidPublication as invalid, PUBLICATION_COMMIT as COMMIT, PUBLICATION_PULL_URL as PULL_URL,
+  type ReviewEvidenceDelivery, type ReviewEvidenceFailureReason, type ReviewEvidenceSummary,
+  enumValue, readReviewEvidenceSummary, REVIEW_EVIDENCE_FAILURE_REASONS as FAILURES,
+} from "./workspace-review-evidence-summary"
+import { turnsBackend as backend } from "./blood/api-turns"
+import {
+  invalidPublication as invalid, PUBLICATION_COMMIT as COMMIT,
   PUBLICATION_UUID as UUID, publicationInteger as integerField, publicationString as stringField,
-  WorkspacePublicationError, type PublicationFailureReason, type PullRequest,
+  WorkspacePublicationError, type PullRequest,
 } from "./workspace-publication-contract"
 import { CHECK_OUTCOMES as OUTCOMES, parseWorkspaceCheckArgv } from "./workspace-check"
+
+export {
+  type ReviewEvidenceDelivery, type ReviewEvidenceFailureReason, type ReviewEvidenceSummary, type ReviewEvidenceState,
+  REVIEW_EVIDENCE_FAILURE_REASONS, reviewEvidenceFailureGuidance,
+} from "./workspace-review-evidence-summary"
 
 /**
  * Durable review evidence bound to one publication revision.
@@ -16,9 +25,6 @@ import { CHECK_OUTCOMES as OUTCOMES, parseWorkspaceCheckArgv } from "./workspace
  * revision.
  */
 
-export type ReviewEvidenceDelivery = "pending" | "delivered" | "failed"
-export type ReviewEvidenceState = ReviewEvidenceDelivery | "disabled"
-export type ReviewEvidenceFailureReason = PublicationFailureReason
 export type ReviewEvidenceCheckStatus = "requested" | "exported" | "queued" | "claimed" | "completed"
 export type ReviewEvidenceCheckOutcome = typeof OUTCOMES[number]
 export type ReviewEvidenceCleanup = "confirmed" | "reconciled" | "unconfirmed"
@@ -60,14 +66,6 @@ export interface ReviewEvidenceRecord {
   updatedAt: number
 }
 
-export interface ReviewEvidenceSummary {
-  state: ReviewEvidenceState
-  commit: string
-  tree: string
-  commentURL: string | null
-  reason?: ReviewEvidenceFailureReason
-}
-
 export interface ReviewEvidenceComposition {
   requestID: string
   repository: string
@@ -85,9 +83,6 @@ export interface ReviewEvidenceComposition {
 
 const STATUSES: readonly ReviewEvidenceCheckStatus[] = ["requested", "exported", "queued", "claimed", "completed"]
 const CLEANUPS: readonly ReviewEvidenceCleanup[] = ["confirmed", "reconciled", "unconfirmed"]
-const STATES: readonly ReviewEvidenceState[] = ["pending", "delivered", "failed", "disabled"]
-export const REVIEW_EVIDENCE_FAILURE_REASONS = ["permission_denied", "rate_limited", "unavailable", "invalid_reference", "unknown"] as const
-const FAILURES: readonly ReviewEvidenceFailureReason[] = REVIEW_EVIDENCE_FAILURE_REASONS
 const MAX_CHECKS = 64
 const MAX_SHOWN_CHECKS = 20
 const MAX_BODY = 12000
@@ -122,11 +117,6 @@ function boundedString(value: unknown, max: number): string {
   const text = stringField(value)
   if (text.length > max) invalid()
   return text
-}
-
-function enumValue<T extends string>(value: unknown, allowed: readonly T[]): T {
-  if (typeof value !== "string" || !(allowed as readonly string[]).includes(value)) invalid()
-  return value as T
 }
 
 function nullableEnum<T extends string>(value: unknown, allowed: readonly T[]): T | null {
@@ -304,37 +294,8 @@ export function summarizeReviewEvidence(record: ReviewEvidenceRecord): ReviewEvi
   return summary
 }
 
-const SUMMARY_KEYS = ["state", "commit", "tree", "commentURL"]
-const SUMMARY_OPTIONAL_KEYS = [...SUMMARY_KEYS, "reason"]
-
-function summaryFields(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) invalid()
-  const record = value as Record<string, unknown>
-  if (Object.keys(record).some((key) => !SUMMARY_OPTIONAL_KEYS.includes(key))) invalid()
-  for (const key of SUMMARY_KEYS) if (!Object.hasOwn(record, key)) invalid()
-  return record
-}
-
-function summaryCommentURL(record: Record<string, unknown>, state: ReviewEvidenceState): string | null {
-  if (state === "delivered") return stringField(record.commentURL, PULL_URL)
-  if (record.commentURL !== null) invalid()
-  return null
-}
-
-function summaryReason(record: Record<string, unknown>, state: ReviewEvidenceState): ReviewEvidenceFailureReason | undefined {
-  if (!Object.hasOwn(record, "reason")) return undefined
-  if (state !== "failed") invalid()
-  return enumValue(record.reason, FAILURES)
-}
-
 export function parseReviewEvidenceSummary(value: unknown): ReviewEvidenceSummary {
-  const record = summaryFields(value)
-  const state = enumValue(record.state, STATES)
-  const commit = stringField(record.commit, COMMIT)
-  const tree = stringField(record.tree, COMMIT)
-  const commentURL = summaryCommentURL(record, state)
-  const reason = summaryReason(record, state)
-  return { state, commit, tree, commentURL, ...(reason ? { reason } : {}) }
+  return readReviewEvidenceSummary(value, stringField)
 }
 
 export function classifyReviewEvidenceFailure(error: unknown): ReviewEvidenceFailureReason {
@@ -343,21 +304,6 @@ export function classifyReviewEvidenceFailure(error: unknown): ReviewEvidenceFai
     return error.code === "INVALID_PUBLICATION" ? "invalid_reference" : "unavailable"
   }
   return "unavailable"
-}
-
-export function reviewEvidenceFailureGuidance(reason: ReviewEvidenceFailureReason | null | undefined): string {
-  switch (reason) {
-    case "permission_denied":
-      return "GitHub refused the evidence comment. Use a code and publish token with Issues: Read and write or Pull requests: Read and write for this repository, then retry."
-    case "rate_limited":
-      return "GitHub rate limit reached. Wait before retrying the review evidence."
-    case "unavailable":
-      return "GitHub was unavailable or timed out. Retry the review evidence; the same comment is updated."
-    case "invalid_reference":
-      return "The pull request or evidence comment could not be verified. Check the pull request before retrying."
-    default:
-      return "Review evidence could not be delivered. Check the pull request and retry."
-  }
 }
 
 function neutralizeMention(value: string): string {

@@ -6,7 +6,7 @@
  */
 import { parseConversationKey } from "./tenancy"
 import { githubConsentActive } from "./github-consent-mode"
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 import { agentToolToken, workspaceStatusToken } from "./agent-tool-token"
 
 export interface AgentToolEnv {

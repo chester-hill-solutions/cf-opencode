@@ -5,7 +5,7 @@
  * waiting, or needs a person. The projection runs in
  * blood/backend/settlement.blood.
  */
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 import type { ConversationState } from "./conversation-state"
 
 /** Past this age a paused settlement is polled slowly; before it, every poll counts. */

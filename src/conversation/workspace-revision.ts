@@ -1,5 +1,5 @@
 import type { ConversationState, ConversationStore } from "../state"
-import { backend } from "../blood/backend"
+import { workspaceRevisionBackend as backend } from "../blood/api-workspace-revision"
 import { newTurn, turnDigest, waitingKey } from "../turns"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import { readWorkspaceRemoteHead } from "../workspace-publication"

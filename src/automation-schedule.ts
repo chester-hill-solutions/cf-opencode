@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { automationScheduleBackend as backend } from "./blood/api-automation-schedule"
 import type { DailyScheduleRule, ScheduleSearch } from "./blood/api-automation-schedule"
 
 const contract = backend.scheduleContract()

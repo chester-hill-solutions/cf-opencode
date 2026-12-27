@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { grantsBackend as backend } from "../blood/api-grants"
 import type { SlackEventEnvelope } from "../adapters/slack"
 import type { SlackTarget, Transport } from "../state"
 

@@ -1,5 +1,5 @@
 /** Machine evidence and its caller-visible projection; the projection runs in blood/backend/native_execution.blood. */
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 
 export type NativeExecutionSample =
   | { state: "pending" }

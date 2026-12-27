@@ -1,5 +1,5 @@
 import type { ContainerPort } from "../opencode"
-import { backend } from "../blood/backend"
+import { workspacePreflightRouteBackend as backend } from "../blood/api-workspace-preflight-route"
 import type { WorkspacePreflightFeedback } from "../workspace-preflight"
 import { readWorkspaceCheckBytes } from "./workspace-checks"
 

@@ -17,7 +17,7 @@ import type { SlackAccessRequester } from "./requests"
 import { previousSlackWorkspace } from "./slack-workspace-context"
 import { randomWorkspaceAccessCapability, readWorkspaceStatus, resolveWorkspaceStatus, WORKSPACE_STATUS_AGENT_PATH, workspaceStatusConnections,
   workspaceStatusProviders, type WorkspaceStatusConnection } from "../workspace-access"
-import { backend } from "../blood/backend"
+import { workspaceAccessBackend as backend } from "../blood/api-workspace-access"
 
 const ACCESS = backend.workspaceAccessConstants()
 const REQUEST = ACCESS.requestKey

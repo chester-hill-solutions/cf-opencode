@@ -4,7 +4,7 @@
  * different thread is a separate key, so this never grows into a table scan.
  */
 
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 
 interface OwnershipStorage {
   get<T>(key: string): Promise<T | undefined>

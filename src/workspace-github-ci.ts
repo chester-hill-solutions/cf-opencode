@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 
 export const WORKSPACE_GITHUB_CI_PATH = "/workspace/review/github-ci"
 export const WORKSPACE_GITHUB_CI_AUTHORITY_HEADER = "x-work-review-github-ci"

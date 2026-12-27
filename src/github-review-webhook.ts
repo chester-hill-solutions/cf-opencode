@@ -2,7 +2,7 @@
 
 import { readBoundedResponseBytes } from "./http-json"
 import { verifyGitHubReviewSignature, type GitHubReviewEvent } from "./github-review-trigger"
-import { backend } from "./blood/backend"
+import { githubReviewWebhookBackend as backend } from "./blood/api-github-review-webhook"
 
 const WEBHOOK = backend.githubReviewWebhookConstants()
 

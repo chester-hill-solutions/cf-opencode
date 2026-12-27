@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 import { parseWorkspaceDiscardRecord, WORKSPACE_UUID, type WorkspaceProfile } from "./workspace-profile"
 import type { PublicationRequest } from "./workspace-publication"
 import { mrkdwnEscape } from "./adapters/slack"

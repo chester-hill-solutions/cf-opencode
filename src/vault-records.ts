@@ -18,7 +18,7 @@
  * the conversion is the part worth testing, not the constructor that calls it.
  */
 import type { VaultKeyValueStorage } from "@chester-hill-solutions/vault/core"
-import { backend } from "./blood/backend"
+import { vaultRecordsBackend as backend } from "./blood/api-vault-records"
 import { logEvent } from "./log"
 
 const LEGACY_PREFIX = "vault:"

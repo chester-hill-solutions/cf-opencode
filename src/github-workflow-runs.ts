@@ -1,10 +1,11 @@
 import { readBoundedJsonResponse } from "./http-json"
 import { readGitHubReviewRepository, type GithubFetch } from "./github-review-source"
 import type { WorkspaceGitHubCIRun } from "./workspace-github-ci"
-import { backend } from "./blood/backend"
+import { githubWorkflowRunsBackend } from "./blood/api-github-workflow-runs"
+import { githubReviewSourceBackend } from "./blood/api-github-review-source"
 import type { GitHubWorkflowRunsRequestPlanJson } from "./blood/api-github-workflow-runs"
 
-const CONSTANTS = backend.githubWorkflowRunsConstants()
+const CONSTANTS = githubWorkflowRunsBackend.githubWorkflowRunsConstants()
 
 export class GitHubWorkflowRunsError extends Error {
   constructor(readonly code: "invalid_input" | "unavailable" | "invalid_response") {
@@ -29,7 +30,7 @@ function requestInit(plan: WorkflowRunsPlan): RequestInit {
 
 async function readJSON(plan: WorkflowRunsPlan, input: { fetcher?: GithubFetch }): Promise<unknown> {
   const response = await (input.fetcher ?? fetch)(plan.url, requestInit(plan))
-  if (!backend.githubReviewSourceResponseGate(response.status, response.headers.has("location"))) {
+  if (!githubReviewSourceBackend.githubReviewSourceResponseGate(response.status, response.headers.has("location"))) {
     void response.body?.cancel().catch(() => {})
     return fail("unavailable")
   }
@@ -42,11 +43,11 @@ async function readRuns(
   plan: WorkflowRunsPlan,
 ) {
   const repository = await readGitHubReviewRepository({ repository: plan.slug, token: input.token, fetcher: input.fetcher })
-  if (!backend.githubWorkflowRunsRepositoryGate({
+  if (!githubWorkflowRunsBackend.githubWorkflowRunsRepositoryGate({
     repository: repository.repository, repositoryID: repository.repositoryID, slug: plan.slug,
   })) return fail("invalid_response")
   const value = await readJSON(plan, input)
-  const result = backend.githubWorkflowRunsResult({
+  const result = githubWorkflowRunsBackend.githubWorkflowRunsResult({
     value, repositoryID: repository.repositoryID, slug: plan.slug, commit: input.commit,
   })
   if (!result.ok || result.value === null) return fail("invalid_response")
@@ -60,7 +61,7 @@ export async function readGitHubWorkflowRuns(input: {
 }): Promise<{ repositoryID: number; runs: WorkspaceGitHubCIRun[]; truncated: boolean }> {
   let plan: WorkflowRunsPlan
   try {
-    const planned = backend.githubWorkflowRunsRequestPlan(input)
+    const planned = githubWorkflowRunsBackend.githubWorkflowRunsRequestPlan(input)
     if (!planned.ok) return fail("invalid_input")
     plan = planned
   } catch (error) {

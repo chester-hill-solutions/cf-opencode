@@ -14,7 +14,7 @@
 import { agentCredentialConsentPath } from "../agent-credential-consent"
 import { proposeTurnExtension, type ExtensionHost } from "./turn-extension-tool"
 import { agentToolToken } from "../agent-tool-token"
-import { backend } from "../blood/backend"
+import { agentToolsBackend as backend } from "../blood/api-agent-tools"
 import { bearerAuthorized } from "../control-auth"
 import { readBoundedJsonResponse } from "../http-json"
 import {

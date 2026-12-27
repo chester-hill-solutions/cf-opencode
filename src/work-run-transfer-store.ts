@@ -1,6 +1,6 @@
 /** Durable, recipient-bound offers for transferring a completed Work run. */
 
-import { backend } from "./blood/backend"
+import { workRunTransferStoreBackend as backend } from "./blood/api-work-run-transfer-store"
 import type { TenancyDatabase } from "./tenancy"
 import type { WorkRunTransferListItem, WorkRunTransferRecord, WorkRunTransferSnapshot } from "./work-run-transfer"
 

@@ -1,7 +1,7 @@
 import type { AgentIntegration, AgentModel } from "../agent-providers"
 import type { ProviderSnapshot } from "../agent-provider-store"
 import type { ProviderCommand } from "../agent-provider-route"
-import { backend } from "../blood/backend"
+import { turnsBackend as backend } from "../blood/api-turns"
 
 type Browse = Extract<ProviderCommand, { operation: "models" | "integrations" }>
 type Metadata = { models: AgentModel[] } | { data: (Omit<AgentIntegration, "connections"> & { needsAuth?: boolean })[] }

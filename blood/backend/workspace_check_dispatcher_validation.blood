@@ -1,0 +1,555 @@
+namespace aboiteau.backend
+
+priv fn wcdp_gate_ok() -> WcdGateOut {
+    WcdGateOut { ok: true, code: "", status: 0.0 }
+}
+
+priv fn wcdp_gate_fail(code: str, status: f64) -> WcdGateOut {
+    WcdGateOut { ok: false, code: code.clone(), status }
+}
+
+priv fn wcdp_is_object(value: std.json.Value) -> bool {
+    match value {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn wcdp_text(value: std.json.Value, key: str) -> Option<str> {
+    match json_property(value, key) {
+        .Some(v) => match v {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn wcdp_number(value: std.json.Value, key: str) -> Option<f64> {
+    match json_property(value, key) {
+        .Some(v) => match v {
+            .Number { value: number } => number_as_f64(number),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn wcdp_bool_field(value: std.json.Value, key: str) -> Option<bool> {
+    match json_property(value, key) {
+        .Some(v) => match v {
+            .Bool { value: flag } => .Some(flag),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn wcdp_option_text_equal(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .None => match right { .None => true, .Some(_) => false },
+        .Some(a) => match right { .Some(b) => a == b, .None => false },
+    }
+}
+
+priv fn wcdp_parse_execution(doc: std.json.Value) -> Option<WorkspaceCheckExecutionOut> {
+    let encoded = std.json.encode<std.json.Value>(doc.clone())
+    let cursor = std.json.Cursor.new(std.bytes.of_str(encoded))
+    match parse_workspace_check_execution_cursor(cursor) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn wcdp_parse_intent(doc: std.json.Value) -> Option<CheckIntentOut> {
+    let encoded = std.json.encode<std.json.Value>(doc.clone())
+    let cursor = std.json.Cursor.new(std.bytes.of_str(encoded))
+    parse_workspace_check_intent_cursor(cursor)
+}
+
+priv fn wcdp_parse_receipt(doc: std.json.Value) -> Option<CheckLocalReceiptOut> {
+    let encoded = std.json.encode<std.json.Value>(doc.clone())
+    let cursor = std.json.Cursor.new(std.bytes.of_str(encoded))
+    parse_workspace_check_local_receipt_cursor(cursor)
+}
+
+priv fn wcdp_parse_request(doc: std.json.Value) -> Option<CheckRequestOut> {
+    let encoded = std.json.encode<std.json.Value>(doc.clone())
+    let cursor = std.json.Cursor.new(std.bytes.of_str(encoded))
+    workspace_check_request_from_cursor(cursor)
+}
+
+priv fn wcdp_parse_completion(doc: std.json.Value) -> Option<WorkspaceCheckCollectorCompletionOut> {
+    let encoded = std.json.encode<std.json.Value>(doc.clone())
+    let cursor = std.json.Cursor.new(std.bytes.of_str(encoded))
+    match parse_workspace_check_collector_completion_cursor(cursor) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn wcdp_slice_bytes(text: str, start: u64, end: u64) -> str {
+    let out: str = ""
+    let length = text.len()
+    if start >= length { return out }
+    let limit = if end < start { start } else if end > length { length } else { end }
+    let i = start
+    while i < limit {
+        out.push_scalar(text.byte(i).to_u32())
+        i += 1u64
+    }
+    out
+}
+
+priv fn wcdp_prefix(text: str, length: u64) -> str {
+    wcdp_slice_bytes(text, 0u64, length)
+}
+
+priv fn wcdp_execution_status(row: WorkspaceCheckExecutionOut) -> str {
+    if row.statusJSON == "\"queued\"" { return "queued" }
+    if row.statusJSON == "\"claimed\"" { return "claimed" }
+    "completed"
+}
+
+priv fn wcdp_unresolved_struct(row: WorkspaceCheckExecutionOut) -> bool {
+    match row.cleanupReconciledAt {
+        .Some(_) => return false,
+        .None => {}
+    }
+    if wcdp_execution_status(row) == "claimed" { return true }
+    match row.receipt {
+        .Some(receipt) => !receipt.cleanupConfirmed,
+        .None => false,
+    }
+}
+
+priv fn wcdp_cleanup_truthy(row: WorkspaceCheckExecutionOut) -> bool {
+    match row.cleanupReconciledAt {
+        .Some(value) => value != 0.0,
+        .None => false,
+    }
+}
+
+priv fn wcdp_machine_pin_struct(row: WorkspaceCheckExecutionOut, receipt: CheckLocalReceiptOut, evidence: CheckMachineExecutionOut) -> bool {
+    let row_id = match row.machineIdentitySHA256 { .Some(value) => value, .None => return false }
+    let row_platform = match row.machinePlatform { .Some(value) => value, .None => return false }
+    if row_id.len() == 0u64 || row_platform.len() == 0u64 { return false }
+    if evidence.machineIdentitySHA256 != row_id { return false }
+    receipt.platform == row_platform
+}
+
+priv fn wcdp_receipt_matches_intent_struct(receipt: CheckLocalReceiptOut, intent: CheckIntentOut) -> bool {
+    let source = match intent.source { .Some(value) => value, .None => return false }
+    if !workspace_check_same_requests(receipt.request, intent.request) { return false }
+    if workspace_repository_binding_json(receipt.binding) != workspace_repository_binding_json(intent.binding) { return false }
+    if receipt.treeOID != source.treeOID { return false }
+    receipt.sourceSHA256 == source.sourceSHA256
+}
+
+priv fn wcdp_receipt_within_attempt_struct(receipt: CheckLocalReceiptOut, row: WorkspaceCheckExecutionOut, platform: str, now: f64, timeout_ms: f64) -> bool {
+    let attempt = match row.attempt { .Some(value) => value, .None => return false }
+    if receipt.platform != platform { return false }
+    if receipt.startedAt < attempt.claimedAt - 60_000.0 { return false }
+    if receipt.finishedAt > now + 60_000.0 { return false }
+    if receipt.finishedAt - receipt.startedAt > timeout_ms + 180_000.0 { return false }
+    true
+}
+
+priv fn wcdp_receipt_outcome_allowed_struct(receipt: CheckLocalReceiptOut) -> bool {
+    if receipt.outcome != "passed" { return true }
+    receipt.freshness.before == "matched"
+}
+
+priv fn wcdp_completion_receipt_matches_struct(receipt: CheckLocalReceiptOut, intent: CheckIntentOut, row: WorkspaceCheckExecutionOut, platform: str, now: f64) -> bool {
+    if !wcdp_receipt_matches_intent_struct(receipt, intent) { return false }
+    if !wcdp_receipt_within_attempt_struct(receipt, row, platform, now, intent.request.timeoutMs) { return false }
+    wcdp_receipt_outcome_allowed_struct(receipt)
+}
+
+priv fn wcdp_project_setup_argv(argv: Vec<str>) -> bool {
+    if argv.len() == 0u64 { return false }
+    argv[0] == WORKSPACE_PROJECT_SETUP_SOURCE_MARKER
+}
+
+priv fn wcdp_matches_exported_request_value(intent_doc: std.json.Value, request_doc: std.json.Value, config_doc: std.json.Value) -> bool {
+    let intent = match wcdp_parse_intent(intent_doc) { .Some(value) => value, .None => return false }
+    let request = match wcdp_parse_request(request_doc) { .Some(value) => value, .None => return false }
+    let config_image = match wcdp_text(config_doc, "imageID") { .Some(value) => value, .None => return false }
+    let config_timeout = match wcdp_number(config_doc, "timeoutMs") { .Some(value) => value, .None => return false }
+    if intent.status != "exported" { return false }
+    if intent.source.is_none() { return false }
+    if !workspace_check_same_requests(intent.request, request) { return false }
+    if wcdp_project_setup_argv(intent.request.argv) { return false }
+    if intent.binding.bindingID != request.expectedBindingID { return false }
+    if request.imageID != config_image { return false }
+    request.timeoutMs == config_timeout
+}
+
+priv fn wcdp_check_notification_text(receipt: CheckLocalReceiptOut, cleaned_up: bool) -> str {
+    let label = match receipt.request.target {
+        .Some(target) => if target == "bound_base" { "Recorded base commit" } else { "Commit" },
+        .None => "Commit",
+    }
+    let cleanup = if cleaned_up { "confirmed" } else { "UNKNOWN" }
+    let commit = wcdp_prefix(receipt.request.commitOID, 12u64)
+    let text: str = "Check "
+    text.push(receipt.request.requestID)
+    text.push(": ")
+    text.push(receipt.outcome)
+    text.push(". ")
+    text.push(label)
+    text.push(" ")
+    text.push(commit)
+    text.push(". Cleanup ")
+    text.push(cleanup)
+    text.push(". Revision freshness after check: ")
+    text.push(receipt.freshness.after)
+    text.push(". Committed tree only. Working edits and test or configuration behavior remain unverified.")
+    text
+}
+
+priv fn wcdp_notification_message(row: WorkspaceCheckExecutionOut) -> str {
+    let receipt = match row.receipt { .Some(value) => value, .None => return "" }
+    let cleaned_up = receipt.cleanupConfirmed || wcdp_cleanup_truthy(row)
+    wcdp_check_notification_text(receipt, cleaned_up)
+}
+
+priv fn wcdp_claimed_execution(move row: WorkspaceCheckExecutionOut, move attempt: WorkspaceCheckAttemptOut) -> WorkspaceCheckExecutionOut {
+    WorkspaceCheckExecutionOut {
+        schemaVersion: row.schemaVersion,
+        requestID: row.requestID,
+        statusJSON: "\"claimed\"",
+        queuedAt: row.queuedAt,
+        target: row.target,
+        attempt: .Some(attempt),
+        receipt: row.receipt,
+        logs: row.logs,
+        completedAt: row.completedAt,
+        completionSHA256: row.completionSHA256,
+        cleanupReconciledAt: row.cleanupReconciledAt,
+        notification: row.notification,
+        machineIdentitySHA256: row.machineIdentitySHA256,
+        machinePlatform: row.machinePlatform,
+    }
+}
+
+priv fn wcdp_completed_execution(move row: WorkspaceCheckExecutionOut, move receipt: CheckLocalReceiptOut, move logs: WorkspaceCheckLogsOut,
+    completion_sha: str, completed_at: f64, next_attempt_at: f64) -> WorkspaceCheckExecutionOut {
+    let has_target = match row.target { .Some(_) => true, .None => false }
+    let note_status = if has_target { "pending" } else { "not_requested" }
+    let note_json = if has_target { "\"pending\"" } else { "\"not_requested\"" }
+    WorkspaceCheckExecutionOut {
+        schemaVersion: row.schemaVersion,
+        requestID: row.requestID,
+        statusJSON: "\"completed\"",
+        queuedAt: row.queuedAt,
+        target: row.target,
+        attempt: row.attempt,
+        receipt: .Some(receipt),
+        logs: .Some(logs),
+        completedAt: .Some(completed_at),
+        completionSHA256: .Some(completion_sha.clone()),
+        cleanupReconciledAt: row.cleanupReconciledAt,
+        notification: WorkspaceCheckNotificationOut {
+            status: note_status,
+            statusJSON: note_json,
+            attempts: row.notification.attempts,
+            nextAttemptAt: next_attempt_at,
+        },
+        machineIdentitySHA256: row.machineIdentitySHA256,
+        machinePlatform: row.machinePlatform,
+    }
+}
+
+priv fn wcdp_reconciled_execution(move row: WorkspaceCheckExecutionOut, cleanup_at: f64) -> WorkspaceCheckExecutionOut {
+    WorkspaceCheckExecutionOut {
+        schemaVersion: row.schemaVersion,
+        requestID: row.requestID,
+        statusJSON: row.statusJSON,
+        queuedAt: row.queuedAt,
+        target: row.target,
+        attempt: row.attempt,
+        receipt: row.receipt,
+        logs: row.logs,
+        completedAt: row.completedAt,
+        completionSHA256: row.completionSHA256,
+        cleanupReconciledAt: .Some(cleanup_at),
+        notification: row.notification,
+        machineIdentitySHA256: row.machineIdentitySHA256,
+        machinePlatform: row.machinePlatform,
+    }
+}
+
+priv fn wcdp_delivered_execution(move row: WorkspaceCheckExecutionOut) -> WorkspaceCheckExecutionOut {
+    WorkspaceCheckExecutionOut {
+        schemaVersion: row.schemaVersion,
+        requestID: row.requestID,
+        statusJSON: row.statusJSON,
+        queuedAt: row.queuedAt,
+        target: row.target,
+        attempt: row.attempt,
+        receipt: row.receipt,
+        logs: row.logs,
+        completedAt: row.completedAt,
+        completionSHA256: row.completionSHA256,
+        cleanupReconciledAt: row.cleanupReconciledAt,
+        notification: WorkspaceCheckNotificationOut {
+            status: "delivered",
+            statusJSON: "\"delivered\"",
+            attempts: row.notification.attempts,
+            nextAttemptAt: row.notification.nextAttemptAt,
+        },
+        machineIdentitySHA256: row.machineIdentitySHA256,
+        machinePlatform: row.machinePlatform,
+    }
+}
+
+priv fn wcdp_has_unresolved_rows(rows: Vec<std.json.Value>) -> bool {
+    for i in 0..rows.len() {
+        let row = match wcdp_parse_execution(rows[i].clone()) { .Some(value) => value, .None => continue }
+        if wcdp_execution_status(row) == "queued" { return true }
+        if wcdp_unresolved_struct(row) { return true }
+        if row.notification.status == "pending" { return true }
+    }
+    false
+}
+
+priv fn wcdp_any_unresolved_rows(rows: Vec<std.json.Value>) -> bool {
+    for i in 0..rows.len() {
+        let row = match wcdp_parse_execution(rows[i].clone()) { .Some(value) => value, .None => continue }
+        if wcdp_unresolved_struct(row) { return true }
+    }
+    false
+}
+
+priv fn wcdp_pending_indices(rows: Vec<std.json.Value>) -> Vec<i32> {
+    let selected: Vec<i32> = []
+    for i in 0..rows.len() {
+        let row = match wcdp_parse_execution(rows[i].clone()) { .Some(value) => value, .None => continue }
+        if wcdp_execution_status(row) == "queued" || wcdp_unresolved_struct(row) {
+            selected.push(i.to_i32())
+        }
+    }
+    selected
+}
+
+priv fn wcdp_attempt_find(rows: Vec<std.json.Value>, attempt_id: str) -> WcdAttemptFindOut {
+    for i in 0..rows.len() {
+        let row = match wcdp_parse_execution(rows[i].clone()) { .Some(value) => value, .None => continue }
+        match row.attempt {
+            .Some(attempt) => {
+                if attempt.attemptID == attempt_id {
+                    return WcdAttemptFindOut { found: true, index: i.to_f64(), gate: wcdp_gate_ok() }
+                }
+            },
+            .None => {}
+        }
+    }
+    WcdAttemptFindOut { found: false, index: -1.0, gate: wcdp_gate_fail("CHECK_ATTEMPT_NOT_FOUND", 404.0) }
+}
+
+priv fn wcdp_reconcile_body_valid(value: std.json.Value, id: str) -> bool {
+    match value {
+        .Object { keys, values } => {
+            if keys.len() != 4u64 { return false }
+            match wcdp_bool_field(value, "cleanupConfirmed") {
+                .Some(true) => {},
+                _ => { return false }
+            }
+            let attempt_id = match wcdp_text(value, "attemptID") { .Some(text) => text, .None => return false }
+            if attempt_id != id { return false }
+            let collector_id = match wcdp_text(value, "collectorID") { .Some(text) => text, .None => return false }
+            if !workspace_check_uuid_text(collector_id) { return false }
+            let claim_request_id = match wcdp_text(value, "claimRequestID") { .Some(text) => text, .None => return false }
+            if !workspace_check_uuid_text(claim_request_id) { return false }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn wcdp_status_text(rows: Vec<std.json.Value>) -> str {
+    if rows.len() == 0u64 { return WCDP_NO_CHECKS_TEXT.clone() }
+    let lines: Vec<str> = []
+    let times: Vec<f64> = []
+    for i in 0..rows.len() {
+        let row = match wcdp_parse_execution(rows[i].clone()) { .Some(value) => value, .None => { lines.push(""); times.push(0.0); continue } }
+        let status = wcdp_execution_status(row)
+        let label = match row.receipt {
+            .Some(receipt) => receipt.outcome,
+            .None => status,
+        }
+        let suffix = if wcdp_unresolved_struct(row) {
+            "; cleanup/attempt unresolved"
+        } else if wcdp_cleanup_truthy(row) {
+            "; absence observed, original result retained"
+        } else {
+            ""
+        }
+        let line: str = "Check "
+        line.push(row.requestID)
+        line.push(": ")
+        line.push(label)
+        line.push(suffix)
+        line.push(". Committed tree only; working edits unverified.")
+        lines.push(line)
+        times.push(row.queuedAt)
+    }
+    let order: Vec<u64> = []
+    for i in 0..lines.len() { order.push(i) }
+    let i: u64 = 1u64
+    while i < order.len() {
+        let current = order[i]
+        let current_time = times[current]
+        let j = i
+        while j > 0u64 && current_time > times[order[j - 1u64]] {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = current
+        i += 1u64
+    }
+    let text: str = ""
+    for k in 0..order.len() {
+        if k > 0u64 { text.push("\n") }
+        text.push(lines[order[k]])
+    }
+    text
+}
+
+priv fn wcdp_pending_item_value(move input: WcdPendingItemIn) -> WcdPendingItemOut {
+    let row = match wcdp_parse_execution(input.row) { .Some(value) => value, .None => {
+        return WcdPendingItemOut {
+            conversationKey: input.conversationKey,
+            requestID: "", imageID: "", queuedAt: 0.0, status: "claimed",
+            attemptID: .None, collectorID: .None, claimRequestID: .None,
+        }
+    } }
+    let intent = match wcdp_parse_intent(input.intent) { .Some(value) => value, .None => {
+        return WcdPendingItemOut {
+            conversationKey: input.conversationKey,
+            requestID: row.requestID, imageID: "", queuedAt: row.queuedAt,
+            status: if wcdp_execution_status(row) == "queued" { "queued" } else { "claimed" },
+            attemptID: .None, collectorID: .None, claimRequestID: .None,
+        }
+    } }
+    let status = if wcdp_execution_status(row) == "queued" { "queued" } else { "claimed" }
+    let attempt_id: Option<str> = .None
+    let collector_id: Option<str> = .None
+    let claim_request_id: Option<str> = .None
+    match row.attempt {
+        .Some(attempt) => {
+            attempt_id = .Some(attempt.attemptID)
+            collector_id = .Some(attempt.collectorID)
+            claim_request_id = .Some(attempt.claimRequestID)
+        },
+        .None => {}
+    }
+    WcdPendingItemOut {
+        conversationKey: input.conversationKey,
+        requestID: row.requestID,
+        imageID: intent.request.imageID,
+        queuedAt: row.queuedAt,
+        status,
+        attemptID: attempt_id,
+        collectorID: collector_id,
+        claimRequestID: claim_request_id,
+    }
+}
+
+priv fn wcdp_route_value(pathname: str, method: str) -> WcdRouteOut {
+    let path = if pathname.len() <= 26u64 { "" } else { wcdp_slice_bytes(pathname, 26u64, pathname.len()) }
+    if path == "/pending" && method == "GET" {
+        return WcdRouteOut { kind: "pending", id: "", operation: "", source: false, status: 0.0, body: "", allow: "", code: "" }
+    }
+    if path == "/claim" && method == "POST" {
+        return WcdRouteOut { kind: "claim", id: "", operation: "", source: false, status: 0.0, body: "", allow: "", code: "" }
+    }
+    let prefix = "/attempts/"
+    if path.len() <= prefix.len() { return WcdRouteOut { kind: "not_found", id: "", operation: "", source: false, status: 404.0, body: "", allow: "", code: WCDP_ROUTE_NOT_FOUND.clone() } }
+    for i in 0..prefix.len() {
+        if path.byte(i) != prefix.byte(i) {
+            return WcdRouteOut { kind: "not_found", id: "", operation: "", source: false, status: 404.0, body: "", allow: "", code: WCDP_ROUTE_NOT_FOUND.clone() }
+        }
+    }
+    let slash_at: Option<u64> = .None
+    let i = prefix.len()
+    while i < path.len() {
+        if path.byte(i) == '/' {
+            slash_at = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let slash = match slash_at { .Some(value) => value, .None => return WcdRouteOut { kind: "not_found", id: "", operation: "", source: false, status: 404.0, body: "", allow: "", code: WCDP_ROUTE_NOT_FOUND.clone() } }
+    if slash == prefix.len() { return WcdRouteOut { kind: "not_found", id: "", operation: "", source: false, status: 404.0, body: "", allow: "", code: WCDP_ROUTE_NOT_FOUND.clone() } }
+    let id = wcdp_slice_bytes(path, prefix.len(), slash)
+    for k in 0..id.len() {
+        let c = id.byte(k)
+        let allowed = (c >= 'a' && c <= 'f') || (c >= '0' && c <= '9') || c == '-'
+        if !allowed {
+            return WcdRouteOut { kind: "not_found", id: "", operation: "", source: false, status: 404.0, body: "", allow: "", code: WCDP_ROUTE_NOT_FOUND.clone() }
+        }
+    }
+    let operation = wcdp_slice_bytes(path, slash + 1u64, path.len())
+    if operation != "source" && operation != "freshness" && operation != "complete" && operation != "reconcile" {
+        return WcdRouteOut { kind: "not_found", id: "", operation: "", source: false, status: 404.0, body: "", allow: "", code: WCDP_ROUTE_NOT_FOUND.clone() }
+    }
+    if !workspace_check_uuid_text(id) {
+        return WcdRouteOut { kind: "not_found", id: "", operation: "", source: false, status: 404.0, body: "", allow: "", code: WCDP_ROUTE_NOT_FOUND.clone() }
+    }
+    if operation == "complete" || operation == "reconcile" {
+        if method != "POST" {
+            return WcdRouteOut { kind: "method", id: id.clone(), operation: operation.clone(), source: false, status: 405.0, body: WCDP_METHOD_MESSAGE.clone(), allow: "POST", code: "" }
+        }
+        return WcdRouteOut { kind: "execute", id: id.clone(), operation: operation.clone(), source: false, status: 0.0, body: "", allow: "", code: "" }
+    }
+    if method != "GET" {
+        return WcdRouteOut { kind: "method", id: id.clone(), operation: operation.clone(), source: false, status: 405.0, body: WCDP_METHOD_MESSAGE.clone(), allow: "GET", code: "" }
+    }
+    let is_source = operation == "source"
+    WcdRouteOut { kind: "execute", id: id.clone(), operation: operation.clone(), source: is_source, status: 0.0, body: "", allow: "", code: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Pure decisions
+
+pub fn workspace_check_dispatcher_check_notification_value(receipt_doc: std.json.Value, cleaned_up: bool) -> str {
+    let receipt = match wcdp_parse_receipt(receipt_doc) { .Some(value) => value, .None => return "" }
+    wcdp_check_notification_text(receipt, cleaned_up)
+}
+
+pub fn workspace_check_dispatcher_machine_usage_pin_matches_value(row_doc: std.json.Value, receipt_doc: std.json.Value) -> bool {
+    let row = match wcdp_parse_execution(row_doc) { .Some(value) => value, .None => return false }
+    let receipt = match wcdp_parse_receipt(receipt_doc) { .Some(value) => value, .None => return false }
+    let evidence = match receipt.machineExecution { .Some(value) => value, .None => return false }
+    wcdp_machine_pin_struct(row, receipt, evidence)
+}
+
+pub fn workspace_check_dispatcher_receipt_usage_sample_value(row_doc: std.json.Value) -> str {
+    let row = match wcdp_parse_execution(row_doc) { .Some(value) => value, .None => return "null" }
+    let receipt = match row.receipt { .Some(value) => value, .None => return "null" }
+    let evidence = match receipt.machineExecution { .Some(value) => value, .None => return "null" }
+    if !wcdp_machine_pin_struct(row, receipt, evidence) { return "null" }
+    if evidence.state == "not_started" { return "{\"state\":\"not_started\"}" }
+    if evidence.startedAt < receipt.startedAt - 1000.0 || evidence.stoppedAt > receipt.finishedAt + 1000.0 { return "null" }
+    let text: str = "{\"state\":\"measured\",\"startedAt\":"
+    text.push(format_number(evidence.startedAt))
+    text.push(",\"stoppedAt\":")
+    text.push(format_number(evidence.stoppedAt))
+    text.push(",\"machineIdentitySHA256\":")
+    text.push(std.json.encode<str>(evidence.machineIdentitySHA256))
+    text.push(",\"receiptSHA256\":")
+    text.push(std.json.encode<str>(evidence.receiptSHA256))
+    text.push("}")
+    text
+}
+
+pub fn workspace_check_dispatcher_unresolved_value(row_doc: std.json.Value) -> bool {
+    let row = match wcdp_parse_execution(row_doc) { .Some(value) => value, .None => return false }
+    wcdp_unresolved_struct(row)
+}
+
+pub fn workspace_check_dispatcher_matches_exported_request_value(intent_doc: std.json.Value, request_doc: std.json.Value, config_doc: std.json.Value) -> bool {
+    wcdp_matches_exported_request_value(intent_doc, request_doc, config_doc)
+}

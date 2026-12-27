@@ -2,7 +2,7 @@
  * One `lease:renew` step. Kept out of the Durable Object so the adopt, release
  * and renew decisions can be tested without a container.
  */
-import { backend } from "../blood/backend"
+import { leaseRenewalBackend as backend } from "../blood/api-lease-renewal"
 import type {
   ConversationLeaseRenewalInputJson,
   ConversationLeaseRenewalPlanJson,

@@ -90,6 +90,31 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  blood:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *bun
+      - *root-install
+      - name: Verify Blood sources, native tests and committed Wasm
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = "Darwin arm64"
+          stage=$(mktemp -d "$RUNNER_TEMP/blood.XXXXXXXX")
+          trap 'chmod -R u+w "$stage"; rm -rf "$stage"' EXIT
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-macos-arm64.tar.gz -o "$stage/blood.tar.gz"
+          echo "c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4  $stage/blood.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$stage/blood.tar.gz" -C "$stage"
+          export BLOOD_BIN="$stage/blood"
+          # LLVM code generation changes the bytes even with the same Blood release.
+          brew install llvm@23 lld@23
+          export BLOOD_CC="$(brew --prefix llvm@23)/bin/clang"
+          export BLOOD_WASM_LD="$(brew --prefix lld@23)/bin/wasm-ld"
+          "$BLOOD_CC" --version | grep -F 'clang version 23.1.8'
+          "$BLOOD_WASM_LD" --version | grep -F 'LLD 23.1.8'
+          bun --no-env-file --no-install scripts/build-blood.ts --check
+
   workers:
     runs-on: ubuntu-latest
     strategy:
@@ -596,6 +621,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - core
+      - blood
       - workers
       - linux-probes
       - ui-objectives
@@ -609,6 +635,7 @@ jobs:
         shell: bash
         run: |
           test "${{ needs.core.result }}" = success
+          test "${{ needs.blood.result }}" = success
           test "${{ needs.workers.result }}" = success
           test "${{ needs.linux-probes.result }}" = success
           test "${{ needs.ui-objectives.result }}" = success

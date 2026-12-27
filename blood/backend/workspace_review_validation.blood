@@ -1,0 +1,584 @@
+namespace aboiteau.backend
+
+priv fn wr_text(value: std.json.Value, key: str) -> Option<str> {
+    match json_get(value, key) {
+        .Some(v) => match v {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn wr_number(value: std.json.Value, key: str) -> Option<f64> {
+    match json_get(value, key) {
+        .Some(v) => match v {
+            .Number { value: number } => number_as_f64(number),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn wr_bool(value: std.json.Value, key: str) -> Option<bool> {
+    match json_get(value, key) {
+        .Some(v) => match v {
+            .Bool { value: flag } => .Some(flag),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn wr_is_object(value: std.json.Value) -> bool {
+    match value {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn wr_is_null(value: std.json.Value) -> bool {
+    match value {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn wr_is_truthy_field(value: std.json.Value, key: str) -> bool {
+    match json_get(value, key) {
+        .Some(v) => json_truthy(v),
+        .None => false,
+    }
+}
+
+priv fn wr_string_list(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match value {
+        .List { items } => {
+            let index: u64 = 0u64
+            while index < items.len() {
+                match items[index].clone() {
+                    .Str { value: text } => out.push(text),
+                    _ => {}
+                }
+                index += 1u64
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn wr_nonempty_option(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => if v.len() > 0u64 { return .Some(v.clone()) }
+        .None => {}
+    }
+    .None
+}
+
+priv fn wr_identity(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value.clone())
+}
+
+priv fn wr_binding_value_parse(value: std.json.Value) -> Option<WorkspaceRepositoryBindingOut> {
+    let encoded = std.json.encode<std.json.Value>(value.clone())
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    workspace_repository_parse_binding_cursor(root)
+}
+
+priv fn wr_receipt_value_parse(value: std.json.Value) -> Option<WorkspaceRepositoryBindingOut> {
+    let encoded = std.json.encode<std.json.Value>(value.clone())
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    workspace_repository_parse_receipt_cursor(root)
+}
+
+priv fn wr_binding_value_json(binding: WorkspaceRepositoryBindingOut) -> std.json.Value {
+    let encoded = workspace_repository_binding_json(binding)
+    try { std.json.decode<std.json.Value>(encoded)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn wr_request_parse(value: std.json.Value) -> Option<CheckRequestOut> {
+    let encoded = std.json.encode<std.json.Value>(value.clone())
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    workspace_check_request_from_cursor(root)
+}
+
+priv fn wr_is_review_path(path: str) -> bool {
+    path == WR_REVIEW_PATH || path.starts_with("/workspace/review/")
+}
+
+priv fn wr_is_checks_path(path: str) -> bool {
+    path == "/workspace/checks" || path.starts_with("/workspace/checks/")
+}
+
+// ---------------------------------------------------------------------------
+// Routes and plans
+
+pub fn workspace_review_check_path_value(path: str) -> bool {
+    wr_is_review_path(path) || wr_is_checks_path(path)
+}
+
+pub fn workspace_review_check_route_value(pathname: str) -> str {
+    if pathname == WR_GITHUB_CI_PATH { return "github_ci" }
+    if pathname == WR_RESTORE_PATH { return "restore" }
+    if wr_is_review_path(pathname) { return "review" }
+    "checks"
+}
+
+pub fn workspace_review_request_plan_value(pathname: str, method: str) -> WrRequestPlanOut {
+    let known = pathname == WR_REVIEW_PATH || pathname == WR_PATCH_PATH ||
+        pathname == WR_CHANGES_PATH || pathname == WR_SUMMARY_PATH
+    if !known {
+        return WrRequestPlanOut {
+            action: "error", status: 404.0, message: "Workspace review route not found.",
+            allow: "", cacheControl: WR_NO_STORE,
+        }
+    }
+    if method != "GET" {
+        return WrRequestPlanOut {
+            action: "method_not_allowed", status: 405.0, message: "method not allowed",
+            allow: "GET", cacheControl: WR_NO_STORE,
+        }
+    }
+    if pathname == WR_SUMMARY_PATH {
+        return WrRequestPlanOut { action: "summary", status: 0.0, message: "", allow: "", cacheControl: WR_NO_STORE }
+    }
+    if pathname == WR_PATCH_PATH || pathname == WR_CHANGES_PATH {
+        return WrRequestPlanOut { action: "revision", status: 0.0, message: "", allow: "", cacheControl: WR_NO_STORE }
+    }
+    WrRequestPlanOut { action: "public", status: 0.0, message: "", allow: "", cacheControl: WR_NO_STORE }
+}
+
+pub fn workspace_review_error_plan_value(status: f64, error: str) -> WrErrorPlanOut {
+    WrErrorPlanOut { status, error: error.clone(), cacheControl: WR_NO_STORE }
+}
+
+pub fn workspace_review_refusal_plan_value(status: f64, code: str, error: str) -> WrRefusalPlanOut {
+    WrRefusalPlanOut { status, code: code.clone(), error: error.clone(), cacheControl: WR_NO_STORE }
+}
+
+pub fn workspace_review_method_plan_value(allow: str) -> WrMethodPlanOut {
+    WrMethodPlanOut { status: 405.0, message: "method not allowed", allow: allow.clone(), cacheControl: WR_NO_STORE }
+}
+
+pub fn workspace_review_public_error_value(reason: str) -> WrErrorPlanOut {
+    if reason == "binding_changed" {
+        return workspace_review_error_plan_value(409.0, WR_BINDING_CHANGED.clone())
+    }
+    workspace_review_error_plan_value(503.0, WR_REVIEW_UNAVAILABLE.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Comparison and check/result projection
+
+pub fn workspace_review_matches_head_value(head: std.json.Value, commit: str, tree: str) -> bool {
+    if !wr_is_object(head) { return false }
+    (wr_text(head, "commit") ?? "") == commit && (wr_text(head, "tree") ?? "") == tree
+}
+
+pub fn workspace_review_comparison_value(intent: WrComparisonIntent, head: Option<WrHead>) -> str {
+    let observed = match head {
+        .Some(h) => h,
+        .None => { return "unknown" }
+    }
+    if intent.commitOID != observed.commit { return "different" }
+    let source = match intent.source {
+        .Some(s) => s,
+        .None => { return "unknown" }
+    }
+    if source.treeOID == observed.tree { "matches" } else { "different" }
+}
+
+priv fn wr_comparison_values(intent: std.json.Value, head: std.json.Value) -> str {
+    if !wr_is_object(head) { return "unknown" }
+    let commit = wr_text(intent, "commitOID") ?? ""
+    let head_commit = wr_text(head, "commit") ?? ""
+    if commit != head_commit { return "different" }
+    let source = json_get(intent, "source") ?? std.json.Value.Null
+    if !wr_is_object(source) { return "unknown" }
+    let tree = wr_text(source, "treeOID") ?? ""
+    let head_tree = wr_text(head, "tree") ?? ""
+    if tree == head_tree { "matches" } else { "different" }
+}
+
+priv fn wr_result_value(intent: std.json.Value, execution: std.json.Value) -> WrResultPlanOut {
+    if !wr_is_object(execution) {
+        return WrResultPlanOut { ok: true, error: "", result: .None }
+    }
+    let receipt = json_get(execution, "receipt") ?? std.json.Value.Null
+    if !wr_is_object(receipt) {
+        return WrResultPlanOut { ok: true, error: "", result: .None }
+    }
+    let source = json_get(intent, "source") ?? std.json.Value.Null
+    let source_ok = wr_is_object(source)
+    let receipt_request = json_get(receipt, "request") ?? std.json.Value.Null
+    let left = wr_request_parse(receipt_request)
+    let right = wr_request_parse(intent)
+    let same_request = false
+    match left {
+        .Some(l) => match right {
+            .Some(r) => same_request = workspace_check_same_requests(l, r),
+            .None => {}
+        },
+        .None => {}
+    }
+    let intent_binding = json_get(intent, "binding") ?? std.json.Value.Null
+    let receipt_binding = json_get(receipt, "binding") ?? std.json.Value.Null
+    let same_binding = wr_identity(intent_binding) == wr_identity(receipt_binding)
+    if !source_ok || !same_request || !same_binding ||
+        (wr_text(receipt, "treeOID") ?? "") != (wr_text(source, "treeOID") ?? "") ||
+        (wr_text(receipt, "sourceSHA256") ?? "") != (wr_text(source, "sourceSHA256") ?? "") {
+        return WrResultPlanOut { ok: false, error: WR_RECEIPT_ERROR.clone(), result: .None }
+    }
+    let confirmed = wr_bool(receipt, "cleanupConfirmed") ?? false
+    let cleanup: str = if confirmed {
+        "confirmed"
+    } else {
+        let reconciled_is_null = match json_get(execution, "cleanupReconciledAt") {
+            .Some(v) => wr_is_null(v),
+            .None => false,
+        }
+        if reconciled_is_null { "unconfirmed" } else { "reconciled" }
+    }
+    let exit_code: Option<f64> = match json_get(receipt, "exitCode") {
+        .Some(v) => match v {
+            .Number { value: number } => number_as_f64(number),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    WrResultPlanOut {
+        ok: true,
+        error: "",
+        result: .Some(WrResultOut {
+            outcome: wr_text(receipt, "outcome") ?? "",
+            exitCode: exit_code,
+            finishedAt: wr_number(receipt, "finishedAt") ?? 0.0,
+            provenance: wr_text(receipt, "provenance") ?? "",
+            cleanup,
+        }),
+    }
+}
+
+pub fn workspace_review_result_value(intent: std.json.Value, execution: std.json.Value) -> WrResultPlanOut {
+    wr_result_value(intent, execution)
+}
+
+pub fn workspace_review_check_value(intent: std.json.Value, head: std.json.Value, execution: std.json.Value) -> WrCheckPlanOut {
+    let has_execution = !wr_is_null(execution)
+    let execution_object = wr_is_object(execution)
+    if !wr_is_object(intent) {
+        return WrCheckPlanOut { ok: false, error: WR_EXECUTION_ERROR.clone(), check: .None }
+    }
+    if has_execution {
+        if execution_object {
+            let ex_id = wr_text(execution, "requestID") ?? ""
+            let intent_id = wr_text(intent, "requestID") ?? ""
+            let intent_status = wr_text(intent, "status") ?? ""
+            if ex_id != intent_id || intent_status != "exported" {
+                return WrCheckPlanOut { ok: false, error: WR_EXECUTION_ERROR.clone(), check: .None }
+            }
+        } else {
+            return WrCheckPlanOut { ok: false, error: WR_EXECUTION_ERROR.clone(), check: .None }
+        }
+    }
+    let result: Option<WrResultOut> = .None
+    if execution_object {
+        let plan = wr_result_value(intent, execution)
+        if !plan.ok {
+            return WrCheckPlanOut { ok: false, error: plan.error, check: .None }
+        }
+        result = plan.result
+    }
+    let source = json_get(intent, "source") ?? std.json.Value.Null
+    let tree: Option<str> = if wr_is_object(source) { wr_text(source, "treeOID") } else { .None }
+    let status: str = if execution_object {
+        match wr_text(execution, "status") {
+            .Some(v) => v,
+            .None => wr_text(intent, "status") ?? "",
+        }
+    } else {
+        wr_text(intent, "status") ?? ""
+    }
+    let argv_value = json_get(intent, "argv") ?? std.json.Value.Null
+    let argv = wr_string_list(argv_value)
+    WrCheckPlanOut {
+        ok: true,
+        error: "",
+        check: .Some(WrCheckOut {
+            requestID: wr_text(intent, "requestID") ?? "",
+            argv,
+            commit: wr_text(intent, "commitOID") ?? "",
+            tree,
+            status,
+            comparison: wr_comparison_values(intent, head),
+            result,
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Repository and selection projections
+
+pub fn workspace_review_repository_value(binding: std.json.Value) -> Option<str> {
+    let parsed = match wr_binding_value_parse(binding) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let text: str = "{\"bindingID\":"
+    text.push(std.json.encode<str>(parsed.bindingID))
+    text.push(",\"repository\":")
+    text.push(std.json.encode<str>(parsed.repository))
+    text.push(",\"baseBranch\":")
+    text.push(std.json.encode<str>(parsed.baseBranch))
+    text.push(",\"baseCommit\":")
+    match parsed.baseCommit {
+        .Some(commit) => text.push(std.json.encode<str>(commit)),
+        .None => text.push("null"),
+    }
+    text.push(",\"workingBranch\":")
+    text.push(std.json.encode<str>(parsed.workingBranch))
+    text.push(",\"status\":")
+    text.push(std.json.encode<str>(parsed.status))
+    text.push("}")
+    .Some(text)
+}
+
+pub fn workspace_review_revision_selection_value(size: f64, binding_id: Option<str>,
+    base: Option<str>, commit: Option<str>, tree: Option<str>) -> WrRevisionSelectionOut {
+    let binding_text = wr_nonempty_option(binding_id)
+    let present = match binding_text.clone() {
+        .Some(_) => true,
+        .None => false,
+    }
+    if size != 4.0 || !present {
+        return WrRevisionSelectionOut { ok: false, error: WR_MISSING_BINDING_ERROR.clone(), bindingID: "", revision: .None }
+    }
+    let revision = match parse_revision_values(base, commit, tree) {
+        .Some(v) => v,
+        .None => {
+            return WrRevisionSelectionOut {
+                ok: false, error: WR_BAD_REVISION_ERROR.clone(), bindingID: "", revision: .None,
+            }
+        }
+    }
+    WrRevisionSelectionOut {
+        ok: true, error: "", bindingID: match binding_text { .Some(v) => v, .None => "" }, revision: .Some(revision),
+    }
+}
+
+priv fn wr_selection_failure(message: str) -> WrSelectionOut {
+    WrSelectionOut {
+        ok: false, error: message.clone(), bindingID: "", revision: .None, turnID: .None,
+    }
+}
+
+priv fn wr_valid_turn_id(text: str) -> bool {
+    let count: u64 = 0u64
+    for c in text.chars() {
+        if c < 0x21u32 || c > 0x7Eu32 { return false }
+        count += 1u64
+    }
+    count >= 1u64 && count <= 128u64
+}
+
+pub fn workspace_review_summary_selection_value(turn_ids: Vec<str>, revision_size: f64,
+    binding_id: Option<str>, base: Option<str>, commit: Option<str>, tree: Option<str>) -> WrSelectionOut {
+    let turn_id: Option<str> = .None
+    if turn_ids.len() > 1u64 { return wr_selection_failure(WR_INVALID_TURN_ERROR.clone()) }
+    if turn_ids.len() == 1u64 {
+        let candidate = turn_ids[0].clone()
+        if !wr_valid_turn_id(candidate) { return wr_selection_failure(WR_INVALID_TURN_ERROR.clone()) }
+        turn_id = .Some(candidate)
+    }
+    let binding_text = wr_nonempty_option(binding_id)
+    let present = match binding_text.clone() {
+        .Some(_) => true,
+        .None => false,
+    }
+    if revision_size != 4.0 || !present {
+        return wr_selection_failure(WR_MISSING_BINDING_ERROR.clone())
+    }
+    let revision = match parse_revision_values(base, commit, tree) {
+        .Some(v) => v,
+        .None => { return wr_selection_failure(WR_BAD_REVISION_ERROR.clone()) }
+    }
+    WrSelectionOut {
+        ok: true, error: "", bindingID: match binding_text { .Some(v) => v, .None => "" },
+        revision: .Some(revision), turnID: turn_id,
+    }
+}
+
+pub fn workspace_review_selected_binding_value(present: bool, value: std.json.Value,
+    binding_id: str, base: str) -> WrBindingOut {
+    if !present { return WrBindingOut { kind: "none", binding: .Null, identity: .None } }
+    if !wr_is_object(value) { return WrBindingOut { kind: "none", binding: .Null, identity: .None } }
+    if (wr_text(value, "status") ?? "pending") != "bound" { return WrBindingOut { kind: "none", binding: .Null, identity: .None } }
+    if (wr_text(value, "bindingID") ?? "") != binding_id { return WrBindingOut { kind: "none", binding: .Null, identity: .None } }
+    if (wr_text(value, "baseCommit") ?? "") != base { return WrBindingOut { kind: "none", binding: .Null, identity: .None } }
+    let receipt = match wr_receipt_value_parse(value) {
+        .Some(v) => v,
+        .None => { return WrBindingOut { kind: "invalid", binding: .Null, identity: .None } }
+    }
+    let identity = workspace_repository_binding_json(receipt)
+    WrBindingOut {
+        kind: "binding",
+        binding: wr_binding_value_json(receipt),
+        identity: .Some(identity),
+    }
+}
+
+pub fn workspace_review_binding_value(present: bool, value: std.json.Value) -> WrBindingOut {
+    if !present { return WrBindingOut { kind: "none", binding: .Null, identity: .None } }
+    let binding = match wr_binding_value_parse(value) {
+        .Some(v) => v,
+        .None => { return WrBindingOut { kind: "invalid", binding: .Null, identity: .None } }
+    }
+    let identity = workspace_repository_binding_json(binding)
+    WrBindingOut {
+        kind: "binding",
+        binding: wr_binding_value_json(binding),
+        identity: .Some(identity),
+    }
+}
+
+pub fn workspace_review_slack_plan_value(present: bool, value: std.json.Value) -> WrSlackOut {
+    let plan = workspace_review_binding_value(present, value)
+    if plan.kind == "invalid" {
+        return WrSlackOut { kind: "invalid", binding: .Null, identity: .None, publication: false }
+    }
+    if plan.kind != "binding" {
+        return WrSlackOut { kind: "none", binding: .Null, identity: .None, publication: false }
+    }
+    let status = match json_get(plan.binding, "status") {
+        .Some(.Str { value: text }) => text,
+        _ => "",
+    }
+    let base_commit = json_get(plan.binding, "baseCommit") ?? std.json.Value.Null
+    let publication = status == "bound" && !wr_is_null(base_commit)
+    WrSlackOut { kind: "binding", binding: plan.binding, identity: plan.identity, publication }
+}
+
+pub fn workspace_review_binding_equal_value(left: WrStateBindingIn, right: WrStateBindingIn) -> WrBindingEqualOut {
+    let l = workspace_review_binding_value(left.present, left.value)
+    let r = workspace_review_binding_value(right.present, right.value)
+    if l.kind == "invalid" || r.kind == "invalid" {
+        return WrBindingEqualOut { kind: "invalid", same: false }
+    }
+    let l_none = l.kind == "none"
+    let r_none = r.kind == "none"
+    if l_none && r_none { return WrBindingEqualOut { kind: "ok", same: true } }
+    if l_none || r_none { return WrBindingEqualOut { kind: "ok", same: false } }
+    let li = match l.identity { .Some(v) => v, .None => "" }
+    let ri = match r.identity { .Some(v) => v, .None => "" }
+    WrBindingEqualOut { kind: "ok", same: li == ri }
+}
+
+pub fn workspace_review_binding_matches_value(state: WrStateBindingIn, binding: std.json.Value) -> WrBindingEqualOut {
+    let current = workspace_review_binding_value(state.present, state.value)
+    if current.kind == "invalid" { return WrBindingEqualOut { kind: "invalid", same: false } }
+    if wr_is_null(binding) {
+        return WrBindingEqualOut { kind: "ok", same: current.kind == "none" }
+    }
+    let target = match wr_binding_value_parse(binding) {
+        .Some(v) => v,
+        .None => { return WrBindingEqualOut { kind: "ok", same: false } }
+    }
+    if current.kind != "binding" { return WrBindingEqualOut { kind: "ok", same: false } }
+    let current_identity = match current.identity { .Some(v) => v, .None => "" }
+    WrBindingEqualOut {
+        kind: "ok",
+        same: current_identity == workspace_repository_binding_json(target),
+    }
+}
+
+pub fn workspace_review_raw_matches_value(state: WrStateBindingIn, binding: std.json.Value) -> bool {
+    if !state.present { return false }
+    wr_identity(state.value) == wr_identity(binding)
+}
+
+pub fn workspace_review_has_checkpoint_value(manifest: std.json.Value, key: std.json.Value) -> bool {
+    let from_manifest = false
+    match manifest {
+        .Object { .. } => {
+            from_manifest = wr_is_truthy_field(manifest, "workspace")
+        },
+        _ => {}
+    }
+    from_manifest || json_truthy(key)
+}
+
+// ---------------------------------------------------------------------------
+// Revision/summary response and error plans
+
+pub fn workspace_review_revision_copy_value(changes: bool) -> WrCopyOut {
+    if changes {
+        return WrCopyOut {
+            selection: WR_CHANGES_SELECTION.clone(), stale: WR_CHANGES_STALE.clone(),
+            limit: WR_CHANGES_LIMIT.clone(), unavailable: WR_CHANGES_UNAVAILABLE.clone(), changes: true,
+        }
+    }
+    WrCopyOut {
+        selection: WR_PATCH_SELECTION.clone(), stale: WR_PATCH_STALE.clone(),
+        limit: WR_PATCH_LIMIT.clone(), unavailable: WR_PATCH_UNAVAILABLE.clone(), changes: false,
+    }
+}
+
+pub fn workspace_review_revision_response_value(changes: bool, commit: str) -> WrResponsePlanOut {
+    if changes {
+        return WrResponsePlanOut {
+            kind: "changes", cacheControl: WR_NO_STORE.clone(), contentType: "",
+            contentDisposition: "", nosniff: "",
+        }
+    }
+    let filename = workspace_patch_filename(commit)
+    let disposition = "attachment; filename=\"${filename}\""
+    WrResponsePlanOut {
+        kind: "patch", cacheControl: WR_NO_STORE.clone(),
+        contentType: "application/octet-stream",
+        contentDisposition: disposition,
+        nosniff: "nosniff",
+    }
+}
+
+pub fn workspace_review_revision_error_value(changes: bool, reason: str) -> WrErrorPlanOut {
+    let copy = workspace_review_revision_copy_value(changes)
+    if reason == "selection" { return workspace_review_error_plan_value(400.0, copy.selection) }
+    if reason == "stale" { return workspace_review_error_plan_value(409.0, copy.stale) }
+    if reason == "limit" { return workspace_review_error_plan_value(413.0, copy.limit) }
+    workspace_review_error_plan_value(503.0, copy.unavailable)
+}
+
+pub fn workspace_review_patch_export_error_value(changes: bool, export_status: f64) -> WrErrorPlanOut {
+    let copy = workspace_review_revision_copy_value(changes)
+    if export_status == 409.0 { workspace_review_error_plan_value(409.0, copy.stale) }
+    else { workspace_review_error_plan_value(413.0, copy.limit) }
+}
+
+pub fn workspace_review_summary_error_value(reason: str) -> WrErrorPlanOut {
+    if reason == "selection" { return workspace_review_error_plan_value(400.0, WR_SUMMARY_SELECTION.clone()) }
+    if reason == "stale" { return workspace_review_error_plan_value(409.0, WR_SUMMARY_STALE.clone()) }
+    if reason == "turn_unavailable" { return workspace_review_error_plan_value(404.0, WR_SUMMARY_TURN_UNAVAILABLE.clone()) }
+    workspace_review_error_plan_value(503.0, WR_SUMMARY_UNAVAILABLE.clone())
+}
+
+pub fn workspace_review_summary_response_value(commit: str) -> WrSummaryResponseOut {
+    let filename = workspace_review_summary_filename_value(commit)
+    if !filename.ok {
+        return WrSummaryResponseOut {
+            ok: false, error: filename.error, cacheControl: "", contentType: "",
+            contentDisposition: "", nosniff: "",
+        }
+    }
+    let disposition = "attachment; filename=\"${filename.text}\""
+    WrSummaryResponseOut {
+        ok: true, error: "", cacheControl: "private, no-store",
+        contentType: "text/plain; charset=utf-8",
+        contentDisposition: disposition,
+        nosniff: "nosniff",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Summary order decision

@@ -13,7 +13,7 @@
  * here, not an arbitrary key string at a call site. Provider credentials stay
  * unreadable by name until there is a use path that does not return the value.
  */
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 import { GITHUB_TOKEN_KEY } from "./vault"
 
 /** Slack OAuth client secret; the only Slack credential readable by name. */

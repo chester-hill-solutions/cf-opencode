@@ -25,7 +25,7 @@ import { WorkspaceGitHubCI } from "./workspace-github-ci"
 import type { SettingsHandle } from "../vault"
 import { WORKSPACE_PATCH_MAX_BYTES, type WorkspacePatchRevision } from "../workspace-patch"
 import { parseWorkspaceReviewChanges, WORKSPACE_CHANGE_BYTES, WORKSPACE_REVIEW_CHANGES_PATH, type WorkspaceReviewChanges } from "../workspace-review-changes"
-import { backend } from "../blood/backend"
+import { workspaceChecksBackend as backend } from "../blood/api-workspace-checks"
 const CONSTANTS = backend.workspaceChecksConstants()
 const ROW_PREFIX = CONSTANTS.rowPrefix
 const OWNER_PREFIX = CONSTANTS.ownerPrefix

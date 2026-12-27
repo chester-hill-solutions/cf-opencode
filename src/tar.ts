@@ -5,7 +5,7 @@
  * bucket is ever compromised. `tar` will happily write `../../etc/passwd` or an
  * absolute path, so every archive is listed and checked before extraction.
  */
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
 /** True when no member can escape the extraction root. */
 export function safeArchiveMembers(list: string): boolean {

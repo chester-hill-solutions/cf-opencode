@@ -1,0 +1,264 @@
+namespace aboiteau.backend
+
+pub fn sa_stop_gate(input: SaStopGateIn) -> SaStopGateOut {
+    let result = input.result
+    let post = sa_truthy(result, "stopRequested") && match sa_text(result, "turnID") { .Some(id) => id.len() > 0, .None => false }
+    if post {
+        return SaStopGateOut { action: "post", message: "" }
+    }
+    let doc = std.json.object()
+    doc.push("result", result)
+    if input.followUp.len() > 0 { doc.push("followUp", .Str { value: input.followUp.clone() }) } else { doc.push("followUp", .Null) }
+    let message = delivery_stop_message_value(doc.finish()) ?? ""
+    SaStopGateOut { action: "message", message }
+}
+
+pub fn sa_stop_post_body(input: SaStopPostBodyIn) -> str {
+    let out = std.json.object()
+    out.push("text", .Str { value: input.text.clone() })
+    out.push("blocks", input.blocks)
+    out.push("channel", .Str { value: input.channel.clone() })
+    if input.hasReplyTs { out.push("thread_ts", .Str { value: input.replyTs.clone() }) }
+    out.push("unfurl_links", .Bool { value: false })
+    out.push("unfurl_media", .Bool { value: false })
+    sa_encode_value(out.finish())
+}
+
+pub fn sa_stop_store_notice(input: SaStopStoreIn) -> str {
+    let ts_value = input.ts
+    let valid_ts = match ts_value {
+        .Str { value } => value.len() > 0,
+        _ => false,
+    }
+    if !valid_ts {
+        let out = std.json.object()
+        out.push("record", .Bool { value: false })
+        out.push("value", .Null)
+        return sa_encode_value(out.finish())
+    }
+    let ts = match ts_value { .Str { value } => value.clone(), _ => "" }
+    let value = std.json.object()
+    value.push("channel", .Str { value: input.channel.clone() })
+    if input.hasReplyTs { value.push("replyTs", .Str { value: input.replyTs.clone() }) }
+    value.push("messageTs", .Str { value: ts.clone() })
+    let out = std.json.object()
+    out.push("record", .Bool { value: true })
+    out.push("value", value.finish())
+    sa_encode_value(out.finish())
+}
+
+pub fn sa_stop_notice_gate(input: SaStopNoticeGateIn) -> SaStopNoticeGateOut {
+    let turn = input.turn
+    if !turn.is_object() {
+        return SaStopNoticeGateOut { update: false, channel: "", messageTs: "" }
+    }
+    let notice = sa_field(turn, "slackStopNotice") ?? .Null
+    if !json_truthy(notice) {
+        return SaStopNoticeGateOut { update: false, channel: "", messageTs: "" }
+    }
+    let state = sa_text(turn, "state") ?? ""
+    if !is_terminal_turn(state) {
+        return SaStopNoticeGateOut { update: false, channel: "", messageTs: "" }
+    }
+    let channel = sa_text(notice, "channel") ?? ""
+    let message_ts = sa_text(notice, "messageTs") ?? ""
+    SaStopNoticeGateOut { update: true, channel, messageTs: message_ts }
+}
+
+pub fn sa_stop_update_body(input: SaStopUpdateBodyIn) -> str {
+    let out = std.json.object()
+    out.push("channel", .Str { value: input.channel.clone() })
+    out.push("ts", .Str { value: input.messageTs.clone() })
+    out.push("text", .Str { value: input.text.clone() })
+    out.push("blocks", input.blocks)
+    sa_encode_value(out.finish())
+}
+
+pub fn sa_delivery_refresh(input: SaDeliveryRefreshIn) -> bool {
+    input.eventType == "settled" && input.hasTurnID && input.hasToken
+}
+
+pub fn sa_delivery_action(input: SaDeliveryActionIn) -> SaDeliveryActionOut {
+    if !input.hasSlack || !input.hasToken {
+        return SaDeliveryActionOut { action: "none" }
+    }
+    if input.eventType == "assistant" { return SaDeliveryActionOut { action: "assistant" } }
+    if input.eventType == "permission" { return SaDeliveryActionOut { action: "permission" } }
+    if input.eventType == "error" { return SaDeliveryActionOut { action: "error" } }
+    SaDeliveryActionOut { action: "none" }
+}
+
+pub fn sa_post_chunked(input: SaPostChunkedIn) -> str {
+    let calls = std.json.object()
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if input.hasBlocks {
+        let body = std.json.object()
+        body.push("channel", .Str { value: input.channel.clone() })
+        if input.hasThreadTs { body.push("thread_ts", .Str { value: input.threadTs.clone() }) }
+        body.push("text", .Str { value: input.text.clone() })
+        body.push("blocks", input.blocks)
+        body.push("unfurl_links", .Bool { value: false })
+        body.push("unfurl_media", .Bool { value: false })
+        let call = std.json.object()
+        call.push("method", .Str { value: "chat.postMessage" })
+        call.push("body", body.finish())
+        items.push(call.finish())
+    } else {
+        let chunks = chunk_text_units(std.utf16.utf8_to_utf16(input.text), 3900)
+        for i in 0..chunks.len() {
+            let body = std.json.object()
+            body.push("channel", .Str { value: input.channel.clone() })
+            body.push("text", .Str { value: chunks[i].clone() })
+            if input.threadTs.len() > 0 { body.push("thread_ts", .Str { value: input.threadTs.clone() }) }
+            let call = std.json.object()
+            call.push("method", .Str { value: "chat.postMessage" })
+            call.push("body", body.finish())
+            items.push(call.finish())
+        }
+    }
+    calls.push("calls", .List { items })
+    sa_encode_value(calls.finish())
+}
+
+pub fn sa_final_reply(input: SaFinalReplyIn) -> SaFinalReplyOut {
+    if !input.hasToken {
+        return SaFinalReplyOut { ok: false, error: SA_FINAL_REPLY_UNAVAILABLE.clone(), body: "", responseLimit: 0.0 }
+    }
+    let body = std.json.object()
+    body.push("channel", .Str { value: input.channel.clone() })
+    if input.replyTs.len() > 0 { body.push("thread_ts", .Str { value: input.replyTs.clone() }) }
+    if input.format == "markdown" {
+        body.push("markdown_text", .Str { value: input.text.clone() })
+        body.push("link_names", .Bool { value: false })
+    } else {
+        body.push("text", .Str { value: input.text.clone() })
+        body.push("parse", .Str { value: "none" })
+    }
+    body.push("unfurl_links", .Bool { value: false })
+    body.push("unfurl_media", .Bool { value: false })
+    let limit: f64 = if input.format == "markdown" { 262144.0 } else { 32768.0 }
+    SaFinalReplyOut { ok: true, error: "", body: sa_encode_value(body.finish()), responseLimit: limit }
+}
+
+pub fn sa_final_reply_ack(input: SaFinalReplyAckIn) -> SaFinalReplyAckOut {
+    let ok = match sa_field(input.body, "ok") {
+        .Some(.Bool { value }) => value == true,
+        _ => false,
+    }
+    if ok { return SaFinalReplyAckOut { ok: true, error: "" } }
+    SaFinalReplyAckOut { ok: false, error: SA_FINAL_REPLY_UNACKNOWLEDGED.clone() }
+}
+
+priv fn sa_button(label: str, style: Option<str>, action_id: str, key: str, request_id_value: std.json.Value, has_request_id: bool, channel: str) -> std.json.Value {
+    let button = std.json.object()
+    button.push("type", .Str { value: "button" })
+    let text = std.json.object()
+    text.push("type", .Str { value: "plain_text" })
+    text.push("text", .Str { value: label.clone() })
+    button.push("text", text.finish())
+    match style {
+        .Some(value) => button.push("style", .Str { value: value.clone() }),
+        .None => {}
+    }
+    button.push("action_id", .Str { value: action_id.clone() })
+    let value_builder = std.json.object()
+    value_builder.push("key", .Str { value: key.clone() })
+    if has_request_id { value_builder.push("requestID", request_id_value) }
+    value_builder.push("channel", .Str { value: channel.clone() })
+    button.push("value", .Str { value: sa_encode_value(value_builder.finish()) })
+    button.finish()
+}
+
+pub fn sa_permission_post(input: SaPermissionPostIn) -> str {
+    let event = input.event.clone()
+    let action_is_inspection = sa_text(event, "action") == .Some(SA_REPOSITORY_INSPECTION.clone())
+    let action_display = match sa_field(event, "action") {
+        .Some(.Null) => "unknown action",
+        .None => "unknown action",
+        .Some(value) => match value {
+            .Str { value: text } => text.clone(),
+            _ => sa_js_template_field(event, "action"),
+        },
+    }
+    let resources = ""
+    match sa_field(event, "resources") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                if i > 0 { resources.push("\n") }
+                let resource = match items[i] {
+                    .Str { value } => value.clone(),
+                    .Null => "null",
+                    .Bool { value } => sa_bool_json(value),
+                    .Number { value } => match number_as_f64(value) {
+                        .Some(n) => js_number_to_string(n),
+                        .None => "NaN",
+                    },
+                    _ => "[object Object]",
+                }
+                resources.push("• `")
+                resources.push(mrkdwn_escape(resource))
+                resources.push("`")
+            }
+        },
+        _ => {}
+    }
+    let request_id_value = sa_field(event, "requestID") ?? .Null
+    let has_request_id = match sa_field(event, "requestID") { .Some(_) => true, .None => false }
+    let turn_id_truthy = sa_truthy(event, "turnID")
+    let elements: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    elements.push(sa_button("Approve once", .Some("primary"), "oc_perm_once", input.key, request_id_value, has_request_id, input.channel))
+    if !action_is_inspection {
+        elements.push(sa_button("Always allow", .None, "oc_perm_always", input.key, request_id_value, has_request_id, input.channel))
+    }
+    if action_is_inspection && turn_id_truthy {
+        elements.push(sa_button("Allow repository inspection", .None, "oc_perm_inspect", input.key, request_id_value, has_request_id, input.channel))
+    }
+    if sa_text(event, "action") == .Some("shell") && turn_id_truthy {
+        elements.push(sa_button("Use repository tools", .None, "oc_perm_tools", input.key, request_id_value, has_request_id, input.channel))
+    }
+    elements.push(sa_button("Deny", .Some("danger"), "oc_perm_reject", input.key, request_id_value, has_request_id, input.channel))
+    let blocks = std.json.object()
+    blocks.push("type", .Str { value: "section" })
+    let section_text = std.json.object()
+    section_text.push("type", .Str { value: "mrkdwn" })
+    let resource_text = if resources.len() > 0 { resources } else { "• _(no resources)_" }
+    section_text.push("text", .Str { value: "🔐 *Approval needed* — `${mrkdwn_escape(action_display)}`\n${resource_text}" })
+    blocks.push("text", section_text.finish())
+    let actions = std.json.object()
+    actions.push("type", .Str { value: "actions" })
+    actions.push("elements", .List { items: elements })
+    let block_list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    block_list.push(blocks.finish())
+    block_list.push(actions.finish())
+    let body = std.json.object()
+    body.push("channel", .Str { value: input.channel.clone() })
+    if input.replyTs.len() > 0 { body.push("thread_ts", .Str { value: input.replyTs.clone() }) }
+    body.push("text", .Str { value: "🔐 Approval needed — ${action_display}" })
+    body.push("blocks", .List { items: block_list })
+    sa_encode_value(body.finish())
+}
+
+pub fn sa_api_retry(input: SaApiRetryIn) -> SaApiRetryOut {
+    if input.status != 429.0 {
+        return SaApiRetryOut { action: "parse", delayMs: 0.0, error: "" }
+    }
+    if input.attempt >= 2.0 {
+        return SaApiRetryOut { action: "error", delayMs: 0.0, error: "${input.method}: rate_limited" }
+    }
+    let seconds = retry_after_seconds(input.retryAfter, 30.0)
+    SaApiRetryOut { action: "retry", delayMs: seconds * 1000.0, error: "" }
+}
+
+pub fn sa_api_result(input: SaApiResultIn) -> SaApiResultOut {
+    if input.ok { return SaApiResultOut { ok: true, error: "" } }
+    let detail = if input.hasError { input.error.clone() } else { "unknown_error" }
+    SaApiResultOut { ok: false, error: "${input.method.clone()}: ${detail}" }
+}
+
+pub fn sa_control_event_id(input: SaControlEventIdIn) -> str {
+    if input.hasEventID { return input.eventID.clone() }
+    "slack:${input.channel.clone()}:${input.ts.clone()}"
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers

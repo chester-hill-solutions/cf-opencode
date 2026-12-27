@@ -1,0 +1,683 @@
+namespace aboiteau.backend
+
+pub fn workspace_check_dispatcher_check_notification_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdNotificationIn = try { std.json.decode_bytes<WcdNotificationIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(workspace_check_dispatcher_check_notification_value(parsed.receipt, parsed.cleanedUp)), mut out)
+}
+
+pub fn workspace_check_dispatcher_machine_usage_pin_matches_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdPinRowIn = try { std.json.decode_bytes<WcdPinRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_check_dispatcher_machine_usage_pin_matches_value(parsed.row, parsed.receipt) { 1 } else { 0 }
+}
+
+pub fn workspace_check_dispatcher_receipt_usage_sample_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdRowIn = try { std.json.decode_bytes<WcdRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_check_dispatcher_receipt_usage_sample_value(parsed.row), mut out)
+}
+
+pub fn workspace_check_dispatcher_unresolved_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdRowIn = try { std.json.decode_bytes<WcdRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_check_dispatcher_unresolved_value(parsed.row) { 1 } else { 0 }
+}
+
+pub fn workspace_check_dispatcher_matches_exported_request_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdExportMatchIn = try { std.json.decode_bytes<WcdExportMatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_check_dispatcher_matches_exported_request_value(parsed.intent, parsed.request, parsed.config) { 1 } else { 0 }
+}
+
+pub fn workspace_check_dispatcher_verify_prior_execution_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdVerifyPriorIn = try { std.json.decode_bytes<WcdVerifyPriorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_verify_prior_execution_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_receipt_matches_intent_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdReceiptIntentIn = try { std.json.decode_bytes<WcdReceiptIntentIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_check_dispatcher_receipt_matches_intent_value(parsed) { 1 } else { 0 }
+}
+
+pub fn workspace_check_dispatcher_receipt_within_attempt_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdReceiptAttemptIn = try { std.json.decode_bytes<WcdReceiptAttemptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_check_dispatcher_receipt_within_attempt_value(parsed) { 1 } else { 0 }
+}
+
+pub fn workspace_check_dispatcher_receipt_outcome_allowed_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdReceiptIn = try { std.json.decode_bytes<WcdReceiptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_check_dispatcher_receipt_outcome_allowed_value(parsed.receipt) { 1 } else { 0 }
+}
+
+pub fn workspace_check_dispatcher_completion_receipt_matches_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdCompletionReceiptIn = try { std.json.decode_bytes<WcdCompletionReceiptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_check_dispatcher_completion_receipt_matches_value(parsed) { 1 } else { 0 }
+}
+
+pub fn workspace_check_dispatcher_request_id_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdHashIn = try { std.json.decode_bytes<WcdHashIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(workspace_check_dispatcher_request_id_value(parsed.hash)), mut out)
+}
+
+pub fn workspace_check_dispatcher_reconcile_body_valid_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdReconcileBodyIn = try { std.json.decode_bytes<WcdReconcileBodyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_check_dispatcher_reconcile_body_valid_value(parsed) { 1 } else { 0 }
+}
+
+pub fn workspace_check_dispatcher_has_unresolved_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdRowsIn = try { std.json.decode_bytes<WcdRowsIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if wcdp_has_unresolved_rows(parsed.rows) { 1 } else { 0 }
+}
+
+pub fn workspace_check_dispatcher_status_text_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdRowsIn = try { std.json.decode_bytes<WcdRowsIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(wcdp_status_text(parsed.rows)), mut out)
+}
+
+pub fn workspace_check_dispatcher_pending_indices_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdRowsIn = try { std.json.decode_bytes<WcdRowsIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdIndicesOut>(WcdIndicesOut { indices: wcdp_pending_indices(parsed.rows) }), mut out)
+}
+
+pub fn workspace_check_dispatcher_pending_item_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdPendingItemIn = try { std.json.decode_bytes<WcdPendingItemIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdPendingItemOut>(wcdp_pending_item_value(move parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_exported_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdExportMatchIn = try { std.json.decode_bytes<WcdExportMatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_exported_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_turn_binding_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdRowIn = try { std.json.decode_bytes<WcdRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdBindingPlanOut>(workspace_check_dispatcher_turn_binding_plan_value(parsed.row)), mut out)
+}
+
+pub fn workspace_check_dispatcher_turn_allowed_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdTurnAllowedIn = try { std.json.decode_bytes<WcdTurnAllowedIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_turn_allowed_gate_value(parsed.intent, parsed.allowed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_claim_intent_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdIntentGateIn = try { std.json.decode_bytes<WcdIntentGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_claim_intent_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_exported_intent_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdIntentGateIn = try { std.json.decode_bytes<WcdIntentGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_exported_intent_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_source_present_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdPresentIn = try { std.json.decode_bytes<WcdPresentIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_source_present_gate_value(parsed.present)), mut out)
+}
+
+pub fn workspace_check_dispatcher_claim_recoverable_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdCodeIn = try { std.json.decode_bytes<WcdCodeIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_check_dispatcher_claim_recoverable_value(parsed.code) { 1 } else { 0 }
+}
+
+pub fn workspace_check_dispatcher_queue_event_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdQueueEventIn = try { std.json.decode_bytes<WcdQueueEventIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_queue_event_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_queue_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdQueueReplyIn = try { std.json.decode_bytes<WcdQueueReplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(workspace_check_dispatcher_queue_reply_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_queue_source_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdQueueSourceIn = try { std.json.decode_bytes<WcdQueueSourceIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdQueueSourceOut>(workspace_check_dispatcher_queue_source_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_export_result_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdExportResultIn = try { std.json.decode_bytes<WcdExportResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_export_result_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_collector_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdCollectorGateIn = try { std.json.decode_bytes<WcdCollectorGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_collector_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_collector_image_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdImageGateIn = try { std.json.decode_bytes<WcdImageGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_collector_image_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_attempt_unresolved_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdRowsIn = try { std.json.decode_bytes<WcdRowsIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_attempt_unresolved_gate_value(parsed.rows)), mut out)
+}
+
+pub fn workspace_check_dispatcher_claim_prior_index_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdPriorIn = try { std.json.decode_bytes<WcdPriorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdIndexOut>(WcdIndexOut { index: workspace_check_dispatcher_claim_prior_index_value(parsed.rows, parsed.collectorID, parsed.claimRequestID) }), mut out)
+}
+
+pub fn workspace_check_dispatcher_queued_order_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdRowsIn = try { std.json.decode_bytes<WcdRowsIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdRequestIDsOut>(WcdRequestIDsOut { requestIDs: workspace_check_dispatcher_queued_order_value(parsed.rows) }), mut out)
+}
+
+pub fn workspace_check_dispatcher_candidate_matches_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdCandidateIn = try { std.json.decode_bytes<WcdCandidateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_check_dispatcher_candidate_matches_value(parsed) { 1 } else { 0 }
+}
+
+pub fn workspace_check_dispatcher_attempt_find_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdAttemptLookupIn = try { std.json.decode_bytes<WcdAttemptLookupIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdAttemptFindOut>(workspace_check_dispatcher_attempt_find_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_attempt_collector_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdAttemptCollectorIn = try { std.json.decode_bytes<WcdAttemptCollectorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_attempt_collector_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_claimed_row_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdClaimedRowIn = try { std.json.decode_bytes<WcdClaimedRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_check_dispatcher_claimed_row_value(parsed), mut out)
+}
+
+pub fn workspace_check_dispatcher_completion_attempt_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdCompletionAttemptIn = try { std.json.decode_bytes<WcdCompletionAttemptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_completion_attempt_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_completion_state_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdCompletionStateIn = try { std.json.decode_bytes<WcdCompletionStateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdCompletionStateOut>(workspace_check_dispatcher_completion_state_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_receipt_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdReceiptGateIn = try { std.json.decode_bytes<WcdReceiptGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_receipt_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_machine_evidence_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdMachineEvidenceIn = try { std.json.decode_bytes<WcdMachineEvidenceIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_machine_evidence_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_log_length_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdLogBytesIn = try { std.json.decode_bytes<WcdLogBytesIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_log_length_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_log_digest_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdLogDigestIn = try { std.json.decode_bytes<WcdLogDigestIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_log_digest_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_log_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdLogKeyIn = try { std.json.decode_bytes<WcdLogKeyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(workspace_check_dispatcher_log_key_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_existing_log_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdExistingLogIn = try { std.json.decode_bytes<WcdExistingLogIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_existing_log_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_existing_log_digest_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdDigestGateIn = try { std.json.decode_bytes<WcdDigestGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_existing_log_digest_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_encryption_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdKeyPresentIn = try { std.json.decode_bytes<WcdKeyPresentIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_encryption_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_completed_row_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdCompletedRowIn = try { std.json.decode_bytes<WcdCompletedRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_check_dispatcher_completed_row_value(parsed), mut out)
+}
+
+pub fn workspace_check_dispatcher_reconciled_row_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdReconciledRowIn = try { std.json.decode_bytes<WcdReconciledRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_check_dispatcher_reconciled_row_value(parsed), mut out)
+}
+
+pub fn workspace_check_dispatcher_notify_next_attempt_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdNotifyAttemptIn = try { std.json.decode_bytes<WcdNotifyAttemptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdNotifyAttemptOut>(workspace_check_dispatcher_notify_next_attempt_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_notify_row_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdRowIn = try { std.json.decode_bytes<WcdRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdNotifyRowOut>(workspace_check_dispatcher_notify_row_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_notify_later_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdNotifyLaterIn = try { std.json.decode_bytes<WcdNotifyLaterIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_check_dispatcher_notify_later_value(parsed) { 1 } else { 0 }
+}
+
+pub fn workspace_check_dispatcher_notify_message_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdRowIn = try { std.json.decode_bytes<WcdRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdNotifyMessageOut>(workspace_check_dispatcher_notify_message_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_notify_delivery_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdNotifyDeliveryIn = try { std.json.decode_bytes<WcdNotifyDeliveryIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdNotifyDeliveryOut>(workspace_check_dispatcher_notify_delivery_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_notify_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdNotifyResultIn = try { std.json.decode_bytes<WcdNotifyResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdNotifyResultOut>(workspace_check_dispatcher_notify_result_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdRouteIn = try { std.json.decode_bytes<WcdRouteIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdRouteOut>(workspace_check_dispatcher_route_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_route_not_found_reply_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<WcdReplyOut>(workspace_check_dispatcher_route_not_found_reply_value()), mut out)
+}
+
+pub fn workspace_check_dispatcher_collector_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdCollectorErrorIn = try { std.json.decode_bytes<WcdCollectorErrorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdReplyOut>(workspace_check_dispatcher_collector_error_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_completed_status_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdBoolRowIn = try { std.json.decode_bytes<WcdBoolRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_check_dispatcher_completed_status_value(parsed) { 1 } else { 0 }
+}
+
+pub fn workspace_check_dispatcher_machine_pinned_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdRowIn = try { std.json.decode_bytes<WcdRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_check_dispatcher_machine_pinned_value(parsed) { 1 } else { 0 }
+}
+
+pub fn workspace_check_dispatcher_reconcile_attempt_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdReconcileAttemptIn = try { std.json.decode_bytes<WcdReconcileAttemptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdGateOut>(workspace_check_dispatcher_reconcile_attempt_gate_value(parsed)), mut out)
+}
+
+pub fn workspace_check_dispatcher_reconcile_state_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcdRowIn = try { std.json.decode_bytes<WcdRowIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcdReconcileStateOut>(workspace_check_dispatcher_reconcile_state_plan_value(parsed.row)), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Additional input struct for prior index lookup
+
+@derive(std.Json)
+pub struct WcdPriorIn {
+    rows: Vec<std.json.Value> = []
+    collectorID: str = ""
+    claimRequestID: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// @export wrappers
+
+@export("workspace_check_dispatcher_check_notification")
+pub fn wasm_workspace_check_dispatcher_check_notification(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_check_notification_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_machine_usage_pin_matches")
+pub fn wasm_workspace_check_dispatcher_machine_usage_pin_matches(input: [u8]) -> i32 {
+    workspace_check_dispatcher_machine_usage_pin_matches_abi(input)
+}
+
+@export("workspace_check_dispatcher_receipt_usage_sample")
+pub fn wasm_workspace_check_dispatcher_receipt_usage_sample(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_receipt_usage_sample_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_unresolved")
+pub fn wasm_workspace_check_dispatcher_unresolved(input: [u8]) -> i32 {
+    workspace_check_dispatcher_unresolved_abi(input)
+}
+
+@export("workspace_check_dispatcher_matches_exported_request")
+pub fn wasm_workspace_check_dispatcher_matches_exported_request(input: [u8]) -> i32 {
+    workspace_check_dispatcher_matches_exported_request_abi(input)
+}
+
+@export("workspace_check_dispatcher_verify_prior_execution")
+pub fn wasm_workspace_check_dispatcher_verify_prior_execution(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_verify_prior_execution_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_receipt_matches_intent")
+pub fn wasm_workspace_check_dispatcher_receipt_matches_intent(input: [u8]) -> i32 {
+    workspace_check_dispatcher_receipt_matches_intent_abi(input)
+}
+
+@export("workspace_check_dispatcher_receipt_within_attempt")
+pub fn wasm_workspace_check_dispatcher_receipt_within_attempt(input: [u8]) -> i32 {
+    workspace_check_dispatcher_receipt_within_attempt_abi(input)
+}
+
+@export("workspace_check_dispatcher_receipt_outcome_allowed")
+pub fn wasm_workspace_check_dispatcher_receipt_outcome_allowed(input: [u8]) -> i32 {
+    workspace_check_dispatcher_receipt_outcome_allowed_abi(input)
+}
+
+@export("workspace_check_dispatcher_completion_receipt_matches")
+pub fn wasm_workspace_check_dispatcher_completion_receipt_matches(input: [u8]) -> i32 {
+    workspace_check_dispatcher_completion_receipt_matches_abi(input)
+}
+
+@export("workspace_check_dispatcher_request_id")
+pub fn wasm_workspace_check_dispatcher_request_id(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_request_id_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_reconcile_body_valid")
+pub fn wasm_workspace_check_dispatcher_reconcile_body_valid(input: [u8]) -> i32 {
+    workspace_check_dispatcher_reconcile_body_valid_abi(input)
+}
+
+@export("workspace_check_dispatcher_has_unresolved")
+pub fn wasm_workspace_check_dispatcher_has_unresolved(input: [u8]) -> i32 {
+    workspace_check_dispatcher_has_unresolved_abi(input)
+}
+
+@export("workspace_check_dispatcher_status_text")
+pub fn wasm_workspace_check_dispatcher_status_text(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_status_text_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_pending_indices")
+pub fn wasm_workspace_check_dispatcher_pending_indices(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_pending_indices_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_pending_item")
+pub fn wasm_workspace_check_dispatcher_pending_item(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_pending_item_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_exported_gate")
+pub fn wasm_workspace_check_dispatcher_exported_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_exported_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_turn_binding_plan")
+pub fn wasm_workspace_check_dispatcher_turn_binding_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_turn_binding_plan_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_turn_allowed_gate")
+pub fn wasm_workspace_check_dispatcher_turn_allowed_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_turn_allowed_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_claim_intent_gate")
+pub fn wasm_workspace_check_dispatcher_claim_intent_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_claim_intent_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_exported_intent_gate")
+pub fn wasm_workspace_check_dispatcher_exported_intent_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_exported_intent_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_source_present_gate")
+pub fn wasm_workspace_check_dispatcher_source_present_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_source_present_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_claim_recoverable")
+pub fn wasm_workspace_check_dispatcher_claim_recoverable(input: [u8]) -> i32 {
+    workspace_check_dispatcher_claim_recoverable_abi(input)
+}
+
+@export("workspace_check_dispatcher_queue_event_gate")
+pub fn wasm_workspace_check_dispatcher_queue_event_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_queue_event_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_queue_reply")
+pub fn wasm_workspace_check_dispatcher_queue_reply(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_queue_reply_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_queue_source_plan")
+pub fn wasm_workspace_check_dispatcher_queue_source_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_queue_source_plan_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_export_result_gate")
+pub fn wasm_workspace_check_dispatcher_export_result_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_export_result_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_collector_gate")
+pub fn wasm_workspace_check_dispatcher_collector_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_collector_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_collector_image_gate")
+pub fn wasm_workspace_check_dispatcher_collector_image_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_collector_image_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_attempt_unresolved_gate")
+pub fn wasm_workspace_check_dispatcher_attempt_unresolved_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_attempt_unresolved_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_claim_prior_index")
+pub fn wasm_workspace_check_dispatcher_claim_prior_index(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_claim_prior_index_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_queued_order")
+pub fn wasm_workspace_check_dispatcher_queued_order(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_queued_order_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_candidate_matches")
+pub fn wasm_workspace_check_dispatcher_candidate_matches(input: [u8]) -> i32 {
+    workspace_check_dispatcher_candidate_matches_abi(input)
+}
+
+@export("workspace_check_dispatcher_attempt_find")
+pub fn wasm_workspace_check_dispatcher_attempt_find(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_attempt_find_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_attempt_collector_gate")
+pub fn wasm_workspace_check_dispatcher_attempt_collector_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_attempt_collector_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_claimed_row")
+pub fn wasm_workspace_check_dispatcher_claimed_row(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_claimed_row_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_completion_attempt_gate")
+pub fn wasm_workspace_check_dispatcher_completion_attempt_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_completion_attempt_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_completion_state")
+pub fn wasm_workspace_check_dispatcher_completion_state(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_completion_state_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_receipt_gate")
+pub fn wasm_workspace_check_dispatcher_receipt_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_receipt_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_machine_evidence_gate")
+pub fn wasm_workspace_check_dispatcher_machine_evidence_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_machine_evidence_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_log_length_gate")
+pub fn wasm_workspace_check_dispatcher_log_length_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_log_length_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_log_digest_gate")
+pub fn wasm_workspace_check_dispatcher_log_digest_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_log_digest_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_log_key")
+pub fn wasm_workspace_check_dispatcher_log_key(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_log_key_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_existing_log_gate")
+pub fn wasm_workspace_check_dispatcher_existing_log_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_existing_log_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_existing_log_digest_gate")
+pub fn wasm_workspace_check_dispatcher_existing_log_digest_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_existing_log_digest_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_encryption_gate")
+pub fn wasm_workspace_check_dispatcher_encryption_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_encryption_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_completed_row")
+pub fn wasm_workspace_check_dispatcher_completed_row(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_completed_row_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_reconciled_row")
+pub fn wasm_workspace_check_dispatcher_reconciled_row(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_reconciled_row_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_notify_next_attempt")
+pub fn wasm_workspace_check_dispatcher_notify_next_attempt(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_notify_next_attempt_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_notify_row_gate")
+pub fn wasm_workspace_check_dispatcher_notify_row_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_notify_row_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_notify_later")
+pub fn wasm_workspace_check_dispatcher_notify_later(input: [u8]) -> i32 {
+    workspace_check_dispatcher_notify_later_abi(input)
+}
+
+@export("workspace_check_dispatcher_notify_message")
+pub fn wasm_workspace_check_dispatcher_notify_message(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_notify_message_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_notify_delivery_plan")
+pub fn wasm_workspace_check_dispatcher_notify_delivery_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_notify_delivery_plan_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_notify_result")
+pub fn wasm_workspace_check_dispatcher_notify_result(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_notify_result_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_route")
+pub fn wasm_workspace_check_dispatcher_route(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_route_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_route_not_found_reply")
+pub fn wasm_workspace_check_dispatcher_route_not_found_reply(mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_route_not_found_reply_abi(mut out)
+}
+
+@export("workspace_check_dispatcher_collector_error")
+pub fn wasm_workspace_check_dispatcher_collector_error(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_collector_error_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_completed_status")
+pub fn wasm_workspace_check_dispatcher_completed_status(input: [u8]) -> i32 {
+    workspace_check_dispatcher_completed_status_abi(input)
+}
+
+@export("workspace_check_dispatcher_machine_pinned")
+pub fn wasm_workspace_check_dispatcher_machine_pinned(input: [u8]) -> i32 {
+    workspace_check_dispatcher_machine_pinned_abi(input)
+}
+
+@export("workspace_check_dispatcher_reconcile_attempt_gate")
+pub fn wasm_workspace_check_dispatcher_reconcile_attempt_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_reconcile_attempt_gate_abi(input, mut out)
+}
+
+@export("workspace_check_dispatcher_reconcile_state_plan")
+pub fn wasm_workspace_check_dispatcher_reconcile_state_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_dispatcher_reconcile_state_plan_abi(input, mut out)
+}

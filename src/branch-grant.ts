@@ -1,21 +1,16 @@
 import { z } from "zod"
+import { branchIdentity } from "./branch-identity"
 import { branchAuthorization } from "./blood/api-branch-mcp"
-import { backend } from "./blood/backend"
+import { turnsBackend as backend } from "./blood/api-turns"
 import { constantTimeEqual, sha256Hex } from "./control-auth"
 import { agentBelongsToTenant, validTenantID, type TenancyEnv } from "./tenancy"
 import { validBaseCommit } from "./workspace-repository"
 
 export const branchSlot = z.string().regex(/^[a-z][a-z0-9-]{0,27}$/)
-const identity = z.string().refine(validTenantID)
 export const branchGrant = z.strictObject({
   tokenSHA256: z.string().regex(/^[a-f0-9]{64}$/),
   expiresAt: z.iso.datetime(),
-  runID: z.uuid(),
-  tenantID: identity,
-  agentID: identity,
-  repository: z.string(),
-  baseBranch: z.string(),
-  expectedBaseCommit: z.string().refine(validBaseCommit),
+  ...branchIdentity(validTenantID, validBaseCommit),
   slots: z.array(branchSlot).min(1).max(8).refine(values => new Set(values).size === values.length),
 })
 

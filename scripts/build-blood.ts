@@ -1,20 +1,21 @@
 /**
  * Build the Blood backend (blood/backend) to WebAssembly.
  *
- * Run with `bun run build:blood`. The output is committed as
+ * `bun run build:blood --check` tests and compares without overwriting.
+ * `bun run build:blood` refreshes the output committed as
  * blood/backend/aboiteau_backend.wasm so typecheck, tests and deploys work
  * without the Blood toolchain installed. See docs/blood-backend.md.
  */
 import { createHash } from "node:crypto"
-import { spawnSync } from "node:child_process"
-import { existsSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { existsSync, renameSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { homedir } from "node:os"
 import { resolve } from "node:path"
-import { readFile } from "node:fs/promises"
+import { checkBloodAbi } from "./blood-abi"
 
 const root = resolve(import.meta.dir, "..")
-const project = resolve(root, "blood/backend")
-const wasmPath = resolve(project, "aboiteau_backend.wasm")
+const workspace = resolve(root, "blood")
+const wasmPath = resolve(workspace, "backend/aboiteau_backend.wasm")
 
 function findBlood(): string {
   const candidates = [
@@ -23,27 +24,46 @@ function findBlood(): string {
     resolve(homedir(), ".blood/bin/blood"),
   ].filter((value): value is string => Boolean(value))
   for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate
+    if (existsSync(candidate)) return resolve(candidate)
   }
   throw new Error("No blood compiler found. Install it from https://github.com/anomalyco/blood or set BLOOD_BIN.")
 }
 
-async function main(): Promise<void> {
-  const blood = findBlood()
-  const result = spawnSync(blood, [
-    "build", "aboiteau.backend.main",
-    "--target", "wasm32-unknown-unknown",
-    "--emit", "cdylib",
-    "-o", wasmPath,
-  ], { cwd: project, encoding: "utf8" })
-  if (result.status !== 0) {
-    process.stderr.write(result.stdout ?? "")
-    process.stderr.write(result.stderr ?? "")
-    throw new Error(`blood build failed with status ${result.status}`)
-  }
-  const wasm = await readFile(wasmPath)
-  const sha256 = createHash("sha256").update(wasm).digest("hex")
-  process.stdout.write(`built ${wasm.byteLength} bytes -> blood/backend/aboiteau_backend.wasm (sha256 ${sha256})\n`)
-}
+const check = process.argv[2] === "--check"
+if (process.argv.length !== (check ? 3 : 2)) throw new Error("Usage: bun scripts/build-blood.ts [--check]")
+const blood = findBlood()
+const version = execFileSync(blood, ["--version"], { encoding: "utf8" }).trim()
+if (!/^blood 0\.0\.22(?: |$)/.test(version)) throw new Error(`Expected Blood 0.0.22, got ${version}`)
+console.log(version)
 
-await main()
+const temp = mkdtempSync(resolve(root, ".aboiteau-build-"))
+try {
+  const output = resolve(temp, "backend.wasm")
+  function run(...args: string[]) {
+    execFileSync(blood, args, {
+      cwd: workspace,
+      env: { ...process.env, BLOOD_DB: resolve(temp, "db") },
+      stdio: "inherit",
+    })
+  }
+  run("load", ".")
+  if (check) {
+    run("check")
+    run("lint")
+    run("test", "--engine", "native")
+  }
+  run("build", "aboiteau.backend.main", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", output)
+  const wasm = readFileSync(output)
+  checkBloodAbi(wasm, resolve(root, "src/blood/wasm-exports.ts"))
+  const sha256 = createHash("sha256").update(wasm).digest("hex")
+  console.log(`Blood Wasm: ${wasm.byteLength} bytes, sha256 ${sha256}`)
+  if (check) {
+    if (!wasm.equals(readFileSync(wasmPath))) {
+      throw new Error("Stale blood/backend/aboiteau_backend.wasm. Run bun run build:blood with macOS arm64 LLVM/LLD 23.1.8.")
+    }
+  } else {
+    renameSync(output, wasmPath)
+  }
+} finally {
+  rmSync(temp, { recursive: true, force: true })
+}

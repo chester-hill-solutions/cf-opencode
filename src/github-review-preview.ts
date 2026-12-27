@@ -1,7 +1,7 @@
 import { readGitHubReviewSnapshot } from "./github-review-source"
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import type { WorkspaceRepositoryBinding } from "./workspace-repository"
-import { backend } from "./blood/backend"
+import { githubReviewPreviewBackend as backend } from "./blood/api-github-review-preview"
 
 interface GitHubReviewPreviewOptions {
   binding: () => Promise<WorkspaceRepositoryBinding | undefined>

@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { turnNativeCheckBackend as backend } from "../blood/api-turn-native-check"
 import { parseWorkspaceCheckRequest } from "../workspace-check"
 import type { WorkspaceCheckIntent, WorkspaceCheckLocalReceipt, WorkspaceCheckRequest } from "../workspace-check"
 import type { WorkspaceCheckExecution } from "../workspace-check-dispatch"

@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { transactionalEmail as backend } from "./blood/api-auth-email"
 
 /**
  * Transactional email.

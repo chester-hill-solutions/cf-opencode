@@ -3,7 +3,7 @@
  * workspace service. The UTF-16/UTF-8 size and validity decisions run in
  * blood/backend/workspace_file_limits.blood.
  */
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
 export const WORKSPACE_TOOL_LIMITS = Object.freeze({
   maxReadBytes: 16 * 1024,

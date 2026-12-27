@@ -1,0 +1,278 @@
+namespace aboiteau.backend
+
+priv fn wr_undefined_marker() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("__aboiteauUndefined__")
+    values.push(.Bool { value: true })
+    .Object { keys, values }
+}
+
+priv fn wr_object2(key1: str, value1: std.json.Value, key2: str, value2: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push(key1.clone())
+    values.push(value1.clone())
+    keys.push(key2.clone())
+    values.push(value2.clone())
+    .Object { keys, values }
+}
+
+pub fn workspace_review_summary_order_value(requested: bool, turn: std.json.Value, order: std.json.Value) -> WrOrderOut {
+    if !requested { return WrOrderOut { kind: "none", order: .Null } }
+    if !wr_is_object(turn) { return WrOrderOut { kind: "unavailable", order: .Null } }
+    let has_work_order = wr_is_truthy_field(turn, "hasWorkOrder")
+    let order_truthy = json_truthy(order)
+    if has_work_order && !order_truthy { return WrOrderOut { kind: "unavailable", order: .Null } }
+    let turn_id = json_get(turn, "id") ?? .Str { value: "" }
+    let accepted = json_get(turn, "acceptedAt") ?? .Number { value: std.json.Number { text: "0" } }
+    let order_value: std.json.Value = if order_truthy {
+        let goal = json_get(order, "goal") ?? wr_undefined_marker()
+        let criteria = match json_get(order, "acceptanceCriteria") {
+            .Some(v) => v,
+            .None => wr_undefined_marker(),
+        }
+        wr_object2("goal", goal, "acceptanceCriteria", criteria)
+    } else {
+        wr_undefined_marker()
+    }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("turnID")
+    values.push(turn_id)
+    keys.push("acceptedAt")
+    values.push(accepted)
+    keys.push("order")
+    values.push(order_value)
+    WrOrderOut { kind: "order", order: .Object { keys, values } }
+}
+
+// ---------------------------------------------------------------------------
+// Review binding checkpoints, intents, setup reports
+
+pub fn workspace_review_filter_intents_value(intents: Vec<std.json.Value>, identity: str) -> WrIndicesOut {
+    let selected: Vec<u64> = []
+    let created: Vec<f64> = []
+    for i in 0..intents.len() {
+        let intent = intents[i].clone()
+        if !wr_is_object(intent) { continue }
+        let binding = json_get(intent, "binding") ?? std.json.Value.Null
+        if wr_identity(binding) != identity { continue }
+        let argv_value = json_get(intent, "argv") ?? std.json.Value.Null
+        let argv = wr_string_list(argv_value)
+        if workspace_offline_setup_is_argv(argv) { continue }
+        if argv.len() > 0u64 && argv[0] == WORKSPACE_PROJECT_SETUP_SOURCE_MARKER { continue }
+        selected.push(i)
+        created.push(wr_number(intent, "createdAt") ?? 0.0)
+    }
+    let i: u64 = 1u64
+    while i < selected.len() {
+        let current_index = selected[i]
+        let current_created = created[i]
+        let j = i
+        while j > 0u64 && current_created > created[j - 1u64] {
+            selected[j] = selected[j - 1u64]
+            created[j] = created[j - 1u64]
+            j -= 1u64
+        }
+        selected[j] = current_index
+        created[j] = current_created
+        i += 1u64
+    }
+    let indices: Vec<i32> = []
+    for index in selected { indices.push(index.to_i32()) }
+    WrIndicesOut { indices }
+}
+
+pub fn workspace_review_setup_reports_value(records: Vec<std.json.Value>, identity: str) -> WrIndicesOut {
+    let selected: Vec<u64> = []
+    let reported: Vec<f64> = []
+    for i in 0..records.len() {
+        let record = records[i].clone()
+        if !wr_is_object(record) { continue }
+        let report = json_get(record, "report") ?? std.json.Value.Null
+        if !wr_is_object(report) { continue }
+        let receipt = json_get(report, "receipt") ?? std.json.Value.Null
+        if !wr_is_object(receipt) { continue }
+        let binding = json_get(receipt, "binding") ?? std.json.Value.Null
+        if wr_identity(binding) != identity { continue }
+        let ack = json_get(record, "ack") ?? std.json.Value.Null
+        let when = if wr_is_object(ack) { wr_number(ack, "reportedAt") ?? 0.0 } else { 0.0 }
+        selected.push(i)
+        reported.push(when)
+    }
+    let i: u64 = 1u64
+    while i < selected.len() {
+        let current_index = selected[i]
+        let current_reported = reported[i]
+        let j = i
+        while j > 0u64 && current_reported > reported[j - 1u64] {
+            selected[j] = selected[j - 1u64]
+            reported[j] = reported[j - 1u64]
+            j -= 1u64
+        }
+        selected[j] = current_index
+        reported[j] = current_reported
+        i += 1u64
+    }
+    let indices: Vec<i32> = []
+    for index in selected { indices.push(index.to_i32()) }
+    WrIndicesOut { indices }
+}
+
+pub fn workspace_review_github_ci_authority_value(header: Option<str>) -> bool {
+    match header {
+        .Some(value) => value == "1",
+        .None => false,
+    }
+}
+
+priv fn workspace_review_restore_availability_value(head: std.json.Value, repository_status: Option<str>,
+    warm: bool, checkpoint: bool) -> WrAvailabilityOut {
+    if json_truthy(head) { return WrAvailabilityOut { set: false, value: "" } }
+    let bound = match repository_status {
+        .Some(status) => status == "bound",
+        .None => false,
+    }
+    if bound && !warm {
+        return WrAvailabilityOut {
+            set: true,
+            value: if checkpoint { "available" } else { "no_checkpoint" },
+        }
+    }
+    WrAvailabilityOut { set: false, value: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Restore gates and plans
+
+pub fn workspace_review_restore_binding_id_value(value: std.json.Value) -> WrBindingIDOut {
+    match value {
+        .Object { keys, values } => {
+            if keys.len() == 1u64 && keys[0] == "bindingID" {
+                match values[0].clone() {
+                    .Str { value: text } => {
+                        if text.len() > 0u64 { return WrBindingIDOut { ok: true, bindingID: text } }
+                    },
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+    WrBindingIDOut { ok: false, bindingID: "" }
+}
+
+pub fn workspace_review_restore_binding_gate_value(state: WrStateBindingIn, binding_id: str) -> WrActionOut {
+    if !state.present { return WrActionOut { action: "changed" } }
+    let binding = match wr_binding_value_parse(state.value) {
+        .Some(v) => v,
+        .None => { return WrActionOut { action: "invalid" } }
+    }
+    if binding.status != "bound" || binding.bindingID != binding_id {
+        return WrActionOut { action: "changed" }
+    }
+    WrActionOut { action: "continue" }
+}
+
+pub fn workspace_review_restore_blocked_value(pending: std.json.Value, checkpoint_pending: std.json.Value,
+    lifecycle_jobs_sealed: std.json.Value) -> bool {
+    let pending_present = false
+    match pending {
+        .Object { keys, values } => {
+            if keys.len() > 0u64 && values.len() > 0u64 { pending_present = true }
+        },
+        .List { items } => if items.len() > 0u64 { pending_present = true },
+        .Str { value } => if value.len() > 0u64 { pending_present = true },
+        _ => {}
+    }
+    pending_present || json_truthy(checkpoint_pending) || json_truthy(lifecycle_jobs_sealed)
+}
+
+priv fn workspace_review_restore_gate_value(blocked: bool, busy: bool) -> WrActionOut {
+    if blocked || busy { return WrActionOut { action: "busy" } }
+    WrActionOut { action: "continue" }
+}
+
+priv fn workspace_review_restore_checkpoint_value(warm: bool, has_checkpoint: bool) -> WrActionOut {
+    if warm { return WrActionOut { action: "ready" } }
+    if !has_checkpoint { return WrActionOut { action: "no_checkpoint" } }
+    WrActionOut { action: "prepare" }
+}
+
+priv fn wr_restore_json_plan(status: f64, code: str, error: str) -> WrRestorePlanOut {
+    WrRestorePlanOut {
+        kind: "json", status, code: code.clone(), error: error.clone(), allow: "", cacheControl: WR_NO_STORE.clone(),
+    }
+}
+
+pub fn workspace_review_restore_plan_value(reason: str) -> WrRestorePlanOut {
+    if reason == "method" {
+        return WrRestorePlanOut {
+            kind: "method", status: 405.0, code: "", error: "method not allowed",
+            allow: "POST", cacheControl: WR_NO_STORE.clone(),
+        }
+    }
+    if reason == "invalid" {
+        return wr_restore_json_plan(400.0, WR_INVALID_RESTORE_CODE.clone(), WR_INVALID_RESTORE_ERROR.clone())
+    }
+    if reason == "binding_changed" {
+        return wr_restore_json_plan(409.0, WR_BINDING_CHANGED_CODE.clone(), WR_BINDING_CHANGED_ERROR.clone())
+    }
+    if reason == "busy" {
+        return wr_restore_json_plan(409.0, WR_BUSY_CODE.clone(), WR_BUSY_ERROR.clone())
+    }
+    if reason == "no_checkpoint" {
+        return wr_restore_json_plan(409.0, WR_NO_CHECKPOINT_CODE.clone(), WR_NO_CHECKPOINT_ERROR.clone())
+    }
+    if reason == "head_unavailable" {
+        return wr_restore_json_plan(503.0, WR_HEAD_UNAVAILABLE_CODE.clone(), WR_HEAD_UNAVAILABLE_ERROR.clone())
+    }
+    wr_restore_json_plan(503.0, WR_RESTORE_FAILED_CODE.clone(), WR_RESTORE_FAILED_ERROR.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Server-retained checks fencing and workspace check route
+
+pub fn workspace_review_checks_target_value(state: WrStateBindingIn, binding: std.json.Value) -> WrBindingOut {
+    let current = workspace_review_binding_value(state.present, state.value)
+    if current.kind == "invalid" { return WrBindingOut { kind: "invalid", binding: .Null, identity: .None } }
+    if current.kind != "binding" { return WrBindingOut { kind: "empty", binding: .Null, identity: .None } }
+    let status = wr_text(current.binding, "status") ?? ""
+    let base_commit = json_get(current.binding, "baseCommit") ?? std.json.Value.Null
+    if status != "bound" || wr_is_null(base_commit) {
+        return WrBindingOut { kind: "empty", binding: .Null, identity: .None }
+    }
+    let identity = match current.identity { .Some(v) => v, .None => "" }
+    if wr_identity(binding) != identity {
+        return WrBindingOut { kind: "empty", binding: .Null, identity: .None }
+    }
+    WrBindingOut { kind: "read", binding: current.binding, identity: current.identity }
+}
+
+pub fn workspace_review_checks_status_value(pathname: str, method: str, response_ok: bool) -> WrChecksStatusOut {
+    if method != "GET" || !response_ok { return WrChecksStatusOut { enrich: false, requestID: "" } }
+    if !pathname.starts_with(WR_CHECKS_PREFIX) { return WrChecksStatusOut { enrich: false, requestID: "" } }
+    let prefix_len = WR_CHECKS_PREFIX.len()
+    if pathname.len() <= prefix_len { return WrChecksStatusOut { enrich: false, requestID: "" } }
+    let id_len = pathname.len() - prefix_len
+    let i: u64 = 0u64
+    let id: str = ""
+    while i < id_len {
+        let byte = pathname.byte(prefix_len + i)
+        let valid = (byte >= 'a' && byte <= 'f') || (byte >= '0' && byte <= '9') || byte == '-'
+        if !valid { return WrChecksStatusOut { enrich: false, requestID: "" } }
+        id.push_scalar(byte.to_u32())
+        i += 1u64
+    }
+    WrChecksStatusOut { enrich: true, requestID: id }
+}
+
+pub fn workspace_review_checks_status_failure_value() -> WrErrorPlanOut {
+    WrErrorPlanOut {
+        status: 503.0, error: WR_CHECK_STATUS_UNAVAILABLE.clone(), cacheControl: WR_NO_STORE.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers

@@ -1,0 +1,214 @@
+namespace aboiteau.backend
+
+pub fn workspace_team_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<std.json.Value>(wts_constants_value()), mut out)
+}
+
+pub fn workspace_team_names_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_names_value(document)), mut out)
+}
+
+pub fn workspace_team_action_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_action_value(document)), mut out)
+}
+
+pub fn workspace_team_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_error_value(document)), mut out)
+}
+
+pub fn workspace_team_delegates_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_delegates_value_from_doc(document)), mut out)
+}
+
+pub fn workspace_team_inactive_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_inactive_value_from_doc(document)), mut out)
+}
+
+pub fn workspace_team_exact_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_exact_value(document)), mut out)
+}
+
+pub fn workspace_team_authority_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_authority_value(document)), mut out)
+}
+
+pub fn workspace_team_view_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let workspace = match wts_field(document, "workspace") { .Some(found) => found, .None => std.json.Value.Null }
+    let directory = match wts_field(document, "directory") { .Some(found) => found, .None => std.json.Value.Null }
+    let role_opt = wts_field(document, "role")
+    let now = wts_field_number(document, "now")
+    write_text(std.json.encode<std.json.Value>(wts_view_value(workspace, directory, role_opt, now)), mut out)
+}
+
+pub fn workspace_team_commit_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let directory = match wts_field(document, "directory") { .Some(found) => found, .None => std.json.Value.Null }
+    let now = wts_field_number(document, "now")
+    let revision = match wts_field_str(document, "revision") { .Some(text) => text, .None => "" }
+    write_text(std.json.encode<std.json.Value>(wts_commit_value(directory, now, revision)), mut out)
+}
+
+pub fn workspace_team_invite_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_invite_value(document)), mut out)
+}
+
+pub fn workspace_team_cancel_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_cancel_value(document)), mut out)
+}
+
+pub fn workspace_team_update_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_update_value(document)), mut out)
+}
+
+pub fn workspace_team_update_apply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_update_apply_value(document)), mut out)
+}
+
+pub fn workspace_team_invitation_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_invitation_value(document)), mut out)
+}
+
+pub fn workspace_team_join_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_join_value(document)), mut out)
+}
+
+pub fn workspace_team_join_accept_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_join_accept_value(document)), mut out)
+}
+
+pub fn workspace_team_manage_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_manage_value(document)), mut out)
+}
+
+pub fn workspace_team_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_route_value(document)), mut out)
+}
+
+pub fn workspace_team_serve_phase_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_serve_phase_value(document)), mut out)
+}
+
+pub fn workspace_team_directory_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_directory_gate_value(document)), mut out)
+}
+
+pub fn workspace_team_directory_dispatch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_directory_dispatch_value(document)), mut out)
+}
+
+pub fn workspace_team_index_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(wts_index_value(document)), mut out)
+}
+
+@export("workspace_team_constants")
+pub fn wasm_workspace_team_constants(input: [u8], mut out: [u8]) -> i32 { workspace_team_constants_abi(input, mut out) }
+
+@export("workspace_team_names")
+pub fn wasm_workspace_team_names(input: [u8], mut out: [u8]) -> i32 { workspace_team_names_abi(input, mut out) }
+
+@export("workspace_team_action")
+pub fn wasm_workspace_team_action(input: [u8], mut out: [u8]) -> i32 { workspace_team_action_abi(input, mut out) }
+
+@export("workspace_team_error")
+pub fn wasm_workspace_team_error(input: [u8], mut out: [u8]) -> i32 { workspace_team_error_abi(input, mut out) }
+
+@export("workspace_team_delegates")
+pub fn wasm_workspace_team_delegates(input: [u8], mut out: [u8]) -> i32 { workspace_team_delegates_abi(input, mut out) }
+
+@export("workspace_team_inactive")
+pub fn wasm_workspace_team_inactive(input: [u8], mut out: [u8]) -> i32 { workspace_team_inactive_abi(input, mut out) }
+
+@export("workspace_team_exact")
+pub fn wasm_workspace_team_exact(input: [u8], mut out: [u8]) -> i32 { workspace_team_exact_abi(input, mut out) }
+
+@export("workspace_team_authority")
+pub fn wasm_workspace_team_authority(input: [u8], mut out: [u8]) -> i32 { workspace_team_authority_abi(input, mut out) }
+
+@export("workspace_team_view")
+pub fn wasm_workspace_team_view(input: [u8], mut out: [u8]) -> i32 { workspace_team_view_abi(input, mut out) }
+
+@export("workspace_team_commit")
+pub fn wasm_workspace_team_commit(input: [u8], mut out: [u8]) -> i32 { workspace_team_commit_abi(input, mut out) }
+
+@export("workspace_team_invite")
+pub fn wasm_workspace_team_invite(input: [u8], mut out: [u8]) -> i32 { workspace_team_invite_abi(input, mut out) }
+
+@export("workspace_team_cancel")
+pub fn wasm_workspace_team_cancel(input: [u8], mut out: [u8]) -> i32 { workspace_team_cancel_abi(input, mut out) }
+
+@export("workspace_team_update")
+pub fn wasm_workspace_team_update(input: [u8], mut out: [u8]) -> i32 { workspace_team_update_abi(input, mut out) }
+
+@export("workspace_team_update_apply")
+pub fn wasm_workspace_team_update_apply(input: [u8], mut out: [u8]) -> i32 { workspace_team_update_apply_abi(input, mut out) }
+
+@export("workspace_team_invitation")
+pub fn wasm_workspace_team_invitation(input: [u8], mut out: [u8]) -> i32 { workspace_team_invitation_abi(input, mut out) }
+
+@export("workspace_team_join")
+pub fn wasm_workspace_team_join(input: [u8], mut out: [u8]) -> i32 { workspace_team_join_abi(input, mut out) }
+
+@export("workspace_team_join_accept")
+pub fn wasm_workspace_team_join_accept(input: [u8], mut out: [u8]) -> i32 { workspace_team_join_accept_abi(input, mut out) }
+
+@export("workspace_team_manage")
+pub fn wasm_workspace_team_manage(input: [u8], mut out: [u8]) -> i32 { workspace_team_manage_abi(input, mut out) }
+
+@export("workspace_team_route")
+pub fn wasm_workspace_team_route(input: [u8], mut out: [u8]) -> i32 { workspace_team_route_abi(input, mut out) }
+
+@export("workspace_team_serve_phase")
+pub fn wasm_workspace_team_serve_phase(input: [u8], mut out: [u8]) -> i32 { workspace_team_serve_phase_abi(input, mut out) }
+
+@export("workspace_team_directory_gate")
+pub fn wasm_workspace_team_directory_gate(input: [u8], mut out: [u8]) -> i32 { workspace_team_directory_gate_abi(input, mut out) }
+
+@export("workspace_team_directory_dispatch")
+pub fn wasm_workspace_team_directory_dispatch(input: [u8], mut out: [u8]) -> i32 { workspace_team_directory_dispatch_abi(input, mut out) }
+
+@export("workspace_team_index")
+pub fn wasm_workspace_team_index(input: [u8], mut out: [u8]) -> i32 { workspace_team_index_abi(input, mut out) }

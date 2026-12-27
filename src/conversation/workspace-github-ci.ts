@@ -1,5 +1,6 @@
 import type { KeyValueStorage } from "../state"
-import { backend } from "../blood/backend"
+import { workspaceGitHubCIBackend } from "../blood/api-workspace-github-ci"
+import { workspaceReviewBackend } from "../blood/api-workspace-review"
 import { readGitHubCredential } from "../credential-read"
 import { readGitHubWorkflowRuns } from "../github-workflow-runs"
 import type { ConversationStore } from "../state"
@@ -20,19 +21,19 @@ function json(value: unknown, status = 200): Response {
 }
 
 function errorResponse(kind: "auth" | "selection" | "commit" | "busy" | "changed" | "unavailable"): Response {
-  const plan = backend.workspaceGitHubCIErrorPlan({ kind })
+  const plan = workspaceGitHubCIBackend.workspaceGitHubCIErrorPlan({ kind })
   return Response.json({ error: plan.error }, { status: plan.status, headers: { "cache-control": plan.cacheControl } })
 }
 
 function sameBinding(left: unknown, right: WorkspaceRepositoryReceipt): boolean {
-  return backend.workspaceReviewRawMatches({
+  return workspaceReviewBackend.workspaceReviewRawMatches({
     state: { present: left !== undefined, value: left === undefined ? null : left },
     binding: right,
   })
 }
 
 function reviewCI(head: Pick<WorkspaceReviewHead, "commit" | "tree"> | null, observations: WorkspaceGitHubCIObservation[]): WorkspaceGitHubCIReview {
-  const plan = backend.workspaceGitHubCIReview({ head: head ? { commit: head.commit, tree: head.tree } : null, observations })
+  const plan = workspaceGitHubCIBackend.workspaceGitHubCIReview({ head: head ? { commit: head.commit, tree: head.tree } : null, observations })
   return { current: plan.current, observations: plan.observations as WorkspaceGitHubCIObservation[] }
 }
 
@@ -54,7 +55,7 @@ export class WorkspaceGitHubCI {
   private async history(binding: WorkspaceRepositoryReceipt): Promise<CIHistory | undefined> {
     const value = await this.ports.storage.get<unknown>(storageKey)
     if (value === undefined) return undefined
-    const result = backend.workspaceGitHubCIHistory({ value, binding })
+    const result = workspaceGitHubCIBackend.workspaceGitHubCIHistory({ value, binding })
     if (result.ok) return result.history as CIHistory
     if (result.reason === "binding_mismatch") return undefined
     if (result.reason === "invalid_binding") throw new WorkspaceRepositoryValidationError()
@@ -71,7 +72,7 @@ export class WorkspaceGitHubCI {
     let selection: ReviewSelection | null = null
     let selectionOk = false
     try { selection = workspaceReviewSelection(new URL(request.url).searchParams); selectionOk = true } catch { selection = null }
-    const plan = backend.workspaceGitHubCIRefreshPlan({
+    const plan = workspaceGitHubCIBackend.workspaceGitHubCIRefreshPlan({
       method: request.method,
       header: request.headers.get(WORKSPACE_GITHUB_CI_AUTHORITY_HEADER),
       selectionOk,
@@ -108,7 +109,7 @@ export class WorkspaceGitHubCI {
       if (!sameBinding((await this.ports.store.get()).workspaceRepository, binding)) return errorResponse("changed")
       if (!matchesReviewHead(await this.ports.head(binding), revision)) return errorResponse("changed")
       const prior = await this.history(binding)
-      const plan = backend.workspaceGitHubCICommitPlan({
+      const plan = workspaceGitHubCIBackend.workspaceGitHubCICommitPlan({
         prior: prior ?? null, repositoryID, observation, commit: revision.commit, tree: revision.tree,
       })
       if (plan.action !== "commit") return errorResponse("unavailable")

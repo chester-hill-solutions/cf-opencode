@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { Button, Field, FieldDescription, FieldLabel, Input, SecretInput, Status } from "@aboiteau/ui"
-import {
-  githubCodePath, githubConnectionPath, type GithubCodeConnection, type GithubConnection,
-} from "../../src/agent-github-contract"
-import { parseWorkspaceRepositoryURL } from "../../src/workspace-repository"
+import type { GithubCodeConnection, GithubConnection } from "../../src/agent-github-contract"
+import { githubCodePath, githubConnectionPath } from "../shared/contracts/agent-github-contract"
+import { parseWorkspaceRepositoryURL } from "../shared/contracts/workspace-repository"
 import { hasWorkspacePermission } from "../../src/workspace-permissions"
 import { activeAgent, hasPendingWrites } from "../shared/agent-scope"
 import { ApiError } from "../shared/api"

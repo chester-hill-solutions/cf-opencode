@@ -1,6 +1,6 @@
 import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
 import type { ArchivePolicyEnv } from "../archive-policy"
-import { backend } from "../blood/backend"
+import { archiveKeysBackend as backend } from "../blood/api-archive-keys"
 import { archiveKeyId } from "../vault"
 
 /**

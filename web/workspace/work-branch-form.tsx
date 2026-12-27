@@ -1,9 +1,7 @@
 import { useId, useState, type FormEvent } from "react"
 import { Button, Field, FieldDescription, FieldError, FieldLabel, Input, Status } from "@aboiteau/ui"
-import {
-  parseWorkspaceBranch, parseWorkspaceRepositorySelection, parseWorkspaceRepositoryURL,
-  type WorkspaceRepositoryBinding, type WorkspaceRepositorySelection,
-} from "../../src/workspace-repository"
+import type { WorkspaceRepositoryBinding, WorkspaceRepositorySelection } from "../../src/workspace-repository"
+import { parseWorkspaceBranch, parseWorkspaceRepositorySelection, parseWorkspaceRepositoryURL } from "../shared/contracts/workspace-repository"
 
 interface BranchFormProps {
   defaults: { workspaceRepo: string; workspaceBranch: string; pinnedStarts: boolean } | null

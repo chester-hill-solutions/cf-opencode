@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { policyBackend as backend } from "../blood/api-policy"
 import type { ConversationStore, KeyValueStorage } from "../state"
 import { parseWorkspaceCheckRequest, type WorkspaceCheckRequest } from "../workspace-check"
 import { verifyWorkspaceCheckSnapshot } from "../workspace-check-snapshot"

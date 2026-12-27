@@ -16,7 +16,7 @@
 import type { Alert } from "./alerts"
 import { collectAlertSources, type AlertSources } from "./alert-aggregation"
 import { postAlert } from "./alert-delivery"
-import { backend } from "./blood/backend"
+import { alertSchedulingBackend as backend } from "./blood/api-alert-scheduling"
 import type { Env } from "./env"
 import { logEvent } from "./log"
 import { settingsDo } from "./worker-routes"

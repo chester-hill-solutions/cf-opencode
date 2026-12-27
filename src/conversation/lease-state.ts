@@ -1,5 +1,5 @@
 /** Durable conversation-side lease intent. The record check runs in blood/backend/lease_state.blood. */
-import { backend } from "../blood/backend"
+import { workBackend as backend } from "../blood/api-work"
 import type { QuotaRefusal } from "../tenancy-quota-contract"
 
 export interface ConversationLeaseRecord {

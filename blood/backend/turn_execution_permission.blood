@@ -1,0 +1,714 @@
+namespace aboiteau.backend
+
+pub fn turn_execution_permission_failure_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let conversation_id = tpe_string_field(document, "conversationID") ?? ""
+    let fields = ca_set(ca_empty_object(), "conversationID", tpe_str_value(conversation_id))
+    let log = ca_set(ca_empty_object(), "event", tpe_str_value(TPE_PERMISSION_FAILED_COUNTER))
+    let log = ca_set(log, "fields", fields)
+    let event = ca_set(ca_empty_object(), "type", tpe_str_value("error"))
+    let event = ca_set(event, "message", tpe_str_value(TPE_PERMISSION_FAILED_MESSAGE))
+    let options = ca_set(ca_empty_object(), "slack", tpe_bool_value(false))
+    let out = ca_set(ca_empty_object(), "counter", tpe_str_value(TPE_PERMISSION_FAILED_COUNTER))
+    let out = ca_set(out, "log", log)
+    let out = ca_set(out, "event", event)
+    .Some(ca_set(out, "eventOptions", options))
+}
+
+// ---------------------------------------------------------------------------
+// Slack questions
+
+pub fn turn_execution_question_precheck_value(document: std.json.Value) -> Option<std.json.Value> {
+    let form_count = tpe_number_field(document, "formCount") ?? 0.0
+    let token = tpe_field_or_null(document, "token")
+    .Some(tpe_bool_value(form_count > 0.0 && tpe_truthy(token)))
+}
+
+pub fn turn_execution_question_state_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let session_id = tpe_string_field(document, "sessionID") ?? ""
+    let same = tpe_string_field_equals(state, "sessionID", session_id)
+    let slack = tpe_opt_truthy(tpe_field(state, "slack"))
+    .Some(tpe_bool_value(same && slack))
+}
+
+priv fn tpe_announced_includes(announced: Option<std.json.Value>, form_id: Option<std.json.Value>) -> bool {
+    match announced {
+        .Some(value) => match value {
+            .List { items } => {
+                match form_id {
+                    .None => {
+                        for i in 0..items.len() {
+                            match items[i] {
+                                .Null => { return true },
+                                _ => {}
+                            }
+                        }
+                        false
+                    },
+                    .Some(id) => {
+                        for i in 0..items.len() {
+                            if ca_strict_json_eq(items[i], id) { return true }
+                        }
+                        false
+                    },
+                }
+            },
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn turn_execution_question_prepare_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let session_id = tpe_string_field(document, "sessionID") ?? ""
+    let forms = match tpe_field(document, "forms") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let announced = tpe_field(state, "announcedForms")
+    let pending_indices: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let pending: buf<u64> = std.buf.new<u64>()
+    for i in 0..forms.len() {
+        let form = forms[i].clone()
+        let form_id = tpe_field(form, "id")
+        if !tpe_announced_includes(announced, form_id) {
+            pending_indices.push(tpe_num_value(i.to_f64()))
+            pending.push(i)
+        }
+    }
+    let source_forms: Option<std.json.Value> = .None
+    match tpe_field(document, "saved") {
+        .Some(saved) => {
+            if saved.is_object() && tpe_string_field_equals(saved, "sessionID", session_id) {
+                source_forms = tpe_field(saved, "forms")
+            }
+        },
+        _ => {}
+    }
+    let retry_forms = ca_empty_object()
+    match source_forms {
+        .Some(.Object { keys, values }) => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for k in 0..n {
+                let id = keys[k].clone()
+                let keep = false
+                for p in 0..pending.len() {
+                    let form = forms[pending[p]].clone()
+                    if tpe_string_field_equals(form, "id", id) { keep = true }
+                }
+                if keep {
+                    retry_forms = ca_set(retry_forms, id, values[k].clone())
+                }
+            }
+        },
+        _ => {}
+    }
+    let retries = ca_set(ca_empty_object(), "sessionID", tpe_str_value(session_id))
+    let retries = ca_set(retries, "forms", retry_forms)
+    let out = ca_set(ca_empty_object(), "pendingIndices", tpe_list(pending_indices))
+    .Some(ca_set(out, "retries", retries))
+}
+
+priv fn tpe_common_entries(key: str, request_id: Option<std.json.Value>, channel: Option<std.json.Value>, session_id: str) -> std.json.Value {
+    let common = ca_empty_object()
+    let common = ca_set(common, "key", tpe_str_value(key))
+    match request_id {
+        .Some(value) => if !tpe_is_marker(value) { common = ca_set(common, "requestID", value) },
+        .None => {}
+    }
+    match channel {
+        .Some(value) => if !tpe_is_marker(value) { common = ca_set(common, "channel", value) },
+        .None => {}
+    }
+    ca_set(common, "sessionID", tpe_str_value(session_id))
+}
+
+pub fn turn_execution_question_post_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let form = match tpe_required_object(document, "form") { .Some(v) => v, .None => { return .None } }
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let key = tpe_string_field(document, "key") ?? ""
+    let session_id = tpe_string_field(document, "sessionID") ?? ""
+    let now = match tpe_required_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let retry = tpe_field(document, "retry")
+    let skip = false
+    match retry {
+        .Some(value) => {
+            if tpe_truthy(value) && value.is_object() {
+                match tpe_field(value, "nextAttemptAt") {
+                    .Some(.Number { value: number }) => match number_as_f64(number) {
+                        .Some(at) => if now < at { skip = true },
+                        .None => {}
+                    },
+                    _ => {}
+                }
+            }
+        },
+        .None => {}
+    }
+    if skip {
+        let out = ca_set(ca_empty_object(), "skip", tpe_bool_value(true))
+        let out = ca_set(out, "method", .Null)
+        return .Some(ca_set(out, "body", .Null))
+    }
+    let parsed_form = slack_form_from_value(form)
+    let text = "${describe_slack_form(parsed_form)}\n${slack_answer_hint(parsed_form)}"
+    let slack = match tpe_field(state, "slack") {
+        .Some(value) if value.is_object() => value,
+        _ => ca_empty_object(),
+    }
+    let channel = tpe_field(slack, "channel")
+    let reply_ts_field = tpe_field(slack, "replyTs")
+    let common = tpe_common_entries(key, tpe_field(form, "id"), channel, session_id)
+    let common_json = std.json.encode<std.json.Value>(common)
+    let buttons = slack_form_buttons(parsed_form, 10.0)
+    let action_blocks: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..buttons.len() {
+        let button = buttons[i].clone()
+        let parsed_value = match read_json(std.bytes.of_str(button.value)) {
+            .Some(value) => value,
+            .None => ca_empty_object(),
+        }
+        let merged = common.clone()
+        if parsed_value.is_object() {
+            match parsed_value {
+                .Object { keys: extra_keys, values: extra_values } => {
+                    let n = std.num.min<u64>(extra_keys.len(), extra_values.len())
+                    for k in 0..n {
+                        merged = ca_set(merged, extra_keys[k].clone(), extra_values[k].clone())
+                    }
+                },
+                _ => {}
+            }
+        }
+        let value_text = std.json.encode<std.json.Value>(merged)
+        if utf16_length(value_text) > TPE_QUESTION_ACTION_VALUE_LIMIT { continue }
+        let button_text = ca_set(ca_empty_object(), "type", tpe_str_value("plain_text"))
+        let button_text = ca_set(button_text, "text", tpe_str_value(button.text))
+        let action = ca_set(ca_empty_object(), "type", tpe_str_value("button"))
+        let action = ca_set(action, "text", button_text)
+        let action = match button.style {
+            .Some(style_text) => if style_text.len() > 0 {
+                ca_set(action, "style", tpe_str_value(style_text))
+            } else { action },
+            .None => action,
+        }
+        let action = ca_set(action, "action_id", tpe_str_value("form_answer"))
+        let action = ca_set(action, "value", tpe_str_value(value_text))
+        let element_list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        element_list.push(action)
+        let block = ca_set(ca_empty_object(), "type", tpe_str_value("actions"))
+        action_blocks.push(ca_set(block, "elements", tpe_list(element_list)))
+    }
+    let section_text = ca_set(ca_empty_object(), "type", tpe_str_value("mrkdwn"))
+    let section_text = ca_set(section_text, "text", tpe_str_value(review_evidence_slice_utf16(text, TPE_QUESTION_TEXT_LIMIT)))
+    let section = ca_set(ca_empty_object(), "type", tpe_str_value("section"))
+    let section = ca_set(section, "text", section_text)
+    let blocks: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    blocks.push(section)
+    for i in 0..action_blocks.len() {
+        blocks.push(action_blocks[i].clone())
+    }
+    let cancel_text = ca_set(ca_empty_object(), "type", tpe_str_value("plain_text"))
+    let cancel_text = ca_set(cancel_text, "text", tpe_str_value("Skip question"))
+    let cancel_action = ca_set(ca_empty_object(), "type", tpe_str_value("button"))
+    let cancel_action = ca_set(cancel_action, "text", cancel_text)
+    let cancel_action = ca_set(cancel_action, "action_id", tpe_str_value("form_cancel"))
+    let cancel_action = ca_set(cancel_action, "value", tpe_str_value(common_json))
+    let cancel_elements: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    cancel_elements.push(cancel_action)
+    let cancel_block = ca_set(ca_empty_object(), "type", tpe_str_value("actions"))
+    let cancel_block = ca_set(cancel_block, "elements", tpe_list(cancel_elements))
+    blocks.push(cancel_block)
+    let body = ca_set(ca_empty_object(), "channel", channel ?? tpe_marker())
+    let body = ca_set(body, "text", tpe_str_value(text))
+    let body = if tpe_opt_truthy(reply_ts_field) {
+        ca_set(body, "thread_ts", tpe_field_or_marker(slack, "replyTs"))
+    } else { body }
+    let body = ca_set(body, "blocks", tpe_list(blocks))
+    let out = ca_set(ca_empty_object(), "skip", tpe_bool_value(false))
+    let out = ca_set(out, "method", tpe_str_value("chat.postMessage"))
+    .Some(ca_set(out, "body", body))
+}
+
+pub fn turn_execution_question_retry_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let now = match tpe_required_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let retry = tpe_field_or_null(document, "retry")
+    let attempts_raw = if retry.is_object() {
+        tpe_number_or(tpe_field(retry, "attempts"), 0.0)
+    } else { 0.0 }
+    let attempts = tpe_cap_upper(attempts_raw + 1.0, TPE_DELIVERY_RETRY_MAX_ATTEMPTS)
+    let delay = tpe_delivery_delay(attempts)
+    let next_attempt = now + delay
+    let record = ca_set(ca_empty_object(), "attempts", tpe_num_value(attempts))
+    let record = ca_set(record, "nextAttemptAt", tpe_num_value(next_attempt))
+    let out = ca_set(ca_empty_object(), "attempts", tpe_num_value(attempts))
+    let out = ca_set(out, "nextAttemptAt", tpe_num_value(next_attempt))
+    .Some(ca_set(out, "retry", record))
+}
+
+pub fn turn_execution_question_failure_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let conversation_id = tpe_string_field(document, "conversationID") ?? ""
+    let error = tpe_string_field(document, "error") ?? ""
+    let fields = ca_set(ca_empty_object(), "conversationID", tpe_str_value(conversation_id))
+    let fields = ca_set(fields, "message", tpe_str_value(error))
+    let log = ca_set(ca_empty_object(), "event", tpe_str_value(TPE_QUESTION_FAILED_COUNTER))
+    let log = ca_set(log, "fields", fields)
+    let event = ca_set(ca_empty_object(), "type", tpe_str_value("error"))
+    let event = ca_set(event, "message", tpe_str_value("${TPE_QUESTION_FAILED_PREFIX}${error}"))
+    let options = ca_set(ca_empty_object(), "slack", tpe_bool_value(false))
+    let out = ca_set(ca_empty_object(), "counter", tpe_str_value(TPE_QUESTION_FAILED_COUNTER))
+    let out = ca_set(out, "log", log)
+    let out = ca_set(out, "event", event)
+    .Some(ca_set(out, "eventOptions", options))
+}
+
+pub fn turn_execution_question_announced_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let state = match tpe_required_object(document, "state") { .Some(v) => v, .None => { return .None } }
+    let session_id = tpe_string_field(document, "sessionID") ?? ""
+    let form_id = tpe_string_field(document, "formID") ?? ""
+    if !tpe_string_field_equals(state, "sessionID", session_id) {
+        let out = ca_set(ca_empty_object(), "patchPresent", tpe_bool_value(false))
+        return .Some(ca_set(out, "patch", .Null))
+    }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match tpe_field(state, "announcedForms") {
+        .Some(.List { items: existing }) => {
+            for i in 0..existing.len() {
+                items.push(existing[i].clone())
+            }
+        },
+        _ => {}
+    }
+    items.push(tpe_str_value(form_id))
+    let total = items.len()
+    let limit = TPE_ANNOUNCED_FORMS_LIMIT.to_u64()
+    let start: u64 = if total > limit { total - limit } else { 0 }
+    let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in start..total {
+        kept.push(items[i].clone())
+    }
+    let patch = ca_set(ca_empty_object(), "announcedForms", tpe_list(kept))
+    let out = ca_set(ca_empty_object(), "patchPresent", tpe_bool_value(true))
+    .Some(ca_set(out, "patch", patch))
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+priv fn tpe_write_option(value: Option<std.json.Value>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(encoded) => write_text(std.json.encode<std.json.Value>(encoded), mut out),
+        .None => -2
+    }
+}
+
+pub fn turn_execution_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<std.json.Value>(turn_execution_constants_value()), mut out)
+}
+
+@export("turn_execution_constants")
+pub fn wasm_turn_execution_constants(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_constants_abi(input, mut out)
+}
+
+pub fn turn_execution_stream_start_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_stream_start_gate_value(document), mut out)
+}
+
+@export("turn_execution_stream_start_gate")
+pub fn wasm_turn_execution_stream_start_gate(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_stream_start_gate_abi(input, mut out)
+}
+
+pub fn turn_execution_stream_settings_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_stream_settings_gate_value(document), mut out)
+}
+
+@export("turn_execution_stream_settings_gate")
+pub fn wasm_turn_execution_stream_settings_gate(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_stream_settings_gate_abi(input, mut out)
+}
+
+pub fn turn_execution_stream_event_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_stream_event_value(document), mut out)
+}
+
+@export("turn_execution_stream_event")
+pub fn wasm_turn_execution_stream_event(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_stream_event_abi(input, mut out)
+}
+
+pub fn turn_execution_stream_state_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_stream_state_value(document), mut out)
+}
+
+@export("turn_execution_stream_state")
+pub fn wasm_turn_execution_stream_state(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_stream_state_abi(input, mut out)
+}
+
+pub fn turn_execution_stream_end_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_stream_end_plan_value(document), mut out)
+}
+
+@export("turn_execution_stream_end_plan")
+pub fn wasm_turn_execution_stream_end_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_stream_end_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_pump_latch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_pump_latch_value(document), mut out)
+}
+
+@export("turn_execution_pump_latch")
+pub fn wasm_turn_execution_pump_latch(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_pump_latch_abi(input, mut out)
+}
+
+pub fn turn_execution_pump_phase_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_pump_phase_value(document), mut out)
+}
+
+@export("turn_execution_pump_phase")
+pub fn wasm_turn_execution_pump_phase(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_pump_phase_abi(input, mut out)
+}
+
+pub fn turn_execution_observe_slack_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_observe_slack_gate_value(document), mut out)
+}
+
+@export("turn_execution_observe_slack_gate")
+pub fn wasm_turn_execution_observe_slack_gate(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_observe_slack_gate_abi(input, mut out)
+}
+
+pub fn turn_execution_observe_tool_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_observe_tool_gate_value(document), mut out)
+}
+
+@export("turn_execution_observe_tool_gate")
+pub fn wasm_turn_execution_observe_tool_gate(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_observe_tool_gate_abi(input, mut out)
+}
+
+pub fn turn_execution_requested_stop_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_requested_stop_gate_value(document), mut out)
+}
+
+@export("turn_execution_requested_stop_gate")
+pub fn wasm_turn_execution_requested_stop_gate(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_requested_stop_gate_abi(input, mut out)
+}
+
+pub fn turn_execution_pump_continuation_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_pump_continuation_value(document), mut out)
+}
+
+@export("turn_execution_pump_continuation")
+pub fn wasm_turn_execution_pump_continuation(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_pump_continuation_abi(input, mut out)
+}
+
+pub fn turn_execution_stalled_settlement_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_stalled_settlement_value(document), mut out)
+}
+
+@export("turn_execution_stalled_settlement")
+pub fn wasm_turn_execution_stalled_settlement(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_stalled_settlement_abi(input, mut out)
+}
+
+pub fn turn_execution_pause_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_pause_plan_value(document), mut out)
+}
+
+@export("turn_execution_pause_plan")
+pub fn wasm_turn_execution_pause_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_pause_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_stalled_close_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_stalled_close_plan_value(document), mut out)
+}
+
+@export("turn_execution_stalled_close_plan")
+pub fn wasm_turn_execution_stalled_close_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_stalled_close_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_finish_trace_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_finish_trace_plan_value(document), mut out)
+}
+
+@export("turn_execution_finish_trace_plan")
+pub fn wasm_turn_execution_finish_trace_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_finish_trace_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_settle_prelude_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_settle_prelude_value(document), mut out)
+}
+
+@export("turn_execution_settle_prelude")
+pub fn wasm_turn_execution_settle_prelude(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_settle_prelude_abi(input, mut out)
+}
+
+pub fn turn_execution_usage_failure_message_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_usage_failure_message_value(document), mut out)
+}
+
+@export("turn_execution_usage_failure_message")
+pub fn wasm_turn_execution_usage_failure_message(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_usage_failure_message_abi(input, mut out)
+}
+
+pub fn turn_execution_public_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_public_reply_value(document), mut out)
+}
+
+@export("turn_execution_public_reply")
+pub fn wasm_turn_execution_public_reply(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_public_reply_abi(input, mut out)
+}
+
+pub fn turn_execution_budget_release_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_budget_release_gate_value(document), mut out)
+}
+
+@export("turn_execution_budget_release_gate")
+pub fn wasm_turn_execution_budget_release_gate(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_budget_release_gate_abi(input, mut out)
+}
+
+pub fn turn_execution_outcome_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_outcome_plan_value(document), mut out)
+}
+
+@export("turn_execution_outcome_plan")
+pub fn wasm_turn_execution_outcome_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_outcome_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_report_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_report_failure_plan_value(document), mut out)
+}
+
+@export("turn_execution_report_failure_plan")
+pub fn wasm_turn_execution_report_failure_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_report_failure_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_slack_reply_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_slack_reply_plan_value(document), mut out)
+}
+
+@export("turn_execution_slack_reply_plan")
+pub fn wasm_turn_execution_slack_reply_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_slack_reply_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_settled_event_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_settled_event_value(document), mut out)
+}
+
+@export("turn_execution_settled_event")
+pub fn wasm_turn_execution_settled_event(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_settled_event_abi(input, mut out)
+}
+
+pub fn turn_execution_archive_event_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_archive_event_plan_value(document), mut out)
+}
+
+@export("turn_execution_archive_event_plan")
+pub fn wasm_turn_execution_archive_event_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_archive_event_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_queue_wake_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_queue_wake_plan_value(document), mut out)
+}
+
+@export("turn_execution_queue_wake_plan")
+pub fn wasm_turn_execution_queue_wake_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_queue_wake_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_memory_review_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_memory_review_gate_value(document), mut out)
+}
+
+@export("turn_execution_memory_review_gate")
+pub fn wasm_turn_execution_memory_review_gate(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_memory_review_gate_abi(input, mut out)
+}
+
+pub fn turn_execution_telemetry_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_telemetry_plan_value(document), mut out)
+}
+
+@export("turn_execution_telemetry_plan")
+pub fn wasm_turn_execution_telemetry_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_telemetry_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_verified_stop_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_verified_stop_value(document), mut out)
+}
+
+@export("turn_execution_verified_stop")
+pub fn wasm_turn_execution_verified_stop(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_verified_stop_abi(input, mut out)
+}
+
+pub fn turn_execution_permission_ids_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_permission_ids_value(document), mut out)
+}
+
+@export("turn_execution_permission_ids")
+pub fn wasm_turn_execution_permission_ids(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_permission_ids_abi(input, mut out)
+}
+
+pub fn turn_execution_inspection_grant_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_inspection_grant_gate_value(document), mut out)
+}
+
+@export("turn_execution_inspection_grant_gate")
+pub fn wasm_turn_execution_inspection_grant_gate(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_inspection_grant_gate_abi(input, mut out)
+}
+
+pub fn turn_execution_inspection_remaining_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_inspection_remaining_value(document), mut out)
+}
+
+@export("turn_execution_inspection_remaining")
+pub fn wasm_turn_execution_inspection_remaining(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_inspection_remaining_abi(input, mut out)
+}
+
+pub fn turn_execution_permission_notification_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_permission_notification_plan_value(document), mut out)
+}
+
+@export("turn_execution_permission_notification_plan")
+pub fn wasm_turn_execution_permission_notification_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_permission_notification_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_permission_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_permission_failure_plan_value(document), mut out)
+}
+
+@export("turn_execution_permission_failure_plan")
+pub fn wasm_turn_execution_permission_failure_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_permission_failure_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_question_precheck_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_question_precheck_value(document), mut out)
+}
+
+@export("turn_execution_question_precheck")
+pub fn wasm_turn_execution_question_precheck(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_question_precheck_abi(input, mut out)
+}
+
+pub fn turn_execution_question_state_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_question_state_gate_value(document), mut out)
+}
+
+@export("turn_execution_question_state_gate")
+pub fn wasm_turn_execution_question_state_gate(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_question_state_gate_abi(input, mut out)
+}
+
+pub fn turn_execution_question_prepare_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_question_prepare_value(document), mut out)
+}
+
+@export("turn_execution_question_prepare")
+pub fn wasm_turn_execution_question_prepare(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_question_prepare_abi(input, mut out)
+}
+
+pub fn turn_execution_question_post_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_question_post_plan_value(document), mut out)
+}
+
+@export("turn_execution_question_post_plan")
+pub fn wasm_turn_execution_question_post_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_question_post_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_question_retry_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_question_retry_plan_value(document), mut out)
+}
+
+@export("turn_execution_question_retry_plan")
+pub fn wasm_turn_execution_question_retry_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_question_retry_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_question_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_question_failure_plan_value(document), mut out)
+}
+
+@export("turn_execution_question_failure_plan")
+pub fn wasm_turn_execution_question_failure_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_question_failure_plan_abi(input, mut out)
+}
+
+pub fn turn_execution_question_announced_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    tpe_write_option(turn_execution_question_announced_plan_value(document), mut out)
+}
+
+@export("turn_execution_question_announced_plan")
+pub fn wasm_turn_execution_question_announced_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_execution_question_announced_plan_abi(input, mut out)
+}

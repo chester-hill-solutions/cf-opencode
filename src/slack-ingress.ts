@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { slackIngressBackend as backend } from "./blood/api-slack-ingress"
 import { slackAccess } from "./slack-access"
 import { parseInteractionBody, verifySlackSignature, type SlackEventEnvelope } from "./adapters/slack"
 import type { SlackEventRequest } from "./conversation"

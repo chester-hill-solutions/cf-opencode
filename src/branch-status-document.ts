@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { turnsBackend as backend } from "./blood/api-turns"
 
 /** Only the server's canonical HTTPS origin is substituted. The host supplies all receipt data after initialization. */
 export function statusDocument(endpoint: URL) {

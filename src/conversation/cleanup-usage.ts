@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { workBackend as backend } from "../blood/api-work"
 import type { ConversationStore } from "../state"
 import type { ConversationUsage } from "./usage"
 import { emitConversationTelemetry } from "./telemetry"

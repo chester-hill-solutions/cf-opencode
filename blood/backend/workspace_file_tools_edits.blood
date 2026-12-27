@@ -1,0 +1,379 @@
+namespace aboiteau.backend
+
+pub fn workspace_file_validate_result_value(value: std.json.Value, intent: std.json.Value, inspection: bool) -> WftResultPlanOut {
+    if !wft_is_object(value) {
+        return wft_result_plan(false, false, .Null)
+    }
+    if wft_valid_committed_receipt(value, intent, inspection) {
+        return wft_result_plan(true, true, wft_committed_result(intent))
+    }
+    let status = wft_text_field(value, "status") ?? ""
+    if (status == "conflict" || status == "queued") && wft_valid_unpublished_receipt(value, intent, inspection) {
+        let head = wft_text_field(value, "headRevision") ?? ""
+        return wft_result_plan(true, status == "conflict", wft_unpublished_result(status, intent, head))
+    }
+    wft_result_plan(false, false, .Null)
+}
+
+priv fn wft_observed_head(value: std.json.Value) -> str {
+    if !wft_is_object(value) { return "unknown" }
+    match wft_text_field(value, "headRevision") {
+        .Some(text) => if text == "unknown" || wft_uuid_text(text) { text } else { "unknown" },
+        .None => "unknown",
+    }
+}
+
+pub fn workspace_file_edit_response_value(value: std.json.Value, intent: std.json.Value) -> WftResultPlanOut {
+    let validated = workspace_file_validate_result_value(value, intent, false)
+    if validated.valid {
+        return validated
+    }
+    let result = wft_unknown_result_value(intent, "unknown")
+    let text = std.json.encode<std.json.Value>(result)
+    WftResultPlanOut { valid: false, terminal: false, result, text }
+}
+
+pub fn workspace_file_inspect_result_value(value: std.json.Value, intent: std.json.Value) -> WftResultPlanOut {
+    let validated = workspace_file_validate_result_value(value, intent, true)
+    if validated.valid {
+        return validated
+    }
+    let result = wft_unknown_result_value(intent, wft_observed_head(value))
+    let text = std.json.encode<std.json.Value>(result)
+    WftResultPlanOut { valid: false, terminal: false, result, text }
+}
+
+pub fn workspace_file_unknown_result_plan_value(input: WftUnknownIn) -> WftResultPlanOut {
+    let head = match input.headRevision {
+        .Some(v) => v,
+        .None => "unknown",
+    }
+    let result = wft_unknown_result_value(input.intent, head)
+    let text = std.json.encode<std.json.Value>(result)
+    WftResultPlanOut { valid: true, terminal: false, result, text }
+}
+
+pub fn workspace_file_result_terminal_flag(input: WftTerminalIn) -> bool {
+    let status = wft_text_field(input.result, "status") ?? ""
+    status == "committed" || status == "conflict"
+}
+
+// ---------------------------------------------------------------------------
+// Workspace response and method plans
+
+pub fn workspace_file_read_result_value(input: WftReadResultIn) -> WftContentPlanOut {
+    let input_revision = wft_text_field(input.input, "revisionID") ?? ""
+    let input_path = wft_text_field(input.input, "path") ?? ""
+    if !wft_is_object(input.result) ||
+        !wft_field_pair_equal(input.result, "revisionID", input.input, "revisionID") {
+        return WftContentPlanOut { ok: false, errorKind: "error", error: WFT_READ_REVISION_ERROR, content: "" }
+    }
+    let file_opt = wft_get(input.result, "file")
+    match file_opt {
+        .Some(.Null) => {
+            let content: str = "{\"revisionID\":"
+            content.push(std.json.encode<str>(input_revision))
+            content.push(",\"path\":")
+            content.push(std.json.encode<str>(input_path))
+            content.push(",\"missing\":true}")
+            return WftContentPlanOut { ok: true, errorKind: "none", error: "", content }
+        },
+        .Some(_) => {},
+        .None => {
+            return WftContentPlanOut { ok: false, errorKind: "error", error: WFT_READ_MALFORMED_ERROR, content: "" }
+        },
+    }
+    let file = match file_opt {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    if !wft_is_object(file) {
+        return WftContentPlanOut { ok: false, errorKind: "error", error: WFT_READ_MALFORMED_ERROR, content: "" }
+    }
+    if !wft_field_pair_equal(file, "path", input.input, "path") {
+        return WftContentPlanOut { ok: false, errorKind: "error", error: WFT_READ_MALFORMED_ERROR, content: "" }
+    }
+    let data = match wft_get(file, "data") {
+        .Some(.List { items }) => items,
+        _ => { return WftContentPlanOut { ok: false, errorKind: "error", error: WFT_READ_MALFORMED_ERROR, content: "" } }
+    }
+    if data.len() > WFT_MAX_READ_BYTES {
+        return WftContentPlanOut { ok: false, errorKind: "error", error: WFT_READ_MALFORMED_ERROR, content: "" }
+    }
+    let bytes: Vec<u8> = []
+    for i in 0..data.len() {
+        let byte = match wft_safe_integer_value(data[i]) {
+            .Some(v) => v,
+            .None => { return WftContentPlanOut { ok: false, errorKind: "error", error: WFT_READ_MALFORMED_ERROR, content: "" } }
+        }
+        if byte < 0.0 || byte > 255.0 {
+            return WftContentPlanOut { ok: false, errorKind: "error", error: WFT_READ_MALFORMED_ERROR, content: "" }
+        }
+        bytes.push(byte.to_u8())
+    }
+    let executable = match wft_get(file, "executable") {
+        .Some(.Bool { value }) => value,
+        _ => { return WftContentPlanOut { ok: false, errorKind: "error", error: WFT_READ_MALFORMED_ERROR, content: "" } }
+    }
+    let decoded: Option<str> = try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+    let text = match decoded {
+        .Some(v) => v,
+        .None => { return WftContentPlanOut { ok: false, errorKind: "type", error: WFT_INVALID_UTF8_ERROR, content: "" } }
+    }
+    let content: str = "{\"revisionID\":"
+    content.push(std.json.encode<str>(input_revision))
+    content.push(",\"path\":")
+    content.push(std.json.encode<str>(input_path))
+    content.push(",\"text\":")
+    content.push(std.json.encode<str>(text))
+    content.push(",\"executable\":")
+    if executable { content.push("true") } else { content.push("false") }
+    content.push("}")
+    WftContentPlanOut { ok: true, errorKind: "none", error: "", content }
+}
+
+pub fn workspace_file_head_result_value(result: std.json.Value) -> WftContentPlanOut {
+    if !wft_is_object(result) {
+        return WftContentPlanOut { ok: false, errorKind: "error", error: WFT_HEAD_INVALID_ERROR, content: "" }
+    }
+    let revision = match wft_text_field(result, "revisionID") {
+        .Some(v) => v,
+        .None => { return WftContentPlanOut { ok: false, errorKind: "error", error: WFT_HEAD_INVALID_ERROR, content: "" } }
+    }
+    if !wft_uuid_text(revision) {
+        return WftContentPlanOut { ok: false, errorKind: "error", error: WFT_HEAD_INVALID_ERROR, content: "" }
+    }
+    let content: str = "{\"revisionID\":"
+    content.push(std.json.encode<str>(revision))
+    content.push("}")
+    WftContentPlanOut { ok: true, errorKind: "none", error: "", content }
+}
+
+pub fn workspace_file_inspect_plan_value(input: WftInspectPlanIn) -> WftRequestPlanOut {
+    let payload = std.json.object()
+    payload.push("revisionID", .Str { value: wft_text_field(input.intent, "candidateID") ?? "" })
+    payload.push("parentRevision", .Str { value: wft_text_field(input.intent, "expectedRevision") ?? "" })
+    WftRequestPlanOut { operation: "workspace-inspect", payload: payload.finish() }
+}
+
+pub fn workspace_file_observed_response_value(input: WftObservedIn) -> WftResponsePlanOut {
+    if !wft_is_object(input.parsed) {
+        return WftResponsePlanOut { ok: false, error: WFT_RESPONSE_MALFORMED_ERROR, observedPresent: false }
+    }
+    WftResponsePlanOut { ok: true, error: "", observedPresent: wft_has(input.parsed, "observed") }
+}
+
+pub fn workspace_file_post_failure_value(input: WftPostFailureIn) -> str {
+    "workspace ${input.operation} failed (${format_number(input.status)})"
+}
+
+// ---------------------------------------------------------------------------
+// Observe/receipt gates
+
+pub fn workspace_file_observe_input_value(input: std.json.Value) -> WftBoundedIdOut {
+    if !wft_exact_keys(input, ["candidateRevision"]) || !wft_has(input, "candidateRevision") {
+        return WftBoundedIdOut { ok: false, error: WFT_OBSERVE_INPUT_ERROR, value: "" }
+    }
+    let candidate = match wft_text_field(input, "candidateRevision") {
+        .Some(v) => v,
+        .None => { return WftBoundedIdOut { ok: false, error: "workspace tool: invalid candidate revision", value: "" } }
+    }
+    if !wft_uuid_text(candidate) {
+        return WftBoundedIdOut { ok: false, error: "workspace tool: invalid candidate revision", value: "" }
+    }
+    WftBoundedIdOut { ok: true, error: "", value: candidate }
+}
+
+pub fn workspace_file_receipt_key_value(input: WftReceiptKeyIn) -> WftGateOut {
+    if !json_truthy(input.key) {
+        return WftGateOut { ok: false, error: WFT_RECEIPT_ERROR }
+    }
+    WftGateOut { ok: true, error: "" }
+}
+
+pub fn workspace_file_receipt_intent_value(input: WftReceiptIntentIn) -> WftGateOut {
+    if !json_truthy(input.intent) || !wft_is_object(input.intent) {
+        return WftGateOut { ok: false, error: WFT_RECEIPT_ERROR }
+    }
+    if !wft_text_eq(input.intent, "operationID", input.operationID) ||
+        !wft_text_eq(input.intent, "sessionID", input.sessionID) ||
+        !wft_text_eq(input.intent, "candidateID", input.candidate) {
+        return WftGateOut { ok: false, error: WFT_RECEIPT_ERROR }
+    }
+    WftGateOut { ok: true, error: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch gate
+
+pub fn dispatched_workspace_operation_value(input: WftDispatchIn) -> WftDispatchedOut {
+    let state = input.state
+    let call = input.call
+    let turn = wft_truthy_field(state, "turnID")
+    let reservation = match wft_get(state, "budgetReservation") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let dispatched = wft_truthy_field(reservation, "dispatched")
+    let left_session = wft_get(state, "sessionID")
+    let right_session = wft_get(call, "sessionID")
+    let session_equal = match left_session {
+        .None => match right_session { .None => true, .Some(_) => false },
+        .Some(a) => match right_session {
+            .None => false,
+            .Some(b) => wft_strict_equal(a, b),
+        },
+    }
+    if !turn || !dispatched || !session_equal {
+        return WftDispatchedOut { ok: false, error: WFT_DISPATCH_ERROR, operationID: "" }
+    }
+    let operation_id = match wft_text_field(reservation, "reservationID") {
+        .Some(v) => v,
+        .None => "",
+    }
+    WftDispatchedOut { ok: true, error: "", operationID: operation_id }
+}
+
+// ---------------------------------------------------------------------------
+// Tool registration descriptors
+
+priv fn wft_num_value(value: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: format_number(value) } }
+}
+
+priv fn wft_schema_string() -> std.json.Value {
+    let b = std.json.object()
+    b.push("type", .Str { value: "string" })
+    b.finish()
+}
+
+priv fn wft_schema_enum(paths: Vec<str>) -> std.json.Value {
+    let b = std.json.object()
+    b.push("type", .Str { value: "string" })
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..paths.len() {
+        list.push(.Str { value: paths[i].clone() })
+    }
+    b.push("enum", .List { items: list })
+    b.finish()
+}
+
+priv fn wft_schema_text() -> std.json.Value {
+    let b = std.json.object()
+    b.push("type", .Str { value: "string" })
+    b.push("maxLength", wft_num_value(MAX_EDIT_FILE_BYTES.to_f64()))
+    b.finish()
+}
+
+priv fn wft_schema_boolean() -> std.json.Value {
+    let b = std.json.object()
+    b.push("type", .Str { value: "boolean" })
+    b.finish()
+}
+
+priv fn wft_required_list(names: Vec<str>) -> std.json.Value {
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..names.len() {
+        list.push(.Str { value: names[i].clone() })
+    }
+    .List { items: list }
+}
+
+priv fn wft_head_schema() -> std.json.Value {
+    let b = std.json.object()
+    b.push("type", .Str { value: "object" })
+    let props = std.json.object()
+    b.push("properties", props.finish())
+    b.push("additionalProperties", .Bool { value: false })
+    b.finish()
+}
+
+priv fn wft_read_schema(read_paths: Vec<str>) -> std.json.Value {
+    let b = std.json.object()
+    b.push("type", .Str { value: "object" })
+    let props = std.json.object()
+    props.push("revisionID", wft_schema_string())
+    props.push("path", wft_schema_enum(read_paths))
+    b.push("properties", props.finish())
+    b.push("required", wft_required_list(["revisionID", "path"]))
+    b.push("additionalProperties", .Bool { value: false })
+    b.finish()
+}
+
+priv fn wft_edit_result_schema() -> std.json.Value {
+    let b = std.json.object()
+    b.push("type", .Str { value: "object" })
+    let props = std.json.object()
+    props.push("candidateRevision", wft_schema_string())
+    b.push("properties", props.finish())
+    b.push("required", wft_required_list(["candidateRevision"]))
+    b.push("additionalProperties", .Bool { value: false })
+    b.finish()
+}
+
+priv fn wft_edit_schema(write_paths: Vec<str>) -> std.json.Value {
+    let b = std.json.object()
+    b.push("type", .Str { value: "object" })
+    let props = std.json.object()
+    props.push("expectedRevision", wft_schema_string())
+    let edits = std.json.object()
+    edits.push("type", .Str { value: "array" })
+    edits.push("minItems", wft_num_value(1.0))
+    edits.push("maxItems", wft_num_value(WFT_MAX_EDITS.to_f64()))
+    let item = std.json.object()
+    item.push("type", .Str { value: "object" })
+    let item_props = std.json.object()
+    item_props.push("path", wft_schema_enum(write_paths))
+    item_props.push("text", wft_schema_text())
+    item_props.push("executable", wft_schema_boolean())
+    item.push("properties", item_props.finish())
+    item.push("required", wft_required_list(["path", "text"]))
+    item.push("additionalProperties", .Bool { value: false })
+    edits.push("items", item.finish())
+    props.push("edits", edits.finish())
+    b.push("properties", props.finish())
+    b.push("required", wft_required_list(["expectedRevision", "edits"]))
+    b.push("additionalProperties", .Bool { value: false })
+    b.finish()
+}
+
+pub fn workspace_file_registration_value(input: WftRegistrationIn) -> WftRegistrationOut {
+    let tools: Vec<WftToolDescriptorOut> = []
+    let options = WftToolOptionsOut { codemode: true }
+    tools.push(WftToolDescriptorOut {
+        kind: "head",
+        name: WFT_HEAD,
+        description: "Read the current workspace revision id.",
+        options: WftToolOptionsOut { codemode: options.codemode },
+        input: wft_head_schema(),
+    })
+    if input.readPaths.len() > 0 {
+        tools.push(WftToolDescriptorOut {
+            kind: "read",
+            name: WFT_READ,
+            description: "Read one granted text file at a named immutable workspace revision.",
+            options: WftToolOptionsOut { codemode: options.codemode },
+            input: wft_read_schema(input.readPaths),
+        })
+    }
+    if input.writePaths.len() > 0 {
+        tools.push(WftToolDescriptorOut {
+            kind: "editResult",
+            name: WFT_EDIT_RESULT,
+            description: "Inspect this operation's queued or interrupted edit using its candidate revision.",
+            options: WftToolOptionsOut { codemode: options.codemode },
+            input: wft_edit_result_schema(),
+        })
+        tools.push(WftToolDescriptorOut {
+            kind: "edit",
+            name: WFT_EDIT,
+            description: "Atomically edit one or both granted text files against the named expected revision.",
+            options: WftToolOptionsOut { codemode: options.codemode },
+            input: wft_edit_schema(input.writePaths),
+        })
+    }
+    WftRegistrationOut { tools }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers

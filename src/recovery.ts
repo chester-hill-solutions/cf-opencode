@@ -1,4 +1,5 @@
-import { backend } from "./blood/backend"
+import { turnsBackend } from "./blood/api-turns"
+import { baseBackend } from "./blood/api-base"
 import type { ConversationState } from "./state"
 import { hasVerifiedStop, transitionedTurn, turnByID } from "./turns"
 
@@ -13,12 +14,12 @@ export type RecoveryAction = "retry" | "cancel_before_dispatch" | "force_stop" |
 
 /** True for the operator actions this build understands. */
 export function isRecoveryAction(value: unknown): value is RecoveryAction {
-  return backend.isRecoveryAction(value)
+  return turnsBackend.isRecoveryAction(value)
 }
 
 /** Parse one operator recovery request: an action and a SHA-256 snapshot. */
 export function recoveryRequest(value: unknown): { action: RecoveryAction; expectedSnapshotID: string } | undefined {
-  const result = backend.recoveryRequest<{ action: string; expectedSnapshotID: string }>(value)
+  const result = turnsBackend.recoveryRequest<{ action: string; expectedSnapshotID: string }>(value)
   if (!result.ok || result.value === null) return undefined
   return { action: result.value.action as RecoveryAction, expectedSnapshotID: result.value.expectedSnapshotID }
 }
@@ -88,7 +89,7 @@ export interface RecoveryQueueSummary {
 
 /** Read-only queue metadata; prompt contents are never part of recovery evidence. */
 export function recoveryQueueSummary(state: ConversationState): RecoveryQueueSummary {
-  return backend.recoveryQueueSummary(state)
+  return turnsBackend.recoveryQueueSummary(state)
 }
 
 /** Classify only from persisted ownership and explicitly labelled cached fences.
@@ -100,7 +101,7 @@ export function classifyRecovery(input: {
   live: RecoveryLiveState
   scheduler?: RecoverySchedulerEvidence
 }): RecoveryClassification {
-  return backend.classifyRecovery({ ...input, now: Date.now() }) as RecoveryClassification
+  return turnsBackend.classifyRecovery({ ...input, now: Date.now() }) as RecoveryClassification
 }
 
 /** Recovery must not move to a different dispatch in a reused session. */
@@ -114,7 +115,7 @@ export function recoveryOwner(state: ConversationState): string {
 
 /** Drop the pending prompts and delivery records a dead turn can never consume. */
 export function orphanFreeState(state: ConversationState): Pick<ConversationState, "pending" | "permissionNotifications"> {
-  return backend.recoveryOrphanFreeState<Pick<ConversationState, "pending" | "permissionNotifications">>({
+  return baseBackend.recoveryOrphanFreeState<Pick<ConversationState, "pending" | "permissionNotifications">>({
     state: {
       sessionID: state.sessionID,
       pending: state.pending,

@@ -1,4 +1,36 @@
+import type { WorkspaceCheckRequest, WorkspaceCheckIntent, WorkspaceCheckLocalReceipt } from "../workspace-check.js"
+import type { WorkspaceCheckEnvelopeJson } from "./types.js"
 import { bool, callJson, callOut, jsonForBlood, wasm, writeText } from "./runtime.js"
+
+export const workspaceCheckContract = {
+  parseWorkspaceCheckArgv<T = string[]>(value: unknown): WorkspaceCheckEnvelopeJson<T> {
+    return callJson(value, wasm.parse_workspace_check_argv)
+  },
+  parseWorkspaceCheckRequest<T = WorkspaceCheckRequest>(value: unknown): WorkspaceCheckEnvelopeJson<T> {
+    return callJson(value, wasm.parse_workspace_check_request)
+  },
+  workspaceCheckRequestFrom<T = WorkspaceCheckRequest>(value: unknown): WorkspaceCheckEnvelopeJson<T> {
+    return callJson(value, wasm.workspace_check_request_from)
+  },
+  parseWorkspaceCheckIntent<T = WorkspaceCheckIntent>(value: unknown): WorkspaceCheckEnvelopeJson<T> {
+    return callJson(value, wasm.parse_workspace_check_intent)
+  },
+  sameWorkspaceCheckRequest(left: unknown, right: unknown): WorkspaceCheckEnvelopeJson<boolean> {
+    return callJson({ left, right }, wasm.same_workspace_check_request)
+  },
+  parseWorkspaceCheckLocalReceipt<T = WorkspaceCheckLocalReceipt>(value: unknown): WorkspaceCheckEnvelopeJson<T> {
+    return callJson(value, wasm.parse_workspace_check_local_receipt)
+  },
+  workspaceCheckRecord<T = Record<string, unknown>>(value: unknown, required: string[], optional: string[]): WorkspaceCheckEnvelopeJson<T> {
+    return callJson({ value, required, optional }, wasm.workspace_check_record)
+  },
+  workspaceCheckString(value: unknown, pattern: string): WorkspaceCheckEnvelopeJson<string> {
+    return callJson({ value, pattern }, wasm.workspace_check_string)
+  },
+  workspaceCheckInteger(value: unknown, max: number): WorkspaceCheckEnvelopeJson<number> {
+    return callJson({ value, max }, wasm.workspace_check_integer)
+  },
+}
 
 export interface WorkspaceChecksConstants {
   rowPrefix: string

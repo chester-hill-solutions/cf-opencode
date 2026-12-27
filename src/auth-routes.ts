@@ -5,7 +5,7 @@
  * this file only decides which provider owns a path, so it never changes when
  * one of them grows.
  */
-import { backend } from "./blood/backend"
+import { workerRoutesBackend as backend } from "./blood/api-worker-routes"
 import { handleEmailAuthRoute } from "./auth-email"
 import { handleSlackAuthRoute } from "./auth-slack"
 import type { Env } from "./env"

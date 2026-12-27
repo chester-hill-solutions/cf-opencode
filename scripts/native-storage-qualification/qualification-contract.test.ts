@@ -1,5 +1,5 @@
-import { backend } from "../../src/blood/backend"
-import { backend as frozen } from "./frozen-stow"
+import { baseBackend as backend } from "../../src/blood/api-base"
+import { baseBackend as frozen } from "./frozen-stow"
 import { describe, expect, test } from "bun:test"
 import { onlyWhenQualificationBucketEmpty, projectSafeProbe } from "./qualification-contract"
 import { QUALIFICATION_ARTIFACT, matchesQualificationRuntime, matchesQualificationReceipt } from "./artifact"

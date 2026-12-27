@@ -1,0 +1,505 @@
+namespace aboiteau.backend
+
+priv fn rins_owner(state: std.json.Value, owner: std.json.Value) -> Option<InspectionOwnerValue> {
+    if !rins_field_eq_str(state, "phase", "running") { return .None }
+    if !rins_field_same(state, "turnID", owner, "turnID") { return .None }
+    if !rins_field_same(state, "sessionID", owner, "sessionID") { return .None }
+    let binding = match rins_field(state, "workspaceRepository") {
+        .Some(value) => if value.is_object() { value } else { return .None },
+        .None => { return .None },
+    }
+    if !rins_field_eq_str(binding, "status", "bound") { return .None }
+    let turn_id = match rins_field_string(owner, "turnID") {
+        .Some(value) => value,
+        .None => "",
+    }
+    let turn = match turn_by_id(state, turn_id) {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    if !rins_field_eq_str(turn, "state", "running") { return .None }
+    if rins_cancellation_requested(turn) { return .None }
+    .Some(InspectionOwnerValue { binding, turn })
+}
+
+priv fn rins_binding_id(binding: std.json.Value) -> str {
+    match rins_field_string(binding, "bindingID") {
+        .Some(value) => value,
+        .None => "",
+    }
+}
+
+priv fn rins_parse_request(value: std.json.Value) -> Option<InspectionRequestOut> {
+    let encoded = std.json.encode<std.json.Value>(value)
+    let cursor = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let result = repository_inspection_request_value(cursor)
+    if result.ok { .Some(result) } else { .None }
+}
+
+pub fn repository_inspection_constants_value() -> InspectionConstantsOut {
+    InspectionConstantsOut {
+        grantLifetimeMs: RI_GRANT_LIFETIME_MS,
+        maxAuditedReads: RI_MAX_AUDITED_READS.to_f64(),
+        refusalStatus: 409.0,
+        noContentStatus: 204.0,
+        allowDecision: RI_ALLOW_DECISION.clone(),
+        useToolsDecision: RI_USE_TOOLS_DECISION.clone(),
+        redirectMessage: RI_REDIRECT_MESSAGE.clone(),
+        runtimeUpgradePendingError: RI_ERROR_UPGRADE_PENDING.clone(),
+        notPendingError: RI_ERROR_NOT_PENDING.clone(),
+        notRepositoryInspectionError: RI_ERROR_NOT_INSPECTION.clone(),
+        notShellPermissionError: RI_ERROR_NOT_SHELL.clone(),
+        inspectionLimitError: RI_ERROR_LIMIT.clone(),
+    }
+}
+
+pub fn repository_inspection_upgrade_gate_value(pending: bool) -> InspectionGateOut {
+    if pending {
+        return InspectionGateOut {
+            action: "reply",
+            status: 409.0,
+            error: RI_ERROR_UPGRADE_PENDING.clone(),
+        }
+    }
+    InspectionGateOut { action: "continue", status: 0.0, error: "" }
+}
+
+pub fn repository_inspection_owner_value(parsed: InspectionOwnerIn) -> InspectionOwnerOut {
+    let current = match rins_owner(parsed.state, parsed.owner) {
+        .Some(value) => value,
+        .None => {
+            return InspectionOwnerOut { active: false, bindingID: "", priorPresent: false, prior: .Null }
+        },
+    }
+    let binding_id = rins_binding_id(current.binding)
+    let prior_present = match rins_field(current.turn, "repositoryInspection") {
+        .Some(_) => true,
+        .None => false,
+    }
+    let prior = match rins_field(current.turn, "repositoryInspection") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    InspectionOwnerOut {
+        active: true,
+        bindingID: binding_id,
+        priorPresent: prior_present,
+        prior,
+    }
+}
+
+pub fn repository_inspection_owner_gate_value(parsed: InspectionOwnerGateIn) -> InspectionOwnerGateOut {
+    let refuse = InspectionOwnerGateOut {
+        action: "reply",
+        status: 409.0,
+        error: RI_ERROR_NOT_PENDING.clone(),
+        bindingID: "",
+        priorPresent: false,
+        prior: .Null,
+    }
+    let current = match rins_owner(parsed.state, parsed.owner) {
+        .Some(value) => value,
+        .None => { return refuse },
+    }
+    if !rins_pending_matches(parsed.state, parsed.requestID, parsed.owner) {
+        return refuse
+    }
+    let binding_id = rins_binding_id(current.binding)
+    let prior_present = match rins_field(current.turn, "repositoryInspection") {
+        .Some(_) => true,
+        .None => false,
+    }
+    let prior = match rins_field(current.turn, "repositoryInspection") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    InspectionOwnerGateOut {
+        action: "continue",
+        status: 0.0,
+        error: "",
+        bindingID: binding_id,
+        priorPresent: prior_present,
+        prior,
+    }
+}
+
+pub fn repository_inspection_active_grant_value(parsed: InspectionActiveGrantIn) -> InspectionActiveGrantOut {
+    let active = rins_grant_active(parsed.grant, parsed.bindingID, parsed.sessionID, parsed.now)
+    InspectionActiveGrantOut { active }
+}
+
+pub fn repository_inspection_request_gate_value(parsed: InspectionRequestGateIn) -> InspectionGateOut {
+    match rins_parse_request(parsed.request) {
+        .Some(_) => InspectionGateOut { action: "continue", status: 0.0, error: "" },
+        .None => InspectionGateOut {
+            action: "reply",
+            status: 409.0,
+            error: RI_ERROR_NOT_INSPECTION.clone(),
+        },
+    }
+}
+
+pub fn repository_inspection_apply_gate_value(parsed: InspectionApplyGateIn) -> InspectionOkOut {
+    match rins_parse_request(parsed.request) {
+        .Some(_) => {},
+        .None => { return InspectionOkOut { ok: false } },
+    }
+    let session_match = rins_field_eq_str(parsed.request, "sessionID", parsed.sessionID)
+    InspectionOkOut { ok: session_match }
+}
+
+pub fn repository_inspection_client_gate_value(parsed: InspectionClientGateIn) -> InspectionGateOut {
+    if parsed.request.is_null() {
+        return InspectionGateOut { action: "invalid_request", status: 0.0, error: "" }
+    }
+    let id_match = rins_field_eq_str(parsed.request, "id", parsed.requestID)
+    let session_match = rins_field_eq_str(parsed.request, "sessionID", parsed.sessionID)
+    if !id_match || !session_match {
+        return InspectionGateOut {
+            action: "reply",
+            status: 409.0,
+            error: RI_ERROR_NOT_PENDING.clone(),
+        }
+    }
+    if parsed.decision == RI_USE_TOOLS_DECISION {
+        return InspectionGateOut { action: "redirect", status: 0.0, error: "" }
+    }
+    InspectionGateOut { action: "approve", status: 0.0, error: "" }
+}
+
+pub fn repository_inspection_redirect_gate_value(parsed: InspectionRequestGateIn) -> InspectionGateOut {
+    if !rins_field_eq_str(parsed.request, "action", "shell") {
+        return InspectionGateOut {
+            action: "reply",
+            status: 409.0,
+            error: RI_ERROR_NOT_SHELL.clone(),
+        }
+    }
+    InspectionGateOut { action: "continue", status: 0.0, error: "" }
+}
+
+pub fn repository_inspection_redirect_plan_value(parsed: InspectionRedirectPlanIn) -> InspectionRedirectPlanOut {
+    InspectionRedirectPlanOut {
+        status: 204.0,
+        permissionReply: InspectionRedirectReply {
+            sessionID: parsed.sessionID.clone(),
+            requestID: parsed.requestID.clone(),
+            decision: "reject",
+            message: RI_REDIRECT_MESSAGE.clone(),
+        },
+        clearPermission: parsed.requestID.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grant construction, use authorization and acknowledgement plans
+
+priv fn rins_prior_uses(prior: std.json.Value) -> std.json.Value {
+    if !prior.is_object() { return rins_empty_list() }
+    match rins_field(prior, "uses") {
+        .Some(value) => if value.is_null() { rins_empty_list() } else { value },
+        .None => rins_empty_list(),
+    }
+}
+
+pub fn repository_inspection_grant_plan_value(parsed: InspectionGrantPlanIn) -> InspectionGrantPlanOut {
+    if rins_grant_active(parsed.prior, parsed.bindingID, parsed.sessionID, parsed.now) {
+        return InspectionGrantPlanOut { action: "existing", grant: parsed.prior.clone() }
+    }
+    let grant = ca_set(ca_empty_object(), "bindingID", .Str { value: parsed.bindingID.clone() })
+    let grant = ca_set(grant, "sessionID", .Str { value: parsed.sessionID.clone() })
+    let grant = ca_set(grant, "grantedAt", rins_number(parsed.now))
+    let grant = ca_set(grant, "expiresAt", rins_number(parsed.now + RI_GRANT_LIFETIME_MS))
+    let grant = ca_set(grant, "uses", rins_prior_uses(parsed.prior))
+    InspectionGrantPlanOut { action: "created", grant }
+}
+
+pub fn repository_inspection_reply_plan_value(parsed: InspectionReplyPlanIn) -> InspectionReplyPlanOut {
+    let failed = InspectionReplyPlanOut {
+        action: "failed",
+        repositoryInspection: .Null,
+        permissionReply: .Null,
+        clearPermission: "",
+    }
+    if !parsed.grant.is_object() { return failed }
+    let inspection = match rins_parse_request(parsed.request) {
+        .Some(value) => value,
+        .None => { return failed },
+    }
+    if rins_expired_le(parsed.grant, parsed.now) { return failed }
+    let uses = match rins_field(parsed.grant, "uses") {
+        .Some(.List { items }) => items,
+        _ => { return failed },
+    }
+    let request_id_field = rins_field(parsed.request, "id")
+    let request_id_text = match request_id_field.clone() {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let matched: i64 = -1
+    for i in 0..uses.len() {
+        let item = uses[i].clone()
+        if rins_field_eq_str(item, "requestID", request_id_text) {
+            matched = i.to_i64()
+            break
+        }
+    }
+    let use_value: std.json.Value = .Null
+    let next_uses: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..uses.len() {
+        next_uses.push(uses[i].clone())
+    }
+    if matched >= 0 {
+        let prior = uses[matched.to_u64()].clone()
+        if !rins_field_eq_str(prior, "operation", inspection.operation) ||
+            !rins_field_eq_str(prior, "path", inspection.path) {
+            return failed
+        }
+        use_value = prior
+    } else {
+        if uses.len() >= RI_MAX_AUDITED_READS { return failed }
+        let new_use = ca_set(ca_empty_object(), "path", .Str { value: inspection.path.clone() })
+        let new_use = ca_set(new_use, "operation", .Str { value: inspection.operation.clone() })
+        let new_use = ca_set(new_use, "requestID", .Str { value: request_id_text.clone() })
+        let new_use = ca_set(new_use, "authorizedAt", rins_number(parsed.now))
+        use_value = new_use.clone()
+        next_uses.push(new_use)
+    }
+    if match rins_field(use_value, "acknowledgedAt") {
+        .Some(_) => true,
+        .None => false,
+    } {
+        return InspectionReplyPlanOut {
+            action: "acknowledged",
+            repositoryInspection: .Null,
+            permissionReply: .Null,
+            clearPermission: "",
+        }
+    }
+    let grant_with_uses = ca_set(parsed.grant, "uses", .List { items: next_uses })
+    let permission_reply = ca_set(ca_empty_object(), "sessionID", .Str { value: parsed.sessionID.clone() })
+    let permission_reply = ca_set(permission_reply, "requestID", .Str { value: request_id_text.clone() })
+    let permission_reply = ca_set(permission_reply, "decision", .Str { value: "once" })
+    InspectionReplyPlanOut {
+        action: "transition",
+        repositoryInspection: grant_with_uses,
+        permissionReply: permission_reply,
+        clearPermission: request_id_text,
+    }
+}
+
+pub fn repository_inspection_reply_gate_value(parsed: InspectionReplyGateIn) -> InspectionReplyGateOut {
+    let current = match rins_owner(parsed.state, parsed.owner) {
+        .Some(value) => value,
+        .None => { return InspectionReplyGateOut { ok: false } },
+    }
+    let binding_match = ca_strict_option_eq(
+        rins_field(current.binding, "bindingID"),
+        rins_field(parsed.grant, "bindingID"),
+    )
+    if !binding_match { return InspectionReplyGateOut { ok: false } }
+    if !rins_pending_matches(parsed.state, parsed.requestID, parsed.owner) {
+        return InspectionReplyGateOut { ok: false }
+    }
+    if rins_expired_le(parsed.grant, parsed.now) { return InspectionReplyGateOut { ok: false } }
+    InspectionReplyGateOut { ok: true }
+}
+
+pub fn repository_inspection_ack_plan_value(parsed: InspectionAckPlanIn) -> InspectionAckPlanOut {
+    if !parsed.grant.is_object() { return InspectionAckPlanOut { repositoryInspection: .Null } }
+    let uses = match rins_field(parsed.grant, "uses") {
+        .Some(.List { items }) => items,
+        _ => { return InspectionAckPlanOut { repositoryInspection: parsed.grant.clone() } },
+    }
+    let next_uses: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..uses.len() {
+        let item = uses[i].clone()
+        let matches = item.is_object() &&
+            rins_field_eq_str(item, "requestID", parsed.requestID)
+        if matches {
+            next_uses.push(ca_set(item, "acknowledgedAt", rins_number(parsed.now)))
+        } else {
+            next_uses.push(item)
+        }
+    }
+    let grant = ca_set(parsed.grant, "uses", .List { items: next_uses })
+    InspectionAckPlanOut { repositoryInspection: grant }
+}
+
+pub fn repository_inspection_result_plan_value(ok: bool) -> InspectionResultPlanOut {
+    if ok {
+        return InspectionResultPlanOut { action: "no_content", status: 204.0, error: "" }
+    }
+    InspectionResultPlanOut {
+        action: "reply",
+        status: 409.0,
+        error: RI_ERROR_LIMIT.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn repository_inspection_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<InspectionConstantsOut>(repository_inspection_constants_value()), mut out)
+}
+
+pub fn repository_inspection_upgrade_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: InspectionUpgradeGateIn = try { std.json.decode_bytes<InspectionUpgradeGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<InspectionGateOut>(repository_inspection_upgrade_gate_value(parsed.pending)), mut out)
+}
+
+pub fn repository_inspection_owner_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: InspectionOwnerIn = try { std.json.decode_bytes<InspectionOwnerIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<InspectionOwnerOut>(repository_inspection_owner_value(parsed)), mut out)
+}
+
+pub fn repository_inspection_owner_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: InspectionOwnerGateIn = try { std.json.decode_bytes<InspectionOwnerGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<InspectionOwnerGateOut>(repository_inspection_owner_gate_value(parsed)), mut out)
+}
+
+pub fn repository_inspection_active_grant_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: InspectionActiveGrantIn = try { std.json.decode_bytes<InspectionActiveGrantIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<InspectionActiveGrantOut>(repository_inspection_active_grant_value(parsed)), mut out)
+}
+
+pub fn repository_inspection_request_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: InspectionRequestGateIn = try { std.json.decode_bytes<InspectionRequestGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<InspectionGateOut>(repository_inspection_request_gate_value(parsed)), mut out)
+}
+
+pub fn repository_inspection_apply_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: InspectionApplyGateIn = try { std.json.decode_bytes<InspectionApplyGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<InspectionOkOut>(repository_inspection_apply_gate_value(parsed)), mut out)
+}
+
+pub fn repository_inspection_client_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: InspectionClientGateIn = try { std.json.decode_bytes<InspectionClientGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<InspectionGateOut>(repository_inspection_client_gate_value(parsed)), mut out)
+}
+
+pub fn repository_inspection_redirect_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: InspectionRequestGateIn = try { std.json.decode_bytes<InspectionRequestGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<InspectionGateOut>(repository_inspection_redirect_gate_value(parsed)), mut out)
+}
+
+pub fn repository_inspection_redirect_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: InspectionRedirectPlanIn = try { std.json.decode_bytes<InspectionRedirectPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<InspectionRedirectPlanOut>(repository_inspection_redirect_plan_value(parsed)), mut out)
+}
+
+pub fn repository_inspection_grant_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: InspectionGrantPlanIn = try { std.json.decode_bytes<InspectionGrantPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<InspectionGrantPlanOut>(repository_inspection_grant_plan_value(parsed)), mut out)
+}
+
+pub fn repository_inspection_reply_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: InspectionReplyPlanIn = try { std.json.decode_bytes<InspectionReplyPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<InspectionReplyPlanOut>(repository_inspection_reply_plan_value(parsed)), mut out)
+}
+
+pub fn repository_inspection_reply_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: InspectionReplyGateIn = try { std.json.decode_bytes<InspectionReplyGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<InspectionReplyGateOut>(repository_inspection_reply_gate_value(parsed)), mut out)
+}
+
+pub fn repository_inspection_ack_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: InspectionAckPlanIn = try { std.json.decode_bytes<InspectionAckPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<InspectionAckPlanOut>(repository_inspection_ack_plan_value(parsed)), mut out)
+}
+
+pub fn repository_inspection_result_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: InspectionResultPlanIn = try { std.json.decode_bytes<InspectionResultPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<InspectionResultPlanOut>(repository_inspection_result_plan_value(parsed.ok)), mut out)
+}
+
+@export("repository_inspection_constants")
+pub fn wasm_repository_inspection_constants(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_constants_abi(input, mut out)
+}
+
+@export("repository_inspection_upgrade_gate")
+pub fn wasm_repository_inspection_upgrade_gate(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_upgrade_gate_abi(input, mut out)
+}
+
+@export("repository_inspection_owner")
+pub fn wasm_repository_inspection_owner(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_owner_abi(input, mut out)
+}
+
+@export("repository_inspection_owner_gate")
+pub fn wasm_repository_inspection_owner_gate(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_owner_gate_abi(input, mut out)
+}
+
+@export("repository_inspection_active_grant")
+pub fn wasm_repository_inspection_active_grant(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_active_grant_abi(input, mut out)
+}
+
+@export("repository_inspection_request_gate")
+pub fn wasm_repository_inspection_request_gate(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_request_gate_abi(input, mut out)
+}
+
+@export("repository_inspection_apply_gate")
+pub fn wasm_repository_inspection_apply_gate(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_apply_gate_abi(input, mut out)
+}
+
+@export("repository_inspection_client_gate")
+pub fn wasm_repository_inspection_client_gate(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_client_gate_abi(input, mut out)
+}
+
+@export("repository_inspection_redirect_gate")
+pub fn wasm_repository_inspection_redirect_gate(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_redirect_gate_abi(input, mut out)
+}
+
+@export("repository_inspection_redirect_plan")
+pub fn wasm_repository_inspection_redirect_plan(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_redirect_plan_abi(input, mut out)
+}
+
+@export("repository_inspection_grant_plan")
+pub fn wasm_repository_inspection_grant_plan(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_grant_plan_abi(input, mut out)
+}
+
+@export("repository_inspection_reply_plan")
+pub fn wasm_repository_inspection_reply_plan(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_reply_plan_abi(input, mut out)
+}
+
+@export("repository_inspection_reply_gate")
+pub fn wasm_repository_inspection_reply_gate(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_reply_gate_abi(input, mut out)
+}
+
+@export("repository_inspection_ack_plan")
+pub fn wasm_repository_inspection_ack_plan(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_ack_plan_abi(input, mut out)
+}
+
+@export("repository_inspection_result_plan")
+pub fn wasm_repository_inspection_result_plan(input: [u8], mut out: [u8]) -> i32 {
+    repository_inspection_result_plan_abi(input, mut out)
+}

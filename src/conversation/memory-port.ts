@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { memoryPortBackend as backend } from "../blood/api-memory-port"
 import type { MemoryEntry, MemoryScope, MemorySelection } from "../memory"
 import { SOUL } from "../soul"
 import type { SlackEventRequest } from "./requests"

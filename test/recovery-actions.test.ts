@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { backend } from "../src/blood/backend"
+import { baseBackend as backend } from "../src/blood/api-base"
 import { ConversationRecoveryActions, type RecoveryActionsOptions } from "../src/conversation/recovery-actions"
 
 async function inspectedSnapshot(recovery: ConversationRecoveryActions, action: string) {

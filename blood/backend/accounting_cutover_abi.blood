@@ -1,0 +1,133 @@
+namespace aboiteau.backend
+
+pub fn accounting_cutover_proof_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match accounting_cutover_proof_check_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("accounting_cutover_proof_check")
+pub fn wasm_accounting_cutover_proof_check(input: [u8], mut out: [u8]) -> i32 {
+    accounting_cutover_proof_check_abi(input, mut out)
+}
+
+pub fn accounting_cutover_log_row_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match accounting_cutover_log_row_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("accounting_cutover_log_row")
+pub fn wasm_accounting_cutover_log_row(input: [u8], mut out: [u8]) -> i32 {
+    accounting_cutover_log_row_abi(input, mut out)
+}
+
+pub fn accounting_cutover_log_finish_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match accounting_cutover_log_finish_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("accounting_cutover_log_finish")
+pub fn wasm_accounting_cutover_log_finish(input: [u8], mut out: [u8]) -> i32 {
+    accounting_cutover_log_finish_abi(input, mut out)
+}
+
+pub fn accounting_cutover_inspect_decide_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match accounting_cutover_inspect_decide_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("accounting_cutover_inspect_decide")
+pub fn wasm_accounting_cutover_inspect_decide(input: [u8], mut out: [u8]) -> i32 {
+    accounting_cutover_inspect_decide_abi(input, mut out)
+}
+
+pub fn accounting_cutover_preview_build_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match accounting_cutover_preview_build_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("accounting_cutover_preview_build")
+pub fn wasm_accounting_cutover_preview_build(input: [u8], mut out: [u8]) -> i32 {
+    accounting_cutover_preview_build_abi(input, mut out)
+}
+
+pub fn accounting_cutover_preview_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match accounting_cutover_preview_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("accounting_cutover_preview_plan")
+pub fn wasm_accounting_cutover_preview_plan(input: [u8], mut out: [u8]) -> i32 {
+    accounting_cutover_preview_plan_abi(input, mut out)
+}
+
+pub fn accounting_cutover_preview_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match accounting_cutover_preview_response_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("accounting_cutover_preview_response")
+pub fn wasm_accounting_cutover_preview_response(input: [u8], mut out: [u8]) -> i32 {
+    accounting_cutover_preview_response_abi(input, mut out)
+}
+
+pub fn accounting_cutover_apply_ledger_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match accounting_cutover_apply_ledger_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("accounting_cutover_apply_ledger")
+pub fn wasm_accounting_cutover_apply_ledger(input: [u8], mut out: [u8]) -> i32 {
+    accounting_cutover_apply_ledger_abi(input, mut out)
+}
+
+pub fn accounting_cutover_apply_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match accounting_cutover_apply_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("accounting_cutover_apply_plan")
+pub fn wasm_accounting_cutover_apply_plan(input: [u8], mut out: [u8]) -> i32 {
+    accounting_cutover_apply_plan_abi(input, mut out)
+}
+
+pub fn accounting_cutover_apply_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match accounting_cutover_apply_response_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("accounting_cutover_apply_response")
+pub fn wasm_accounting_cutover_apply_response(input: [u8], mut out: [u8]) -> i32 {
+    accounting_cutover_apply_response_abi(input, mut out)
+}
+
+pub fn accounting_cutover_error_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match accounting_cutover_error_response_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("accounting_cutover_error_response")
+pub fn wasm_accounting_cutover_error_response(input: [u8], mut out: [u8]) -> i32 {
+    accounting_cutover_error_response_abi(input, mut out)
+}

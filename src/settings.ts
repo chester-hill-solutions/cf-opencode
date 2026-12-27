@@ -4,7 +4,7 @@ import type { InternetPolicy } from "./internet-policy"
 import { DENY_COMMANDS, EXEC_FLAG_DENIES } from "./permissions"
 import type { TurnDeadlineAdminConfig, TurnDeadlineOverride } from "./turn-deadline"
 import { turnDeadlineSettingsPatch } from "./turn-deadline-settings"
-import { backend } from "./blood/backend"
+import { turnsBackend as backend } from "./blood/api-turns"
 import type { AgentPolicy, AgentPolicyBounds } from "./agent-preferences"
 
 export interface PermissionLists {

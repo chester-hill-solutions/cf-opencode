@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { workspaceReviewBackend as backend } from "../blood/api-workspace-review"
 import type { ConversationState } from "../conversation-state"
 import type { WorkspacePatchRevision } from "../workspace-patch"
 import { type WorkspaceRepositoryReceipt, WorkspaceRepositoryValidationError } from "../workspace-repository"

@@ -7,7 +7,7 @@ import { accessResponse } from "./agent-access-grant"
 import type { DelegatedRole, TeamRole, WorkspaceTeam } from "./workspace-team"
 import type { TenancyDatabase } from "./tenancy"
 import type { SettingsEnv } from "./vault"
-import { backend } from "./blood/backend"
+import { workspaceTeamStoreBackend as backend } from "./blood/api-workspace-team-store"
 
 // Keep CHS delegation checks and the displayed role matrix in agreement.
 // The single-agent compatibility grant is never a workspace membership.

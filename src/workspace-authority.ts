@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { workspaceTeamStoreBackend as backend } from "./blood/api-workspace-team-store"
 import { activeBrowserAgent } from "./browser-agent-access"
 import type { AuthActor } from "./auth-session"
 import type { AgentRef } from "./tenancy"

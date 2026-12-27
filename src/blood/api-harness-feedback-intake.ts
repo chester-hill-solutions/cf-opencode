@@ -1,3 +1,4 @@
+import type { FeedbackReportJson } from "./types.js"
 import { callJson, wasm } from "./runtime.js"
 
 export interface HarnessFeedbackIntakeResponsePlanJson {
@@ -34,6 +35,10 @@ export type HarnessFeedbackIntakeWritePlanJson =
   | { action: "store"; record: unknown; response: HarnessFeedbackIntakeResponsePlanJson }
   | { action: "delete"; record: null; response: HarnessFeedbackIntakeResponsePlanJson }
   | { action: "reply"; record: null; response: HarnessFeedbackIntakeResponsePlanJson }
+
+export function feedbackReport(value: unknown): FeedbackReportJson {
+  return callJson(value, wasm.feedback_report)
+}
 
 export const harnessFeedbackIntakeBackend = {
   harnessFeedbackIntakeConstants(input: Record<string, never>): HarnessFeedbackIntakeConstantsJson {

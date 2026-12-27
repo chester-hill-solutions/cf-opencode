@@ -7,7 +7,7 @@
  * of a missing secret: absence of `VAULT_MASTER_KEY` fails closed unless the
  * operator explicitly opts in with `ALLOW_PLAINTEXT_ARCHIVES=1`.
  */
-import { backend } from "./blood/backend"
+import { baseBackend as backend } from "./blood/api-base"
 
 export interface ArchivePolicyEnv {
   VAULT_MASTER_KEY?: string

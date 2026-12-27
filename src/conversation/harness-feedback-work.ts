@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { harnessFeedbackWorkBackend as backend } from "../blood/api-harness-feedback-work"
 import { currentFeedbackApproval, type FeedbackApproval, type FeedbackLookup } from "../harness-feedback-github"
 import { handleTicketIntake } from "./ticket-intake-work"
 import { handleAgentTool, type AgentToolPorts } from "./agent-tools"

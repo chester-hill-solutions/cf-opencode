@@ -1,4 +1,4 @@
-import { backend } from "./blood/backend"
+import { policyBackend as backend } from "./blood/api-policy"
 
 /** Retry an async operation with linear backoff. */
 export async function withRetries<T>(

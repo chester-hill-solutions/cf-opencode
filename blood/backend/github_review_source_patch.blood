@@ -1,0 +1,554 @@
+namespace aboiteau.backend
+
+@derive(Copy)
+struct GrsHunkRangeOut {
+    old_lines: f64
+    new_lines: f64
+}
+
+@derive(Copy)
+struct GrsHunkCountsOut {
+    additions: u64
+    deletions: u64
+}
+
+priv fn grs_digit_byte(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn grs_decimal_digits_range(text: str, start: u64, end: u64) -> Option<f64> {
+    if start >= end { return .None }
+    let first_nonzero: u64 = end
+    for i in start..end {
+        let c = text.byte(i)
+        if !grs_digit_byte(c) { return .None }
+        if c != '0' && first_nonzero == end { first_nonzero = i }
+    }
+    if first_nonzero == end { return .Some(0.0) }
+    let significant: u64 = end - first_nonzero
+    if significant > 16u64 { return .None }
+    let value: u64 = 0u64
+    for i in first_nonzero..end {
+        value = value * 10u64 + (text.byte(i) - '0').to_u64()
+    }
+    if value > 9_007_199_254_740_991u64 { return .None }
+    .Some(value.to_f64())
+}
+
+pub fn github_review_source_hunk_range_text(header: str) -> Option<std.json.Value> {
+    if !header.starts_with("@@ -") { return .None }
+    let length = header.len()
+    let pos: u64 = 4u64
+    let old_start: u64 = pos
+    let cursor: u64 = pos
+    while cursor < length && grs_digit_byte(header.byte(cursor)) { cursor += 1u64 }
+    if cursor == old_start { return .None }
+    let old_lines: f64 = 1.0
+    if cursor < length && header.byte(cursor) == ',' {
+        cursor += 1u64
+        let digits_start = cursor
+        while cursor < length && grs_digit_byte(header.byte(cursor)) { cursor += 1u64 }
+        if cursor == digits_start { return .None }
+        old_lines = match grs_decimal_digits_range(header, digits_start, cursor) {
+            .Some(parsed) => parsed,
+            .None => { return .None },
+        }
+    }
+    if cursor >= length || header.byte(cursor) != ' ' { return .None }
+    cursor += 1u64
+    if cursor >= length || header.byte(cursor) != '+' { return .None }
+    cursor += 1u64
+    let new_start: u64 = cursor
+    while cursor < length && grs_digit_byte(header.byte(cursor)) { cursor += 1u64 }
+    if cursor == new_start { return .None }
+    let new_lines: f64 = 1.0
+    if cursor < length && header.byte(cursor) == ',' {
+        cursor += 1u64
+        let digits_start = cursor
+        while cursor < length && grs_digit_byte(header.byte(cursor)) { cursor += 1u64 }
+        if cursor == digits_start { return .None }
+        new_lines = match grs_decimal_digits_range(header, digits_start, cursor) {
+            .Some(parsed) => parsed,
+            .None => { return .None },
+        }
+    }
+    if cursor + 3u64 > length { return .None }
+    if header.byte(cursor) != ' ' || header.byte(cursor + 1u64) != '@' || header.byte(cursor + 2u64) != '@' {
+        return .None
+    }
+    cursor += 3u64
+    let rest = header[cursor..length].clone()
+    for c in rest.chars() {
+        if c == 0x0Au32 || c == 0x0Du32 || c == 0x2028u32 || c == 0x2029u32 { return .None }
+    }
+    let out = grs_object()
+    let out = grs_set(out, "ok", grs_json_bool(true))
+    let out = grs_set(out, "oldLines", grs_json_num(old_lines))
+    .Some(grs_set(out, "newLines", grs_json_num(new_lines)))
+}
+
+priv fn grs_hunk_range_failure() -> std.json.Value {
+    let out = grs_object()
+    let out = grs_set(out, "ok", grs_json_bool(false))
+    let out = grs_set(out, "oldLines", grs_json_num(0.0))
+    grs_set(out, "newLines", grs_json_num(0.0))
+}
+
+priv fn grs_hunk_range_parse(header: str) -> Option<GrsHunkRangeOut> {
+    let parsed = match github_review_source_hunk_range_text(header) {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    let old_lines = match ca_field_number(parsed, "oldLines") {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    let new_lines = match ca_field_number(parsed, "newLines") {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    .Some(GrsHunkRangeOut { old_lines, new_lines })
+}
+
+priv fn grs_count_hunk(hunk: str) -> Option<GrsHunkCountsOut> {
+    let length = hunk.len()
+    let header_end: u64 = length
+    for i in 0..length {
+        if hunk.byte(i) == '\n' {
+            header_end = i
+            break
+        }
+    }
+    let header = hunk[0..header_end].clone()
+    let expected = match grs_hunk_range_parse(header) {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    let context: u64 = 0u64
+    let additions: u64 = 0u64
+    let deletions: u64 = 0u64
+    if header_end < length {
+        let pos: u64 = header_end + 1u64
+        loop {
+            let next: i64 = -1
+            let cursor: u64 = pos
+            while cursor < length {
+                if hunk.byte(cursor) == '\n' {
+                    next = cursor.to_i64()
+                    break
+                }
+                cursor += 1u64
+            }
+            let end: u64 = if next < 0 { length } else { next.to_u64() }
+            let line = hunk[pos..end].clone()
+            if line != GRS_NO_NEWLINE_MARKER {
+                if line.len() == 0u64 { return .None }
+                let first = line.byte(0)
+                if first == ' ' { context += 1u64 }
+                else if first == '+' { additions += 1u64 }
+                else if first == '-' { deletions += 1u64 }
+                else { return .None }
+            }
+            if next < 0 { break }
+            pos = next.to_u64() + 1u64
+        }
+    }
+    if (context + additions).to_f64() != expected.new_lines { return .None }
+    if (context + deletions).to_f64() != expected.old_lines { return .None }
+    .Some(GrsHunkCountsOut { additions, deletions })
+}
+
+priv fn grs_validate_patch_text(patch: str, additions: f64, deletions: f64) -> bool {
+    let text: str = if patch.ends_with("\n") {
+        patch[0..patch.len() - 1u64].clone()
+    } else {
+        patch.clone()
+    }
+    let length = text.len()
+    let total_additions: u64 = 0u64
+    let total_deletions: u64 = 0u64
+    let start: u64 = 0u64
+    let search: u64 = 0u64
+    loop {
+        let found: i64 = -1
+        let cursor: u64 = search
+        while cursor + 4u64 <= length {
+            if text.byte(cursor) == '\n' && text.byte(cursor + 1u64) == '@' &&
+                text.byte(cursor + 2u64) == '@' && text.byte(cursor + 3u64) == ' ' {
+                found = cursor.to_i64()
+                break
+            }
+            cursor += 1u64
+        }
+        let segment_end: u64 = if found < 0 { length } else { found.to_u64() }
+        let hunk = text[start..segment_end].clone()
+        let counts = match grs_count_hunk(hunk) {
+            .Some(value) => value,
+            .None => { return false },
+        }
+        total_additions += counts.additions
+        total_deletions += counts.deletions
+        if found < 0 { break }
+        start = found.to_u64() + 1u64
+        search = start
+    }
+    total_additions.to_f64() == additions && total_deletions.to_f64() == deletions
+}
+
+pub fn github_review_source_validate_patch_value(document: std.json.Value) -> bool {
+    let patch = match grs_string_field(document, "patch") {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    let additions = match ca_opt_field(document, "additions") {
+        .Some(value) => match grs_nonnegative_safe_integer_value(value) {
+            .Some(parsed) => parsed,
+            .None => { return false },
+        },
+        .None => { return false },
+    }
+    let deletions = match ca_opt_field(document, "deletions") {
+        .Some(value) => match grs_nonnegative_safe_integer_value(value) {
+            .Some(parsed) => parsed,
+            .None => { return false },
+        },
+        .None => { return false },
+    }
+    grs_validate_patch_text(patch, additions, deletions)
+}
+
+// ---------------------------------------------------------------------------
+// JS JSON.stringify byte length
+
+priv fn grs_json_string_bytes(text: str) -> u64 {
+    let total: u64 = 2u64
+    for c in text.chars() {
+        if c == 0x22u32 || c == 0x5Cu32 {
+            total += 2u64
+        } else if c == 0x08u32 || c == 0x09u32 || c == 0x0Au32 || c == 0x0Cu32 || c == 0x0Du32 {
+            total += 2u64
+        } else if c < 0x20u32 {
+            total += 6u64
+        } else if c <= 0x7Fu32 {
+            total += 1u64
+        } else if c <= 0x7FFu32 {
+            total += 2u64
+        } else if c <= 0xFFFFu32 {
+            total += 3u64
+        } else {
+            total += 4u64
+        }
+    }
+    total
+}
+
+priv fn grs_json_value_bytes(value: std.json.Value) -> u64 {
+    match value {
+        .Null => 4u64,
+        .Bool { value: flag } => if flag { 4u64 } else { 5u64 },
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => if std.f64.is_finite(parsed) { js_number_to_string(parsed).len() } else { 4u64 },
+            .None => 4u64,
+        },
+        .Str { value: text } => grs_json_string_bytes(text),
+        .List { items } => {
+            let total: u64 = 2u64
+            for i in 0..items.len() {
+                if i > 0u64 { total += 1u64 }
+                total += grs_json_value_bytes(items[i].clone())
+            }
+            total
+        },
+        .Object { keys, values } => {
+            let total: u64 = 2u64
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                if i > 0u64 { total += 1u64 }
+                total += grs_json_string_bytes(keys[i])
+                total += 1u64
+                total += grs_json_value_bytes(values[i].clone())
+            }
+            total
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comparison response projection
+
+priv fn grs_status_valid(status: str) -> bool {
+    status == "added" || status == "removed" || status == "modified" ||
+        status == "renamed" || status == "copied" || status == "changed" ||
+        status == "unchanged"
+}
+
+pub fn github_review_source_parse_comparison_value(document: std.json.Value) -> std.json.Value {
+    let value = grs_wrapper_value(document)
+    let input = grs_wrapper_input(document)
+    if !value.is_object() || !input.is_object() { return grs_fail() }
+    let base_commit = match grs_object_field(value, "base_commit") {
+        .Some(found) => found,
+        .None => { return grs_fail() },
+    }
+    let base_commit_sha = match grs_sha_field(base_commit, "sha") {
+        .Some(text) => text,
+        .None => { return grs_fail() },
+    }
+    let merge_base_commit = match grs_object_field(value, "merge_base_commit") {
+        .Some(found) => found,
+        .None => { return grs_fail() },
+    }
+    let merge_base_sha = match grs_sha_field(merge_base_commit, "sha") {
+        .Some(text) => text,
+        .None => { return grs_fail() },
+    }
+    let commits_items = match ca_opt_field(value, "commits") {
+        .Some(.List { items }) => items,
+        _ => { return grs_fail() },
+    }
+    if commits_items.len() == 0u64 { return grs_fail() }
+    let final_commit_sha: str = ""
+    let final_tree_sha: str = ""
+    for i in 0..commits_items.len() {
+        let commit_item = commits_items[i].clone()
+        if !commit_item.is_object() { return grs_fail() }
+        let commit_sha = match grs_sha_field(commit_item, "sha") {
+            .Some(text) => text,
+            .None => { return grs_fail() },
+        }
+        let commit_object = match grs_object_field(commit_item, "commit") {
+            .Some(found) => found,
+            .None => { return grs_fail() },
+        }
+        let tree = match grs_object_field(commit_object, "tree") {
+            .Some(found) => found,
+            .None => { return grs_fail() },
+        }
+        let tree_sha = match grs_sha_field(tree, "sha") {
+            .Some(text) => text,
+            .None => { return grs_fail() },
+        }
+        final_commit_sha = commit_sha
+        final_tree_sha = tree_sha
+    }
+    let repository = match grs_string_field(input, "repository") {
+        .Some(text) => text,
+        .None => { return grs_fail() },
+    }
+    let input_base = match grs_string_field(input, "baseSHA") {
+        .Some(text) => text,
+        .None => { return grs_fail() },
+    }
+    let input_head = match grs_string_field(input, "headSHA") {
+        .Some(text) => text,
+        .None => { return grs_fail() },
+    }
+    if base_commit_sha != input_base { return grs_fail() }
+    if final_commit_sha != input_head { return grs_fail() }
+    let files_items = match ca_opt_field(value, "files") {
+        .Some(.List { items }) => items,
+        _ => { return grs_fail() },
+    }
+    if files_items.len() >= GRS_MAX_FILES { return grs_fail() }
+    if files_items.len() == 0u64 && input_base != input_head { return grs_fail() }
+    let files_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..files_items.len() {
+        let file = files_items[i].clone()
+        if !file.is_object() { return grs_fail() }
+        let filename = match grs_string_field(file, "filename") {
+            .Some(text) => text,
+            .None => { return grs_fail() },
+        }
+        let filename_chars = grs_codepoint_length(filename)
+        if filename_chars < 1u64 || filename_chars > GRS_MAX_FILE_PATH_CHARS { return grs_fail() }
+        let previous: Option<str> = match ca_opt_field(file, "previous_filename") {
+            .None => .None,
+            .Some(.Str { value }) => {
+                let chars = grs_codepoint_length(value)
+                if chars < 1u64 || chars > GRS_MAX_FILE_PATH_CHARS { return grs_fail() }
+                .Some(value)
+            },
+            _ => { return grs_fail() },
+        }
+        let status = match grs_string_field(file, "status") {
+            .Some(text) => text,
+            .None => { return grs_fail() },
+        }
+        if !grs_status_valid(status) { return grs_fail() }
+        let patch = match grs_string_field(file, "patch") {
+            .Some(text) => text,
+            .None => { return grs_fail() },
+        }
+        if patch.len() == 0u64 { return grs_fail() }
+        let additions = match grs_nonnegative_safe_integer_field(file, "additions") {
+            .Some(parsed) => parsed,
+            .None => { return grs_fail() },
+        }
+        let deletions = match grs_nonnegative_safe_integer_field(file, "deletions") {
+            .Some(parsed) => parsed,
+            .None => { return grs_fail() },
+        }
+        let renamed = status == "renamed"
+        if renamed && previous.is_none() { return grs_fail() }
+        if !grs_validate_patch_text(patch, additions, deletions) { return grs_fail() }
+        let patch_out = grs_object()
+        let patch_out = grs_set(patch_out, "path", grs_json_str(filename))
+        let patch_out: std.json.Value = match previous {
+            .Some(previous_path) => grs_set(patch_out, "previousPath", grs_json_str(previous_path)),
+            .None => patch_out,
+        }
+        let patch_out = grs_set(patch_out, "status", grs_json_str(status))
+        let patch_out = grs_set(patch_out, "patch", grs_json_str(patch))
+        let patch_out = grs_set(patch_out, "additions", grs_json_num(additions))
+        let patch_out = grs_set(patch_out, "deletions", grs_json_num(deletions))
+        files_out.push(patch_out)
+    }
+    let result = grs_object()
+    let result = grs_set(result, "repository", grs_json_str(repository))
+    let result = grs_set(result, "baseSHA", grs_json_str(input_base))
+    let result = grs_set(result, "mergeBaseSHA", grs_json_str(merge_base_sha))
+    let result = grs_set(result, "headSHA", grs_json_str(input_head))
+    let result = grs_set(result, "treeSHA", grs_json_str(final_tree_sha))
+    let result = grs_set(result, "files", .List { items: files_out })
+    if grs_json_value_bytes(result) > GRS_MAX_DIFF_BYTES { return grs_fail() }
+    grs_success(result)
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+priv fn grs_write_value(value: std.json.Value, mut out: [u8]) -> i32 {
+    write_text(std.json.encode<std.json.Value>(value), mut out)
+}
+
+priv fn grs_write_bool(flag: bool) -> i32 {
+    if flag { 1 } else { 0 }
+}
+
+pub fn github_review_source_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _document = match ca_input_object(input) { .Some(value) => value, .None => { return -2 } }
+    grs_write_value(github_review_source_constants_value(), mut out)
+}
+
+pub fn github_review_source_valid_repository_abi(input: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(value) => value, .None => { return -2 } }
+    let repository = match ca_opt_field(document, "repository") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    grs_write_bool(github_review_source_valid_repository_value(repository))
+}
+
+pub fn github_review_source_valid_snapshot_input_abi(input: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(value) => value, .None => { return -2 } }
+    let candidate = grs_wrapper_input(document)
+    grs_write_bool(github_review_source_valid_snapshot_input_value(candidate))
+}
+
+pub fn github_review_source_valid_diff_input_abi(input: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(value) => value, .None => { return -2 } }
+    let candidate = grs_wrapper_input(document)
+    grs_write_bool(github_review_source_valid_diff_input_value(candidate))
+}
+
+pub fn github_review_source_hunk_range_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(value) => value, .None => { return -2 } }
+    let header = match grs_string_field(document, "header") {
+        .Some(value) => value,
+        .None => { return grs_write_value(grs_hunk_range_failure(), mut out) },
+    }
+    let result = match github_review_source_hunk_range_text(header) {
+        .Some(value) => value,
+        .None => grs_hunk_range_failure(),
+    }
+    grs_write_value(result, mut out)
+}
+
+pub fn github_review_source_validate_patch_abi(input: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(value) => value, .None => { return -2 } }
+    grs_write_bool(github_review_source_validate_patch_value(document))
+}
+
+pub fn github_review_source_response_gate_abi(input: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(value) => value, .None => { return -2 } }
+    grs_write_bool(github_review_source_response_gate_value(document))
+}
+
+pub fn github_review_source_request_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(value) => value, .None => { return -2 } }
+    let result = match github_review_source_request_plan_value(document) {
+        .Some(value) => value,
+        .None => { return -2 },
+    }
+    grs_write_value(result, mut out)
+}
+
+pub fn github_review_source_parse_repository_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(value) => value, .None => { return -2 } }
+    grs_write_value(github_review_source_parse_repository_value(document), mut out)
+}
+
+pub fn github_review_source_parse_snapshot_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(value) => value, .None => { return -2 } }
+    grs_write_value(github_review_source_parse_snapshot_value(document), mut out)
+}
+
+pub fn github_review_source_parse_comparison_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(value) => value, .None => { return -2 } }
+    grs_write_value(github_review_source_parse_comparison_value(document), mut out)
+}
+
+@export("github_review_source_constants")
+pub fn wasm_github_review_source_constants(input: [u8], mut out: [u8]) -> i32 {
+    github_review_source_constants_abi(input, mut out)
+}
+
+@export("github_review_source_valid_repository")
+pub fn wasm_github_review_source_valid_repository(input: [u8]) -> i32 {
+    github_review_source_valid_repository_abi(input)
+}
+
+@export("github_review_source_valid_snapshot_input")
+pub fn wasm_github_review_source_valid_snapshot_input(input: [u8]) -> i32 {
+    github_review_source_valid_snapshot_input_abi(input)
+}
+
+@export("github_review_source_valid_diff_input")
+pub fn wasm_github_review_source_valid_diff_input(input: [u8]) -> i32 {
+    github_review_source_valid_diff_input_abi(input)
+}
+
+@export("github_review_source_hunk_range")
+pub fn wasm_github_review_source_hunk_range(input: [u8], mut out: [u8]) -> i32 {
+    github_review_source_hunk_range_abi(input, mut out)
+}
+
+@export("github_review_source_validate_patch")
+pub fn wasm_github_review_source_validate_patch(input: [u8]) -> i32 {
+    github_review_source_validate_patch_abi(input)
+}
+
+@export("github_review_source_response_gate")
+pub fn wasm_github_review_source_response_gate(input: [u8]) -> i32 {
+    github_review_source_response_gate_abi(input)
+}
+
+@export("github_review_source_request_plan")
+pub fn wasm_github_review_source_request_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_source_request_plan_abi(input, mut out)
+}
+
+@export("github_review_source_parse_repository")
+pub fn wasm_github_review_source_parse_repository(input: [u8], mut out: [u8]) -> i32 {
+    github_review_source_parse_repository_abi(input, mut out)
+}
+
+@export("github_review_source_parse_snapshot")
+pub fn wasm_github_review_source_parse_snapshot(input: [u8], mut out: [u8]) -> i32 {
+    github_review_source_parse_snapshot_abi(input, mut out)
+}
+
+@export("github_review_source_parse_comparison")
+pub fn wasm_github_review_source_parse_comparison(input: [u8], mut out: [u8]) -> i32 {
+    github_review_source_parse_comparison_abi(input, mut out)
+}

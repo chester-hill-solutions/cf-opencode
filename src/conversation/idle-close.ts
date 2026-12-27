@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { workBackend as backend } from "../blood/api-work"
 import { makeClient, portFetch } from "../opencode"
 import { emitConversationTelemetry } from "./telemetry"
 import type { ConversationState } from "../state"

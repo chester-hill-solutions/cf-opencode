@@ -8,7 +8,7 @@ import { checkOfflineSetupCollectorConfig } from "../workspace-check-collector"
 import type { Env } from "../env"
 import { readWorkspaceCheckBytes, type ConversationWorkspaceChecks } from "./workspace-checks"
 import { WorkspaceOfflineSetupReportStoreError } from "./workspace-offline-setup-report-store"
-import { backend } from "../blood/backend"
+import { workspaceOfflineSetupReportsBackend as backend } from "../blood/api-workspace-offline-setup-reports"
 
 interface ReplyPlan { kind: string; status: number; body: string; allow: string; cacheControl: string }
 

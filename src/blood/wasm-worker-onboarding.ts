@@ -1,4 +1,4 @@
-import { backend } from "./backend.js"
+import { policyBackend as backend } from "./api-policy.js"
 import { callOut, wasm } from "./runtime.js"
 
 export interface WorkerOnboardingWasmExports {

@@ -4,7 +4,7 @@ import {
   type WorkspaceCheckGitObject, type WorkspaceCheckSnapshot,
 } from "./workspace-check-snapshot"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "./workspace-repository"
-import { backend } from "./blood/backend"
+import { workspaceRevisionBackend as backend } from "./blood/api-workspace-revision"
 import type { RevisionSnapshotIdentity, RevisionSnapshotNode } from "./blood/api-workspace-revision"
 
 const encoder = new TextEncoder()

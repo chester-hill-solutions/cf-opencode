@@ -1,5 +1,5 @@
 /** Durable marker separating embedded sessions from legacy task-VM sessions. Marker validation runs in blood/backend/session_owner.blood. */
-import { backend } from "../blood/backend"
+import { workBackend as backend } from "../blood/api-work"
 
 export const SESSION_OWNER_KEY = "conversation:session-owner"
 export const EMBEDDED_MARKER = { schemaVersion: 1, owner: "embedded" } as const

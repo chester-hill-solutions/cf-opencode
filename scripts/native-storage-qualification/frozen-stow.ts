@@ -1,7 +1,7 @@
 // The frozen qualification image runs one `bun -e` argument, with no Wasm
 // sidecar. Keep its two v1 checks compatible with the deployed controller.
 // The live controller and Worker use Blood; only the probe build imports this.
-export const backend = {
+export const baseBackend = {
   stowWorkspaceId(value: string): boolean {
     return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value)
   },

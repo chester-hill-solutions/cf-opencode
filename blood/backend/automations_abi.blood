@@ -1,0 +1,373 @@
+namespace aboiteau.backend
+
+@export("automations_constants")
+pub fn wasm_automations_constants(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<std.json.Value>(automations_constants_value()), mut out)
+}
+
+@export("automations_is_control")
+pub fn wasm_automations_is_control(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_is_control_value(document), mut out)
+}
+
+@export("automations_route")
+pub fn wasm_automations_route(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_route_value(document), mut out)
+}
+
+@export("automations_same_scope")
+pub fn wasm_automations_same_scope(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_same_scope_value(document), mut out)
+}
+
+@export("automations_work_scope")
+pub fn wasm_automations_work_scope(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_work_scope_value(document), mut out)
+}
+
+@export("automations_verify_scope_gate")
+pub fn wasm_automations_verify_scope_gate(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_verify_scope_gate_value(document), mut out)
+}
+
+@export("automations_verify_binding")
+pub fn wasm_automations_verify_binding(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_verify_binding_value(document), mut out)
+}
+
+@export("automations_verify_head")
+pub fn wasm_automations_verify_head(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_verify_head_value(document), mut out)
+}
+
+@export("automations_review_scope_ready")
+pub fn wasm_automations_review_scope_ready(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_review_scope_ready_value(document), mut out)
+}
+
+@export("automations_review_binding_matches")
+pub fn wasm_automations_review_binding_matches(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_review_binding_matches_value(document), mut out)
+}
+
+@export("automations_parse_rule_fence")
+pub fn wasm_automations_parse_rule_fence(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(automations_parse_rule_fence_value(input)), mut out)
+}
+
+@export("automations_parse_run")
+pub fn wasm_automations_parse_run(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(automations_parse_run_value(input)), mut out)
+}
+
+@export("automations_matches_rule")
+pub fn wasm_automations_matches_rule(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_matches_rule_value(document), mut out)
+}
+
+@export("automations_rule_enabled")
+pub fn wasm_automations_rule_enabled(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_rule_enabled_value(document), mut out)
+}
+
+@export("automations_stale_schedule")
+pub fn wasm_automations_stale_schedule(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_stale_schedule_value(document), mut out)
+}
+
+@export("automations_save_removed_gate")
+pub fn wasm_automations_save_removed_gate(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_save_removed_gate_value(document), mut out)
+}
+
+@export("automations_slack_opt_in")
+pub fn wasm_automations_slack_opt_in(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_slack_opt_in_value(document), mut out)
+}
+
+@export("automations_saved_destination")
+pub fn wasm_automations_saved_destination(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_saved_destination_value(document), mut out)
+}
+
+@export("automations_prepare_stored")
+pub fn wasm_automations_prepare_stored(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_prepare_stored_value(document), mut out)
+}
+
+@export("automations_save_fence")
+pub fn wasm_automations_save_fence(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_save_fence_value(document), mut out)
+}
+
+@export("automations_save_effects")
+pub fn wasm_automations_save_effects(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_save_effects_value(document), mut out)
+}
+
+@export("automations_prior_runs")
+pub fn wasm_automations_prior_runs(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_prior_runs_value(document), mut out)
+}
+
+@export("automations_public_run")
+pub fn wasm_automations_public_run(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_public_run_value(document), mut out)
+}
+
+@export("automations_manual_replay")
+pub fn wasm_automations_manual_replay(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_manual_replay_value(document), mut out)
+}
+
+@export("automations_live_receipts")
+pub fn wasm_automations_live_receipts(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_live_receipts_value(document), mut out)
+}
+
+@export("automations_bounded_needs_live")
+pub fn wasm_automations_bounded_needs_live(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_bounded_needs_live_value(document), mut out)
+}
+
+@export("automations_bounded_runs")
+pub fn wasm_automations_bounded_runs(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_bounded_runs_value(document), mut out)
+}
+
+@export("automations_delivery_full")
+pub fn wasm_automations_delivery_full(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_delivery_full_value(document), mut out)
+}
+
+@export("automations_pending_receipts")
+pub fn wasm_automations_pending_receipts(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_pending_receipts_value(document), mut out)
+}
+
+@export("automations_delivery_enabled")
+pub fn wasm_automations_delivery_enabled(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_delivery_enabled_value(document), mut out)
+}
+
+@export("automations_delivery_state_plan")
+pub fn wasm_automations_delivery_state_plan(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_delivery_state_plan_value(document), mut out)
+}
+
+@export("automations_reply_plan")
+pub fn wasm_automations_reply_plan(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_reply_plan_value(document), mut out)
+}
+
+@export("automations_next_occurrence")
+pub fn wasm_automations_next_occurrence(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_next_occurrence_value(document), mut out)
+}
+
+@export("automations_next_wake_project")
+pub fn wasm_automations_next_wake_project(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_next_wake_project_value(document), mut out)
+}
+
+@export("automations_wake_gate")
+pub fn wasm_automations_wake_gate(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_wake_gate_value(document), mut out)
+}
+
+@export("automations_arm_plan")
+pub fn wasm_automations_arm_plan(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_arm_plan_value(document), mut out)
+}
+
+@export("automations_receipt_pending")
+pub fn wasm_automations_receipt_pending(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_receipt_pending_value(document), mut out)
+}
+
+@export("automations_has_pending_delivery")
+pub fn wasm_automations_has_pending_delivery(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_has_pending_delivery_value(document), mut out)
+}
+
+@export("automations_occurrence_decision")
+pub fn wasm_automations_occurrence_decision(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_occurrence_decision_value(document), mut out)
+}
+
+@export("automations_explicit_gate")
+pub fn wasm_automations_explicit_gate(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_explicit_gate_value(document), mut out)
+}
+
+@export("automations_explicit_scope_gate")
+pub fn wasm_automations_explicit_scope_gate(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_explicit_scope_gate_value(document), mut out)
+}
+
+@export("automations_queue_owner")
+pub fn wasm_automations_queue_owner(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_queue_owner_value(document), mut out)
+}
+
+@export("automations_explicit_blocked_receipt")
+pub fn wasm_automations_explicit_blocked_receipt(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_explicit_blocked_receipt_value(document), mut out)
+}
+
+@export("automations_scheduled_receipt")
+pub fn wasm_automations_scheduled_receipt(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_scheduled_receipt_value(document), mut out)
+}
+
+@export("automations_occurrence_blocked_full")
+pub fn wasm_automations_occurrence_blocked_full(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_occurrence_blocked_full_value(document), mut out)
+}
+
+@export("automations_admission_receipt")
+pub fn wasm_automations_admission_receipt(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_admission_receipt_value(document), mut out)
+}
+
+@export("automations_destination_fence")
+pub fn wasm_automations_destination_fence(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_destination_fence_value(document), mut out)
+}
+
+@export("automations_destination_current")
+pub fn wasm_automations_destination_current(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_destination_current_value(document), mut out)
+}
+
+@export("automations_destination_configured")
+pub fn wasm_automations_destination_configured(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_destination_configured_value(document), mut out)
+}
+
+@export("automations_destination_result")
+pub fn wasm_automations_destination_result(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_destination_result_value(document), mut out)
+}
+
+@export("automations_destination_same")
+pub fn wasm_automations_destination_same(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_destination_same_value(document), mut out)
+}
+
+@export("automations_ready_gate")
+pub fn wasm_automations_ready_gate(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_ready_gate_value(document), mut out)
+}
+
+@export("automations_outcome_gate")
+pub fn wasm_automations_outcome_gate(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_outcome_gate_value(document), mut out)
+}
+
+@export("automations_run_pending")
+pub fn wasm_automations_run_pending(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_run_pending_value(document), mut out)
+}
+
+@export("automations_note_settled_gate")
+pub fn wasm_automations_note_settled_gate(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_bool(automations_note_settled_gate_value(document), mut out)
+}
+
+@export("automations_mark_blocked_plan")
+pub fn wasm_automations_mark_blocked_plan(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_mark_blocked_plan_value(document), mut out)
+}
+
+@export("automations_note_settled_plan")
+pub fn wasm_automations_note_settled_plan(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_note_settled_plan_value(document), mut out)
+}
+
+@export("automations_mark_delivery_plan")
+pub fn wasm_automations_mark_delivery_plan(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_mark_delivery_plan_value(document), mut out)
+}
+
+@export("automations_delivery_failure_plan")
+pub fn wasm_automations_delivery_failure_plan(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_delivery_failure_plan_value(document), mut out)
+}
+
+@export("automations_empty_view")
+pub fn wasm_automations_empty_view(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_empty_view_value(document), mut out)
+}
+
+@export("automations_view_status")
+pub fn wasm_automations_view_status(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    am_write_value(automations_view_status_value(document), mut out)
+}

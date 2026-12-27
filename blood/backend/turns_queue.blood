@@ -1,0 +1,290 @@
+namespace aboiteau.backend
+
+pub fn dispatch_conversation_turn(
+    state: std.json.Value,
+    reservation: std.json.Value,
+    turn_baseline: Option<str>,
+    queue_id: Option<str>,
+    turn: Option<std.json.Value>,
+    applied_model: Option<str>,
+    now: f64,
+) -> std.json.Value {
+    let tracked: std.json.Value = match turn {
+        .Some(entry) => {
+            let admitted = admit_turn(state, entry, .None, true, now)
+            match admitted.next {
+                .Some(next) => next,
+                .None => state.clone(),
+            }
+        },
+        .None => state.clone(),
+    }
+    let result = tracked.clone()
+    let result = turns_object_set(result, "phase", .Str { value: "admitting" })
+    let result = turns_object_remove(result, "admissionID")
+    let result = turns_object_remove(result, "admissionStartedAt")
+    let reservation_value = turns_object_set(reservation, "dispatched", .Bool { value: true })
+    let result = turns_object_set(result, "budgetReservation", reservation_value)
+    let result = turns_object_set(result, "runStartedAt", turns_number_value(now))
+    let result = match turn_baseline {
+        .Some(value) => turns_object_set(result, "turnBaseline", .Str { value: value.clone() }),
+        .None => turns_object_remove(result, "turnBaseline"),
+    }
+    // dispatchedTurn(tracked, ...)
+    let queue_mode = false
+    match queue_id {
+        .Some(_) => queue_mode = true,
+        .None => {}
+    }
+    let dispatched_id: Option<str> = if queue_mode {
+        let queue = turns_list(tracked, "queue")
+        if queue.len() == 0 {
+            .None
+        } else {
+            match turns_string(queue[0], "turnID") {
+                .Some(value) => if value.len() > 0 { .Some(value) } else { .None },
+                .None => .None,
+            }
+        }
+    } else {
+        match turns_string(tracked, "turnID") {
+            .Some(value) => if value.len() > 0 { .Some(value) } else { .None },
+            .None => .None,
+        }
+    }
+    let result = match dispatched_id.clone() {
+        .None => {
+            turns_object_remove(result, "turnID")
+        },
+        .Some(turn_id) => {
+            let cursor = match json_get(tracked, "usageCursor") {
+                .Some(value) => if value.is_object() { value } else { turns_empty_object() },
+                .None => turns_empty_object(),
+            }
+            let cursor_session = turns_string(cursor, "sessionID")
+            let state_session = turns_string(tracked, "sessionID")
+            let baseline: Option<f64> = if cursor_session == state_session {
+                // cursor?.seq: absent cursor/implicit seq is undefined, represented by None.
+                if cursor.is_object() { turns_number(cursor, "seq") } else { .None }
+            } else {
+                .Some(0.0)
+            }
+            let dispatched_turns: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let tracked_turns = turns_list(tracked, "turns")
+            for t_index in 0..tracked_turns.len() {
+                let turn_value = tracked_turns[t_index].clone()
+                let matches = match turns_string(turn_value, "id") {
+                    .Some(id) => id == turn_id,
+                    .None => false,
+                }
+                if !matches {
+                    dispatched_turns.push(turn_value.clone())
+                    continue
+                }
+                let updated = turn_value.clone()
+                let updated = turns_object_set(updated, "state", .Str { value: "dispatched" })
+                let started_at: f64 = match turns_number(turn_value, "startedAt") {
+                    .Some(value) => value,
+                    .None => now,
+                }
+                let updated = turns_object_set(updated, "startedAt", turns_number_value(started_at))
+                let updated = match turns_string(reservation, "reservationID") {
+                    .Some(value) => turns_object_set(updated, "reservationID", .Str { value }),
+                    .None => turns_object_remove(updated, "reservationID"),
+                }
+                let updated = match baseline {
+                    .Some(value) => turns_object_set(updated, "executionBaseline", turns_number_value(value)),
+                    .None => turns_object_remove(updated, "executionBaseline"),
+                }
+                match applied_model {
+                    .Some(model) => if model.len() > 0 {
+                        updated = turns_object_set(updated, "appliedModel", .Str { value: model.clone() })
+                    },
+                    .None => {}
+                }
+                match turns_string(tracked, "sessionID") {
+                    .Some(session) => if session.len() > 0 {
+                        updated = turns_object_set(updated, "sessionID", .Str { value: session })
+                    },
+                    .None => {}
+                }
+                dispatched_turns.push(updated)
+            }
+            let result = turns_object_set(result, "turnID", .Str { value: turn_id })
+            turns_object_set(result, "turns", .List { items: dispatched_turns })
+        },
+    }
+    // ...(queueID !== undefined ? { queue: (state.queue ?? []).slice(1) } : {})
+    let result = match queue_id {
+        .Some(_) => {
+            let queue = turns_list(state, "queue")
+            let remaining: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 1..queue.len() {
+                remaining.push(queue[i].clone())
+            }
+            turns_object_set(result, "queue", .List { items: remaining })
+        },
+        .None => result,
+    }
+    result
+}
+
+// --- Queue entry removal ---
+
+priv fn turns_integer_ish(value: f64) -> f64 {
+    if value != value { return 0.0 }
+    if value >= 9_007_199_254_740_991.0 { return 9_007_199_254_740_991.0 }
+    if value <= -9_007_199_254_740_991.0 { return -9_007_199_254_740_991.0 }
+    if value < 0.0 { -std.f64.floor(-value) } else { std.f64.floor(value) }
+}
+
+priv fn turns_slice_bound(raw: f64, len: u64) -> u64 {
+    let len_f = len.to_f64()
+    let n = turns_integer_ish(raw)
+    if n < 0.0 {
+        let adjusted = len_f + n
+        if adjusted <= 0.0 { return 0 }
+        if adjusted >= len_f { return len }
+        return adjusted.to_u64()
+    }
+    if n >= len_f { return len }
+    n.to_u64()
+}
+
+pub fn without_queue_entry(state: std.json.Value, index: f64) -> std.json.Value {
+    let queue = turns_list(state, "queue")
+    let first_end = turns_slice_bound(index, queue.len())
+    let second_start = turns_slice_bound(index + 1.0, queue.len())
+    let next_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..first_end {
+        next_items.push(queue[i].clone())
+    }
+    if second_start < queue.len() {
+        for i in second_start..queue.len() {
+            next_items.push(queue[i].clone())
+        }
+    }
+    let next = turns_object_set(state, "queue", .List { items: next_items })
+    let empty = match json_get(next, "queue") {
+        .Some(value) => match value {
+            .List { items } => items.len() == 0,
+            _ => false,
+        },
+        .None => false,
+    }
+    let phase = match turns_string(state, "phase") { .Some(v) => v, .None => "" }
+    if empty && phase == "queued" {
+        turns_object_set(next, "phase", .Str { value: "idle" })
+    } else {
+        next
+    }
+}
+
+/// Batched turn-list projection: reconciles lost queue turns and projects each listed
+/// turn in one Blood call. Mirrors src/conversation/turn-list.ts listedTurns():
+/// keeps the newest 20 turns, the active turn and turns named by the queue, in
+/// reversed record order, with queuePosition appended.
+pub fn turn_list_turns_value(state: std.json.Value) -> std.json.Value {
+    let empty = std.json.Value.List { items: std.buf.new<std.json.Value>() }
+    if !state.is_object() { return empty }
+    let queue = turns_list(state, "queue")
+    let position_keys: Vec<str> = []
+    let position_values: Vec<f64> = []
+    for i in 0..queue.len() {
+        match turns_string(queue[i].clone(), "turnID") {
+            .Some(turn_id) => {
+                let found: i64 = -1
+                for j in 0..position_keys.len() {
+                    if position_keys[j] == turn_id { found = j.to_i64(); break }
+                }
+                if found >= 0 {
+                    position_values[found.to_u64()] = (i + 1).to_f64()
+                } else {
+                    position_keys.push(turn_id)
+                    position_values.push((i + 1).to_f64())
+                }
+            },
+            .None => {}
+        }
+    }
+    let records = turns_list(state, "turns")
+    let recent: Vec<str> = []
+    let recent_start: u64 = if records.len() > 20u64 { records.len() - 20u64 } else { 0u64 }
+    for i in recent_start..records.len() {
+        match turns_string(records[i].clone(), "id") {
+            .Some(id) => recent.push(id),
+            .None => {}
+        }
+    }
+    let active_id: Option<str> = turns_string(state, "turnID")
+    let filtered: Vec<std.json.Value> = []
+    for i in 0..records.len() {
+        let turn = records[i].clone()
+        let id = match turns_string(turn, "id") { .Some(v) => v, .None => "" }
+        let in_recent = for j in 0..recent.len() {
+            if recent[j] == id { break true }
+        } else { false }
+        let is_active = match active_id {
+            .Some(active) => active == id,
+            .None => false,
+        }
+        let in_queue = for j in 0..position_keys.len() {
+            if position_keys[j] == id { break true }
+        } else { false }
+        if in_recent || is_active || in_queue { filtered.push(turn) }
+    }
+    let completion = json_get(state, "turnCompletion")
+    let projected: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let mut_index: u64 = filtered.len()
+    while mut_index > 0 {
+        mut_index -= 1
+        let turn = filtered[mut_index].clone()
+        let turn_id = match turns_string(turn, "id") { .Some(v) => v, .None => "" }
+        let reconciled = reconcile_lost_queue_turn(state, turn)
+        let options = turns_empty_object()
+        let options = match json_get(state, "budgetReservation") {
+            .Some(reservation) => match turns_string(reservation, "reservationID") {
+                .Some(reservation_id) => turns_object_set(options, "activeReservationID", .Str { value: reservation_id }),
+                .None => options,
+            },
+            .None => options,
+        }
+        let options = match completion {
+            .Some(value) => match turns_string(value, "turnID") {
+                .Some(completion_turn_id) => if completion_turn_id == turn_id {
+                    let completion_out = turns_empty_object()
+                    let completion_out = match json_get(value, "at") {
+                        .Some(at) => turns_object_set(completion_out, "at", at),
+                        .None => completion_out,
+                    }
+                    let completion_out = match json_get(value, "outcome") {
+                        .Some(outcome) => turns_object_set(completion_out, "outcome", outcome),
+                        .None => completion_out,
+                    }
+                    turns_object_set(options, "completion", completion_out)
+                } else { options },
+                .None => options,
+            },
+            .None => options,
+        }
+        let view = public_turn(reconciled, options)
+        let position: std.json.Value = .Null
+        for j in 0..position_keys.len() {
+            if position_keys[j] == turn_id { position = turns_number_value(position_values[j]) }
+        }
+        projected.push(turns_object_set(view, "queuePosition", position))
+    }
+    .List { items: projected }
+}
+
+/// Single-call turn-list projection: conversation progress plus listed turns.
+pub fn turn_list_view_json(state: std.json.Value, now: f64) -> str {
+    let progress_json: str = match conversation_progress_value(state, now) {
+        .Some(value) => std.json.encode<ConversationProgressOut>(value),
+        .None => "null",
+    };
+    let turns = turn_list_turns_value(state);
+    "{\"progress\":${progress_json},\"turns\":${std.json.encode<std.json.Value>(turns)}}"
+}
+
+// --- ABI wrappers ---

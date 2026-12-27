@@ -2,7 +2,7 @@
  * Changed-file listing validation. The validation runs in
  * blood/backend/workspace_review_changes.blood.
  */
-import { backend } from "./blood/backend"
+import { workBackend as backend } from "./blood/api-work"
 import type { WorkspacePatchRevision } from "./workspace-patch"
 
 export const WORKSPACE_REVIEW_CHANGES_PATH = "/workspace/review/changes"

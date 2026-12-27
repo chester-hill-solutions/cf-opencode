@@ -1,4 +1,4 @@
-import { parseCron } from "../../src/automation-cron"
+import { parseCron } from "../shared/contracts/automation-cron"
 import type { AutomationDraft } from "../../src/workspace-automation"
 
 export type Repeat = "daily" | "weekdays" | "weekly" | "cron"

@@ -1,5 +1,5 @@
 import type { ProviderRoutePlan, ProviderSubmission } from "./blood/api-agent-provider-route"
-import { backend } from "./blood/backend"
+import { agentProviderRouteBackend as backend } from "./blood/api-agent-provider-route"
 import { providerAccountKey } from "./agent-provider-store"
 import type { AgentModel } from "./agent-providers"
 // Keep digest bytes in the host, including the hex conversion.

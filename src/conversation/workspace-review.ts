@@ -20,7 +20,7 @@ import { readWorkspacePublicationReview, type PublicationStorage } from "./works
 import { compareRetainedChecks, comparisonProfile, type RetainedReviewCheck } from "./workspace-review-comparison"
 import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER, WORKSPACE_GITHUB_CI_PATH } from "../workspace-github-ci"
 import { matchesReviewHead, selectedReviewBinding, workspaceReviewSelection } from "./workspace-review-selection"
-import { backend } from "../blood/backend"
+import { workspaceReviewBackend as backend } from "../blood/api-workspace-review"
 
 export { WORKSPACE_REVIEW_RESTORE_PATH }
 

@@ -3,7 +3,7 @@ import {
   type LifecycleJobContext,
   type LifecycleJobOutcome,
 } from "agents/lifecycle"
-import { backend } from "../blood/backend"
+import { eventStreamBackend as backend } from "../blood/api-event-stream"
 import { EventReplay, type EventReplayStore } from "./event-replay"
 import type { ConversationEvent } from "../events"
 export type { EventReplayEntry, EventReplayStore } from "./event-replay"

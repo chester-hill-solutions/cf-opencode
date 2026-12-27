@@ -1,8 +1,6 @@
-import {
-  githubCallbackPath, githubCodePath, githubConnectionPath, githubStartPath,
-  type GithubCodeConnection, type GithubConnection,
-} from "../../src/agent-github-contract"
-import { parseWorkspaceRepositoryURL } from "../../src/workspace-repository"
+import type { GithubCodeConnection, GithubConnection } from "../../src/agent-github-contract"
+import { githubCallbackPath, githubCodePath, githubConnectionPath, githubStartPath } from "../shared/contracts/agent-github-contract"
+import { parseWorkspaceRepositoryURL } from "../shared/contracts/workspace-repository"
 import { ApiError } from "../shared/api"
 import { agentApi } from "./agent-api"
 

@@ -17,7 +17,7 @@ import {
   scheduleTurnRetry,
   type RetryStateStorage,
 } from "./turn-retry-state"
-import { backend } from "../blood/backend"
+import { turnRetryBackend as backend } from "../blood/api-turn-retry"
 
 function retryState(state: ConversationState) {
   const reservation = state.budgetReservation

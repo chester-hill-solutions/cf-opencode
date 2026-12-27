@@ -1,0 +1,235 @@
+namespace aboiteau.backend
+
+pub fn slack_intake_constants_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<std.json.Value>(slack_intake_constants_value()), mut out)
+}
+
+@export("slack_intake_constants")
+pub fn wasm_slack_intake_constants(mut out: [u8]) -> i32 {
+    slack_intake_constants_abi(mut out)
+}
+
+pub fn slack_intake_thread_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiKeyIn = try { std.json.decode_bytes<SiKeyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(ca_set(ca_empty_object(), "key", si_str(slack_intake_thread_key_value(parsed.key)))), mut out)
+}
+
+@export("slack_intake_thread_key")
+pub fn wasm_slack_intake_thread_key(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_thread_key_abi(input, mut out)
+}
+
+pub fn slack_intake_stub_name_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiKeyIn = try { std.json.decode_bytes<SiKeyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(ca_set(ca_empty_object(), "name", si_str(slack_intake_stub_name_value(parsed.key)))), mut out)
+}
+
+@export("slack_intake_stub_name")
+pub fn wasm_slack_intake_stub_name(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_stub_name_abi(input, mut out)
+}
+
+pub fn slack_intake_request_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiRequestIn = try { std.json.decode_bytes<SiRequestIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_request_plan_value(parsed)), mut out)
+}
+
+@export("slack_intake_request_plan")
+pub fn wasm_slack_intake_request_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_request_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_body_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiBodyIn = try { std.json.decode_bytes<SiBodyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_body_plan_value(parsed)), mut out)
+}
+
+@export("slack_intake_body_plan")
+pub fn wasm_slack_intake_body_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_body_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_accept_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiAcceptIn = try { std.json.decode_bytes<SiAcceptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match slack_intake_accept_plan_value(parsed) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("slack_intake_accept_plan")
+pub fn wasm_slack_intake_accept_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_accept_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_accept_store_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiAcceptStoreIn = try { std.json.decode_bytes<SiAcceptStoreIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match slack_intake_accept_store_plan_value(parsed) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("slack_intake_accept_store_plan")
+pub fn wasm_slack_intake_accept_store_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_accept_store_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_status_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiStatusIn = try { std.json.decode_bytes<SiStatusIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match slack_intake_status_plan_value(parsed) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("slack_intake_status_plan")
+pub fn wasm_slack_intake_status_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_status_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_claim_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiRowsIn = try { std.json.decode_bytes<SiRowsIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match slack_intake_claim_plan_value(parsed) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("slack_intake_claim_plan")
+pub fn wasm_slack_intake_claim_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_claim_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_retry_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiRetryIn = try { std.json.decode_bytes<SiRetryIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_retry_plan_value(parsed)), mut out)
+}
+
+@export("slack_intake_retry_plan")
+pub fn wasm_slack_intake_retry_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_retry_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_drain_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiDrainIn = try { std.json.decode_bytes<SiDrainIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_drain_plan_value(parsed)), mut out)
+}
+
+@export("slack_intake_drain_plan")
+pub fn wasm_slack_intake_drain_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_drain_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_complete_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiCompleteIn = try { std.json.decode_bytes<SiCompleteIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match slack_intake_complete_plan_value(parsed) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("slack_intake_complete_plan")
+pub fn wasm_slack_intake_complete_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_complete_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_history_prune_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiPruneIn = try { std.json.decode_bytes<SiPruneIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match slack_intake_history_prune_plan_value(parsed) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("slack_intake_history_prune_plan")
+pub fn wasm_slack_intake_history_prune_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_history_prune_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_alarm_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiRowsOnlyIn = try { std.json.decode_bytes<SiRowsOnlyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match slack_intake_alarm_plan_value(parsed) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("slack_intake_alarm_plan")
+pub fn wasm_slack_intake_alarm_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_alarm_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_forward_http_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiForwardHttpIn = try { std.json.decode_bytes<SiForwardHttpIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_forward_http_plan_value(parsed)), mut out)
+}
+
+@export("slack_intake_forward_http_plan")
+pub fn wasm_slack_intake_forward_http_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_forward_http_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_forward_ack_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiForwardAckIn = try { std.json.decode_bytes<SiForwardAckIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_forward_ack_plan_value(parsed)), mut out)
+}
+
+@export("slack_intake_forward_ack_plan")
+pub fn wasm_slack_intake_forward_ack_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_forward_ack_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_forward_body_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiForwardBodyIn = try { std.json.decode_bytes<SiForwardBodyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_forward_body_plan_value(parsed)), mut out)
+}
+
+@export("slack_intake_forward_body_plan")
+pub fn wasm_slack_intake_forward_body_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_forward_body_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_resolution_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiResolutionIn = try { std.json.decode_bytes<SiResolutionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_resolution_gate_value(parsed)), mut out)
+}
+
+@export("slack_intake_resolution_gate")
+pub fn wasm_slack_intake_resolution_gate(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_resolution_gate_abi(input, mut out)
+}

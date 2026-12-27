@@ -1,4 +1,4 @@
-import { callOut, wasm } from "./runtime.js"
+import { callOut, wasm, writeText } from "./runtime.js"
 
 export type BodyReply = [number, string]
 export const bodyPolicy: {
@@ -12,6 +12,13 @@ export const bodyPolicy: {
   deadline: string
   json: ["", "invalid json", "body must be an object"]
 } = JSON.parse(callOut(wasm.body_read_layout))
+
+export const maxJsonBytes = wasm.max_json_bytes
+
+export function requestBodyLimit(path: string): number {
+  const input = writeText(path)
+  return wasm.request_body_limit(input.pointer, input.length)
+}
 
 export const exceedsLimit = wasm.body_exceeds_limit
 

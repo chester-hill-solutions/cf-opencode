@@ -1,4 +1,4 @@
-import { backend } from "../blood/backend"
+import { providerOnboardingBackend as backend } from "../blood/api-provider-onboarding"
 import { errorMessage } from "./mutation"
 import { makeClient, portFetch } from "../opencode"
 import { ConversationStore } from "../state"

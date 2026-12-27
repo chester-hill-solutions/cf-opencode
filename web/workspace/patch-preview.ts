@@ -1,5 +1,6 @@
-import { parseWorkspacePatch, WORKSPACE_PATCH_HEADER_MAX_BYTES, type WorkspacePatchRevision } from "../../src/workspace-patch"
-import { isHiddenPathCharacter } from "../../src/workspace-review-changes"
+import type { WorkspacePatchRevision } from "../../src/workspace-patch"
+import { parseWorkspacePatch, WORKSPACE_PATCH_HEADER_MAX_BYTES } from "../shared/contracts/workspace-patch"
+import { isHiddenPathCharacter } from "../shared/contracts/workspace-review-changes"
 
 type Preview = { kind: "text"; code: string } | { kind: "empty" | "binary" | "unsafe" | "large" | "invalid" }
 

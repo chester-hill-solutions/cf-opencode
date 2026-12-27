@@ -1,6 +1,6 @@
 import { traceId, withSpan } from "../telemetry"
 import { emitConversationTelemetry, type ConversationTelemetryEventName, type ConversationTelemetryResult } from "./telemetry"
-import { backend } from "../blood/backend"
+import { conversationLeaseBackend as backend } from "../blood/api-conversation-lease"
 import type {
   ConversationLeaseAcquireSource,
   ConversationLeaseEffectJson,
