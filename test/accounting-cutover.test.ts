@@ -1,13 +1,29 @@
-import { beforeEach, describe, expect, it } from "vitest"
-import { env, runInDurableObject, SELF } from "cloudflare:test"
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
+import { exportAccountabilityBundle } from "../src/accountability/export"
+import { readConversationAccountabilitySource, readSettingsAccountabilitySource } from "../src/accountability/sources"
+import { verifyAccountabilityBundle } from "../src/accountability/verify"
 import type { Conversation } from "../src/conversation"
 import { ACCOUNTING_POLICY_CONFIG, ACCOUNTING_POLICY_ID } from "../src/accounting-policy"
+import { defaultSettings } from "../src/settings"
+import { usageCutoverReceiptKey } from "../src/settings-usage-ledger"
+import { ConversationStore } from "../src/state"
+import { ACCOUNTABILITY_EXPORT_ID } from "../tests/accountability-fixture"
 
 const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 const API = { authorization: "Bearer test-token" }
 
 async function clearSettings(): Promise<void> {
   await runInDurableObject(settings(), async (_instance, state) => state.storage.deleteAll())
+}
+
+async function seedLegacyUsage(conversationID: string, usage: { costUSD: number; input: number; output: number }) {
+  const response = await settings().fetch("https://settings/usage", {
+    method: "POST",
+    body: JSON.stringify({ conversationID, date: new Date().toISOString().slice(0, 10), ...usage }),
+  })
+  expect(response.ok).toBe(true)
+  expect(await response.json()).toMatchObject({ ok: true })
 }
 
 function json(value: unknown, status = 200): Response {
@@ -145,11 +161,7 @@ describe("accounting cutover", () => {
       await seedState(instance, state.storage)
       const internals = conversationInternals(instance)
       const conversationID = internals.ctx.id.toString()
-      const beforeSeed = await settings().fetch("https://settings/usage", {
-        method: "POST",
-        body: JSON.stringify({ conversationID, date: new Date().toISOString().slice(0, 10), costUSD: 1.25, input: 20, output: 4 }),
-      })
-      expect(beforeSeed.ok).toBe(true)
+      await seedLegacyUsage(conversationID, { costUSD: 1.25, input: 20, output: 4 })
       const before = await settings().fetch(`https://settings/usage/cutover?conversationID=${conversationID}`)
       const response = await preview(instance)
       const plan = await response.json() as { canApply: boolean; planID: string; historicalUsageUnreconciled: boolean }
@@ -257,10 +269,7 @@ describe("accounting cutover", () => {
         durableRow("ses_cutover", 3, "session.execution.failed"),
       ] })
       const conversationID = conversationInternals(instance).ctx.id.toString()
-      await settings().fetch("https://settings/usage", {
-        method: "POST",
-        body: JSON.stringify({ conversationID, date: new Date().toISOString().slice(0, 10), costUSD: 0.75, input: 12, output: 2 }),
-      })
+      await seedLegacyUsage(conversationID, { costUSD: 0.75, input: 12, output: 2 })
       const plan = await (await preview(instance)).json() as {
         canApply: boolean
         historicalUsageUnreconciled: boolean
@@ -314,10 +323,7 @@ describe("accounting cutover", () => {
       const conversationID = conversationInternals(instance).ctx.id.toString()
       const before = await (await preview(instance)).json() as { canApply: boolean; planID: string }
       expect(before.canApply).toBe(true)
-      await settings().fetch("https://settings/usage", {
-        method: "POST",
-        body: JSON.stringify({ conversationID, date: new Date().toISOString().slice(0, 10), costUSD: 0.5, input: 3, output: 1 }),
-      })
+      await seedLegacyUsage(conversationID, { costUSD: 0.5, input: 3, output: 1 })
       const applied = await instance.fetch(new Request("https://conversation/accounting/cutover", {
         method: "POST",
         body: JSON.stringify({ expectedPlanID: before.planID }),
@@ -330,7 +336,14 @@ describe("accounting cutover", () => {
   })
 
   it("applies an opening balance and reports later events in the new epoch", async () => {
-    const stub = env.CONVERSATION.getByName("C1:cutover-apply")
+    onTestFinished(() => { vi.useRealTimers() })
+    const now = vi.getRealSystemTime()
+    vi.setSystemTime(now)
+    const key = "C1:cutover-apply"
+    const stub = env.CONVERSATION.getByName(key)
+    const policy = defaultSettings({})
+    const cursors: Array<string | null> = []
+    await runInDurableObject(settings(), (_, { storage }) => storage.put("settings", policy))
     const result = await runInDurableObject(stub, async (instance, state) => {
       let futureRows: ReturnType<typeof durableRow>[] | undefined
       await seedState(instance, state.storage)
@@ -342,6 +355,7 @@ describe("accounting cutover", () => {
           async fetch(input) {
             const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url)
             if (port === 4000 && url.pathname === "/api/experimental/session/ses_cutover/log" && futureRows) {
+              cursors.push(url.searchParams.get("after"))
               return logResponse(input, "ses_cutover", futureRows)
             }
             return fake.fetch(input)
@@ -349,11 +363,11 @@ describe("accounting cutover", () => {
         }
       }
       const conversationID = internals.ctx.id.toString()
-      await settings().fetch("https://settings/usage", {
-        method: "POST",
-        body: JSON.stringify({ conversationID, date: new Date().toISOString().slice(0, 10), costUSD: 2, input: 40, output: 8 }),
-      })
-      const plan = await (await preview(instance)).json() as { canApply: boolean; planID: string; throughSeq: number }
+      await seedLegacyUsage(conversationID, { costUSD: 2, input: 40, output: 8 })
+      const plan = await (await preview(instance)).json() as {
+        canApply: boolean; planID: string; throughSeq: number; ledger: { snapshotID: string }
+      }
+      expect(plan).toMatchObject({ canApply: true, throughSeq: 3 })
       const applied = await instance.fetch(new Request("https://conversation/accounting/cutover", {
         method: "POST",
         body: JSON.stringify({ expectedPlanID: plan.planID }),
@@ -387,6 +401,85 @@ describe("accounting cutover", () => {
     expect(result.row).toMatchObject({ costUSD: 2, input: 40, output: 8, sourced: true, legacyOpening: { costUSD: 2 } })
     expect(result.current).toMatchObject({ costUSD: 2.25, input: 45, output: 9, sourced: true })
     expect(result.nextState?.usageCursor?.seq).toBe(4)
+
+    const conversationID = stub.id.toString()
+    const sessionID = "ses_cutover"
+    const date = new Date(now).toISOString().slice(0, 10)
+    const cutoverID = result.plan.planID
+    const opening = { costUSD: 2, input: 40, output: 8 }
+    const receipt = {
+      cutoverID, sessionID, throughSeq: 3, expectedSnapshotID: result.plan.ledger.snapshotID,
+      openingBalances: [{ date, ...opening }], historicalUsageUnreconciled: true,
+    }
+    expect(result.applied).toMatchObject(receipt)
+    const aggregate = { cutoverID, legacyOpening: opening, sourced: true, costUSD: 2.25, input: 45, output: 9 }
+    const sourceID = "evt-ses_cutover-4"
+    const source = { cutoverID, date, seq: 4, sourceKind: "native", costUSD: 0.25, input: 5, output: 1 }
+    const snapshot = async () => ({
+      local: await runInDurableObject(env.CONVERSATION.getByName(key), async (_, { storage }) => ({
+        rows: await storage.list(), alarm: await storage.getAlarm(),
+      })),
+      ledger: await runInDurableObject(settings(), (_, { storage }) => storage.list()),
+    })
+    const before = await snapshot()
+    const sourceKey = "usage-source:" + JSON.stringify([conversationID, sessionID, sourceID])
+    expect([...before.ledger.keys()].filter(name => name.startsWith("usage-source:"))).toEqual([sourceKey])
+    expect(before.ledger.get(sourceKey)).toMatchObject(source)
+    expect(before.ledger.get(`usage:${date}:${conversationID}`)).toMatchObject(aggregate)
+    expect(before.ledger.get(usageCutoverReceiptKey(conversationID))).toMatchObject(receipt)
+    await runInDurableObject(stub, instance => conversationInternals(instance).usage.refresh(sessionID))
+    expect(cursors).toEqual(["3", "4"])
+    expect(await snapshot()).toStrictEqual(before)
+
+    // Interrupt the runtime-owning instance only after the receipt and next cursor are durable.
+    await expect(runInDurableObject(stub, (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+    await evictDurableObject(settings())
+    const scope = {
+      tenantID: "default", agentID: "default", conversationKey: key,
+      accountingConversationID: conversationID, contentMode: "metadata" as const,
+    }
+    const reject = vi.fn((): never => { throw new Error("Unexpected write or runtime access during cutover export") })
+    const readOnly = <T extends DurableObjectStorage | DurableObjectTransaction>(storage: T) => new Proxy(storage, {
+      get(target, field) {
+        if (field === "get") return target.get.bind(target)
+        if (field === "list") return target.list.bind(target)
+        return reject()
+      },
+    })
+    async function readExport() {
+      const conversation = await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, { storage }) => {
+        conversationInternals(instance).transport = reject
+        const reader = readOnly(storage)
+        const state = await new ConversationStore(reader).get()
+        expect(state.usageCursor).toEqual({ sessionID, seq: 4 })
+        return readConversationAccountabilitySource(reader, state, { now, accountingConversationID: conversationID })
+      })
+      const central = await runInDurableObject(settings(), (_, { storage }) => storage.transaction(tx =>
+        readSettingsAccountabilitySource(readOnly(tx), { conversationID, now })))
+      const envelope = await exportAccountabilityBundle({
+        scope, conversation, settings: central, now, exportID: ACCOUNTABILITY_EXPORT_ID,
+      })
+      const verified = await verifyAccountabilityBundle(envelope, {
+        expected: scope, canaries: [...policy.permissions.ask, "opencode-cutover-generation", "assistant-cutover"],
+      })
+      expect(reject).not.toHaveBeenCalled()
+      expect(verified.ok).toBe(true)
+      expect(envelope.bundle.complete).toBe(true)
+      expect(await snapshot()).toStrictEqual(before)
+      return envelope
+    }
+    const after = await readExport()
+    expect(after.bundle.unknowns).toEqual({ unresolvedHoldCount: 0, unknownCostCount: 0, unreconciledFlag: true })
+    const rows = (kind: string) => after.records.filter(record => record.kind === kind)
+    expect(after.records).toHaveLength(4)
+    expect(rows("policy.snapshot")).toMatchObject([{ payload: { permissions: { lists: null } } }])
+    expect(rows("usage.cutover")).toMatchObject([{ payload: { ...receipt, conversationID } }])
+    expect(rows("usage.aggregate")).toMatchObject([{ payload: { ...aggregate, conversationID, date } }])
+    expect(rows("usage.model_call")).toMatchObject([{ payload: {
+      ...source, conversationID, sessionID, sourceID, assistantMessageID: null, operatorReceiptID: null,
+    } }])
+    await evictDurableObject(env.CONVERSATION.getByName(key))
+    expect(await readExport()).toStrictEqual(after)
   })
 
   it("recovers an acknowledged central cutover receipt after a lost local response", async () => {
