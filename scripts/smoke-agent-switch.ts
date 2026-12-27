@@ -48,9 +48,10 @@ function fixture() {
     } })
   }
   const { routes: managementRoutes, checks } = managementFixture(() => state.active)
+  const { routes: githubRoutes, checks: githubChecks } = githubFixture()
   const routes: Record<string, (route: Route) => Promise<void>> = {
     ...managementRoutes,
-    ...githubFixture(),
+    ...githubRoutes,
     "POST /api/session/agent": activate,
     "GET /api/agent/preferences": preferences,
     "GET /api/agent/models": route => route.fulfill({ json: { models: [
@@ -87,7 +88,7 @@ function fixture() {
     state.unexpected.push(key)
     return route.fulfill({ status: 403, json: {} })
   }
-  return { state, handle, checks }
+  return { state, handle, checks, githubChecks }
 }
 
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true })
@@ -201,13 +202,13 @@ try {
   for (const width of [1280, 375, 320]) {
     const context = await browser.newContext({ viewport: { width, height: 840 }, serviceWorkers: "block" })
     context.setDefaultTimeout(7000)
-    const { state, handle, checks } = fixture()
+    const { state, handle, checks, githubChecks } = fixture()
     context.on("page", page => page.on("pageerror", error => state.unexpected.push(error.message)))
     await context.route("**/*", handle)
     try {
       const page = await switching(context, state)
       await management(page, checks, () => { personal.role = "owner" })
-      await githubJourney(page, check)
+      await githubJourney(page, check, githubChecks)
       personal.role = "admin"
       await page.reload()
       await button(page, "Manage automations").click()
