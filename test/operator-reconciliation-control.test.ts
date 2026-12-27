@@ -357,6 +357,11 @@ describe("operator reconciliation control plane", () => {
         { field: "quiescence", class: "metadata", rule: "redact_unrecorded_fields", omitted: true },
       ],
     }])
+    expect(unexpectedRuntime).not.toHaveBeenCalled()
+    await evictDurableObject(env.CONVERSATION.getByName(key))
+    await runInDurableObject(env.CONVERSATION.getByName(key), instance => { internals(instance).transport = unexpectedRuntime })
+    expect(await exportReconciliation(key, approval, now)).toStrictEqual(after)
+    expect(unexpectedRuntime).not.toHaveBeenCalled()
     const replay = await apply(approval)
     expect(replay.status).toBe(200)
     expect(await replay.json()).toMatchObject({ ok: true, localCleared: false, replayed: true, receipt: marker, retirement })
