@@ -1,8 +1,16 @@
-import { beforeEach, describe, expect, it } from "vitest"
-import { env, runInDurableObject, SELF } from "cloudflare:test"
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
+import { exportAccountabilityBundle } from "../src/accountability/export"
+import { readConversationAccountabilitySource, readSettingsAccountabilitySource } from "../src/accountability/sources"
+import { verifyAccountabilityBundle } from "../src/accountability/verify"
 import type { Conversation } from "../src/conversation"
-import type { ConversationState } from "../src/state"
+import { operatorOwnerKey, operatorReceiptKey, type OperatorReconciliationProposal } from "../src/operator-reconciliation"
+import { defaultSettings } from "../src/settings"
+import { reservationRetirementKey } from "../src/settings-reservations"
+import { ConversationStore, type ConversationState } from "../src/state"
+import { ACCOUNTABILITY_EXPORT_ID } from "../tests/accountability-fixture"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
+import { assertNoAccountingWrite } from "./helpers/qualification-ledger"
 
 const API = { authorization: "Bearer test-token" }
 const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
@@ -117,6 +125,47 @@ function path(key: string, query: string) {
   return `/api/conversations/${encodeURIComponent(key)}/accounting/reconciliation${query}`
 }
 
+async function reconciliationSnapshot(key: string) {
+  const local = await runInDurableObject(env.CONVERSATION.getByName(key), async (_, { storage }) => ({
+    state: await storage.get<ConversationState>("state"), alarm: await storage.getAlarm(),
+  }))
+  const rows = await runInDurableObject(settings(), (_, { storage }) => storage.list())
+  return { local, rows }
+}
+
+async function exportReconciliation(key: string, approval: OperatorReconciliationProposal, now: number) {
+  const { conversationID, operator, approvalReference, evidenceReference, quiescence } = approval
+  const scope = {
+    tenantID: "default", agentID: "default", conversationKey: key,
+    accountingConversationID: conversationID, contentMode: "metadata" as const,
+  }
+  const reject = vi.fn((): never => { throw new Error("Unexpected effect during metadata export") })
+  const readOnly = <T extends DurableObjectStorage | DurableObjectTransaction>(storage: T) => new Proxy(storage, {
+    get(target, field) {
+      if (field === "list") return target.list.bind(target)
+      if (field === "get") return target.get.bind(target)
+      return reject()
+    },
+  })
+  const conversation = await runInDurableObject(env.CONVERSATION.getByName(key), async (_, { storage }) => {
+    const reader = readOnly(storage)
+    const state = await new ConversationStore(reader).get()
+    return readConversationAccountabilitySource(reader, state, { now, accountingConversationID: conversationID })
+  })
+  const central = await runInDurableObject(settings(), (_, { storage }) => storage.transaction(tx =>
+    readSettingsAccountabilitySource(readOnly(tx), { conversationID, now })))
+  const envelope = await exportAccountabilityBundle({
+    scope, conversation, settings: central, exportID: ACCOUNTABILITY_EXPORT_ID, now,
+  })
+  const verified = await verifyAccountabilityBundle(envelope, {
+    expected: scope, canaries: [operator, approvalReference, evidenceReference, quiescence.runtimeGeneration, "private prompt"],
+  })
+  expect(reject).not.toHaveBeenCalled()
+  expect(verified.ok).toBe(true)
+  expect(envelope.bundle.complete).toBe(true)
+  return envelope
+}
+
 describe("operator reconciliation control plane", () => {
   beforeEach(clearSettings)
 
@@ -226,6 +275,97 @@ describe("operator reconciliation control plane", () => {
     expect(recovery.local).toMatchObject({ historicalUsageUnreconciled: true, operatorReconciliation: { kind: "acknowledged_unknown", actualCostUSD: null } })
     const usageToday = await (await settings().fetch("https://settings/usage/today")).json() as Record<string, unknown>
     expect(usageToday).toMatchObject({ historicalUsageUnreconciled: true, unknownReconciliationCount: 1 })
+  })
+
+  it("exports the original hold's acknowledged unknown after Conversation interruption and Settings eviction without charging or applying twice", async () => {
+    onTestFinished(() => { vi.useRealTimers() })
+    vi.setSystemTime(vi.getRealSystemTime())
+    const key = "C1:operator-unknown-export"
+    const calls: string[] = []
+    await runInDurableObject(settings(), (_, { storage }) => storage.put("settings", defaultSettings({})))
+    const owner = await setup(key, { unknownContext: true, calls })
+    const { conversationID, reservationID, date } = owner
+    const preview = await call(path(key, "?kind=acknowledged_unknown"))
+    expect(preview.status).toBe(200)
+    const { proposal } = await preview.json() as { proposal: Omit<OperatorReconciliationProposal, "operator" | "approvalReference"> }
+    const { receiptID, evidenceSHA256 } = proposal
+    const unknown = { kind: "acknowledged_unknown", actualCostUSD: null, usageDate: null }
+    expect(proposal).toMatchObject({ ...unknown, conversationID, sessionID, reservationID, originDate: date, input: null, output: null })
+    expect(proposal).not.toHaveProperty("acceptUnknownRisk")
+    expect(evidenceSHA256).toBe(proposal.quiescence.contextDigest)
+    const reviewed = { ...proposal, operator: "CANARY_operator", approvalReference: "CANARY_approval" }
+    const approval = { ...reviewed, acceptUnknownRisk: true as const }
+    const apply = (body: OperatorReconciliationProposal) => call(path(key, ""), {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    })
+    const held = await reconciliationSnapshot(key)
+    const refusal = await apply(reviewed)
+    expect(refusal.status).toBe(400)
+    expect(await refusal.json()).toEqual({
+      error: "acknowledged_unknown requires null amounts, no assistant id, and acceptUnknownRisk true",
+    })
+    const before = await exportReconciliation(key, approval, Date.now())
+    expect(before.records).toHaveLength(3)
+    expect(before.records.filter(row => row.kind === "usage.hold")).toMatchObject([{ payload: { ...owner, state: "held", costUSD: 0.1 } }])
+    expect(before.records.filter(row => row.kind === "usage.settlement")).toMatchObject([{
+      payload: { state: "hold", sessionID, reservationID, holdActive: true, holdDispatched: true, operatorReconciliation: null },
+    }])
+    expect(before.bundle.unknowns).toEqual({ unknownCostCount: 0, unresolvedHoldCount: 1, unreconciledFlag: false })
+    const refused = await reconciliationSnapshot(key)
+    expect(refused.local).toStrictEqual(held.local)
+    assertNoAccountingWrite(held.rows, refused.rows)
+    expect(calls.filter(entry => entry.endsWith("/wait"))).toHaveLength(1)
+
+    const response = await apply(approval)
+    expect(response.status).toBe(200)
+    const marker = { ...unknown, receiptID, reservationID }
+    const retirement = { ...owner, operatorReceiptID: receiptID, released: true, reason: "released" }
+    expect(await response.json()).toMatchObject({ ok: true, localCleared: true, replayed: false, receipt: marker, retirement })
+    const closed = await reconciliationSnapshot(key)
+    expect(closed.local.state).toMatchObject({ phase: "idle", sessionID, operatorReconciliation: marker })
+    expect(closed.local.state?.budgetReservation).toBeUndefined()
+    expect(closed.rows.has("reservation:" + conversationID)).toBe(false)
+    expect(closed.rows.get(operatorOwnerKey(conversationID, reservationID))).toBe(receiptID)
+    expect(closed.rows.get(operatorReceiptKey(receiptID))).toMatchObject(approval)
+    expect(closed.rows.get(reservationRetirementKey(conversationID, reservationID))).toMatchObject(retirement)
+    expect([...closed.rows.keys()].filter(name => name.startsWith("usage:") || name.startsWith("usage-source:"))).toEqual([])
+    expect(calls.filter(entry => entry.endsWith("/wait"))).toHaveLength(2)
+    expect(calls.some(entry => entry.includes("/prompt"))).toBe(false)
+
+    await expect(runInDurableObject(env.CONVERSATION.getByName(key), (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+    await evictDurableObject(settings())
+    const unexpectedRuntime = vi.fn((): never => { throw new Error("Unexpected runtime action after reconciliation") })
+    await runInDurableObject(env.CONVERSATION.getByName(key), instance => { internals(instance).transport = unexpectedRuntime })
+    const now = Date.now()
+    const after = await exportReconciliation(key, approval, now)
+    // An acknowledged liability is still unknown. There is no usage row to count as unpriced.
+    expect(after.bundle.unknowns).toEqual({ unknownCostCount: 0, unresolvedHoldCount: 0, unreconciledFlag: true })
+    const rows = (kind: string) => after.records.filter(row => row.kind === kind)
+    expect(after.records).toHaveLength(4)
+    expect(rows("policy.snapshot")).toHaveLength(1)
+    expect(rows("usage.settlement")).toMatchObject([{ payload: {
+      state: "reconciled", sessionID, turnID: null, reservationID: null,
+      holdActive: false, holdDispatched: null, operatorReconciliation: marker,
+    } }])
+    expect(rows("usage.retirement")).toMatchObject([{ payload: retirement }])
+    expect(rows("usage.reconciliation")).toMatchObject([{
+      payload: { ...marker, conversationID, sessionID, originDate: date, input: null, output: null, assistantMessageID: null, evidenceSHA256 },
+      redactions: [
+        ...["evidenceReference", "approvalReference", "operator"].map(field => ({
+          field, class: "content", rule: "omit_reference_text", omitted: true,
+        })),
+        { field: "quiescence", class: "metadata", rule: "redact_unrecorded_fields", omitted: true },
+      ],
+    }])
+    const replay = await apply(approval)
+    expect(replay.status).toBe(200)
+    expect(await replay.json()).toMatchObject({ ok: true, localCleared: false, replayed: true, receipt: marker, retirement })
+    expect(await exportReconciliation(key, approval, now)).toStrictEqual(after)
+    const reopened = await reconciliationSnapshot(key)
+    expect(reopened.local).toStrictEqual(closed.local)
+    // The route may update the conversation index through waitUntil. The ledger must not change.
+    assertNoAccountingWrite(closed.rows, reopened.rows)
+    expect(unexpectedRuntime).not.toHaveBeenCalled()
   })
 
   it.each([
