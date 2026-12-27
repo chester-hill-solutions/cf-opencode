@@ -4,7 +4,7 @@ import { exportAccountabilityBundle } from "../src/accountability/export"
 import { readConversationAccountabilitySource, readSettingsAccountabilitySource } from "../src/accountability/sources"
 import { verifyAccountabilityBundle } from "../src/accountability/verify"
 import type { Conversation } from "../src/conversation"
-import { operatorOwnerKey, operatorReceiptKey, type OperatorReconciliationProposal } from "../src/operator-reconciliation"
+import { operatorCoverageKey, operatorOwnerKey, operatorReceiptKey, type OperatorReconciliationProposal } from "../src/operator-reconciliation"
 import { defaultSettings } from "../src/settings"
 import { reservationRetirementKey } from "../src/settings-reservations"
 import { ConversationStore, type ConversationState } from "../src/state"
@@ -370,6 +370,95 @@ describe("operator reconciliation control plane", () => {
     expect(reopened.local).toStrictEqual(closed.local)
     // The route may update the conversation index through waitUntil. The ledger must not change.
     assertNoAccountingWrite(closed.rows, reopened.rows)
+    expect(unexpectedRuntime).not.toHaveBeenCalled()
+  })
+
+  it("exports observed usage once for the original assistant and retired hold across restart and replay", async () => {
+    onTestFinished(() => { vi.useRealTimers() })
+    const now = vi.getRealSystemTime()
+    vi.setSystemTime(now)
+    const key = "C1:operator-observed-export"
+    const calls: string[] = []
+    await runInDurableObject(settings(), (_, { storage }) => storage.put("settings", defaultSettings({})))
+    const owner = await setup(key, { calls })
+    const { conversationID, reservationID, date } = owner
+    const preview = await call(path(key, "?kind=observed_actual"))
+    expect(preview.status).toBe(200)
+    const { proposal } = await preview.json() as { proposal: Omit<OperatorReconciliationProposal, "operator" | "approvalReference"> }
+    const { receiptID } = proposal
+    const assistantMessageID = "assistant-operator"
+    const usage = { costUSD: 0.0017703, input: 5885, output: 4 }
+    const marker = { kind: "observed_actual", receiptID, reservationID, usageDate: date, actualCostUSD: usage.costUSD }
+    const observed = {
+      ...marker, conversationID, sessionID, originDate: date, assistantMessageID,
+      input: usage.input, output: usage.output, evidenceSHA256: proposal.quiescence.contextDigest,
+    }
+    expect(proposal).toMatchObject(observed)
+    expect(proposal).not.toHaveProperty("acceptUnknownRisk")
+    const approval = { ...proposal, operator: "CANARY_reviewer", approvalReference: "CANARY_observed" }
+    const apply = () => call(path(key, ""), {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(approval),
+    })
+    const held = await reconciliationSnapshot(key)
+    expect(held.local.state?.budgetReservation).toMatchObject({ reservationID, date, dispatched: true })
+    expect(held.rows.get("reservation:" + conversationID)).toMatchObject({ ...owner, costUSD: 0.1 })
+
+    const result = await apply()
+    expect(result.status).toBe(200)
+    const retirement = { ...owner, reason: "released", released: true, operatorReceiptID: receiptID }
+    expect(await result.json()).toMatchObject({ ok: true, localCleared: true, replayed: false, receipt: marker, retirement })
+    expect(calls.filter(entry => entry.endsWith("/wait"))).toHaveLength(2)
+    expect(calls.some(entry => entry.includes("/prompt"))).toBe(false)
+
+    const closed = await reconciliationSnapshot(key)
+    expect(closed.local.state).toMatchObject({ sessionID, phase: "idle", operatorReconciliation: marker })
+    expect(closed.local.state?.budgetReservation).toBeUndefined()
+    expect(closed.rows.has("reservation:" + conversationID)).toBe(false)
+    expect(closed.rows.get(operatorOwnerKey(conversationID, reservationID))).toBe(receiptID)
+    expect(closed.rows.get(operatorReceiptKey(receiptID))).toMatchObject(approval)
+    expect(closed.rows.get(reservationRetirementKey(conversationID, reservationID))).toMatchObject(retirement)
+    expect(closed.rows.get(operatorCoverageKey(conversationID, sessionID, assistantMessageID))).toMatchObject({
+      ...usage, assistantMessageID, receiptID, conversationID, sessionID, date,
+    })
+    const sourceID = `operator-reconciliation:${receiptID}`
+    const source = { ...usage, date, assistantMessageID, sourceKind: "operator_observed", operatorReceiptID: receiptID }
+    const aggregate = { ...usage, sourced: true }
+    const sourceKey = "usage-source:" + JSON.stringify([conversationID, sessionID, sourceID])
+    const aggregateKey = `usage:${date}:${conversationID}`
+    expect([...closed.rows.keys()].filter(name => name.startsWith("usage-source:"))).toEqual([sourceKey])
+    expect([...closed.rows.keys()].filter(name => name.startsWith("usage:"))).toEqual([aggregateKey])
+    expect(closed.rows.get(sourceKey)).toMatchObject(source)
+    expect(closed.rows.get(aggregateKey)).toMatchObject(aggregate)
+
+    await expect(runInDurableObject(env.CONVERSATION.getByName(key), (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+    await evictDurableObject(settings())
+    const unexpectedRuntime = vi.fn((): never => { throw new Error("Unexpected runtime access after observed usage") })
+    await runInDurableObject(env.CONVERSATION.getByName(key), instance => { internals(instance).transport = unexpectedRuntime })
+    const after = await exportReconciliation(key, approval, now)
+    expect(after.bundle.unknowns).toEqual({ unknownCostCount: 0, unresolvedHoldCount: 0, unreconciledFlag: false })
+    const rows = (kind: string) => after.records.filter(row => row.kind === kind)
+    expect(after.records).toHaveLength(6)
+    expect(rows("policy.snapshot")).toHaveLength(1)
+    expect(rows("usage.settlement")).toMatchObject([{ payload: {
+      state: "reconciled", sessionID, turnID: null, holdActive: false,
+      reservationID: null, holdDispatched: null, operatorReconciliation: marker,
+    } }])
+    expect(rows("usage.retirement")).toMatchObject([{ payload: retirement }])
+    expect(rows("usage.reconciliation")).toMatchObject([{
+      payload: observed,
+      redactions: ["evidenceReference", "approvalReference", "operator", "quiescence"].map(field => ({ field, omitted: true })),
+    }])
+    expect(JSON.stringify(after)).not.toContain("READY")
+    expect(rows("usage.model_call")).toMatchObject([{ payload: { ...source, conversationID, sessionID, sourceID } }])
+    expect(rows("usage.aggregate")).toMatchObject([{ payload: { ...aggregate, conversationID, date, legacyOpening: null } }])
+
+    const replay = await apply()
+    expect(replay.status).toBe(200)
+    expect(await replay.json()).toMatchObject({ ok: true, replayed: true, localCleared: false, receipt: marker, retirement })
+    expect(await exportReconciliation(key, approval, now)).toStrictEqual(after)
+    const reopened = await reconciliationSnapshot(key)
+    assertNoAccountingWrite(closed.rows, reopened.rows)
+    expect(reopened.local).toStrictEqual(closed.local)
     expect(unexpectedRuntime).not.toHaveBeenCalled()
   })
 
