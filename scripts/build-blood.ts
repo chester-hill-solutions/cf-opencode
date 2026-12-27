@@ -59,7 +59,7 @@ try {
   console.log(`Blood Wasm: ${wasm.byteLength} bytes, sha256 ${sha256}`)
   if (check) {
     if (!wasm.equals(readFileSync(wasmPath))) {
-      throw new Error("Stale blood/backend/aboiteau_backend.wasm. Run bun run build:blood with macOS arm64 LLVM/LLD 23.1.8.")
+      throw new Error("Stale blood/backend/aboiteau_backend.wasm. Run bun run build:blood with Homebrew arm64_sequoia LLVM/LLD 23.1.8 (docs/blood-backend.md).")
     }
   } else {
     renameSync(output, wasmPath)

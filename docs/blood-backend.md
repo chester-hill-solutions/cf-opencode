@@ -64,10 +64,23 @@ on exit. See the [token handling examples](evidence/blood/dispatch.md#slack-dest
 
 ## Build and test
 
-Use Blood 0.0.22 with macOS arm64 Clang and LLD 23.1.8 to reproduce the
-committed artifact. The [CI job](../.github/workflows/ci.yml) verifies the
+Use Blood 0.0.22 with Homebrew's **macOS 15 arm64** builds of LLVM and
+LLD 23.1.8. The macOS release used to package LLVM affects code generation
+even at the same compiler version. The [CI job](../.github/workflows/ci.yml) verifies the
 compiler archive checksum and tool versions. Set `BLOOD_BIN`, `BLOOD_CC`
 and `BLOOD_WASM_LD` to override executable discovery.
+
+On the macOS 15 arm64 runner, install `llvm@23` and `lld@23` with fresh
+Homebrew metadata. On newer Macs, use the same `arm64_sequoia` bottles
+in a temporary prefix. The reference SHA-256 digests from Homebrew are:
+
+- LLVM: `a5ff1288cd2bcfbc23d809ff2622aaf34f4ed73fbf9f9d433d128cc50732a164`
+- LLD: `967537689627593b04c9e1caa9b3df54da7870262af57de6850e99bfce235234`
+
+Point `BLOOD_CC` and `BLOOD_WASM_LD` at the extracted `bin/clang` and
+`bin/wasm-ld`. For an unrelocated bottle, set `DYLD_LIBRARY_PATH` for
+the build only to the LLVM and LLD `lib` directories followed by the
+Homebrew Z3 and Zstd `lib` directories. Remove the temporary prefix afterwards.
 
 ```sh
 bun run build:blood --check
@@ -90,9 +103,10 @@ after an intentional source change, use `bun run build:blood`, then rerun
   [browser contracts](../web/shared/contracts/README.md). The UI build checks
   dependencies; the client gate checks all emitted files, including binaries.
 - The 800-line check covers backend Blood sources and tests. Splitting 64
-  files left the artifact identical across two independent builds: 19,678,919
-  bytes (5,267,537 with macOS `gzip -nc`), 2,581 exports, zero imports,
-  SHA-256 `307ef76ccac655c0f0474cfe8950f767ac63118095b4e0eaadef3f1406328995`.
+  files preserved the prior bytes with the original local toolchain. The
+  macOS 15 reference build matched across CI and local runs: 19,678,801
+  bytes (5,267,541 with macOS `gzip -nc`), 2,581 exports, zero imports,
+  SHA-256 `c595b27c4448f695b5aefd93dee25aa6b37b27f1943f70b8b370a9dd199f990b`.
   All 1,785 native tests passed with zero lint findings.
 - Local comparison with main matched 5,015 tenancy outcomes: 25 × 25 ID
   combinations across eight checks, including invalid Unicode, plus 15 row

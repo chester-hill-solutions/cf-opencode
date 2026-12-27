@@ -126,10 +126,18 @@ async function attemptFirstDelivery(key: string, eventID: string) {
   expect(initial).toMatchObject([{ eventID, state: "pending" }])
   if (initial[0]?.attempts === 0) await runMailboxAlarm(key, eventID)
   await vi.waitFor(() => runInDurableObject(mailbox(key), async (_instance, runtime) => {
-    const pending = await runtime.storage.get<PendingIntake>("slack-intake:pending:" + eventID)
-    expect(pending).toMatchObject({ attempts: 1 })
-    // The claimed attempt carries a longer watchdog until the failed dispatch has settled.
-    expect(pending?.nextAt).toBeLessThan(Date.now() + 5_000)
+    const pendingKey = "slack-intake:pending:" + eventID
+    await runtime.storage.transaction(async txn => {
+      const pending = await txn.get<PendingIntake>(pendingKey)
+      expect(pending).toMatchObject({ attempts: 1 })
+      // The claimed attempt carries a longer watchdog until the failed dispatch has settled.
+      expect(pending?.nextAt).toBeLessThan(Date.now() + 5_000)
+      // Keep the automatic retry out of the eviction and replay window.
+      // runMailboxAlarm advances this same row when the test is ready.
+      const nextAt = Date.now() + 60_000
+      await txn.put(pendingKey, { ...pending, nextAt })
+      await txn.setAlarm(nextAt)
+    })
   }))
 }
 
