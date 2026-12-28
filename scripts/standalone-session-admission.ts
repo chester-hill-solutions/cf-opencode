@@ -40,9 +40,8 @@ import { boundWorkspaceTransaction, createStandaloneWorkspaceOwnershipGate } fro
 import type { OperatorNativeCheckGrants } from "../src/conversation/native-check-grants"
 import { OperatorNativeCheckGrants as NativeGrantStore } from "../src/conversation/native-check-grants"
 import { TurnNativeWriter } from "../src/conversation/turn-native-writer"
-import type { StowNativeWriterHost } from "../src/conversation/stow-native-writer"
+import type { StowNativeWriterHost, StowNativeWriterStorage } from "../src/conversation/stow-native-writer"
 import { NativeExecutionUsage } from "../src/conversation/native-execution-usage"
-import type { StowNativeWriterStorage } from "../src/conversation/stow-native-writer"
 import type { SettingsHandle } from "../src/vault"
 import type { AdmissionRecovery } from "../src/recovery"
 import type { EmbeddedWorkspaceCheckSource, WorkspaceCheckTurnOwner } from "../src/conversation/workspace-check-source"
@@ -134,7 +133,7 @@ export interface StandaloneSessionAdmission {
   wakeOnce(): Promise<boolean>
   /** The no-client sweep started when this authorized conversation opened. */
   readonly startup: Promise<boolean>
-  /** Stop the wake timer and wait for an in-flight wake; reopening starts it again. */
+  /** Stop the wake timer and event reader and wait for an in-flight wake. */
   suspendWakes(): Promise<void>
   status(): Promise<{ phase: ConversationState["phase"]; sessionID?: string; turnID?: string; queuedCount: number; dispatch?: ReturnType<typeof unresolvedDispatch> | { outcome: "unknown"; operationID: string; action: "verify-reservation" } }>
   close(): Promise<void>
@@ -433,6 +432,7 @@ async function createSessionHost(
   const prompt: ConversationAdmissionsOptions["prompt"] = async (...[sessionID, text, operationID, , date]) => {
     if (state.closed) throw new Error("Standalone conversation is closed")
     provider.issued(sessionID, operationID, date, text)
+    events?.start(sessionID, operationID)
     await options.openCode.prompt(sessionID, text, { delivery: "queue", id: `msg_${operationID}` })
     if (state.closed) throw new Error("Standalone prompt owner retired")
   }
@@ -444,7 +444,6 @@ async function createSessionHost(
     const requestID = await jobs.grants.pinnedRequestID(owner.turnID)
     return requestID ? jobs.writer.hasUnresolvedJob(requestID, owner) : false
   } })
-  const jobs = standaloneSessionJobs
   const sessionJobs = standaloneSessionJobs(storage)
   const queueLimit = queueCapacity(options.queueLimit)
   let admissions: ConversationAdmissions
@@ -481,7 +480,7 @@ async function createSessionHost(
   const budgetOptions = {
     conversationID: options.conversationID,
     storage, store, settings: () => settings,
-    jobs,
+    jobs: standaloneSessionJobs,
     beforeDispatch: options.beforeDispatch,
   }
   const budgetReservations = new ConversationBudgetReservations(budgetOptions)
@@ -515,7 +514,7 @@ async function createSessionHost(
     session: sessions,
     verifyRevision: async () => { throw new Error("workspace revision admission is unsupported") },
     recovery: admissionRecovery,
-    jobs,
+    jobs: standaloneSessionJobs,
     prompt,
     settings: async () => ({ streaming: false } as Pick<HarnessSettings, "streaming">),
     delivery: {
@@ -655,8 +654,9 @@ async function createSessionHost(
   const idle = idleProbeHost({
     handle, signal: shutdown.signal, usage, blocked: reservedDispatchBlocked, lock: task => admissions.withLock(task),
   }, options.idleProbe)
-  const { wakeOnce, startup, suspendWakes, stopWakes, scanWakes } = sessionWakeLoop(
-    storage, dispatchWake, shutdown, { state, observer: Boolean(observer), enabled },
+  const { wakeOnce, startup, suspendWakes, stopWakes, scanWakes, events } = sessionWakeLoop(
+    storage, dispatchWake, shutdown, { state, observer: Boolean(observer), enabled,
+      observation: options.observation, admitting: () => admissions.active },
   )
   return {
     isLive: () => !state.closed,
@@ -713,7 +713,8 @@ async function createSessionHost(
       try {
         await ownership.acquire()
         const response = await pipeline.handle(parsed)
-        if (!observer) void scanWakes("once").catch(() => {})
+        if (events) events.admitted()
+        else void scanWakes("once").catch(() => {})
         return state.closed ? badRequest("standalone conversation is closed", 503) : response
       } catch { return badRequest("conversation admission is unavailable", 503) }
     },
@@ -788,7 +789,6 @@ async function createSessionHost(
       activation.retire()
       stopWakes()
       try {
-        // Drain pending workspace lifetime first, then drain queued transactions, not external calls.
         await ownership.dispose()
       } finally {
         // Late callbacks retain only this retired ledger and cannot write to a reopened activation.

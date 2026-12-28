@@ -4,7 +4,68 @@ import type { ConversationEvent } from "../src/events"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
 import { ConversationTurnExecution } from "../src/conversation/turn-execution"
 import { ConversationUsage, type UsageSettingsPort } from "../src/conversation/usage"
-import { standaloneSessionJobs } from "./standalone-session-jobs"
+import { executionTerminalTypes } from "../src/durable-event-contract"
+import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
+import { expediteObservation, isObservationPoll } from "./standalone-session-recovery"
+
+type Watch = { sessionID: string; reservationID: string; controller: AbortController; created?: number }
+
+function forSession(event: { data: { sessionID: string }; durable?: { aggregateID: string }; created: number }, id: string) {
+  return event.data?.sessionID === id && (!event.durable || event.durable.aggregateID === id) && Number.isSafeInteger(event.created)
+}
+
+/** Subscribe before sending. If a terminal beats the prompt acknowledgement,
+ * keep one hint until admission finishes. Only the serial wake loop writes. */
+export function terminalEvents(client: StandaloneSessionObserverOptions["client"], shutdown: AbortSignal, scan: () => void) {
+  let current: Watch | undefined
+  let unavailable = false
+  function stop() {
+    current?.controller.abort()
+    current = undefined
+  }
+  shutdown.addEventListener("abort", stop, { once: true })
+  async function listen(watch: Watch) {
+    const events = client().event
+    if (!events?.subscribe) { unavailable = true; return }
+    for await (const event of events.subscribe({ types: executionTerminalTypes, signal: watch.controller.signal })) {
+      if (watch !== current) return
+      if (event.type === "server.connected" || !executionTerminalTypes.includes(event.type)) continue
+      if (!forSession(event, watch.sessionID)) continue
+      watch.created = event.created
+      scan()
+      return
+    }
+  }
+  function start(sessionID: string, reservationID: string) {
+    if (shutdown.aborted || unavailable) return
+    stop()
+    const watch: Watch = { sessionID, reservationID, controller: new AbortController() }
+    current = watch
+    // EOF and transport errors retry on the next regular sweep. Never await
+    // the remote stream during admission, suspend or shutdown.
+    void listen(watch).catch(() => {}).finally(() => {
+      if (current === watch && watch.created === undefined) stop()
+    })
+  }
+  return {
+    start,
+    admitted() { if (current?.created !== undefined) scan() },
+    async advance(storage: ConversationTransactionStorage, pending: StandaloneSessionWake[]) {
+      const due = pending.find(isObservationPoll)
+      if (!due) { stop(); return false }
+      const { sessionID, reservationID } = due.payload
+      if (!sessionID || !reservationID) return false
+      if (current?.sessionID !== sessionID || current.reservationID !== reservationID) {
+        start(sessionID, reservationID)
+        return false
+      }
+      if (current.created === undefined) return false
+      const created = current.created
+      stop()
+      return expediteObservation(storage, due, created, shutdown)
+    },
+  }
+}
 
 interface StandaloneSessionObserverOptions {
   conversationID: string

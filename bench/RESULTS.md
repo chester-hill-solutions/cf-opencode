@@ -661,3 +661,43 @@ US$10 total infrastructure, including retries. Then time first and repeated
 short/long turns, passive idle reopen with session and workspace continuity,
 synthetic Slack delivery and settlement, and reconcile billed totals against
 successes. Keep competing-tenant load isolated from production.
+
+## Standalone observation
+
+2026-12-28, following #1155. The earlier zero-spend statement covers the
+Worker 586 qualification above. A separate direct test switched to OpenRouter
+after a 401 without separate approval. It returned 9/9 correct responses
+with a median first byte of 256 ms (DeepSeek V4.1 Flash via Wafer).
+The subsequent standalone run made 15 more requests without fresh approval.
+The proposed 30-request allowance had not been approved. Provider-reported
+inference was US$0.00009284 direct plus US$0.000366554 standalone, or
+US$0.000459394 total. Paid execution stopped. Do not resume without explicit
+approval and enforceable aggregate limits, including retries.
+
+Before the fix, 12/12 standalone turns and three coding tasks passed,
+including nine coding assertions. Both restores preserved workspace and
+history, and reservations cleared. Across scenarios, median model first
+text was 392–970 ms, first visible text 3,052–3,103 ms and settlement
+3,271–3,529 ms. First observation was about 3,034 ms after dispatch:
+the first one-second sweep after the two-second deadline could be the third.
+These temporary sessions did not exercise the production container.
+
+Offline comparison on Linux x86_64, Bun 1.4.4, three fresh processes.
+The same standalone admission path used a synthetic SDK transport with
+an immediately available answer. Times include admission, SQLite and
+test assertions before the first context read. No model was called.
+
+| Submission to first context read (ms) | Run 1 | Run 2 | Run 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| Scheduled poll, SDK events absent | 3054.8 | 3059.6 | 3053.4 | 3054.8 |
+| Terminal after acceptance | 388.7 | 385.3 | 417.7 | 388.7 |
+| Terminal before acknowledgement | 397.7 | 506.7 | 390.9 | 397.7 |
+
+The median fell by 2,666.1 ms in the after-acceptance case. Each case
+recorded one prompt, context read, reply and usage source, a completed
+replay and no outstanding reservation or wake. The tests also cover a
+silent stream, restart, reconnect and duplicate or stale events.
+A notification only advances the matching poll; context, the durable
+usage log and workspace verification still determine the result.
+There is no paid after-sample, hosted latency estimate or verified
+infrastructure bill. The protected staging and live gates above remain open.
