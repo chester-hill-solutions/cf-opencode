@@ -164,7 +164,7 @@ async function fixtureSession(directory: string, ledger: Awaited<ReturnType<type
 }
 
 export interface FixtureHostOptions {
-  observationMode?: ObservationMode
+  observationMode?: ObservationMode | undefined
   trace?(entry: RequestTrace): void
   address?: string
   /** Serialized legacy Settings key; accepted only by the trusted disposable fixture host. */
@@ -214,7 +214,7 @@ export function acquireInstanceLock(state: string) {
   return acquireStateLock(state, "serve.lock")
 }
 
-function observationMode() {
+function observationMode(): ObservationMode | undefined {
   const mode = process.env[observationEnvironment]
   if (mode === undefined || mode === "pending" || mode === "lose-ack" || mode === "terminal") return mode
   throw new Error("Unknown synthetic observation")

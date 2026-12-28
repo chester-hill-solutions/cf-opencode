@@ -4940,7 +4940,8 @@ personal-profile access, human takeover or change R2-12.
 pinned browser artifacts into the standard standalone install, with explicit
 per-conversation opt-in and no online registry prerequisite. First close the
 rights/digest/compatibility decision; then implement the install/lifecycle slice.
-Do not begin headed mode, Cloudflare transport or R2-12 work as part of it.
+Qualify headed mode separately before completing R2-11. Keep hosted transport
+(outbound Access tunnel or same-namespace sidecar) and R2-12 separate.
 
 1. **Distribution and artifact decision.** Confirm rights to redistribute the
    separately pinned CrabScape image and bridge, including private artifact
@@ -4980,20 +4981,26 @@ Do not begin headed mode, Cloudflare transport or R2-12 work as part of it.
    whose browser is unavailable, retains ordinary work. Policy-blocked requests
    are reported distinctly and never bypassed. No personal profiles or human
    takeover are present.
-3. A clean Linux smoke runs in two isolated conversations against an approved
+3. A clean Linux smoke runs in two concurrent isolated conversations against an approved
    local fixture: navigate, read, interact and capture a screenshot. It verifies
-   headless default and separately exercises headed/Xvfb only by explicit opt-in.
+   headless default and repeats the task with explicit headed/Xvfb opt-in.
+   Record user agent, viewport and observed mode. Verify inline screenshots
+   on both transports and file transfer only on the shared directory.
 4. Each conversation has separate support directory, disposable profile,
    endpoint and browser instance. Cross-conversation state, cookies, files and
    logs are inaccessible.
 5. Host egress enforcement fails closed; denied navigation is proven. No
    secrets enter browser-visible state or agent arguments/environment.
-6. Cancellation and close stop the instance and descendants without orphans;
-   restart is bounded. Ambiguous browser actions are not replayed automatically.
+   Require operator approval of sensitive origins at launch. Refuse remote
+   binds without both the explicit flag and token.
+6. Cancellation, eviction and close stop the instance and descendants without
+   orphans. On exit 70, bound restart attempts. Ambiguous browser actions are not replayed automatically.
 7. Ordinary work is unaffected when the component is unused or unavailable;
    browser failure does not silently weaken policy or block unrelated turns.
 8. The capability gate checks required executable tool names, not descriptor
    counts, and records exact image/bridge digests and compatibility evidence.
+   Missing required verbs disable the browser for that conversation while
+   admission and settlement continue.
 
 **Deliberately out of scope.** Bundling Chromium in the harness image; a
 person-facing remote desktop, VNC or shared browser; arbitrary network exposure

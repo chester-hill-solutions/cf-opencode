@@ -80,3 +80,26 @@ for (const trial of [pendingTrial, terminalTrial]) {
     } finally { await rm(directory, { recursive: true, force: true }) }
   })
 }
+
+test("a changed usage source blocks the second terminal launch", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "reported-turn-"))
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const profile = writeFixtureProfile(directory)
+    const original = await heldTurn(directory, await submit(directory, profile))
+    const starts: string[] = []
+    await expect(terminalTrial(directory, original, async observationMode => {
+      starts.push(observationMode)
+      const reopened = await openFixtureHost(directory, profile, { observationMode })
+      await reopened.close()
+      const ledger = await openStandaloneHostStorage(directory)
+      try {
+        await ledger.conversation(agentSettingsName(fixtureAgent)).transaction(async tx => {
+          const sources = await tx.list<object>({ prefix: "usage-source:" })
+          for (const [key, row] of sources) await tx.put(key, { ...row, costUSD: 0.02 })
+        })
+      } finally { await ledger.close() }
+    })).rejects.toThrow("Unexpected Settings evidence: reported")
+    expect(starts).toEqual(["lose-ack"])
+  } finally { await rm(directory, { recursive: true, force: true }) }
+})
