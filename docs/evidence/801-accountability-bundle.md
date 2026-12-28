@@ -209,3 +209,54 @@ source-owned receipt in the Conversation Durable Object:
   settlement: first non-null pausedAt, lastAttemptAt, nextRetryAt, closedTurn.at,
   operatorReconciliation.createdAt, so a nextRetryAt-only settlement falls back
   to that timestamp).
+
+## Conversation cleanup inventory · 2026-12-28
+
+Control Plane EM · WP-04-RETENTION-INVENTORY · [#801, criterion 7](https://github.com/chester-hill-solutions/cf-opencode/issues/801)
+
+**A successful conversation cleanup leaves some records available to a fresh
+export.** Synthetic Worker tests call the Conversation handlers for both
+`POST /reset` and `DELETE /delete`. They compare storage and verified metadata
+exports before the request, immediately afterwards and after evicting and
+reopening the Conversation object. Only the accounting cases also use and
+reopen the Settings object. The other cases supply fixture Settings.
+
+| Evidence | Stored after success (200) | Fresh metadata after success | Refused during settlement (409) |
+|---|---|---|---|
+| Permission decision | The original receipt is gone. A neighboring conversation keeps its own receipt. | No original decision. A later denial for the same request reuses the deterministic receipt ID with a new decision time. | The original allow-once receipt remains and appears once. |
+| Repository binding and check | The active binding, check request and execution are gone. | No binding or check record. A new stored request with the same ID and a different revision has no execution result. | The binding, request and passing result remain. The export matches the earlier one. |
+| Draft publication | The latest receipt and journal remain, including binding details, draft body and an older copy of the latest receipt. | Two distinct draft receipts appear once each. The latest version wins. The body and pull request URLs are omitted. | The same stored records and redacted receipts remain. |
+| Turn and accounting | Local turn state is gone. Settings keeps one priced source event, its daily aggregate and the earlier reservation release record. | The completed turn disappears. The aggregate includes the same charge once. Retirement records the release and adds no charge. | The running turn, priced usage and original hold remain. Settlement is paused, the reason is redacted and no retirement appears. |
+
+The accounting cases use the Conversation object's stable ID to scope Settings
+reads. Reusing a retired reservation ID fails without changing the ledger.
+A successor turn gets its own hold. The earlier charge stays with its original
+session and source. The refused case reports one unresolved hold and marks
+settlement unreconciled. Its recorded usage has a known price. Separate controls
+distinguish a retained row with unknown cost (`null`) from no usage row.
+
+**Reading gaps.** An empty check inventory can be complete for the retained
+scope. A failed execution or journal read instead reports
+`check_executions_unavailable` or `publication_unavailable` and marks the
+bundle incomplete. The [expiry tests](../../tests/accountability-receipt-expiry.test.ts)
+show `permission_receipts_expired` when the reader finds an expired receipt
+whose decision time falls in the requested range. Absence alone cannot
+establish why a record is missing.
+
+**Saved copies.** Earlier bundles kept in memory retain identical canonical
+bytes. Cleanup cannot recall a copy already delivered. The tests cover
+sequential reads. They establish no global snapshot, public export endpoint,
+concurrent deletion behavior, live deployment or tenant-wide erasure.
+
+**Open for privacy review.** [R2-5](https://github.com/chester-hill-solutions/cf-opencode/blob/2d9b8437e34568296ee1d5316e47bc4089732951/docs/roadmap.md#L651)
+still needs decisions on what to remove or retain for each data class at
+conversation and tenant removal, for how long and with what access. These
+include publication and review evidence, usage, unresolved holds and
+retirements, memory, objectives and checkpoints. How should removal be
+verified across stores and the limits on saved copies communicated?
+
+### Merged test sources
+
+- [Permission receipts](../../test/accountability-receipt-cleanup.test.ts) · [#1053 at e9c5ac76](https://github.com/chester-hill-solutions/cf-opencode/blob/e9c5ac761286507b81621a2fea2771c78a99b3ca/test/accountability-receipt-cleanup.test.ts)
+- [Checks and draft receipts](../../test/accountability-check-publication.test.ts) · [#1147 at 73c8a84d](https://github.com/chester-hill-solutions/cf-opencode/blob/73c8a84d6aab0117b7994067bd57b4176e39ba36/test/accountability-check-publication.test.ts)
+- [Turns, usage and holds](../../test/accountability-passive-holds.test.ts) · [#1149 at 2d9b8437](https://github.com/chester-hill-solutions/cf-opencode/blob/2d9b8437e34568296ee1d5316e47bc4089732951/test/accountability-passive-holds.test.ts)
