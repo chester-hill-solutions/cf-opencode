@@ -179,14 +179,18 @@ describe("operator reconciliation control plane", () => {
   })
 
   it("previews exact settled actuals and commits once, preserving receipt on retry", async () => {
+    onTestFinished(() => { vi.useRealTimers() })
+    const now = vi.getRealSystemTime()
+    vi.setSystemTime(now)
     const key = "C1:operator-observed-control"
     const calls: string[] = []
+    await runInDurableObject(settings(), (_, { storage }) => storage.put("settings", defaultSettings({})))
     const seeded = await setup(key, { calls })
     const previewResponse = await call(path(key, "?kind=observed_actual"))
     expect(previewResponse.status, await previewResponse.clone().text()).toBe(200)
     const preview = await previewResponse.json() as {
       canApply: boolean
-      proposal: Record<string, unknown>
+      proposal: Omit<OperatorReconciliationProposal, "operator" | "approvalReference">
       evidence: Record<string, unknown>
       accounting: Record<string, unknown>
     }
@@ -209,17 +213,23 @@ describe("operator reconciliation control plane", () => {
       operator: "reviewer@example.test",
       approvalReference: "approved-case-17",
     }
-    const first = await call(path(key, ""), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(proposal) })
+    const submit = () => call(path(key, ""), {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(proposal),
+    })
+    const first = await submit()
     expect(first.status).toBe(200)
     const applied = await first.json() as { ok: boolean; localCleared: boolean; receipt: { receiptID: string } }
     expect(applied).toMatchObject({ ok: true, localCleared: true })
     const after = await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, storage) => ({
       state: await storage.storage.get<ConversationState>("state"),
-      inner: await instance.fetch(new Request("https://conversation/recovery")),
+      inner: await (await instance.fetch(new Request("https://conversation/recovery"))).json(),
     }))
     expect(after.state?.budgetReservation).toBeUndefined()
     expect(after.state?.phase).toBe("idle")
     expect(after.state?.operatorReconciliation).toMatchObject({ receiptID: applied.receipt.receiptID, kind: "observed_actual" })
+    const { receiptID } = applied.receipt
+    expect(receiptID).toBe(proposal.receiptID)
+    expect(after.inner).toMatchObject({ local: { operatorReconciliation: { receiptID } } })
 
     const newerReservationID = "newer-reservation-after-reconciliation"
     const newerHold = await settings().fetch("https://settings/usage/reserve", {
@@ -234,18 +244,68 @@ describe("operator reconciliation control plane", () => {
         budgetReservation: { reservationID: newerReservationID, date: newerDate, dispatched: true },
       })
     })
-    const retry = await call(path(key, ""), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(proposal) })
-    expect(retry.status).toBe(409)
+    const successor = { conversationID: seeded.conversationID, reservationID: newerReservationID, date: newerDate, costUSD: 0.1 }
+    const retirement = { ...seeded, operatorReceiptID: receiptID, released: true, reason: "released" }
+    const before = await reconciliationSnapshot(key)
+    expect(before.local.state?.budgetReservation).toMatchObject({ reservationID: newerReservationID, date: newerDate, dispatched: true })
+    expect(before.rows.get("reservation:" + seeded.conversationID)).toMatchObject(successor)
+    expect(before.rows.get(operatorReceiptKey(receiptID))).toMatchObject(proposal)
+    expect(before.rows.get(reservationRetirementKey(seeded.conversationID, seeded.reservationID))).toMatchObject(retirement)
+
+    const staleReplay = async () => {
+      const retry = await submit()
+      expect(retry.status).toBe(409)
+      expect(await retry.json()).toEqual({ error: "central receipt exists, but the local owner or work changed" })
+    }
+    const runtimeCalls = [...calls]
+    await staleReplay()
+    expect(calls).toEqual(runtimeCalls)
     const retainedNewOwner = await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, storage) => storage.storage.get<ConversationState>("state"))
     expect(retainedNewOwner?.budgetReservation).toMatchObject({ reservationID: newerReservationID, date: newerDate })
+
+    await expect(runInDurableObject(env.CONVERSATION.getByName(key), (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+    await evictDurableObject(settings())
+    const unexpectedRuntime = vi.fn((): never => { throw new Error("Unexpected runtime access during replay") })
+    await runInDurableObject(env.CONVERSATION.getByName(key), instance => { internals(instance).transport = unexpectedRuntime })
+    const exported = await exportReconciliation(key, proposal, now)
+    const rows = (kind: string) => exported.records.filter(row => row.kind === kind)
+    expect(exported.bundle.unknowns).toEqual({ unresolvedHoldCount: 1, unknownCostCount: 0, unreconciledFlag: false })
+    expect(rows("usage.hold")).toMatchObject([{ source: { store: "settings" }, payload: { ...successor, state: "held" } }])
+    expect(rows("usage.settlement")).toMatchObject([{ payload: {
+      state: "hold", sessionID, turnID: null, holdActive: true, holdDispatched: true, reservationID: newerReservationID,
+      operatorReconciliation: { receiptID, reservationID: seeded.reservationID, kind: "observed_actual" },
+    } }])
+    const usage = { input: 5885, output: 4, costUSD: 0.0017703 }
+    const { conversationID, reservationID, date } = seeded
+    expect(rows("usage.aggregate")).toMatchObject([{ payload: { ...usage, conversationID, date, sourced: true } }])
+    expect(rows("usage.model_call")).toMatchObject([{ payload: {
+      ...usage, conversationID, sessionID, date, assistantMessageID: "assistant-operator",
+      sourceKind: "operator_observed", operatorReceiptID: receiptID, sourceID: `operator-reconciliation:${receiptID}`,
+    } }])
+    expect(rows("usage.reconciliation")).toMatchObject([{
+      payload: { conversationID, sessionID, reservationID, receiptID, kind: "observed_actual", actualCostUSD: usage.costUSD },
+      redactions: ["evidenceReference", "approvalReference", "operator", "quiescence"].map(field => ({ field, omitted: true })),
+    }])
+    expect(rows("usage.retirement")).toMatchObject([{ payload: retirement }])
+    expect(rows("policy.snapshot")).toHaveLength(1)
+    expect(exported.records).toHaveLength(7)
+    expect(JSON.stringify(exported)).not.toContain("READY")
+    await staleReplay()
+    expect(await exportReconciliation(key, proposal, now)).toStrictEqual(exported)
+    const reopened = await reconciliationSnapshot(key)
+    assertNoAccountingWrite(before.rows, reopened.rows)
+    expect(reopened.local).toStrictEqual(before.local)
+
     await runInDurableObject(env.CONVERSATION.getByName(key), async (_instance, storage) => {
       await storage.storage.put("state", { ...(await storage.storage.get<ConversationState>("state")), budgetReservation: undefined })
     })
-    const replay = await call(path(key, ""), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(proposal) })
+    const replay = await submit()
     expect(replay.status).toBe(200)
     expect(await replay.json()).toMatchObject({ ok: true, replayed: true, localCleared: false })
     const ledger = await (await settings().fetch(`https://settings/usage/cutover?conversationID=${encodeURIComponent(seeded.conversationID)}&reservationID=${seeded.reservationID}`)).json() as { retirement?: { operatorReceiptID?: string } }
     expect(ledger.retirement?.operatorReceiptID).toBe(applied.receipt.receiptID)
+    assertNoAccountingWrite(before.rows, (await reconciliationSnapshot(key)).rows)
+    expect(unexpectedRuntime).not.toHaveBeenCalled()
   })
 
   it("keeps unknown previews null and refuses when native wait cannot be verified", async () => {
