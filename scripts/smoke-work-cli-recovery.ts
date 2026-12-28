@@ -1,7 +1,7 @@
 /// <reference types="bun" />
 /** Offline, loopback-only regression for one CLI issue turn across a Worker restart. */
 import assert from "node:assert/strict"
-import { workerModules } from "./lib/worker-modules"
+import { localRateLimits, workerModules } from "./lib/worker-modules"
 import { readdir, chmod, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
@@ -151,9 +151,10 @@ async function buildLocalWorker(directory: string, fixture: ReturnType<typeof ru
   const wrangler = dirname(Bun.resolveSync("wrangler", project))
   const { Miniflare, convertV4MiniflareOptions, Response: ServiceResponse } = await import(pathToFileURL(Bun.resolveSync("miniflare", wrangler)).href)
   const modules = await workerModules()
+  const ratelimits = await localRateLimits()
   function open(port: number) {
     return new Miniflare(convertV4MiniflareOptions({ host: "127.0.0.1", port, resourcePersistencePath: join(directory, "storage"), workers: [{
-      name: "aboiteau-portable-cli-fixture", rootPath: directory, modules,
+      name: "aboiteau-portable-cli-fixture", rootPath: directory, modules, ratelimits,
       compatibilityDate: "2026-08-22", compatibilityFlags: ["nodejs_compat"],
       durableObjects: { CONVERSATION: { className: "Conversation", useSQLite: true }, SETTINGS: { className: "Settings", useSQLite: true } },
       d1Databases: ["TENANCY"], r2Buckets: ["CHECKPOINTS"], bindings: { OPERATOR_TOKEN: apiToken, MCP_ENABLED: "1", VAULT_MASTER_KEY: "ab".repeat(32),
