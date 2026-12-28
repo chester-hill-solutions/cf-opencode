@@ -9,6 +9,7 @@ priv fn worker_dispatch_table() -> str {
         [FEEDBACK_WEBHOOK_PATH, "feedback"], ["/api/webhooks/github/tickets", "tickets"],
         ["/api/onboarding/github/callback", "callback"], ["/v1", "provider"],
         ["/mcp", "mcp"], ["/mcp/branches", "branches"],
+        [SI_EVENTS_PATH, "slack"], [SI_INTERACTIVITY_PATH, "slack"], [SI_CANARY_PATH, "slack"],
     ] {
         exact.push(pair[0], .Str { value: pair[1].clone() })
     }
@@ -23,7 +24,7 @@ priv fn worker_dispatch_table() -> str {
     let table = std.json.object()
     table.push("exact", exact.finish())
     table.push("prefixes", prefixes.finish())
-    table.push("fallback", .Str { value: "slack" })
+    table.push("fallback", .Str { value: "missing" })
     std.json.encode<std.json.Value>(table.finish())
 }
 

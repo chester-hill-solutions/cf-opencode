@@ -115,6 +115,7 @@ async function retained(request: Request, env: Env, grant: ProviderGrant, path: 
 export async function providerChannel(request: Request, env: Env, url: URL) {
   try {
     const limited = await enforceRateLimit(env.API_RATE_LIMIT, request, "provider")
+    if (limited?.status === 503) return refusal("unavailable")
     const rateFailure = policy.requestGate(!!limited, false)
     if (rateFailure) return refusal(rateFailure)
     const grant = await authenticateProvider(env, request)

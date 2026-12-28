@@ -198,7 +198,7 @@ pub fn turn_retry_status_value(input: TurnRetryInput) -> TurnRetryStatusOut {
         attempts: retry.attempts,
         limit: TURN_RETRY_LIMIT,
         nextAttemptAt: retry.next_attempt_at,
-        reason: retry.reason,
+        reason: retry.reason.clone(),
         prompted: retry.prompted_at.is_some(),
     }
 }

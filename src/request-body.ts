@@ -1,8 +1,8 @@
 import { bodyPolicy, exceedsLimit, maxJsonBytes, requestBodyLimit, type BodyReply } from "./blood/api-request-body.js"
 
-/** Cap ordinary API requests before parsing, cloning, authentication adapters
+/** Cap ordinary API requests and Slack deliveries before parsing, cloning, authentication adapters
  * or forwarding to a Durable Object. Content-Type and Content-Length are
- * advisory. Signed deliveries and check collectors have separate protocols. */
+ * advisory. GitHub deliveries and check collectors have separate protocols. */
 export const MAX_JSON_BYTES = maxJsonBytes()
 const bounded = new WeakSet<Request>()
 

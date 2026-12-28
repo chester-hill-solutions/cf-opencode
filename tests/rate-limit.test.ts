@@ -27,8 +27,16 @@ describe("clientKey", () => {
 })
 
 describe("enforceRateLimit", () => {
-  test("fails open when no binding is configured", async () => {
-    expect(await enforceRateLimit(undefined, request({}), "provider")).toBeUndefined()
+  test("requires a binding for public and authenticated calls", async () => {
+    for (const response of [
+      await enforceRateLimit(undefined, request({}), "provider"),
+      await enforceRateLimit(undefined, request({}), "auth:login"),
+      await enforceRateLimit(undefined, request({}), "messages", { kind: "operator" }),
+    ]) {
+      expect(response?.status).toBe(503)
+      expect(response?.headers.get("cache-control")).toBe("no-store")
+      expect(await response?.json()).toMatchObject({ error: { code: "RATE_LIMIT_UNAVAILABLE" } })
+    }
   })
 
   test("keys the limiter by scope and client", async () => {

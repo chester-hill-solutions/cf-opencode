@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto"
 import { execFileSync } from "node:child_process"
 import { existsSync, renameSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { homedir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { resolve } from "node:path"
 import { checkBloodAbi } from "./blood-abi"
 
@@ -33,13 +33,14 @@ const check = process.argv[2] === "--check"
 if (process.argv.length !== (check ? 3 : 2)) throw new Error("Usage: bun scripts/build-blood.ts [--check]")
 const blood = findBlood()
 const version = execFileSync(blood, ["--version"], { encoding: "utf8" }).trim()
-if (!/^blood 0\.0\.22(?: |$)/.test(version)) throw new Error(`Expected Blood 0.0.22, got ${version}`)
+if (!/^blood 0\.0\.26(?: |$)/.test(version)) throw new Error(`Expected Blood 0.0.26, got ${version}`)
 console.log(version)
 
-const temp = mkdtempSync(resolve(root, ".aboiteau-build-"))
+// Blood 0.0.26 requires its cache outside the checkout.
+const temp = mkdtempSync(resolve(tmpdir(), "aboiteau-build-"))
 try {
   const output = resolve(temp, "backend.wasm")
-  // Blood 0.0.22 accepts an executable path, not additional wasm-ld flags.
+  // BLOOD_WASM_LD accepts an executable path.
   // Compact padded relocation operands only on this stripped release link.
   const linker = resolve(temp, "wasm-ld")
   writeFileSync(linker, `#!/bin/sh

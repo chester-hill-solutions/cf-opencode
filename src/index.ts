@@ -84,7 +84,7 @@ export default {
 
 async function workerIngress(request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
   const destination = workerDestination(url.pathname)
-  if (destination === "health") return new Response("ok")
+  if (destination === "missing") return new Response("not found", { status: 404 })
   if (destination === "collector") return handleCheckCollectorRequest(request, env, url.pathname)
   if (destination === "feedback") return harnessFeedbackRoute(request, env, ctx)
   if (destination === "tickets") return handleTicketWebhook(request, {
