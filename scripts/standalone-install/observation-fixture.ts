@@ -1,7 +1,7 @@
-import { makeClient } from "../../src/opencode"
+import type { makeClient } from "../../src/opencode"
 import { ConversationStore } from "../../src/state"
 import type { SettingsHandle } from "../../src/vault"
-import { usageLogResponse } from "../../test/helpers/usage-log"
+import { qualificationEvents } from "../../test/helpers/qualification-ledger"
 import type { StandaloneConversationStorage } from "../standalone-conversation-storage"
 import { standaloneSessionJobs } from "../standalone-session-jobs"
 import { toRequest } from "../standalone-settings-authority"
@@ -15,7 +15,8 @@ export interface ObservationReceipt { token: string; count: number }
 export async function observationFixture(conversation: StandaloneConversationStorage, mode: ObservationMode) {
   const state = await new ConversationStore(conversation.storage).get()
   const { sessionID, runStartedAt, budgetReservation } = state
-  if (!sessionID || !runStartedAt || !budgetReservation?.dispatched) throw new Error("Missing synthetic dispatch")
+  if (!sessionID || !runStartedAt || !budgetReservation?.dispatched || !budgetReservation.date) throw new Error("Missing synthetic dispatch")
+  const date = budgetReservation.date
   const messages = mode === "pending" ? [] : [
     { id: "msg_" + budgetReservation.reservationID, type: "user", content: [{ type: "text", text: "synthetic prompt" }] },
     { id: "answer", type: "assistant", finish: "stop", cost: 0.01, time: { created: runStartedAt },
@@ -35,7 +36,13 @@ export async function observationFixture(conversation: StandaloneConversationSto
       },
     },
     permission: { async list() { return [] } },
-    experimental: makeClient(async request => usageLogResponse(request, sessionID, messages)).experimental,
+    experimental: { session: {
+      async *log(input: { sessionID: string; after: number }) {
+        if (input.sessionID !== sessionID || input.after !== 0) throw new Error("Unexpected fixture cursor")
+        if (mode === "pending") yield { type: "log.synced" }
+        else yield* qualificationEvents(input.sessionID, date)
+      },
+    } },
   }
   return () => client as unknown as ReturnType<typeof makeClient>
 }
