@@ -15,8 +15,8 @@ const publicationGap = "publication_unavailable"
 type Gap = typeof executionGap | typeof publicationGap
 const iso = (time: number) => new Date(time).toISOString()
 
-function evidence(gap: Gap) {
-  const key = "tenant:tenant-a:agent:agent-a:C1:" + (gap === executionGap ? "check-recovery" : "publication-recovery")
+function evidence(gap: Gap, suffix = "") {
+  const key = "tenant:tenant-a:agent:agent-a:C1:" + (gap === executionGap ? "check-recovery" : "publication-recovery") + suffix
   const conversation = () => env.CONVERSATION.getByName(key)
   const fixture = accountabilityFixture()
   const { intent, execution } = fixture.conversation.checks?.[0] ?? {}
@@ -117,9 +117,6 @@ async function readBundle(data: Evidence, gap?: Gap) {
     expect(publicationReads).toEqual(["latest", "journal"])
     const publications = gap === publicationGap ? [] : data.publications
     expect(local.publications).toEqual(publications)
-    expect(local.checks).toMatchObject([{ intent: data.intent }])
-    if (gap === executionGap) expect(local.checks?.[0]?.execution).toBeUndefined()
-    else expect(local.checks?.[0]?.execution).toMatchObject(data.execution)
     const envelope = await exportAccountabilityBundle({
       scope, conversation: local, now, exportID: gap ? ACCOUNTABILITY_EXPORT_ID : "00000000-0000-4000-8000-000000000002",
       settings: { policy: data.policy, usageRows: [], usageSources: [], retirements: [], reconciliations: [] },
@@ -128,16 +125,23 @@ async function readBundle(data: Evidence, gap?: Gap) {
       expected: scope, canaries: ["CANARY_", "--no-env-file", data.logKey, ...data.publications.map(row => row.pullRequest.url)],
     })
     expect(verified.ok).toBe(true)
-    return { envelope, publications }
+    return { envelope, publications, checks: local.checks }
   } finally {
     outbound.mockRestore()
     expect(attempts).toEqual([])
   }
 }
 
+function expectLocalChecks(data: Evidence, localChecks: Awaited<ReturnType<typeof readBundle>>["checks"], gap?: Gap) {
+  expect(localChecks).toMatchObject([{ intent: data.intent }])
+  if (gap === executionGap) expect(localChecks?.[0]?.execution).toBeUndefined()
+  else expect(localChecks?.[0]?.execution).toMatchObject(data.execution)
+}
+
 async function checkedExport(data: Evidence, gap?: Gap) {
   const { intent, receipt } = data
-  const { envelope, publications } = await readBundle(data, gap)
+  const { envelope, publications, checks: localChecks } = await readBundle(data, gap)
+  expectLocalChecks(data, localChecks, gap)
   const { bundle, records } = envelope
   expect(bundle.complete).toBe(!gap)
   expect(bundle.gaps).toEqual(gap ? [{
@@ -176,12 +180,10 @@ async function checkedExport(data: Evidence, gap?: Gap) {
   return envelope
 }
 
-async function verifyRecovery(gap: Gap) {
-  const data = evidence(gap)
-  const { conversation } = data
-  const before = await runInDurableObject(conversation(), async (_, { storage }) => {
+async function seed(data: Evidence, phase: "idle" | "settling") {
+  return runInDurableObject(data.conversation(), async (_, { storage }) => {
     await storage.put({
-      state: { phase: "idle", pending: {}, seen: [], workspaceRepository: data.intent.binding },
+      state: { phase, pending: {}, seen: [], workspaceRepository: data.intent.binding },
       ["workspaceCheck:" + data.intent.requestID]: data.intent,
       [executionPrefix + data.execution.requestID]: data.execution,
       workspacePublication: data.latest, workspacePublicationJournal: data.journal,
@@ -189,6 +191,12 @@ async function verifyRecovery(gap: Gap) {
     await storage.setAlarm(Date.now() + 3_600_000)
     return snapshot(storage)
   })
+}
+
+async function verifyRecovery(gap: Gap) {
+  const data = evidence(gap)
+  const { conversation } = data
+  const before = await seed(data, "idle")
   const unchanged = () => runInDurableObject(conversation(), async (_, { storage }) => {
     expect(isDeepStrictEqual(await snapshot(storage), before)).toBe(true)
   })
@@ -213,3 +221,96 @@ it("recovers retained check execution after eviction without duplicating the pub
 it("withholds the readable latest publication until the journal recovers after eviction", async () => {
   await verifyRecovery(publicationGap)
 })
+
+async function cleanup(data: Evidence, action: "reset" | "delete", status: 200 | 409) {
+  const method = action === "reset" ? "POST" : "DELETE"
+  await runInDurableObject(data.conversation(), async instance => {
+    const response = await instance.fetch(new Request(`https://conversation/${action}`, { method }))
+    const body = await response.json()
+    expect(response.status).toBe(status)
+    if (status === 200) expect(body).toMatchObject({ ok: true })
+    else expect(body).toMatchObject({ ok: false, error: expect.stringContaining("unresolved work") })
+  })
+}
+
+async function passiveExport(data: Evidence, expected: "idle" | "settling" | "cleared" | Evidence["intent"]) {
+  const inspect = () => runInDurableObject(data.conversation(), (_, { storage }) => snapshot(storage))
+  const before = await inspect()
+  const { rows } = before
+  expect(rows.get("workspacePublication")).toStrictEqual(data.latest)
+  expect(rows.get("workspacePublicationJournal")).toStrictEqual(data.journal)
+  const intents = [...rows.keys()].filter(key => key.startsWith("workspaceCheck:"))
+  const executions = [...rows.keys()].filter(key => key.startsWith(executionPrefix))
+  expect(intents).toEqual(expected === "cleared" ? [] : ["workspaceCheck:" + data.intent.requestID])
+  if (expected === "idle" || expected === "settling") {
+    expect(rows.get("state")).toMatchObject({ phase: expected, workspaceRepository: data.intent.binding })
+    expect(executions).toEqual([executionPrefix + data.execution.requestID])
+    expect(rows.get("workspaceCheck:" + data.intent.requestID)).toStrictEqual(data.intent)
+    expect(rows.get(executionPrefix + data.execution.requestID)).toStrictEqual(data.execution)
+    const envelope = await checkedExport(data)
+    expect(isDeepStrictEqual(await inspect(), before)).toBe(true)
+    return envelope
+  }
+  expect(rows.has("state")).toBe(false)
+  expect(executions).toEqual([])
+  const { envelope, checks } = await readBundle(data)
+  expect(isDeepStrictEqual(await inspect(), before)).toBe(true)
+  // Completeness covers the retained rows at this read, including an empty check inventory.
+  expect(envelope.bundle.complete).toBe(true)
+  expect(envelope.bundle.gaps).toEqual([])
+  const source = envelope.bundle.sources.find(row => row.source === "conversation")
+  expect(source?.watermark.split(";")).toContain(expected === "cleared" ? "checks:0" : "checks:1")
+  if (expected === "cleared") {
+    expect(checks).toEqual([])
+    expect(envelope.records.some(row => row.kind === "evidence.check" || row.kind === "repository.binding")).toBe(false)
+  } else {
+    expect(rows.get("workspaceCheck:" + expected.requestID)).toStrictEqual(expected)
+    expect(checks).toMatchObject([{ intent: expected }])
+    expect(checks?.[0]?.execution).toBeUndefined()
+  }
+  return envelope
+}
+
+for (const action of ["reset", "delete"] as const) {
+  it(`keeps both draft receipts and removes the old check across ${action} and eviction`, async () => {
+    const data = evidence(publicationGap, "-" + action)
+    await seed(data, "idle")
+    const prior = await passiveExport(data, "idle")
+    const original = canonicalJson(prior)
+    const drafts = prior.records.filter(row => row.kind === "publication.receipt")
+    await cleanup(data, action, 200)
+    const cleared = await passiveExport(data, "cleared")
+    expect(cleared.records.filter(row => row.kind === "publication.receipt")).toStrictEqual(drafts)
+    await evictDurableObject(data.conversation())
+    expect(await passiveExport(data, "cleared")).toStrictEqual(cleared)
+
+    // A new stored intent with the same ID must never inherit the old passing execution.
+    const intent = {
+      ...data.intent, commitOID: "6".repeat(40), createdAt: data.completedAt + 2000,
+      source: { treeOID: "5".repeat(40), sourceSHA256: "4".repeat(64) },
+    }
+    await runInDurableObject(data.conversation(), (_, { storage }) => storage.put("workspaceCheck:" + intent.requestID, intent))
+    const reused = await passiveExport(data, intent)
+    expect(reused.records.filter(row => row.kind === "evidence.check")).toMatchObject([{
+      occurredAt: iso(intent.createdAt), recordedAt: null,
+      payload: {
+        requestID: intent.requestID, commit: intent.commitOID, tree: intent.source.treeOID,
+        sourceSHA256: intent.source.sourceSHA256, execution: null, argv: null,
+      },
+    }])
+    expect(reused.records.filter(row => row.kind === "publication.receipt")).toStrictEqual(drafts)
+    expect(canonicalJson(prior)).toBe(original)
+  })
+
+  it(`preserves check execution and draft receipts when ${action} refuses unresolved work`, async () => {
+    const data = evidence(publicationGap, "-" + action + "-refused")
+    await seed(data, "settling")
+    const prior = await passiveExport(data, "settling")
+    const original = canonicalJson(prior)
+    await cleanup(data, action, 409)
+    expect(await passiveExport(data, "settling")).toStrictEqual(prior)
+    await evictDurableObject(data.conversation())
+    expect(await passiveExport(data, "settling")).toStrictEqual(prior)
+    expect(canonicalJson(prior)).toBe(original)
+  })
+}
