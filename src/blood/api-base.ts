@@ -184,9 +184,7 @@ export const baseBackend = {
     return bool(wasm.is_turn_model(input.pointer, input.length))
   },
   sseParse(buffer: string, chunk: string): SseParseResultJson {
-    const left = encodeText(buffer)
-    const right = encodeText(chunk)
-    const pair = writeBytesPair(left, right)
+    const pair = writePair(buffer, chunk)
     const raw = callOut((out, outLength) =>
       wasm.sse_parse(pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength, out, outLength))
     return JSON.parse(raw) as SseParseResultJson

@@ -33,10 +33,9 @@ import {
   callJson,
   callOut,
   callText,
-  encodeText,
   jsonForBlood,
   wasm,
-  writeBytes,
+  writeQuad,
   writePair,
   writeText,
 } from "./runtime.js"
@@ -93,26 +92,11 @@ export const turnsBackend = {
     }
   },
   workTurnURL(protocol: string, origin: string, conversation: string, turnID: string): string | undefined {
-    const protocolPart = encodeText(protocol)
-    const originPart = encodeText(origin)
-    const conversationPart = encodeText(conversation)
-    const turnPart = encodeText(turnID)
-    const originOffset = protocolPart.byteLength
-    const conversationOffset = originOffset + originPart.byteLength
-    const turnOffset = conversationOffset + conversationPart.byteLength
-    const joined = new Uint8Array(turnOffset + turnPart.byteLength)
-    joined.set(protocolPart, 0)
-    joined.set(originPart, originOffset)
-    joined.set(conversationPart, conversationOffset)
-    joined.set(turnPart, turnOffset)
-    const input = writeBytes(joined)
+    const fields = writeQuad(protocol, origin, conversation, turnID)
     try {
       return callOut((out, outLength) => wasm.work_turn_url(
-        input.pointer, protocolPart.byteLength,
-        input.pointer + originOffset, originPart.byteLength,
-        input.pointer + conversationOffset, conversationPart.byteLength,
-        input.pointer + turnOffset, turnPart.byteLength,
-        out, outLength))
+        fields.firstPointer, fields.firstLength, fields.secondPointer, fields.secondLength,
+        fields.thirdPointer, fields.thirdLength, fields.fourthPointer, fields.fourthLength, out, outLength))
     } catch (error) {
       if (error instanceof BloodRefusalError && error.code === -2) return undefined
       throw error
@@ -332,11 +316,9 @@ export const turnsBackend = {
     return callJson(record, wasm.format_review_evidence_comment)
   },
   changedRows(value: unknown): number {
-    const changes = (value as { meta?: { changes?: unknown } } | null)?.meta?.changes
-    // Only integer row counts round-trip reliably through the numeric ABI.
-    if (typeof changes === "number" && (!Number.isSafeInteger(changes) || Object.is(changes, -0))) return changes
-    const meta = { changes: typeof changes === "number" ? changes : null }
-    return callJson<{ changes: number }>({ meta }, wasm.changed_rows).changes
+    // Project the D1 field directly, preserving getter reads and non-JSON numbers.
+    const meta = (value as { meta?: { changes?: unknown } } | null)?.meta
+    return typeof meta?.changes === "number" ? meta.changes : 0
   },
   validTenantId,
   validAgentRef(agent: unknown): boolean {
@@ -403,10 +385,13 @@ export const turnsBackend = {
     const actor = tenancyPresent && !dbUnavailable ? input.actor : null
     const row = actor ? input.row : null
     const kind = stringOrNull(actor?.kind)
-    const facts = { tenantID, tenancyPresent, dbUnavailable, actor: { kind }, row: Boolean(row) }
-    if (!row || kind === "bearer") return callJson(facts, wasm.require_tenant_role_decision)
+    if (!row || kind === "bearer") {
+      return callJson({
+        tenantID, tenancyPresent, dbUnavailable, actor: { kind }, row: Boolean(row),
+      }, wasm.require_tenant_role_decision)
+    }
     return callJson({
-      ...facts,
+      tenantID, tenancyPresent, dbUnavailable,
       row: { owner_user_id: stringOrNull(row.owner_user_id) },
       actor: { kind, userID: stringOrNull(actor?.userID) },
       requiredRole: stringOrNull(input.requiredRole),

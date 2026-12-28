@@ -62,6 +62,43 @@ memory. It reuses input and output allocations. For contracts that require
 private JSON processing, `isolatedJson` clears the separate instance’s memory
 on exit. See the [token handling examples](evidence/blood/dispatch.md#slack-destination-token-projection).
 
+## Host allocation measurements
+
+Run `bun bench/blood-runtime.ts` from the root. The harness uses synthetic
+values and reports median microseconds per call over nine batches after
+warm-up. Each batch has 20,000 calls (500 for 64 KiB). The table gives the
+range of two medians per revision in an alternating baseline, candidate,
+candidate, baseline run on the same Linux x64 test host with Bun 1.4.4.
+Both revisions used the Wasm from `585337f6`.
+
+| Operation | 585337f6 (µs) | Direct writes (µs) |
+| --- | ---: | ---: |
+| 45-byte key | 0.132–0.135 | 0.062–0.063 |
+| Pair | 0.180–0.182 | 0.145–0.148 |
+| Triple | 0.241–0.242 | 0.206–0.211 |
+| Mixed Unicode | 0.728–0.732 | 0.639 |
+| 64 KiB ASCII | 8.105–8.221 | 1.740–1.741 |
+| D1 `changedRows` | 1.664–1.699 | 0.010–0.011 |
+| JSON `changed_rows` ABI | 1.622–1.623 | 1.522–1.537 |
+| Tenant prefix | 1.447–1.466 | 1.292–1.308 |
+| Turn URL | 1.013–1.039 | 0.956–0.965 |
+
+`changedRows` now projects the numeric field directly from the D1 result.
+The compatible Blood operation remains separately tested. The microbenchmark
+excludes database, network and Worker scheduling time. The checksum matched
+in all four runs. Wasm grew once by 64 KiB to 1,441,792 bytes during warm-up,
+with no growth during timed batches. Linear memory records a high-water mark;
+it cannot measure JavaScript allocations or prove that all workloads plateau.
+
+`encodeInto` writes into a borrowed region. Use pointers synchronously before
+another write; reserve every field together. A single field can retry after
+growth. Multi-field writes count UTF-8 bytes only if the worst case exceeds
+available space. Turn URLs no longer need four intermediate encoded arrays
+and a joined array. Six thousand generated single, pair and triple inputs
+matched the previous bytes, including malformed UTF-16. The runtime rejects
+oversized output lengths before decoding. Sensitive calls still use a new
+instance and clear its entire memory in `finally`.
+
 ## Build and test
 
 Use Blood 0.0.22 with Homebrew's **macOS 15 arm64** builds of LLVM and

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { callJson, wasm } from "../src/blood/runtime"
 import {
   accountStateKey,
   agentKeyPrefix,
@@ -51,7 +52,35 @@ describe("tenancy host inputs", () => {
     get unrelated() { return unexpected() }
   }
 
+  test("matches the Blood changed_rows ABI for JSON row counts and malformed inputs", () => {
+    for (const result of [
+      null, false, 5, "x", [], {}, { meta: null }, { meta: {} },
+      ...[0, 3, -2, 1.5, "3", true, null, [], {}].map(changes => ({ meta: { changes } })),
+    ]) {
+      expect(changedRows(result)).toBe(callJson<{ changes: number }>(result, wasm.changed_rows).changes)
+    }
+  })
+
+  test("reads meta once and re-reads changes only after a numeric type check", () => {
+    for (const first of [1, 1n]) {
+      let metaReads = 0
+      let changesReads = 0
+      const result = {
+        get meta() {
+          metaReads++
+          return { get changes() { return ++changesReads === 1 ? first : 2 } }
+        },
+      }
+      expect(changedRows(result)).toBe(first === 1 ? 2 : 0)
+      expect(metaReads).toBe(1)
+      expect(changesReads).toBe(first === 1 ? 2 : 1)
+    }
+  })
+
   test("reads only meta.changes and preserves JavaScript numbers", () => {
+    for (const result of [undefined, 1n, Symbol(), { meta: 1n }]) {
+      expect(changedRows(result)).toBe(0)
+    }
     for (const changes of [0, -0, -1, 2.125, Number.MIN_VALUE, Number.MAX_VALUE, Infinity, -Infinity, NaN]) {
       const meta = new class extends HostRecord {
         get changes() { return changes }
