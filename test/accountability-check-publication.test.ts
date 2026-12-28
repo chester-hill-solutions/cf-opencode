@@ -1,13 +1,13 @@
 import { isDeepStrictEqual } from "node:util"
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
-import { assert, expect, it, vi } from "vitest"
+import { expect, it, vi } from "vitest"
 import { canonicalJson } from "../src/accountability/canonical"
 import { exportAccountabilityBundle } from "../src/accountability/export"
 import { readConversationAccountabilitySource } from "../src/accountability/sources"
 import { verifyAccountabilityBundle } from "../src/accountability/verify"
-import { isRetainedPublicationMetadata } from "../src/conversation/workspace-publish"
 import { ConversationStore } from "../src/state"
-import { accountabilityFixture, ACCOUNTABILITY_EXPORT_ID, ACCOUNTABILITY_GENERATED_AT } from "../tests/accountability-fixture"
+import { checkEvidence, checkParityRows, verifyCheckParity } from "../tests/accountability-check-parity"
+import { ACCOUNTABILITY_CONVERSATION_KEY, ACCOUNTABILITY_EXPORT_ID, ACCOUNTABILITY_GENERATED_AT } from "../tests/accountability-fixture"
 
 const executionPrefix = "workspaceCheckExecution:"
 const executionGap = "check_executions_unavailable"
@@ -18,43 +18,7 @@ const iso = (time: number) => new Date(time).toISOString()
 function evidence(gap: Gap, suffix = "") {
   const key = "tenant:tenant-a:agent:agent-a:C1:" + (gap === executionGap ? "check-recovery" : "publication-recovery") + suffix
   const conversation = () => env.CONVERSATION.getByName(key)
-  const fixture = accountabilityFixture()
-  const { intent, execution } = fixture.conversation.checks?.[0] ?? {}
-  const latest = fixture.conversation.publications?.[0]
-  const policy = fixture.settings.policy
-  assert(intent?.source)
-  assert(execution?.receipt)
-  assert(execution.logs)
-  assert(execution.completedAt !== null)
-  assert(latest)
-  assert(policy)
-  // Distinguish the tree from the commit and the publication ID from the check ID.
-  const tree = "c".repeat(40)
-  intent.source.treeOID = tree
-  execution.receipt.treeOID = tree
-  latest.requestID = "88888888-8888-4888-8888-888888888888"
-  const { binding, commitOID: commit } = intent
-  expect(latest.commit).toBe(commit)
-  const revision = { bindingID: binding.bindingID, base: binding.baseCommit, commit, tree, remoteHead: null }
-  const input = { requestID: latest.requestID, revision, body: "CANARY_DRAFT_BODY" }
-  // An older journal copy must neither replace nor duplicate the latest receipt.
-  const journal = [{ stage: "completed", input, binding, receipt: { ...latest, publishedAt: latest.publishedAt - 1 } }]
-  const publications = [latest]
-  if (gap === publicationGap) {
-    const requestID = "99999999-9999-4999-8999-999999999999"
-    const previous = {
-      ...latest, requestID, commit: "e".repeat(40), publishedAt: latest.publishedAt - 1000,
-      pullRequest: { number: 41, url: latest.repository + "/pull/41", draft: true },
-    }
-    const previousRevision = { ...revision, commit: previous.commit, tree: "f".repeat(40) }
-    journal.push({ stage: "completed", input: { ...input, requestID, revision: previousRevision }, binding, receipt: previous })
-    publications.push(previous)
-  }
-  expect(isRetainedPublicationMetadata("workspacePublicationJournal", journal)).toBe(true)
-  return {
-    key, conversation, intent, execution, latest, journal, publications, tree, policy,
-    receipt: execution.receipt, logKey: execution.logs.key, completedAt: execution.completedAt,
-  }
+  return { key, conversation, ...checkEvidence(gap === publicationGap) }
 }
 
 type Evidence = ReturnType<typeof evidence>
@@ -213,6 +177,52 @@ async function verifyRecovery(gap: Gap) {
   await unchanged()
   expect(canonicalJson(partial)).toBe(original)
 }
+
+it("preserves the check and draft parity export across Worker eviction", async () => {
+  const conversation = () => env.CONVERSATION.getByName(ACCOUNTABILITY_CONVERSATION_KEY)
+  const rows = checkParityRows()
+  const alarm = Date.now() + 3_600_000
+  await runInDurableObject(conversation(), async (_, { storage }) => {
+    expect((await storage.list()).size).toBe(0)
+    expect(await storage.getAlarm()).toBeNull()
+    for (const [key, value] of rows) await storage.put(key, value)
+    await storage.setAlarm(alarm)
+  })
+  async function unchanged(storage: DurableObjectStorage) {
+    const actual = await snapshot(storage)
+    expect([...actual.rows.keys()]).toEqual([...rows.keys()].sort())
+    expect(isDeepStrictEqual(actual, { rows, alarm, jobs: [] })).toBe(true)
+  }
+  const reject = vi.fn((): never => { throw new Error("Unexpected parity export effect") })
+  const read = () => runInDurableObject(conversation(), async (instance, { storage }) => {
+    await unchanged(storage)
+    const reader = new Proxy(storage, {
+      get(target, key) {
+        if (key === "get") return target.get.bind(target)
+        if (key === "list") return target.list.bind(target)
+        return reject()
+      },
+    })
+    const prior = instance.transport
+    instance.transport = reject
+    try {
+      const envelope = await verifyCheckParity(reader)
+      await unchanged(storage)
+      return envelope
+    } finally {
+      instance.transport = prior
+    }
+  })
+  const outbound = vi.spyOn(globalThis, "fetch").mockImplementation(reject)
+  try {
+    const original = await read()
+    await evictDurableObject(conversation())
+    expect((await read()) === original).toBe(true)
+  } finally {
+    outbound.mockRestore()
+    expect(reject).not.toHaveBeenCalled()
+  }
+})
 
 it("recovers retained check execution after eviction without duplicating the publication", async () => {
   await verifyRecovery(executionGap)

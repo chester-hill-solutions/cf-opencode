@@ -2,9 +2,11 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import {
   openStandaloneConversationStorage, provisionStandaloneConversationStorage, type StandaloneConversationStorage,
 } from "../scripts/standalone-conversation-storage"
+import { compareCodeUnits } from "../src/accountability/canonical"
 import { exportAccountabilityBundle } from "../src/accountability/export"
 import {
   PERMISSION_DECISION_PREFIX, PERMISSION_DECISION_RECEIPT_RETENTION_MS, recordPermissionDecision,
@@ -13,6 +15,7 @@ import {
 import type { AccountabilityGap } from "../src/accountability/schema"
 import { readConversationAccountabilitySource, type AccountabilityConversationSnapshot } from "../src/accountability/sources"
 import { verifyAccountabilityBundle } from "../src/accountability/verify"
+import { checkParityRows, verifyCheckParity } from "./accountability-check-parity"
 import { accountabilityFixture, ACCOUNTABILITY_ID, ACCOUNTABILITY_T0 } from "./accountability-fixture"
 import { exportWithUnavailableReceipts, verifyReceiptRecovery } from "./accountability-receipt-recovery"
 import { verifyReceiptRetention, writeRetentionReceipts } from "./accountability-receipt-retention"
@@ -64,6 +67,27 @@ test("a successful empty SQLite receipt scan is complete", async () => {
   const conversation = await withStore(snapshot)
   expect(conversation.decisionReceipts).toEqual([])
   expect(await verifiedDecisions(conversation)).toEqual([])
+})
+
+test("SQLite preserves check and draft evidence across close and reopen", async () => {
+  const seed = checkParityRows()
+  const expected = [...seed].sort(([left], [right]) => compareCodeUnits(left, right))
+  async function read(store: StandaloneConversationStorage) {
+    const rows = () => store.transaction(tx => tx.list({ prefix: "", limit: 1000 }))
+    expect(isDeepStrictEqual([...await rows()], expected)).toBe(true)
+    const canonical = await store.transaction(tx => verifyCheckParity({ get: tx.get.bind(tx), list: tx.list.bind(tx) }))
+    expect(isDeepStrictEqual([...await rows()], expected)).toBe(true)
+    return canonical
+  }
+
+  const before = await withStore(async store => {
+    await store.transaction(async tx => {
+      for (const [key, value] of seed) await tx.put(key, value)
+    })
+    return read(store)
+  })
+  const reopened = await withStore(read)
+  expect(reopened).toBe(before)
 })
 
 function receiptStorage(store: StandaloneConversationStorage): PermissionDecisionStorage {
