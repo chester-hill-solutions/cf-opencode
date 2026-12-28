@@ -99,6 +99,8 @@ matched the previous bytes, including malformed UTF-16. The runtime rejects
 oversized output lengths before decoding. Sensitive calls still use a new
 instance and clear its entire memory in `finally`.
 
+See the [streaming, turn, cold-start and saturation measurements](../bench/RESULTS.md#blood-streaming-and-turn-decisions) for the subsequent changes and limitations.
+
 ## Build and test
 
 Use Blood 0.0.22 with Homebrew's **macOS 15 arm64** builds of LLVM and
@@ -141,9 +143,9 @@ after an intentional source change, use `bun run build:blood`, then rerun
   dependencies; the client gate checks all emitted files, including binaries.
 - The 800-line check covers backend Blood sources and tests. Splitting 64
   files preserved the prior bytes with the original local toolchain. The
-  macOS 15 reference build matched across CI and local runs: 19,678,801
-  bytes (5,267,541 with macOS `gzip -nc`), 2,581 exports, zero imports,
-  SHA-256 `c595b27c4448f695b5aefd93dee25aa6b37b27f1943f70b8b370a9dd199f990b`.
+  macOS 15 reference build after the SSE changes is 19,677,118
+  bytes (5,267,079 with macOS `gzip -nc`), 2,581 exports, zero imports,
+  SHA-256 `9277004d235d0e0d8e928011ecde6dee92ef796f83edcacffbf99a02d36055e1`.
   All 1,785 native tests passed with zero lint findings.
 - Local comparison with main matched 5,015 tenancy outcomes: 25 × 25 ID
   combinations across eight checks, including invalid Unicode, plus 15 row

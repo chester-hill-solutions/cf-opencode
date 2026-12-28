@@ -1,6 +1,21 @@
 # Measurements
 
-Two harnesses: one against a **deployed** Worker, one against the **container**.
+## Offline Blood benchmarks
+
+Run from the repository root with Bun. All four use synthetic data and the
+committed backend. No service, credentials or inference required.
+
+- `bun bench/blood-runtime.ts`: scratch buffers, D1 projection and JSON calls.
+- `bun bench/blood-hotpaths.ts --check`: pump, tool activity, SSE batches and
+  alternating 1 MiB/small writes. The optional check compares the pump against
+  its full-state ABI in alternating order. At least eight of nine paired batches
+  must save 30% on this fixture. Use a quiet host; shared CI enforces deterministic
+  allocation, artifact and memory limits independently of elapsed time.
+- `bun bench/blood-startup.ts`: one process sample; repeat in fresh processes.
+- `bun bench/blood-saturation.ts 100`: bursts and 100 turns per conversation,
+  with virtual lease time, in-memory SQLite and one or two tenants. Results
+  include assertion overhead. The run also checks duplicate Slack event claims,
+  slow subscriber eviction and a 64 KiB workspace snapshot stream. See [measurements](RESULTS.md#blood-streaming-and-turn-decisions).
 
 ## Worker + SSE (`bench/measure.ts`)
 
@@ -12,9 +27,15 @@ bun run bench/measure.ts bench
 
 Measures:
 
-- `/health` latency (p50/p95/min/max over 50 requests) — Worker + DO routing overhead
+- `/health` latency (p50/p95/p99/min/max over 50 requests) — Worker routing and network latency
 - SSE connect (time to the `: connected` frame)
-- a full turn: message → first `assistant` event → `settled`
+- POST receipt, first nonempty assistant text, last text to settlement and total
+  settlement time, correlated by turn ID. Text snapshots can include a full reply.
+
+The default sends **one paid turn**. Use `BENCH_TURN=0` for probes only.
+`BENCH_TURNS=2` through `100` requires an explicit isolated conversation key.
+Each turn has a 180-second timeout. Small samples can put p95 and p99 at the
+maximum; use the reported counts when interpreting them.
 
 The turn numbers include model latency and any container cold start. The
 overhead metrics are the harness's own cost.
@@ -38,7 +59,7 @@ Measures:
 
 | Metric | Target | Notes |
 | --- | --- | --- |
-| `/health` p50 | < 10 ms | Worker + DO, no container |
+| `/health` p50 | < 10 ms | Worker only, no Durable Object or container |
 | `/health` p95 | < 25 ms | |
 | SSE connect p50 | < 100 ms | |
 | settled overhead over last assistant token | < 2.5 s | polling pump; < 250 ms once the warm stream lands |

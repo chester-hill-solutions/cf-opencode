@@ -79,3 +79,12 @@ describe("createSseParser", () => {
     expect(messages).toEqual([])
   })
 })
+
+test("large batches preserve empty fields, UTF-8, ordering and one incomplete suffix", () => {
+  const { parse, messages } = collect()
+  const rows = Array.from({ length: 256 }, (_, i) => `id: ${i}\r\nevent: old\r\nevent: 🦀\r\ndata\r\ndata:  é\r\n\r\n`)
+  parse(rows.join("") + "event:\ndata: first\r")
+  expect(messages).toEqual(rows.map((_, i) => ({ id: String(i), event: "🦀", data: "\n é" })))
+  parse("\n" + "data: 東京\n".repeat(256) + "\n")
+  expect(messages[256]).toEqual({ event: "", data: "first" + "\n東京".repeat(256) })
+})

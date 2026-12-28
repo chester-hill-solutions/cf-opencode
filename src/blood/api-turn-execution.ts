@@ -221,6 +221,19 @@ export interface TurnExecutionQuestionAnnouncedPlanJson {
   patch: Record<string, unknown> | null
 }
 
+// Only project ordinary state records. Preserve the JSON boundary for custom
+// serializers and malformed input so Blood still decides how to handle them.
+function pumpStateFields(state: unknown, includeTurn: boolean) {
+  if (!state || typeof state !== "object" || "toJSON" in state) return state
+  const prototype = Object.getPrototypeOf(state)
+  if (prototype !== Object.prototype && prototype !== null) return state
+  const fields: Record<string, unknown> = {}
+  for (const key of includeTurn ? ["phase", "sessionID", "turnID"] : ["phase", "sessionID"]) {
+    if (Object.prototype.propertyIsEnumerable.call(state, key)) fields[key] = (state as Record<string, unknown>)[key]
+  }
+  return fields
+}
+
 export const turnExecutionBackend = {
   turnExecutionConstants(): TurnExecutionConstantsJson {
     return callDecodedJson({}, (p, l, o, ol) => wasm.turn_execution_constants(p, l, o, ol))
@@ -250,7 +263,8 @@ export const turnExecutionBackend = {
     return callDecodedJson(input, (p, l, o, ol) => wasm.turn_execution_pump_latch(p, l, o, ol))
   },
   turnExecutionPumpPhase(input: { state: unknown }): TurnExecutionPumpPhaseJson {
-    return callDecodedJson(input, (p, l, o, ol) => wasm.turn_execution_pump_phase(p, l, o, ol))
+    return callDecodedJson({ state: pumpStateFields(input.state, false) },
+      (p, l, o, ol) => wasm.turn_execution_pump_phase(p, l, o, ol))
   },
   turnExecutionObserveSlackGate(input: { slack: unknown }): boolean {
     return callDecodedJson(input, (p, l, o, ol) => wasm.turn_execution_observe_slack_gate(p, l, o, ol))
@@ -262,7 +276,8 @@ export const turnExecutionBackend = {
     failurePresent: boolean
     toolActivityPresent: boolean
   }): boolean {
-    return callDecodedJson(input, (p, l, o, ol) => wasm.turn_execution_observe_tool_gate(p, l, o, ol))
+    return callDecodedJson({ ...input, state: pumpStateFields(input.state, true) },
+      (p, l, o, ol) => wasm.turn_execution_observe_tool_gate(p, l, o, ol))
   },
   turnExecutionRequestedStopGate(input: { turnID: string | null; turn: unknown }): boolean {
     return callDecodedJson(input, (p, l, o, ol) => wasm.turn_execution_requested_stop_gate(p, l, o, ol))

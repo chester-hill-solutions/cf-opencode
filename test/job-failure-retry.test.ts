@@ -33,6 +33,15 @@ describe("failed lifecycle job retry", () => {
     })).toBeGreaterThan(Date.now())
   })
 
+  it("checks dispatched work without serializing unrelated state or applying rehydration fences", () => {
+    const state = {
+      ...idle, settlementError: "paused",
+      budgetReservation: { reservationID: "held", date: "2026-11-20", dispatched: true },
+      get pending(): never { throw new Error("unexpected prompt read") },
+    }
+    expect(failureRetryAt("turn:observe", new Error("boom"), state)).toBeGreaterThan(Date.now())
+  })
+
   it("keeps retrying the other kinds, whose owner work is not a phase", () => {
     expect(failureRetryAt("lease:renew", new Error("boom"), idle)).toBeGreaterThan(Date.now())
     expect(failureRetryAt("checkpoint:retry", new Error("boom"), idle)).toBeGreaterThan(Date.now())

@@ -193,3 +193,21 @@ test "new API limits apply to exact consent and GitHub routes and objective desc
     assert request_body_limit("/api/objectives/a") == 32768.0
     assert request_body_limit("/api/objectives") == MAX_JSON_BYTES
 }
+
+@budget(max_heap_allocs: 600)
+priv fn check_sse_batch(frames: str, lines: str) -> bool {
+    let a = parse_sse("", frames)
+    let b = parse_sse("", lines)
+    a.messages.len() == 256 && b.messages.len() == 1
+}
+
+test "SSE batch and multiline allocation budget" {
+    let frames = ""
+    let lines = ""
+    for i in 0..256 {
+        frames.push("id: 1\nevent: assistant\ndata: synthetic test message\n\n")
+        lines.push("data: synthetic test message\n")
+    }
+    lines.push("\n")
+    assert check_sse_batch(frames, lines)
+}

@@ -102,3 +102,21 @@ test("isolated JSON wipes grown memory after a successful retry", () => {
   expect(memory).toBeDefined()
   if (memory) expect(new Uint8Array(memory.buffer).some(Boolean)).toBe(false)
 })
+
+test("fixed alternating payloads stop growing Wasm memory after warmup", () => {
+  const large = "é".repeat(512 * 1024)
+  function cycle() {
+    expect(writeText(large).length).toBe(1 << 20)
+    expect(writePair("a", "🦀").secondLength).toBe(4)
+  }
+  cycle()
+  const warm = wasm.memory.buffer.byteLength
+  for (let i = 0; i < 32; i++) cycle()
+  expect(wasm.memory.buffer.byteLength).toBe(warm)
+})
+
+test("the committed backend stays within its measured byte budget", () => {
+  const artifact = Bun.file(new URL("../blood/backend/aboiteau_backend.wasm", import.meta.url))
+  expect(artifact.size).toBeGreaterThan(0)
+  expect(artifact.size).toBeLessThanOrEqual(19_677_118)
+})

@@ -16,60 +16,58 @@ pub struct SseParseResult {
     rest: str
 }
 
-priv fn find_byte(s: str, needle: u8) -> i64 {
-    for i in 0..s.len() {
-        if s.byte(i) == needle { return i.to_i64() }
+priv fn parse_sse_frame(frame: str, begin: u64, limit: u64) -> Option<SseMessage> {
+    let event: Option<str> = .None
+    let id: Option<str> = .None
+    let data = ""
+    let has_data = false
+    let start = begin
+    while start < limit {
+        let end = start
+        while end < limit && frame.byte(end) != '\n' { end += 1 }
+        let line = frame[start..end]
+        start = end + 1
+        if line == "data" || line.starts_with("data:") {
+            if has_data { data.push("\n") }
+            has_data = true
+            if line.len() > 5 {
+                let from: u64 = if line.byte(5) == ' ' { 6 } else { 5 }
+                data.push(line[from..line.len()])
+            }
+        } else if line.starts_with("event:") || line.starts_with("id:") {
+            let is_id = line.byte(0) == 'i'
+            let from: u64 = if is_id { 3 } else { 6 }
+            if from < line.len() && line.byte(from) == ' ' { from += 1 }
+            let value = line[from..line.len()].clone()
+            if is_id { id = .Some(value) }
+            else { event = .Some(value) }
+        }
     }
-    -1
+    if !has_data && (event ?? "") == "" { return .None }
+    .Some(SseMessage { event, data: if has_data { .Some(data) } else { .None }, id })
 }
 
-priv fn append_sse_data(previous: Option<str>, value: str) -> Option<str> {
-    match previous {
-        .None => .Some(value.clone()),
-        .Some(text) => .Some("${text}\n${value}"),
+// Advance through one normalized buffer. Copying the suffix after each frame
+// or rebuilding the full data string on each line makes large batches quadratic.
+priv fn parse_sse_frames(text: str) -> SseParseResult {
+    let messages: Vec<SseMessage> = []
+    let start: u64 = 0
+    loop {
+        let end = start
+        while end + 1 < text.len() && !(text.byte(end) == '\n' && text.byte(end + 1) == '\n') { end += 1 }
+        if end + 1 >= text.len() { break }
+        if parse_sse_frame(text, start, end) is .Some(message) { messages.push(message) }
+        start = end + 2
     }
+    SseParseResult { messages, rest: text[start..text.len()].clone() }
 }
 
 pub fn parse_sse(buffer: str, chunk: str) -> SseParseResult {
-    let rest: str = buffer.clone()
-    rest.push(chunk)
-    rest = rest.replace("\r\n", "\n")
-    let messages: Vec<SseMessage> = []
-    loop {
-        let at: Option<u64> = try { .Some(rest.find("\n\n")?) } catch { NotFound {} => .None }
-        let index = match at {
-            .Some(value) => value,
-            .None => break
-        }
-        let frame = rest[0..index].clone()
-        rest = rest[index + 2..rest.len()].clone()
-        let event: Option<str> = .None
-        let data: Option<str> = .None
-        let id: Option<str> = .None
-        for line in frame.split("\n") {
-            if line.len() == 0 { continue }
-            if line.byte(0) == ':' { continue }
-            let colon = find_byte(line, ':')
-            if colon < 0 {
-                if line == "data" { data = append_sse_data(data, "") }
-                continue
-            }
-            let field = line[0..colon.to_u64()]
-            let value_start: u64 = colon.to_u64() + 1
-            let value: str = if value_start < line.len() && line.byte(value_start) == ' ' {
-                line[value_start + 1..line.len()].clone()
-            } else {
-                line[value_start..line.len()].clone()
-            }
-            if field == "event" { event = .Some(value.clone()) }
-            else if field == "data" { data = append_sse_data(data, value) }
-            else if field == "id" { id = .Some(value.clone()) }
-        }
-        if (event ?? "") != "" || data.is_some() {
-            messages.push(SseMessage { event, data, id })
-        }
-    }
-    SseParseResult { messages, rest }
+    if buffer.is_empty() && !chunk.contains("\r\n") { return parse_sse_frames(chunk) }
+    let text = buffer.clone()
+    text.push(chunk)
+    if text.contains("\r\n") { return parse_sse_frames(text.replace("\r\n", "\n")) }
+    parse_sse_frames(text)
 }
 
 @export("sse_parse")

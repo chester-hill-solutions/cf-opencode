@@ -2,6 +2,24 @@ import { describe, expect, test } from "bun:test"
 import { backend } from "../src/blood/backend"
 
 describe("conversation jobs Blood decisions", () => {
+  test("pump decisions read only their own state fields and retain session fencing", () => {
+    const state = {
+      phase: "running", sessionID: "s",
+      get queue(): never { throw new Error("unexpected queue read") },
+      get turnID(): never { throw new Error("unexpected turn read") },
+    }
+    expect(backend.turnExecutionPumpPhase({ state })).toEqual({ action: "observe", sessionID: "s" })
+    const tool = {
+      state: { phase: "running", sessionID: "s", turnID: "t",
+        get queue(): never { throw new Error("unexpected queue read") } },
+      sessionID: "s", settled: false, failurePresent: false, toolActivityPresent: true,
+    }
+    expect(backend.turnExecutionObserveToolGate(tool)).toBe(true)
+    expect(backend.turnExecutionObserveToolGate({ ...tool, sessionID: "other" })).toBe(false)
+    expect(backend.turnExecutionPumpPhase({ state: { toJSON: () => ({ phase: "settling", sessionID: "s" }) } }))
+      .toEqual({ action: "observe", sessionID: "s" })
+  })
+
   test("validates the kind before the time fence and rejects unsafe times", () => {
     expect(backend.conversationJobsScheduleValidate("turn:observe", 0)).toEqual({
       ok: true, id: "turn:observe", fn: "turnObserve",

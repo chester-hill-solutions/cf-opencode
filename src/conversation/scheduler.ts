@@ -583,10 +583,20 @@ export function failureRetryAt(
   const retry = backend.schedulerObservationRetry({
     kind,
     reason: jobFailureReason(failure),
-    state: state ?? null,
+    state: state ? observationWork(state, "retry") : null,
   })
   if (!retry) return undefined
   return Date.now() + 30_000
+}
+
+// Retry checks only for work. Rehydration also checks the terminal fences below.
+function observationWork(state: ConversationState, check: "retry" | "rehydrate") {
+  if (!state || typeof state !== "object" || "toJSON" in state) return state
+  const reservation = state.budgetReservation
+  const budgetReservation = reservation && typeof reservation === "object" && !("toJSON" in reservation)
+    ? { dispatched: reservation.dispatched } : reservation
+  const work = { phase: state.phase, budgetReservation }
+  return check === "retry" ? work : { ...work, closedTurn: state.closedTurn, settlementError: state.settlementError }
 }
 
 /** What the state still owns, independent of the phase that reports it. */
@@ -608,7 +618,7 @@ async function repairQueuedPhase(store: ConversationStore, state: ConversationSt
  * renewal is enough) would otherwise re-arm the settlement it just performed.
  */
 function needsObservation(state: ConversationState): boolean {
-  return backend.schedulerNeedsObservation(state)
+  return backend.schedulerNeedsObservation(observationWork(state, "rehydrate"))
 }
 
 /** A bounded reason for a failed job: never the raw message. */

@@ -32,7 +32,6 @@ import { messagePipelineBackend as backend } from "../blood/api-message-pipeline
 import type { MessageEffectJson, MessageMaintenanceGateJson } from "../blood/api-message-pipeline"
 
 type EnqueueOptions = NonNullable<Parameters<ConversationAdmissions["enqueue"]>[2]>
-type RefusedQueueOutcome = Extract<QueueAdmissionOutcome, { kind: "replayed" | "conflict" | "expired" }>
 
 type MessageDelivery = NonNullable<MessageRequest["delivery"]>
 
@@ -335,10 +334,12 @@ export class ConversationMessagePipeline {
     queuedTurn: TurnRecord,
     delegation?: DelegationRecord,
   ): Promise<Response> {
-    if (isRefusedQueueOutcome(result)) {
+    const { action } = backend.messageQueueResultAction({ kind: result.kind })
+    if (action === "refused" && isRefusedTurn(result)) {
       return refusedTurnReceipt(this.options.store, result, this.options.nativeUsage, this.options.storage)
     }
-    if (!isAcceptedQueueOutcome(result)) return queueRefusalReceipt(result)
+    if (result.kind !== "enqueued") return queueRefusalReceipt(result)
+    if (action !== "accepted") throw new Error("Inconsistent queue admission action")
     // The admission lock may have found a legacy entry after the initial lookup.
     if (result.duplicate && !result.turn) return turnConflictReceipt("")
     const state = delegation ? await this.options.store.get() : undefined
@@ -528,12 +529,8 @@ export class ConversationMessagePipeline {
   }
 }
 
-function isRefusedQueueOutcome(result: QueueAdmissionOutcome): result is RefusedQueueOutcome {
-  return backend.messageQueueResultAction({ kind: result.kind }).action === "refused"
-}
-
-function isAcceptedQueueOutcome(result: QueueAdmissionOutcome): result is Extract<QueueAdmissionOutcome, { kind: "enqueued" }> {
-  return backend.messageQueueResultAction({ kind: result.kind }).action === "accepted"
+function isRefusedTurn(result: QueueAdmissionOutcome): result is Extract<QueueAdmissionOutcome, { kind: "replayed" | "conflict" | "expired" }> {
+  return result.kind === "replayed" || result.kind === "conflict" || result.kind === "expired"
 }
 
 /** Body shape is not guaranteed by the route; reject anything non-string early. */
