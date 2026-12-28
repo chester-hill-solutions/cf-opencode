@@ -10,6 +10,7 @@ import { operatorReceiptKey } from "../src/operator-reconciliation"
 import { Settings } from "../src/settings-do"
 import { reservationRetirementKey, reserveUsageHold, settingsReservationTransaction } from "../src/settings-reservations"
 import { accountabilityFixture, ACCOUNTABILITY_ID as conversationID, ACCOUNTABILITY_T0 } from "../tests/accountability-fixture"
+import { settingsParityRows, settingsParityScope, verifySettingsParity } from "../tests/accountability-settings-parity"
 
 const prefixes = ["usage:", "usage-source:", "reservation-retired:", "operator-reconciliation:receipt:"] as const
 type Prefix = typeof prefixes[number]
@@ -159,6 +160,35 @@ async function refused(storage: DurableObjectStorage, fail?: Prefix) {
   }
   throw new Error("Expected inventory refusal instead of a bundle")
 }
+
+it("preserves the Settings parity export, peer rows and alarm across Worker eviction", async () => {
+  const stub = env.SETTINGS.getByName(settingsParityScope)
+  const rows = settingsParityRows()
+  const alarm = Date.now() + 3_600_000
+  async function checkSnapshot(storage: DurableObjectStorage) {
+    expect(isDeepStrictEqual(await allRows(storage), rows)).toBe(true)
+    expect(await storage.getAlarm()).toBe(alarm)
+  }
+  async function read(storage: DurableObjectStorage) {
+    await checkSnapshot(storage)
+    const envelope = await storage.transaction(verifySettingsParity)
+    await checkSnapshot(storage)
+    return envelope
+  }
+  const original = await runInDurableObject(stub, async (_, { storage }) => {
+    expect((await allRows(storage)).size).toBe(0)
+    expect(await storage.getAlarm()).toBeNull()
+    await storage.transaction(async tx => {
+      for (const [key, value] of rows) await tx.put(key, value)
+    })
+    await storage.setAlarm(alarm)
+    return read(storage)
+  })
+  await evictDurableObject(stub)
+  const reopened = env.SETTINGS.getByName(settingsParityScope)
+  const repeated = await runInDurableObject(reopened, (_, { storage }) => read(storage))
+  expect(repeated === original).toBe(true)
+})
 
 it.each(prefixes)("refuses saturated or failed %s inventory reads and recovers without effects", async prefix => {
   const stub = env.SETTINGS.getByName("accountability-inventory-" + prefix)
