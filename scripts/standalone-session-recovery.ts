@@ -296,6 +296,45 @@ function observationOwner(state: ConversationState) {
   }
 }
 
+const pollReasons = new Set(["turn-started", "accepted-turn-bookkeeping-recovery", "queued-prompt-dispatched", "dispatch-reconciled"])
+
+export function isObservationPoll(job: StandaloneSessionWake) {
+  return job.kind === "turn:observe" && pollReasons.has(job.payload.reason ?? "")
+}
+
+function matchesTerminal(state: ConversationState, due: StandaloneSessionWake) {
+  if (!state.turnID || state.phase !== "running" || state.turnRetry || !consistentOwner(state)) return false
+  if (turnByID(state, state.turnID)?.cancellation?.requested) return false
+  const owner = repairableObservation(state)
+  return owner && sameConversationJobOwner(due.payload, owner)
+}
+
+// The normal sweep retires this superseded admission before the poll.
+// An early settlement would otherwise leave it indexed forever.
+async function retireAdmission(jobs: ReturnType<typeof standaloneSessionJobs>) {
+  const recovery = (await jobs.pending()).find(job => job.kind === "recovery:wake")
+  if (recovery?.payload.reason === "inflight-admission-recovery" && recovery.payload.admissionID) {
+    await jobs.acknowledge(recovery.kind, recovery.token)
+  }
+}
+
+/** A live terminal is only a hint. Advance the existing poll, never create
+ * work, reconcile an ambiguous prompt, or shorten a domain retry. */
+export async function expediteObservation(
+  storage: ConversationTransactionStorage, due: StandaloneSessionWake, created: number, signal: AbortSignal,
+) {
+  if (!isObservationPoll(due) || due.time <= Date.now()) return false
+  return storage.transaction(async tx => {
+    const state = await currentWakeState(tx, due)
+    if (!state || !matchesTerminal(state, due) || signal.aborted) return false
+    if (!state.runStartedAt || created < state.runStartedAt) return false
+    const jobs = standaloneSessionJobs(tx)
+    if (!state.admissionID) await retireAdmission(jobs)
+    await jobs.observe(Date.now(), { ...due.payload, reason: "execution-terminal" })
+    return true
+  })
+}
+
 /** Restore the observation intent, never pump a different turn or bypass a pending retry. */
 export async function recoverObservation(storage: ConversationTransactionStorage, due: StandaloneSessionWake) {
   if (due.kind !== "recovery:wake" || due.time > Date.now()) return false

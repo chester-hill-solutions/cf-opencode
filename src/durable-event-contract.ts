@@ -21,11 +21,12 @@ const V2_EVENT_TYPES = new Set([
   "session.tool.failed",
 ])
 
-const EXECUTION_TERMINALS = new Set([
+export const executionTerminalTypes = [
   "session.execution.succeeded",
   "session.execution.failed",
   "session.execution.interrupted",
-])
+] as const
+const EXECUTION_TERMINALS = new Set<string>(executionTerminalTypes)
 
 const SYNC_MARKER_KEYS = new Set(["type", "aggregateID", "seq"])
 

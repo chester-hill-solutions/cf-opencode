@@ -17,6 +17,11 @@ committed backend. No service, credentials or inference required.
   fixtures with 1 or 128 synthetic 64-byte events per new conversation.
   The receipt follows settlement; POST duration has no dispatch meaning.
   See [Worker 586 qualification](RESULTS.md#worker-586-qualification).
+- `bun test tests/standalone-session-events.test.ts`: compare submission to
+  first SDK context read with a scheduled poll, a terminal event after
+  acceptance and an event before acknowledgement. Each case uses a fresh
+  SQLite directory, the pinned SDK and synthetic in-process responses.
+  Repeat in fresh processes for timing. See [standalone observation](RESULTS.md#standalone-observation).
 - `bun bench/blood-fragments.ts`: unfinished SSE frames and complete batches.
 - `bun bench/blood-portals.ts`: stored JSON decoding and real turn decisions.
 - `bun bench/blood-endurance.ts 2500`: overlapping admissions from four

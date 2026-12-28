@@ -7,6 +7,12 @@ cryptography, platform conversions and native errors. A decision can go stale.
 For example, when forgetting a memory, the host must compare the previewed ID
 at the requested index again inside the storage transaction.
 
+Standalone observation uses the SDK's execution terminal notifications as
+wake hints. The host checks the persisted turn, reservation, deadline and
+wake token before moving a poll forward. The existing Blood job decisions
+and observation pump still govern coalescing and settlement. If no event
+arrives, the durable wake remains scheduled. See the [offline comparison](../bench/RESULTS.md#standalone-observation).
+
 ## Integration with main `4749fd61` — 2026-12-26
 
 The [integration record](evidence/blood/integration.md) covers the merge into

@@ -1,6 +1,7 @@
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
 import { standaloneSessionJobs, type ScopedJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 import { currentWake, startupWakes } from "./standalone-session-recovery"
+import { terminalEvents } from "./standalone-session-observer"
 
 const WAKE_INTERVAL_MS = 1_000
 
@@ -77,7 +78,10 @@ export function createWakeScheduler(
 
 export function sessionWakeLoop(
   storage: ConversationTransactionStorage, dispatchWake: (due: StandaloneSessionWake) => Promise<boolean>,
-  shutdown: AbortController, options: { state: { closed: boolean }; observer: boolean; enabled: ScopedJobs },
+  shutdown: AbortController, options: {
+    state: { closed: boolean }; observer: boolean; enabled: ScopedJobs
+    observation?: { client: Parameters<typeof terminalEvents>[0] }; admitting?(): boolean
+  },
 ) {
   const { state, observer, enabled } = options
   const sessionJobs = standaloneSessionJobs(storage, enabled)
@@ -105,7 +109,8 @@ export function sessionWakeLoop(
     scheduler.armWake(next === undefined ? undefined : Math.max(WAKE_INTERVAL_MS, next.time - Date.now()))
   }
   async function runWakes(scan: WakeScan): Promise<boolean> {
-    const pending = await (scan === "startup" ? startupWakes(storage, enabled) : sessionJobs.pending())
+    let pending = await (scan === "startup" ? startupWakes(storage, enabled) : sessionJobs.pending())
+    if (events && !options.admitting?.() && await events.advance(storage, pending)) pending = await sessionJobs.pending()
     const progressed = await drainDueWakes(pending, scan)
     await armNextWake()
     return !state.closed && progressed
@@ -117,6 +122,9 @@ export function sessionWakeLoop(
     onStartupError: () => { state.closed = true },
   })
   const scanWakes = scheduler.scanWakes
+  const events = options.observation && terminalEvents(options.observation.client, shutdown.signal, () => {
+    void scanWakes("sweep").catch(() => {})
+  })
   const wakeOnce = () => scanWakes("once")
   const startup = scanWakes("startup")
   function stopWakes() {
@@ -127,5 +135,5 @@ export function sessionWakeLoop(
     stopWakes()
     await scheduler.suspend()
   }
-  return { wakeOnce, startup, suspendWakes, stopWakes, scanWakes }
+  return { wakeOnce, startup, suspendWakes, stopWakes, scanWakes, events }
 }
