@@ -1,6 +1,7 @@
 import { slackIngressBackend as backend } from "./blood/api-slack-ingress"
 import { slackAccess } from "./slack-access"
-import { parseInteractionBody, verifySlackSignature, type SlackEventEnvelope } from "./adapters/slack"
+import { parseInteractionBody, slackSignatureHeadersValid, verifySlackSignature, type SlackEventEnvelope } from "./adapters/slack"
+import { boundApiRequest } from "./request-body"
 import type { SlackEventRequest } from "./conversation"
 import type { Env } from "./env"
 import { logEvent } from "./log"
@@ -38,8 +39,15 @@ export async function handleSlackIngress(
   if (method.action === "respond") return respond(method)
   const gate = plan("gate", { configured: Boolean(env.SLACK_SIGNING_SECRET) })
   if (gate.action === "respond") return respond(gate)
-  const body = await request.text()
-  const valid = await signedBySlack(request, env.SLACK_SIGNING_SECRET ?? "", body)
+  const timestamp = request.headers.get("x-slack-request-timestamp")
+  const signatureHeader = request.headers.get("x-slack-signature")
+  // Reserve part of Slack's three-second acknowledgement window for dispatch.
+  const input = slackSignatureHeadersValid(timestamp, signatureHeader) ? await boundApiRequest(request, 2_000) : null
+  if (input instanceof Response) return input
+  const body = input ? await input.text() : ""
+  const valid = input !== null && await verifySlackSignature({
+    signingSecret: env.SLACK_SIGNING_SECRET ?? "", timestamp, signature: signatureHeader, body,
+  })
   const signature = plan("signature", { valid })
   if (signature.action === "respond") return respond(signature)
   return dispatchSigned(body, env, ctx, url)
@@ -58,15 +66,6 @@ async function dispatchSigned(body: string, env: Env, ctx: ExecutionContext, url
   }
   if (route.action === "events") return handleEventCallback(body, env, ctx, url)
   return handleInteraction(body, env, ctx)
-}
-
-function signedBySlack(request: Request, secret: string, body: string): Promise<boolean> {
-  return verifySlackSignature({
-    signingSecret: secret,
-    timestamp: request.headers.get("x-slack-request-timestamp"),
-    signature: request.headers.get("x-slack-signature"),
-    body,
-  })
 }
 
 /** A canary-claimed thread answers before the ordinary dispatch: the delegation

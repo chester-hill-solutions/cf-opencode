@@ -102,9 +102,9 @@ export interface Env extends BrowserContainerSource, WorkspaceFeatureEnv, Github
   SLACK_CANARY_CHANNEL?: string
   SLACK_CANARY_NEW_THREADS?: string
   SLACK_CANARY_START_TS?: string
-  /** Cloudflare rate-limit binding for message creation; optional in tests. */
+  /** Required for limited API routes. A missing binding returns 503. */
   API_RATE_LIMIT?: RateLimit
-  /** Cloudflare rate-limit binding in front of the auth endpoints; optional in tests. */
+  /** Required for limited auth routes. A missing binding returns 503. */
   AUTH_RATE_LIMIT?: RateLimit
   /**
    * Better Auth's in-isolate limiter: exactly "false" disables it. The durable

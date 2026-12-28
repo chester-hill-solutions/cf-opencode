@@ -103,8 +103,8 @@ jobs:
           test "$(uname -sm)" = "Darwin arm64"
           stage=$(mktemp -d "$RUNNER_TEMP/blood.XXXXXXXX")
           trap 'chmod -R u+w "$stage"; rm -rf "$stage"' EXIT
-          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-macos-arm64.tar.gz -o "$stage/blood.tar.gz"
-          echo "c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4  $stage/blood.tar.gz" | shasum -a 256 -c -
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz -o "$stage/blood.tar.gz"
+          echo "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028  $stage/blood.tar.gz" | shasum -a 256 -c -
           tar -xzf "$stage/blood.tar.gz" -C "$stage"
           export BLOOD_BIN="$stage/blood"
           # LLVM code generation changes the bytes even with the same Blood release.

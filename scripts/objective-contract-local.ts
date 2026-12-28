@@ -2,7 +2,7 @@
 /** One disposable loopback deployment. Production Worker, local D1 and SQLite
  * Durable Objects. Capture synthetic verification mail and reject every egress. */
 import assert from "node:assert/strict"
-import { workerModules } from "./lib/worker-modules"
+import { localRateLimits, workerModules } from "./lib/worker-modules"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -45,6 +45,7 @@ function staticFile(path: string) {
 
 async function fixture(directory: string) {
   const { modules, runtime } = await bundle()
+  const ratelimits = await localRateLimits()
   const { Miniflare, convertV4MiniflareOptions, Response: LocalResponse } = runtime
   const outbox = mailbox()
   const egress: string[] = []
@@ -75,7 +76,7 @@ async function fixture(directory: string) {
   function open() {
     return new Miniflare(convertV4MiniflareOptions({ host: "127.0.0.1", port: 0,
       resourcePersistencePath: join(directory, "storage"), workers: [{
-        name: "objective-contract", rootPath: directory, modules,
+        name: "objective-contract", rootPath: directory, modules, ratelimits,
         compatibilityDate: "2026-08-22", compatibilityFlags: ["nodejs_compat"],
         durableObjects: { CONVERSATION: { className: "Conversation", useSQLite: true }, SETTINGS: { className: "Settings", useSQLite: true } },
         d1Databases: ["TENANCY"], r2Buckets: ["CHECKPOINTS"], outboundService,

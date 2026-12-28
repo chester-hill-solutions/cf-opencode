@@ -109,7 +109,7 @@ See the [streaming, turn, cold-start and saturation measurements](../bench/RESUL
 
 ## Build and test
 
-Use Blood 0.0.22 with Homebrew's **macOS 15 arm64** builds of LLVM and
+Use Blood 0.0.26 with Homebrew's **macOS 15 arm64** builds of LLVM and
 LLD 23.1.8. The macOS release used to package LLVM affects code generation
 even at the same compiler version. The [CI job](../.github/workflows/ci.yml) verifies the
 compiler archive checksum and tool versions. Set `BLOOD_BIN`, `BLOOD_CC`
@@ -146,6 +146,14 @@ lints, runs the native suite, builds, [validates signatures](../scripts/blood-ab
 and compares every byte with the committed binary. To replace the binary
 after an intentional source change, use `bun run build:blood`, then rerun
 `--check`. Ordinary host tests use the committed artifact.
+
+Blood 0.0.26 requires the temporary database outside the checkout. Use
+an external system temporary directory for the build. The retry status
+now owns its reason string under the compiler's stricter borrow checks.
+With the three explicit Slack routes, the artifact is 13,878,671 bytes
+(4,098,386 with macOS `gzip -nc`), down from 18,800,888 bytes on
+`ebc36b85`. SHA-256:
+`756ff76e49c0f0e559c495a4c04522899d74c439f5e1e517203a4576690f30a2`.
 
 ## Structural verification against main b7039e5e
 

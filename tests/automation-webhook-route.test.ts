@@ -44,11 +44,15 @@ test("Worker dispatch respects exact paths, prefix order and credential boundari
   expect(workerDestination("/api/webhooks/github/tickets/")).toBe("github")
   expect(workerDestination("/api/check-collector")).toBe("api")
   expect(workerDestination("/api/check-collector/pending")).toBe("collector")
-  expect(workerDestination("/api")).toBe("slack")
+  expect(workerDestination("/api")).toBe("missing")
   expect(workerDestination("/v1")).toBe("provider")
-  expect(workerDestination("/v10")).toBe("slack")
+  expect(workerDestination("/v10")).toBe("missing")
   expect(workerDestination("/mcp/branches")).toBe("branches")
-  expect(workerDestination("/mcp/branches/")).toBe("slack")
+  expect(workerDestination("/mcp/branches/")).toBe("missing")
+  for (const path of ["/slack/events", "/slack/interactivity", "/slack/canary-route"]) {
+    expect(workerDestination(path)).toBe("slack")
+    expect(workerDestination(path + "/")).toBe("missing")
+  }
 })
 
 test("workspace forwarding only records successful automation PUTs and queries reviews", () => {

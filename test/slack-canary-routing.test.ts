@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import worker from "../src/index"
+import { MAX_JSON_BYTES } from "../src/request-body"
 import type { Env } from "../src/env"
 import { fakeTenancy } from "./helpers/tenancy-fixtures"
 
@@ -38,6 +39,38 @@ async function request(path: string, event: Record<string, unknown>, valid = tru
 const root = { type: "app_mention", channel, ts: threadTs, user: "UOPERATOR", text: "!help" }
 
 describe("signed canary ingress", () => {
+  it("rejects unknown paths and invalid or expired headers without consuming the body", async () => {
+    const f = fixture()
+    const unknown = await request("/slack/events/extra", root)
+    const invalid = await request("/slack/interactivity", root, false)
+    const expired = await request("/slack/events", root)
+    expired.headers.set("x-slack-request-timestamp", "1")
+    const unsigned = new Request("https://canary.test/slack/canary-route", { method: "POST", body: "{}" })
+    for (const input of [unknown, invalid, expired, unsigned]) {
+      expect((await worker.fetch(input, f.env, f.ctx)).status).toBe(input === unknown ? 404 : 401)
+      expect(input.bodyUsed).toBe(false)
+    }
+    expect(f.effects).toEqual([])
+  })
+
+  it("bounds a chunked delivery before signature verification and rejects altered content", async () => {
+    const f = fixture()
+    const signed = await request("/slack/events", root)
+    const send = (body: ReadableStream<Uint8Array> | string) => worker.fetch(new Request(signed.url, {
+      method: "POST", headers: signed.headers, body,
+    }), f.env, f.ctx)
+    const result = await send(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(MAX_JSON_BYTES))
+        controller.enqueue(new Uint8Array(1))
+        controller.close()
+      },
+    }))
+    expect(result.status).toBe(413)
+    expect((await send(" " + await signed.text())).status).toBe(401)
+    expect(f.effects).toEqual([])
+  })
+
   it("rejects invalid signatures before ownership or dispatch", async () => {
     const f = fixture()
     expect((await worker.fetch(await request("/slack/canary-route?kind=events", root, false), f.env, f.ctx)).status).toBe(401)

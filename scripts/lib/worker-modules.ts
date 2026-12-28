@@ -6,6 +6,14 @@ import { build, type BuildOptions } from "esbuild"
 const wasmPath = "blood/backend/aboiteau_backend.wasm"
 const root = resolve(import.meta.dirname, "../..")
 
+/** Use the same Miniflare limits in disposable Workers and the Worker suite. */
+export async function localRateLimits() {
+  const { ratelimits } = Bun.JSONC.parse(await readFile(resolve(root, "wrangler.test.jsonc"), "utf8")) as {
+    ratelimits: { name: string; namespace_id: string; simple: { limit: number; period: 10 | 60 } }[]
+  }
+  return Object.fromEntries(ratelimits.map(({ name, ...binding }) => [name, binding]))
+}
+
 /** Let workerd compile the binary, as it does for the deployed Worker. */
 export async function workerModules(options: BuildOptions = { entryPoints: ["src/index.ts"] }) {
   const result = await build({

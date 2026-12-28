@@ -1,4 +1,5 @@
-import { waitForProviderPoll } from "../src/provider-channel/routes"
+import { providerChannel, waitForProviderPoll } from "../src/provider-channel/routes"
+import type { Env } from "../src/env"
 import { ephemeralChat } from "../src/provider-channel/ephemeral"
 import { Settings } from "../src/settings-do"
 import { Conversation } from "../src/conversation"
@@ -15,6 +16,14 @@ import { keyPath, manageProviderKeys } from "../src/provider-channel/keys"
 import { channelPriceVersion } from "../src/provider-channel/pricing"
 
 const db = env.TENANCY as D1Database
+
+it("distinguishes a missing rate limiter from an exhausted provider bucket", async () => {
+  const url = new URL("https://example.test/v1/models")
+  const reply = (bindings: Partial<Env>) => providerChannel(new Request(url), bindings as Env, url)
+  expect((await reply({})).status).toBe(503)
+  expect((await reply({ API_RATE_LIMIT: { limit: async () => ({ success: false }) } })).status).toBe(429)
+})
+
 const home = { tenantID: "work", agentID: "primary" }
 const actor = {
   kind: "session" as const, sessionID: "session", userID: "owner", email: "owner@example.test",
