@@ -11,12 +11,12 @@ import { SLOW_SUBSCRIBER_BYTES } from "../src/events"
 import { stats } from "./measure"
 import assert from "node:assert/strict"
 import { Database } from "bun:sqlite"
-import { conversationAdmissionsBackend } from "../src/blood/api-conversation-admissions"
+import { conversation, enqueue, settle } from "./blood-queue"
 import { wasm } from "../src/blood/runtime"
-import { CAPACITY_RETRY_MS, DEFAULT_QUEUE_CAPACITY } from "../src/queue"
+import { CAPACITY_RETRY_MS } from "../src/queue"
 import { recoveryQueueSummary } from "../src/recovery"
 import { defaultSettings } from "../src/settings"
-import { ConversationStore, type KeyValueStorage, type QueuedMessage } from "../src/state"
+import { ConversationStore } from "../src/state"
 import {
   acquireQuotaLease, releaseQuotaLease, renewQuotaLease, setAccountQuotaPolicy,
   setTenantQuotaPolicy, sweepExpiredQuotaLeases,
@@ -25,40 +25,6 @@ import {
 const cap = defaultSettings({}).maxContainers
 const sustained = Number(Bun.argv[2] ?? 32)
 assert(Number.isSafeInteger(sustained) && sustained > 2, "expected an integer > 2")
-
-function conversation(tenantID: string, index: number) {
-  const data = new Map<string, unknown>()
-  const storage: KeyValueStorage = {
-    async get<T>(key: string) { return structuredClone(data.get(key)) as T | undefined },
-    async put(key, value) { data.set(key, structuredClone(value)) },
-    async delete(key) { return data.delete(key) },
-  }
-  return {
-    tenantID, storage, store: new ConversationStore(storage), sent: 0, done: 0,
-    id(sequence: number) { return `${tenantID}-${index}-${sequence}` },
-  }
-}
-
-async function enqueue(store: ConversationStore, id: string, now: number) {
-  const turn = { id, queueID: id, digest: id, delivery: "queue", state: "queued", acceptedAt: now } as const
-  const { entry, plan } = conversationAdmissionsBackend.admissionEnqueuePrepare<QueuedMessage>({
-    id, planNow: now, entryNow: now, text: id, slack: null, options: { turn }, queueLimit: DEFAULT_QUEUE_CAPACITY,
-  })
-  assert.equal((await store.enqueue(entry, plan.queueLimit)).kind, "enqueued")
-  assert.equal((await store.beginTurn(turn)).kind, "created")
-  return performance.now()
-}
-
-async function settle(store: ConversationStore, id: string, now: number) {
-  const day = new Date(now).toISOString().slice(0, 10)
-  await store.ensureBudgetReservation(id, id)
-  assert(await store.setBudgetReservationDate(id, day, id))
-  assert(await store.markBudgetReservationDispatched(id, day, undefined, { queueID: id }))
-  assert.equal((await store.getTurn(id))?.state, "dispatched")
-  await store.settleTurnRecord(id, false)
-  assert.equal((await store.getTurn(id))?.state, "completed")
-  assert(await store.clearBudgetReservation(id, day))
-}
 
 async function run(sql: Database, factor: number, tenants: string[], turns: number) {
   const db = authority(sql)

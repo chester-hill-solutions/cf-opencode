@@ -116,6 +116,12 @@ in a temporary prefix. The reference SHA-256 digests from Homebrew are:
 - LLVM: `a5ff1288cd2bcfbc23d809ff2622aaf34f4ed73fbf9f9d433d128cc50732a164`
 - LLD: `967537689627593b04c9e1caa9b3df54da7870262af57de6850e99bfce235234`
 
+The build script passes `--compress-relocations --strip-debug` to the pinned
+Wasm linker through a temporary executable. This removes padding in the code
+section without changing the optimization level or the exported interface.
+The script deletes the executable with the build directory. See the
+[paired measurements](../bench/RESULTS.md#fragmentation-portals-and-wasm-linking).
+
 Point `BLOOD_CC` and `BLOOD_WASM_LD` at the extracted `bin/clang` and
 `bin/wasm-ld`. For an unrelocated bottle, set `DYLD_LIBRARY_PATH` for
 the build only to the LLVM and LLD `lib` directories followed by the

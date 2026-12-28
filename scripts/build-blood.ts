@@ -8,7 +8,7 @@
  */
 import { createHash } from "node:crypto"
 import { execFileSync } from "node:child_process"
-import { existsSync, renameSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, renameSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { resolve } from "node:path"
 import { checkBloodAbi } from "./blood-abi"
@@ -39,10 +39,22 @@ console.log(version)
 const temp = mkdtempSync(resolve(root, ".aboiteau-build-"))
 try {
   const output = resolve(temp, "backend.wasm")
+  // Blood 0.0.22 accepts an executable path, not additional wasm-ld flags.
+  // Compact padded relocation operands only on this stripped release link.
+  const linker = resolve(temp, "wasm-ld")
+  writeFileSync(linker, `#!/bin/sh
+# macOS clears DYLD_* when invoking /bin/sh; restore the pinned bottle path.
+export DYLD_LIBRARY_PATH="$ABOITEAU_LINK_LIBS"
+exec "$ABOITEAU_LINKER" --compress-relocations --strip-debug "$@"
+`, { mode: 0o700 })
   function run(...args: string[]) {
     execFileSync(blood, args, {
       cwd: workspace,
-      env: { ...process.env, BLOOD_DB: resolve(temp, "db") },
+      env: {
+        ...process.env, BLOOD_DB: resolve(temp, "db"), BLOOD_WASM_LD: linker,
+        ABOITEAU_LINKER: process.env.BLOOD_WASM_LD || "wasm-ld",
+        ABOITEAU_LINK_LIBS: process.env.DYLD_LIBRARY_PATH ?? "",
+      },
       stdio: "inherit",
     })
   }

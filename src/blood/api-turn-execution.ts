@@ -223,12 +223,12 @@ export interface TurnExecutionQuestionAnnouncedPlanJson {
 
 // Only project ordinary state records. Preserve the JSON boundary for custom
 // serializers and malformed input so Blood still decides how to handle them.
-function pumpStateFields(state: unknown, includeTurn: boolean) {
+function stateFields(state: unknown, keys: readonly string[]) {
   if (!state || typeof state !== "object" || "toJSON" in state) return state
   const prototype = Object.getPrototypeOf(state)
   if (prototype !== Object.prototype && prototype !== null) return state
   const fields: Record<string, unknown> = {}
-  for (const key of includeTurn ? ["phase", "sessionID", "turnID"] : ["phase", "sessionID"]) {
+  for (const key of keys) {
     if (Object.prototype.propertyIsEnumerable.call(state, key)) fields[key] = (state as Record<string, unknown>)[key]
   }
   return fields
@@ -257,13 +257,14 @@ export const turnExecutionBackend = {
     return callDecodedJson(input, (p, l, o, ol) => wasm.turn_execution_stream_state(p, l, o, ol))
   },
   turnExecutionStreamEndPlan(input: { state: unknown; sessionID: string; now: number }): TurnExecutionStreamEndPlanJson {
-    return callDecodedJson(input, (p, l, o, ol) => wasm.turn_execution_stream_end_plan(p, l, o, ol))
+    return callDecodedJson({ ...input, state: stateFields(input.state, ["budgetReservation"]) },
+      (p, l, o, ol) => wasm.turn_execution_stream_end_plan(p, l, o, ol))
   },
   turnExecutionPumpLatch(input: { startedAt: number | null; now: number }): TurnExecutionPumpLatchJson {
     return callDecodedJson(input, (p, l, o, ol) => wasm.turn_execution_pump_latch(p, l, o, ol))
   },
   turnExecutionPumpPhase(input: { state: unknown }): TurnExecutionPumpPhaseJson {
-    return callDecodedJson({ state: pumpStateFields(input.state, false) },
+    return callDecodedJson({ state: stateFields(input.state, ["phase", "sessionID"]) },
       (p, l, o, ol) => wasm.turn_execution_pump_phase(p, l, o, ol))
   },
   turnExecutionObserveSlackGate(input: { slack: unknown }): boolean {
@@ -276,7 +277,7 @@ export const turnExecutionBackend = {
     failurePresent: boolean
     toolActivityPresent: boolean
   }): boolean {
-    return callDecodedJson({ ...input, state: pumpStateFields(input.state, true) },
+    return callDecodedJson({ ...input, state: stateFields(input.state, ["phase", "sessionID", "turnID"]) },
       (p, l, o, ol) => wasm.turn_execution_observe_tool_gate(p, l, o, ol))
   },
   turnExecutionRequestedStopGate(input: { turnID: string | null; turn: unknown }): boolean {
@@ -286,10 +287,12 @@ export const turnExecutionBackend = {
     state: unknown
     observed: { reply: string; settled: boolean; failurePresent: boolean; pending: unknown }
   }): TurnExecutionContinuationJson {
-    return callDecodedJson(input, (p, l, o, ol) => wasm.turn_execution_pump_continuation(p, l, o, ol))
+    return callDecodedJson({ ...input, state: stateFields(input.state, ["lastReply"]) },
+      (p, l, o, ol) => wasm.turn_execution_pump_continuation(p, l, o, ol))
   },
   turnExecutionStalledSettlement(input: { state: unknown; now: number }): boolean {
-    return callDecodedJson(input, (p, l, o, ol) => wasm.turn_execution_stalled_settlement(p, l, o, ol))
+    return callDecodedJson({ ...input, state: stateFields(input.state, ["budgetReservation", "runStartedAt"]) },
+      (p, l, o, ol) => wasm.turn_execution_stalled_settlement(p, l, o, ol))
   },
   turnExecutionPausePlan(input: {
     state: unknown
