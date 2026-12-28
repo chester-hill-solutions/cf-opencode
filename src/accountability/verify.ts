@@ -108,6 +108,7 @@ function payloadConversationID(record: AccountabilityRecord): string | null {
 
 function checkRecordScope(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
   const filters = envelope.bundle.filters
+  const settings: AccountabilityRecord[] = []
   for (const record of envelope.records) {
     const matches = record.scope.tenantID === filters.tenantID && record.scope.agentID === filters.agentID &&
       record.scope.conversationKey === filters.conversationKey &&
@@ -115,6 +116,44 @@ function checkRecordScope(envelope: AccountabilityEnvelope, errors: Verification
     const payloadID = payloadConversationID(record)
     if (!matches || (payloadID !== null && payloadID !== filters.accountingConversationID)) {
       errors.push(error("scope_mismatch", "Record scope or embedded conversation ID does not match bundle filters"))
+    } else if (record.source.store === "settings") {
+      settings.push(record)
+    }
+  }
+  checkOperatorReceiptLinks(settings, errors)
+}
+
+function retainedOperatorReceipts(settings: readonly AccountabilityRecord[]) {
+  const receipts = new Map<string, string | null>()
+  function index(identity: string[], receiptID: string) {
+    const key = JSON.stringify(identity)
+    // Multiple retained matches are ambiguous regardless of record order.
+    receipts.set(key, receipts.has(key) ? null : receiptID)
+  }
+  for (const record of settings) {
+    if (record.kind !== "usage.reconciliation") continue
+    const { conversationID, reservationID, sessionID, receiptID, kind } = record.payload
+    index([conversationID, reservationID], receiptID)
+    if (kind === "observed_actual") {
+      index([conversationID, sessionID, `operator-reconciliation:${receiptID}`], receiptID)
+    }
+  }
+  return receipts
+}
+
+function checkOperatorReceiptLinks(settings: readonly AccountabilityRecord[], errors: VerificationError[]): void {
+  const receipts = retainedOperatorReceipts(settings)
+  for (const record of settings) {
+    let identity: string[]
+    if (record.kind === "usage.retirement") {
+      identity = [record.payload.conversationID, record.payload.reservationID]
+    } else if (record.kind === "usage.model_call" && record.payload.sourceKind === "operator_observed") {
+      identity = [record.payload.conversationID, record.payload.sessionID, record.payload.sourceID]
+    } else continue
+    const expected = receipts.get(JSON.stringify(identity))
+    if (typeof expected === "string" && expected !== record.payload.operatorReceiptID) {
+      errors.push(error("operator_receipt_mismatch", "Operator receipt link conflicts with retained reconciliation evidence"))
+      return
     }
   }
 }

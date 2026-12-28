@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { bundleDigest } from "../src/accountability/canonical"
 import { exportAccountabilityBundle } from "../src/accountability/export"
 import { ACCOUNTABILITY_MAX_BUNDLE_BYTES } from "../src/accountability/schema"
 import type { VerificationResult } from "../src/accountability/verify"
@@ -61,6 +62,28 @@ test("CLI accepts formatting up to the file limit and refuses one extra byte", a
   await verifyFile(0)
   await writeFile(path, padded + " ")
   await expectUnreadable(filename)
+})
+
+test("CLI rejects a conflicting operator receipt without printing private identifiers", async () => {
+  const input = accountabilityFixture()
+  input.scope.contentMode = "metadata"
+  const receipt = input.settings.reconciliations?.[0]
+  if (!receipt) throw new Error("Missing operator reconciliation fixture")
+  const { conversationID, reservationID, receiptID } = receipt
+  input.settings.hold = null
+  delete input.conversation.state.budgetReservation
+  for (const operatorReceiptID of [receiptID, "CANARY_CONFLICTING_RECEIPT"]) {
+    input.settings.retirements = [{
+      conversationID, reservationID, operatorReceiptID, date: receipt.originDate,
+      reason: "released", released: true, retiredAt: receipt.createdAt,
+    }]
+    const envelope = await exportAccountabilityBundle(input)
+    await writeFile(join(directory, filename), JSON.stringify(envelope))
+    const result = await verifyFile(operatorReceiptID === receiptID ? 0 : 1, filename, "--sha256", await bundleDigest(envelope))
+    if (result.ok) continue
+    expect(result.errors.map(error => error.code)).toEqual(["operator_receipt_mismatch"])
+    for (const id of [conversationID, reservationID, receiptID]) expect(JSON.stringify(result)).not.toContain(id)
+  }
 })
 
 test("CLI reports the canonical bundle limit separately from the input file limit", async () => {
