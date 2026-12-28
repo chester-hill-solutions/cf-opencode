@@ -404,3 +404,41 @@ retry now writes the matching head, allowed phase transition, turn and
 conversation blocker together in the wake transaction. A replaced head
 cannot publish a stale blocker through this update. The real quota adapter
 also records the refusal separately before returning to the drain.
+
+#### Paid comparison and release controls
+
+Scope correction: bounded paid measurement and a production rollout are
+authorized subject to the operator's spend limit, release approvals and
+rollback rehearsal. Neither has run. The target is the `cf-opencode` Worker
+at the `APP_ORIGIN` in the checked-in configuration. Verify the pinned
+account privately. The configured model is not authorization to bill it.
+The previous Slack canary lacks strict tenancy; prior G1 resources were torn
+down. The [protected G1 workflow](../docs/runbooks/g1-staging-deployment.md)
+requires reviewed, run-specific approvals and a synthetic provider. Keep
+its provider cap at zero.
+
+1. Before spending, confirm a dedicated strict tenant, agent, scoped test
+   credential, approved provider/model and hard external spending ceiling
+   covering both runs. Bound infrastructure separately. Verify the operator
+   can stop the run and reconcile actual spend. The [quota admission
+   limit](../docs/runbooks/tenancy-quota.md) cannot cap a running turn.
+2. Record the serving Worker version, bindings, container digests and
+   reviewed candidate. Rehearse forward and reverse transitions in isolation;
+   verify health, queue order, replay, accounting and access restrictions
+   after each. Preserve stores and image pins. A skipped handoff is no proof.
+3. Use `bench/measure.ts` only with explicit fresh isolated conversations,
+   the same synthetic prompt and model, one serial turn per version, no
+   resends. Confirm capacity for both before starting. Record health, SSE,
+   receipt, first text, settlement, usage and attributable storage counters
+   where available. Two observations cannot establish tail latency.
+4. Stop for unexpected tenancy, duplicate dispatch, stranded lease/hold,
+   unknown usage, missing telemetry, deadline, cost risk or failed health.
+   Reconcile pending work before proceeding. Never treat timeout as release.
+5. Require green exact-head CI, review, approved merge and release gates.
+   [Workers Builds](../docs/runbook.md) follows main. Confirm the operator's
+   staged traffic and backout controls before merge; qualify the isolated
+   candidate first. On regression stop expansion, restore the verified
+   compatible Worker per [rollback](../docs/runbook.md#rollback), then verify
+   version, health, image pins, restrictions, receipts and settlement again.
+   Worker rollback does not restore an image or undo writes. No migration,
+   customer content or unrelated service changes are in scope.

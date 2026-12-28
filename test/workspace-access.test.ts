@@ -253,9 +253,12 @@ describe("workspace status from a natural Slack message", () => {
     { observer: "idle", thread: THREAD, user: USER },
     { observer: "abandoned", thread: "1760000000.000072", user: "UABANDONED" },
   ])("asks privately and continues the original turn after restart with an $observer observer", async ({ observer, thread, user }) => {
-    let finishVerification!: () => void
-    const verification = new Promise<void>(resolve => { finishVerification = resolve })
-    const service = serviceFixture(async key => { if (key === API_KEY) await verification })
+    // Capture the private receipt at the service boundary, before verification
+    // can succeed. Keep the response stream in the submitting request context.
+    let receipt: SlackMessage | undefined
+    const service = serviceFixture(async key => {
+      if (key === API_KEY) receipt = structuredClone(service.ephemeral[3])
+    })
     const { stub, turn } = await queueOriginalSlackTurn(thread, { user })
     service.posted.length = 0
     expect((await statusTool(thread, WORKSPACE, "other-session")).status).toBe(409)
@@ -313,19 +316,14 @@ describe("workspace status from a natural Slack message", () => {
       claim.epoch = await runtime.storage.get<number>("conversationJobEpoch") ?? 1
       await runtime.storage.put("conversationJobClaims", { "turn:observe": claim })
     })
-    const pending = submit(link, API_KEY)
-    try {
-      await vi.waitFor(() => expect(service.ephemeral[3]).toMatchObject({
-        user, channel: CHANNEL, thread_ts: thread,
-        text: "I received your API key through the secure form and am verifying workspace access.",
-      }))
-      expect(service.checks).toEqual([BAD_KEY, API_KEY])
-      expect(JSON.stringify(service.ephemeral[3])).not.toContain(API_KEY)
-      expect(JSON.stringify(service.ephemeral[3])).not.toContain(link.hash.slice(1))
-    } finally {
-      finishVerification()
-    }
-    const accepted = await pending
+    const accepted = await submit(link, API_KEY)
+    expect(receipt).toMatchObject({
+      user, channel: CHANNEL, thread_ts: thread,
+      text: "I received your API key through the secure form and am verifying workspace access.",
+    })
+    expect(service.checks).toEqual([BAD_KEY, API_KEY])
+    expect(JSON.stringify(receipt)).not.toContain(API_KEY)
+    expect(JSON.stringify(receipt)).not.toContain(link.hash.slice(1))
     expect(accepted.status).toBe(200)
     expect(await accepted.text()).not.toContain(API_KEY)
     expect((await submit(link, API_KEY)).status).toBe(410)
