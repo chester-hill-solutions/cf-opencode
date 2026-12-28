@@ -6,13 +6,13 @@ import { exportAccountabilityBundle } from "../src/accountability/export"
 import { readConversationAccountabilitySource } from "../src/accountability/sources"
 import { verifyAccountabilityBundle } from "../src/accountability/verify"
 import { ConversationStore } from "../src/state"
-import { checkEvidence, checkParityRows, verifyCheckParity } from "../tests/accountability-check-parity"
+import {
+  checkEvidence, checkParityRows, checkReadProbe, executionGap, publicationGap, verifyCheckParity, verifyCheckRecovery,
+  type CheckGap as Gap,
+} from "../tests/accountability-check-parity"
 import { ACCOUNTABILITY_CONVERSATION_KEY, ACCOUNTABILITY_EXPORT_ID, ACCOUNTABILITY_GENERATED_AT } from "../tests/accountability-fixture"
 
 const executionPrefix = "workspaceCheckExecution:"
-const executionGap = "check_executions_unavailable"
-const publicationGap = "publication_unavailable"
-type Gap = typeof executionGap | typeof publicationGap
 const iso = (time: number) => new Date(time).toISOString()
 
 function evidence(gap: Gap, suffix = "") {
@@ -41,38 +41,22 @@ async function readBundle(data: Evidence, gap?: Gap) {
     attempts.push(effect)
     throw new Error("Unexpected export effect")
   }
-  let failures = 0
-  const publicationReads: string[] = []
   const outbound = vi.spyOn(globalThis, "fetch").mockImplementation(() => reject("outbound"))
   try {
-    const local = await runInDurableObject(conversation(), async (instance, { storage }) => {
+    const { local, failures, publicationReads } = await runInDurableObject(conversation(), async (instance, { storage }) => {
+      const probe = checkReadProbe(storage, data.latest, gap)
       const reader = new Proxy(storage, {
-        get(target, property) {
-          if (property === "get") return async (name: string) => {
-            if (name === "workspacePublicationJournal") publicationReads.push("journal")
-            if (gap === publicationGap && name === "workspacePublicationJournal") {
-              failures++
-              throw new Error("CANARY_JOURNAL_READ_FAILURE")
-            }
-            const value = await target.get(name)
-            if (name === "workspacePublication") publicationReads.push(isDeepStrictEqual(value, data.latest) ? "latest" : "unexpected")
-            return value
-          }
-          if (property !== "list") return reject(String(property))
-          return async (options?: { prefix?: string; limit?: number }) => {
-            if (gap === executionGap && options?.prefix === executionPrefix) {
-              failures++
-              throw new Error("CANARY_EXECUTION_READ_FAILURE")
-            }
-            return target.list(options)
-          }
+        get(_target, property) {
+          if (property === "get" || property === "list") return probe.reader[property]
+          return reject(String(property))
         },
       })
       const prior = instance.transport
       instance.transport = () => reject("runtime")
       try {
         const state = await new ConversationStore(reader).get()
-        return await readConversationAccountabilitySource(reader, state, { now, accountingConversationID })
+        const local = await readConversationAccountabilitySource(reader, state, { now, accountingConversationID })
+        return { local, failures: probe.failures, publicationReads: probe.publicationReads }
       } finally {
         instance.transport = prior
       }
@@ -178,8 +162,10 @@ async function verifyRecovery(gap: Gap) {
   expect(canonicalJson(partial)).toBe(original)
 }
 
-it("preserves the check and draft parity export across Worker eviction", async () => {
-  const conversation = () => env.CONVERSATION.getByName(ACCOUNTABILITY_CONVERSATION_KEY)
+async function workerParity(gap?: Gap) {
+  // Isolate each outage's storage across tests while keeping the shared SQLite export scope.
+  const key = gap ? ACCOUNTABILITY_CONVERSATION_KEY + "-" + gap : ACCOUNTABILITY_CONVERSATION_KEY
+  const conversation = () => env.CONVERSATION.getByName(key)
   const rows = checkParityRows()
   const alarm = Date.now() + 3_600_000
   await runInDurableObject(conversation(), async (_, { storage }) => {
@@ -194,7 +180,7 @@ it("preserves the check and draft parity export across Worker eviction", async (
     expect(isDeepStrictEqual(actual, { rows, alarm, jobs: [] })).toBe(true)
   }
   const reject = vi.fn((): never => { throw new Error("Unexpected parity export effect") })
-  const read = () => runInDurableObject(conversation(), async (instance, { storage }) => {
+  const read = (outage?: Gap) => runInDurableObject(conversation(), async (instance, { storage }) => {
     await unchanged(storage)
     const reader = new Proxy(storage, {
       get(target, key) {
@@ -206,7 +192,7 @@ it("preserves the check and draft parity export across Worker eviction", async (
     const prior = instance.transport
     instance.transport = reject
     try {
-      const envelope = await verifyCheckParity(reader)
+      const envelope = await verifyCheckParity(reader, outage)
       await unchanged(storage)
       return envelope
     } finally {
@@ -215,14 +201,22 @@ it("preserves the check and draft parity export across Worker eviction", async (
   })
   const outbound = vi.spyOn(globalThis, "fetch").mockImplementation(reject)
   try {
-    const original = await read()
+    const original = await read(gap)
     await evictDurableObject(conversation())
-    expect((await read()) === original).toBe(true)
+    const reopened = await read()
+    if (gap) verifyCheckRecovery(gap, original, reopened)
+    else expect(reopened.canonical === original.canonical).toBe(true)
   } finally {
     outbound.mockRestore()
     expect(reject).not.toHaveBeenCalled()
   }
-})
+}
+
+it("preserves the check and draft parity export across Worker eviction", () => workerParity())
+
+for (const gap of [executionGap, publicationGap] as const) {
+  it(`recovers from injected ${gap} at the Worker reader boundary after eviction`, () => workerParity(gap))
+}
 
 it("recovers retained check execution after eviction without duplicating the publication", async () => {
   await verifyRecovery(executionGap)

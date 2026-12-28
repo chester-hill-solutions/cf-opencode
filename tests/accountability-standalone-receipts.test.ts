@@ -15,7 +15,9 @@ import {
 import type { AccountabilityGap } from "../src/accountability/schema"
 import { readConversationAccountabilitySource, type AccountabilityConversationSnapshot } from "../src/accountability/sources"
 import { verifyAccountabilityBundle } from "../src/accountability/verify"
-import { checkParityRows, verifyCheckParity } from "./accountability-check-parity"
+import {
+  checkParityRows, executionGap, publicationGap, verifyCheckParity, verifyCheckRecovery, type CheckGap,
+} from "./accountability-check-parity"
 import { accountabilityFixture, ACCOUNTABILITY_ID, ACCOUNTABILITY_T0 } from "./accountability-fixture"
 import { exportWithUnavailableReceipts, verifyReceiptRecovery } from "./accountability-receipt-recovery"
 import { verifyReceiptRetention, writeRetentionReceipts } from "./accountability-receipt-retention"
@@ -69,26 +71,33 @@ test("a successful empty SQLite receipt scan is complete", async () => {
   expect(await verifiedDecisions(conversation)).toEqual([])
 })
 
-test("SQLite preserves check and draft evidence across close and reopen", async () => {
+async function sqliteParity(gap?: CheckGap) {
   const seed = checkParityRows()
   const expected = [...seed].sort(([left], [right]) => compareCodeUnits(left, right))
-  async function read(store: StandaloneConversationStorage) {
+  async function read(store: StandaloneConversationStorage, outage?: CheckGap) {
     const rows = () => store.transaction(tx => tx.list({ prefix: "", limit: 1000 }))
     expect(isDeepStrictEqual([...await rows()], expected)).toBe(true)
-    const canonical = await store.transaction(tx => verifyCheckParity({ get: tx.get.bind(tx), list: tx.list.bind(tx) }))
+    const result = await store.transaction(tx => verifyCheckParity({ get: tx.get.bind(tx), list: tx.list.bind(tx) }, outage))
     expect(isDeepStrictEqual([...await rows()], expected)).toBe(true)
-    return canonical
+    return result
   }
 
   const before = await withStore(async store => {
     await store.transaction(async tx => {
       for (const [key, value] of seed) await tx.put(key, value)
     })
-    return read(store)
+    return read(store, gap)
   })
   const reopened = await withStore(read)
-  expect(reopened).toBe(before)
-})
+  if (gap) verifyCheckRecovery(gap, before, reopened)
+  else expect(reopened.canonical).toBe(before.canonical)
+}
+
+test("SQLite preserves check and draft evidence across close and reopen", () => sqliteParity())
+
+for (const gap of [executionGap, publicationGap] as const) {
+  test(`SQLite recovers from injected ${gap} at the reader boundary after reopen`, () => sqliteParity(gap))
+}
 
 function receiptStorage(store: StandaloneConversationStorage): PermissionDecisionStorage {
   return {

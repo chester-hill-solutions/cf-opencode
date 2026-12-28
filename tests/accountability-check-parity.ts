@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
+import { isDeepStrictEqual } from "node:util"
 import { canonicalJson, canonicalRecordsText } from "../src/accountability/canonical"
 import { exportAccountabilityBundle } from "../src/accountability/export"
+import type { AccountabilityEnvelope } from "../src/accountability/schema"
 import { readConversationAccountabilitySource, type ConversationReadStorage } from "../src/accountability/sources"
 import { verifyAccountabilityBundle } from "../src/accountability/verify"
 import { isRetainedPublicationMetadata } from "../src/conversation/workspace-publish"
@@ -58,8 +60,79 @@ export function checkParityRows() {
   ])
 }
 
-export async function verifyCheckParity(storage: ConversationReadStorage) {
-  const { intent, execution, publications, latest, tree, policy, logKey, receipt } = checkEvidence(true)
+export const executionGap = "check_executions_unavailable"
+export const publicationGap = "publication_unavailable"
+export type CheckGap = typeof executionGap | typeof publicationGap
+
+// Inject one outage at the reader boundary. Every other read uses the host's actual storage.
+export function checkReadProbe(storage: ConversationReadStorage, latest: ReturnType<typeof checkEvidence>["latest"], gap?: CheckGap) {
+  let failures = 0
+  const publicationReads: string[] = []
+  const reader: ConversationReadStorage = {
+    async get<T>(name: string) {
+      if (name === "workspacePublicationJournal") {
+        publicationReads.push("journal")
+        if (gap === publicationGap) {
+          failures++
+          throw new Error("CANARY_JOURNAL_READ_FAILURE")
+        }
+      }
+      const value = await storage.get<T>(name)
+      if (name === "workspacePublication") publicationReads.push(isDeepStrictEqual(value, latest) ? "latest" : "unexpected")
+      return value
+    },
+    async list<T>(options?: { prefix?: string; limit?: number }) {
+      if (gap === executionGap && options?.prefix === "workspaceCheckExecution:") {
+        failures++
+        throw new Error("CANARY_EXECUTION_READ_FAILURE")
+      }
+      return storage.list<T>(options)
+    },
+  }
+  return { reader, publicationReads, get failures() { return failures } }
+}
+
+function assertCheckEvidence(actual: AccountabilityEnvelope, data: ReturnType<typeof checkEvidence>, gap?: CheckGap) {
+  const { intent, tree, receipt } = data
+  const checks = actual.records.filter(row => row.kind === "evidence.check")
+  assert.equal(checks.length, 1)
+  const check = checks[0]?.payload
+  assert(check)
+  assert.equal(check.requestID, intent.requestID)
+  assert.equal(check.bindingID, intent.expectedBindingID)
+  assert.equal(check.status, "exported")
+  assert.equal(check.commit, intent.commitOID)
+  assert.equal(check.tree, tree)
+  assert.equal(check.sourceSHA256, receipt.sourceSHA256)
+  assert.equal(check.argv, null)
+  if (gap === executionGap) {
+    assert.equal(check.execution, null)
+    assert.equal(checks[0]?.recordedAt, null)
+    assert.equal(checks[0]?.occurredAt, new Date(intent.createdAt).toISOString())
+  } else {
+    assert.equal(check.execution?.outcome, "passed")
+    assert.deepEqual(check.execution?.logs, receipt.logs)
+  }
+}
+
+function assertDrafts(actual: AccountabilityEnvelope, data: ReturnType<typeof checkEvidence>, gap?: CheckGap) {
+  const drafts = actual.records.filter(row => row.kind === "publication.receipt")
+  if (gap === publicationGap) {
+    assert.deepEqual(drafts, [])
+    return
+  }
+  assert.equal(drafts.length, 2)
+  assert.deepEqual(drafts.map(row => row.payload.requestID), [...data.publications].reverse().map(row => row.requestID))
+  assert.equal(drafts[1]?.payload.publishedAt, new Date(data.latest.publishedAt).toISOString())
+  for (const draft of drafts) {
+    assert(draft.payload.pullRequest.draft)
+    assert.equal(draft.payload.pullRequest.url, null)
+  }
+}
+
+export async function verifyCheckParity(storage: ConversationReadStorage, gap?: CheckGap) {
+  const data = checkEvidence(true)
+  const { intent, execution, publications, latest, policy, logKey } = data
   const scope = { ...accountabilityFixture().scope, contentMode: "metadata" as const }
   const now = Date.parse(ACCOUNTABILITY_GENERATED_AT)
   const input = {
@@ -68,7 +141,14 @@ export async function verifyCheckParity(storage: ConversationReadStorage) {
   }
   const state = await storage.get<ConversationState>("state")
   assert(state)
-  const conversation = await readConversationAccountabilitySource(storage, state, {
+  const probe = checkReadProbe(storage, latest, gap)
+  const reader = new Proxy(storage, {
+    get(target, key) {
+      if (key === "get" || key === "list") return probe.reader[key]
+      return Reflect.get(target, key)
+    },
+  })
+  const conversation = await readConversationAccountabilitySource(reader, state, {
     now, accountingConversationID: scope.accountingConversationID,
   })
   const actual = await exportAccountabilityBundle({ ...input, conversation })
@@ -82,29 +162,36 @@ export async function verifyCheckParity(storage: ConversationReadStorage) {
     ...input,
     conversation: {
       state: { phase: "idle", pending: {}, seen: [], workspaceRepository: intent.binding },
-      checks: [{ intent, execution }], publications, decisionReceipts: [], reviewEvidence: [],
+      checks: [gap === executionGap ? { intent } : { intent, execution }],
+      publications: gap === publicationGap ? [] : publications, decisionReceipts: [], reviewEvidence: [],
+      ...(gap ? { unavailable: [{ source: "conversation" as const, reasonCode: gap }] } : {}),
     },
   })
   assert.equal(canonicalRecordsText(actual.records), canonicalRecordsText(expected.records))
   assert.equal(canonicalJson(actual.bundle), canonicalJson(expected.bundle))
-  assert(actual.bundle.complete)
-  const checks = actual.records.filter(row => row.kind === "evidence.check")
-  assert.equal(checks.length, 1)
-  const check = checks[0]?.payload
-  assert(check)
-  assert.equal(check.requestID, intent.requestID)
-  assert.equal(check.commit, intent.commitOID)
-  assert.equal(check.tree, tree)
-  assert.equal(check.argv, null)
-  assert.equal(check.execution?.outcome, "passed")
-  assert.deepEqual(check.execution?.logs, receipt.logs)
-  const drafts = actual.records.filter(row => row.kind === "publication.receipt")
-  assert.equal(drafts.length, 2)
-  assert.deepEqual(drafts.map(row => row.payload.requestID), [...publications].reverse().map(row => row.requestID))
-  assert.equal(drafts[1]?.payload.publishedAt, new Date(latest.publishedAt).toISOString())
-  for (const draft of drafts) {
-    assert(draft.payload.pullRequest.draft)
-    assert.equal(draft.payload.pullRequest.url, null)
-  }
-  return canonicalJson(actual)
+  assert.equal(probe.failures, gap ? 1 : 0)
+  assert.deepEqual(probe.publicationReads, ["latest", "journal"])
+  assert.deepEqual(conversation.publications, gap === publicationGap ? [] : publications)
+  assert.equal(actual.bundle.complete, !gap)
+  assert.deepEqual(actual.bundle.gaps, gap ? [{
+    source: "conversation", kind: "source_unavailable", reasonCode: gap, from: null, to: null,
+  }] : [])
+  const source = actual.bundle.sources.find(row => row.source === "conversation")
+  assert(source)
+  assert.equal(source.status, gap ? "partial" : "ok")
+  assert.deepEqual(source.gapCodes, gap ? [gap] : [])
+  assertCheckEvidence(actual, data, gap)
+  assertDrafts(actual, data, gap)
+  return { envelope: actual, canonical: canonicalJson(actual) }
+}
+
+type CheckExport = Awaited<ReturnType<typeof verifyCheckParity>>
+
+export function verifyCheckRecovery(gap: CheckGap, prior: CheckExport, reopened: CheckExport) {
+  assert.equal(canonicalJson(prior.envelope), prior.canonical)
+  assert.equal(prior.envelope.bundle.complete, false)
+  assert(reopened.envelope.bundle.complete)
+  const retained = gap === executionGap ? "publication.receipt" : "evidence.check"
+  const records = (result: CheckExport) => result.envelope.records.filter(row => row.kind === retained)
+  assert.deepEqual(records(reopened), records(prior))
 }
