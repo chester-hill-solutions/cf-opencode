@@ -2,7 +2,7 @@
 
 ## Offline Blood benchmarks
 
-Run from the repository root with Bun. All four use synthetic data and the
+Run from the repository root with Bun. These use synthetic data and the
 committed backend. No service, credentials or inference required.
 
 - `bun bench/blood-runtime.ts`: scratch buffers, D1 projection and JSON calls.
@@ -12,6 +12,11 @@ committed backend. No service, credentials or inference required.
   must save 30% on this fixture. Use a quiet host; shared CI enforces deterministic
   allocation, artifact and memory limits independently of elapsed time.
 - `bun bench/blood-startup.ts`: one process sample; repeat in fresh processes.
+- `bun bench/blood-fragments.ts`: unfinished SSE frames and complete batches.
+- `bun bench/blood-portals.ts`: stored JSON decoding and real turn decisions.
+- `bun bench/blood-endurance.ts 2500`: overlapping admissions from four
+  tenant queues, cancellation, lease expiry, restart and settlement. The
+  argument is completed turns per tenant. See the [measurements](RESULTS.md#fragmentation-portals-and-wasm-linking).
 - `bun bench/blood-saturation.ts 100`: bursts and 100 turns per conversation,
   with virtual lease time, in-memory SQLite and one or two tenants. Results
   include assertion overhead. The run also checks duplicate Slack event claims,

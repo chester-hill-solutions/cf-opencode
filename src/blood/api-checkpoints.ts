@@ -1,5 +1,5 @@
-import { callJson, jsonForBlood, wasm } from "./runtime.js"
-import { callBoolJson, callStoredTextJson } from "./stored-json.js"
+import { callJson, wasm } from "./runtime.js"
+import { callBoolJson, callDecodedJson } from "./stored-json.js"
 
 export interface CheckpointsConstantsJson {
   retryMs: number
@@ -247,13 +247,6 @@ export interface CheckpointsRetryTimingJson {
   reason: string
 }
 
-function callStoredJson<T>(
-  input: unknown,
-  invoke: (input: number, length: number, out: number, outLength: number) => number,
-): T {
-  return callStoredTextJson<T>(jsonForBlood(input), invoke)
-}
-
 export const checkpointsBackend = {
   checkpointsConstants(): CheckpointsConstantsJson {
     return callJson({}, (p, l, o, ol) => wasm.checkpoints_constants(p, l, o, ol))
@@ -363,7 +356,7 @@ export const checkpointsBackend = {
     kind: "workspace" | "state"
     headPresent: boolean
   }): CheckpointsRequirePartMissJson {
-    return callStoredJson(input, (p, l, o, ol) => wasm.checkpoints_require_part_miss(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.checkpoints_require_part_miss(p, l, o, ol))
   },
   checkpointsLegacyResponse(input: {
     status: number
@@ -378,7 +371,7 @@ export const checkpointsBackend = {
     encrypted: boolean
     fingerprint: string | null
   }): CheckpointsLegacyPatchJson {
-    return callStoredJson(input, (p, l, o, ol) => wasm.checkpoints_legacy_patch(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.checkpoints_legacy_patch(p, l, o, ol))
   },
   checkpointsStatePart(input: {
     status: number
@@ -387,14 +380,14 @@ export const checkpointsBackend = {
     manifestStateFingerprint: string | null
     manifestStatePresent: boolean
   }): CheckpointsStatePartJson {
-    return callStoredJson(input, (p, l, o, ol) => wasm.checkpoints_state_part(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.checkpoints_state_part(p, l, o, ol))
   },
   checkpointsWorkspacePart(input: {
     status: number
     ok: boolean
     currentPresent: boolean
   }): CheckpointsWorkspacePartJson {
-    return callStoredJson(input, (p, l, o, ol) => wasm.checkpoints_workspace_part(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.checkpoints_workspace_part(p, l, o, ol))
   },
   checkpointsArchiveMode(input: { header: string | null }): CheckpointsArchiveModeJson {
     return callJson(input, (p, l, o, ol) => wasm.checkpoints_archive_mode(p, l, o, ol))
@@ -422,13 +415,13 @@ export const checkpointsBackend = {
     return callJson(input, (p, l, o, ol) => wasm.checkpoints_retry_gate(p, l, o, ol))
   },
   checkpointsRetryAbandon(input: { attempts: number }): CheckpointsRetryPlanJson {
-    return callStoredJson(input, (p, l, o, ol) => wasm.checkpoints_retry_abandon(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.checkpoints_retry_abandon(p, l, o, ol))
   },
   checkpointsRetryResult(input: { attempts: number; saved: boolean }): CheckpointsRetryPlanJson {
-    return callStoredJson(input, (p, l, o, ol) => wasm.checkpoints_retry_result(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.checkpoints_retry_result(p, l, o, ol))
   },
   checkpointsCaptureSuccessPlan(input: { bytes: number | null }): CheckpointsCaptureSuccessJson {
-    return callStoredJson(input, (p, l, o, ol) => wasm.checkpoints_capture_success_plan(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.checkpoints_capture_success_plan(p, l, o, ol))
   },
   checkpointsCaptureSuccessTelemetry(input: {
     bytes: number | null

@@ -118,5 +118,5 @@ test("fixed alternating payloads stop growing Wasm memory after warmup", () => {
 test("the committed backend stays within its measured byte budget", () => {
   const artifact = Bun.file(new URL("../blood/backend/aboiteau_backend.wasm", import.meta.url))
   expect(artifact.size).toBeGreaterThan(0)
-  expect(artifact.size).toBeLessThanOrEqual(19_677_118)
+  expect(artifact.size).toBeLessThanOrEqual(18_800_888)
 })

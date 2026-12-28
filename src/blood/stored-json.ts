@@ -33,11 +33,19 @@ export function decodeBloodUndefined(value: unknown): unknown {
 
 export const decodeStoredJson = decodeBloodUndefined
 
+// JSON.parse already owns a fresh tree. Only walk it when a marker might
+// be present. Escaped keys and special property names use the original path.
+function parseStored<T>(text: string): T {
+  const value: unknown = JSON.parse(text)
+  return (text.includes(UNDEFINED_MARKER) || text.includes("\\u") || text.includes("__proto__")
+    ? decodeStoredJson(value) : value) as T
+}
+
 export function callStoredTextJson<T>(
   encoded: string,
   invoke: (input: number, length: number, out: number, outLength: number) => number,
 ): T {
-  return decodeStoredJson(JSON.parse(callText(invoke, encoded))) as T
+  return parseStored<T>(callText(invoke, encoded))
 }
 
 export function callBoolJson(
@@ -59,5 +67,5 @@ export function callDecodedJson<T>(
   input: unknown,
   invoke: (input: number, length: number, out: number, outLength: number) => number,
 ): T {
-  return decodeStoredJson(JSON.parse(callText(invoke, jsonForBlood(input)))) as T
+  return callStoredTextJson<T>(jsonForBlood(input), invoke)
 }

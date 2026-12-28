@@ -442,3 +442,123 @@ its provider cap at zero.
    version, health, image pins, restrictions, receipts and settlement again.
    Worker rollback does not restore an image or undo writes. No migration,
    customer content or unrelated service changes are in scope.
+
+### Fragmentation, portals and Wasm linking
+
+Baseline: `86ee39e1`. Run the same `bench/blood-fragments.ts` and
+`bench/blood-portals.ts` on both trees with Bun. Each reports median
+microseconds per workload over nine timed batches after one warmup batch.
+The fragmented case feeds one data character per call before the split CRLF
+delimiter. The test counts ABI calls, including a two-frame batch delivered
+in one call after 4,096 unfinished characters. Blood still parses the entire
+batch and returns its suffix before callbacks. Repeated CR before LF can
+require another normalization on **each** subsequent call, including empty
+input, so the host keeps the eager path for those suffixes. Unfinished input
+still consumes space proportional to the pending frame and fragment count.
+
+The three turn probes execute real Blood exports against a state with 16
+queued 1 KiB messages. The host projects only the enumerable fields each
+decision reads, retaining the full serializer for custom objects. Differential
+tests call the original exports with full state. Two additional probes isolate
+the host decoder with a fixed 512-row output written to Wasm memory; they
+exclude decision time. The marker-free shortcut applies only to freshly
+parsed output. Escaped keys, special prototype keys and possible undefined
+markers take the original path.
+
+**Linux x86-64, Bun 1.4.4.** Parent → candidate → candidate → parent
+on the same test machine, using the candidate harness throughout. Both
+medians shown per revision (µs); no significance claim for small changes.
+
+| Workload | Parent | Candidate |
+| --- | ---: | ---: |
+| One Unicode scalar per chunk | 47.25 / 46.24 | 7.96 / 7.81 |
+| 256 CRLF frames together | 295.41 / 299.94 | 307.24 / 303.22 |
+| Unfinished 256 | 342 / 333 | 30 / 36 |
+| Unfinished 1,024 | 2,097 / 2,073 | 95 / 100 |
+| Unfinished 4,096 | 20,455 / 20,166 | 351 / 351 |
+| Marker-free JSON | 560 / 560 | 265 / 258 |
+| Sparse markers | 575 / 563 | 563 / 562 |
+| Continuation | 46.69 / 47.32 | 9.14 / 9.60 |
+| Stream end | 44.66 / 44.91 | 8.33 / 8.21 |
+| Stalled settlement | 37.57 / 37.49 | 3.76 / 4.09 |
+| Single LF frame | 1.394 / 1.384 | 1.417 / 1.422 |
+| LF batch | 125 / 119 | 119 / 119 |
+| Multiline | 48.11 / 49.69 | 47.73 / 48.04 |
+
+Complete single frames and CRLF batches were slightly slower. The
+fragmentation gain is workload-dependent. `blood-hotpaths.ts --check`
+passed throughout. Nine alternating Linux process pairs measured median
+compile 299.40 → 297.29 ms, read through first call 310.25 → 308.10 ms,
+and warm reused call 1.260 → 1.280 µs. These are Bun process samples,
+not Worker timings. The checkpoint adapter subsequently switched from an
+identical private wrapper to the shared decoder; the timed probes do not
+call that adapter.
+
+**Build experiment.** Blood 0.0.22 and the documented Sequoia LLVM/LLD
+23.1.8 bottles reproduced the original SHA-256 before changing flags.
+`--opt z` produced 15,112,020 bytes and reduced median read through first
+call from 310.2 to 243.2 ms. The warm `changed_rows` median rose from
+1.24 to 1.62 µs, and the 256-frame LF batch rose from 125 to 168 µs
+with the same host code. Rejected. The retained build instead compresses
+Wasm relocations at link time. It preserves all 2,581 exports, validates
+their signatures and requires zero imports. A fresh database rebuild
+matched SHA-256 `935ea3ed78ecce73573418366c94923c358ffefd24276f35f651b5191fbe4759`.
+The raw artifact limit fell from 19,677,118 to 18,800,888 bytes.
+Gzip fell from 5,345,702 to 5,284,049 bytes. Only the code section
+changed size. A separate macOS comparison matched 10,000 synthetic
+SSE ABI responses byte for byte. In nine alternating fresh Bun process
+pairs on macOS arm64 (`bun bench/blood-startup.ts <path>`), median
+compile time moved from 34.21 to 33.86 ms and read through first call
+from 40.70 to 39.21 ms. The small timing difference is sensitive to
+file cache and host load. The deterministic win is the byte reduction.
+[Upstream proposal](https://github.com/anomalyco/blood/issues/10500).
+The transport rules and state projections are application-specific.
+
+**Concurrent endurance.** `bun bench/blood-endurance.ts 2500` starts all
+eligible tenant acquisitions before awaiting their results and asserts
+overlap. Each of four separate stores retains its own FIFO. SQLite serializes
+statements in one in-memory database; this tests concurrent application
+operations and conditional mutations, not parallel D1 servers. The workload
+rotates request order and does not establish scheduler fairness.
+
+The first full run (original module) finished 2,500 turns per tenant, plus
+one queued cancellation per tenant. A duplicate cancellation removed nothing.
+One pre-dispatch crash left its grant to expire; the store reopened and the
+same head acquired a lease again. In 19,998 attempts there were 9,997
+temporary denials, 10,000 settlements and that one expired grant. All queues
+drained, no reservations or leases remained, and the meter matched 770,000
+virtual ms (10,000 × 17 plus one 600,000 ms expiry). Wall time: 750.52 s
+including storage, turn history and assertions. The acquisition calls alone
+had p50/p95/p99 of 0.130/0.177/0.214 ms. This is not provider throughput.
+The separate serial saturation control still recorded 11,095 denials for
+1,600 completions at peak with no abandonment.
+
+**Live baseline, 2026-12-28 04:32:51–54 UTC.** Nine sequential fresh curl
+processes from one macOS host fetched public `/health` on Worker 583
+(`86ee39e1`, 100% traffic). All returned 200 `ok`. End-to-end times in ms:
+591.9, 534.0, 173.7, 133.4, 111.1, 131.2, 167.8, 114.2, 538.1.
+Median 167.8 ms including networking and TLS. Aggregate telemetry queries
+for this health window returned no matching records. No server-side timing,
+cold-start attribution, inference latency or candidate production speedup
+can be inferred. No operator credential or isolated live benchmark account
+was available. No provider calls or new infrastructure were used.
+
+**Connection attribution, 04:55:36–37 UTC.** Same Mac (America/Toronto
+time zone; physical location unverified). A separate curl capability check
+returned 200 through YYZ in 891 ms. Then three fresh curl processes each
+made four sequential HTTP/2 requests. All 12 returned 200 `ok` and each
+CF-Ray ended in YYZ (Toronto). `num_connects` was 1 then 0, 0, 0 per group.
+
+| Group | DNS + TCP + TLS (ms) | Fresh TTFB (ms) | Reused TTFB (ms) |
+| --- | ---: | ---: | --- |
+| 1 | 44.2 | 532.1 | 67.5, 20.6, 20.4 |
+| 2 | 38.1 | 185.1 | 63.9, 75.7, 19.6 |
+| 3 | 41.6 | 112.5 | 23.5, 55.9, 63.2 |
+
+Median setup through TLS was 41.6 ms (`time_appconnect`). Fresh median
+TTFB was 185.1 ms, or 147.0 ms after subtracting setup per request.
+Reused median TTFB was 55.9 ms. Setup explains part of the gap; first
+request order and connection reuse are confounded. Neither the remaining
+time nor the gap measures Worker CPU or turn latency. The original nine
+requests did not record edge codes or phases, so these observations cannot
+retroactively partition the 167.8 ms median.
