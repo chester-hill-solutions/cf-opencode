@@ -1,5 +1,6 @@
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
-import { expect, it, vi } from "vitest"
+import { expect, it, onTestFinished, vi } from "vitest"
+import { canonicalJson } from "../src/accountability/canonical"
 import { exportAccountabilityBundle } from "../src/accountability/export"
 import { PERMISSION_DECISION_RECEIPT_RETENTION_MS, recordPermissionDecision } from "../src/accountability/permission-receipts"
 import { readConversationAccountabilitySource, readSettingsAccountabilitySource, type AccountabilityReadStorage } from "../src/accountability/sources"
@@ -10,6 +11,7 @@ import { Settings } from "../src/settings-do"
 import { ConversationStore, type ConversationState } from "../src/state"
 import { newTurn } from "../src/turns"
 import { ACCOUNTABILITY_EXPORT_ID } from "../tests/accountability-fixture"
+import { assertNoAccountingWrite, qualificationLedger } from "./helpers/qualification-ledger"
 
 const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 const conversation = (key: string) => env.CONVERSATION.getByName(key)
@@ -25,16 +27,20 @@ async function seedPolicy() {
   })
 }
 
-async function seedHold(key: string, scenario: Scenario) {
+async function reserve(key: string, reservationID: string) {
   const conversationID = env.CONVERSATION.idFromName(key).toString()
-  const reservationID = "hold-" + scenario
   const costUSD = 0.1
   const response = await settings().fetch("https://settings/usage/reserve", {
     method: "POST", body: JSON.stringify({ conversationID, reservationID, costUSD }),
   })
+  const body = await response.json<{ date: string }>()
   expect(response.status).toBe(200)
-  const { date } = await response.json<{ date: string }>()
-  const hold = { conversationID, reservationID, costUSD, date }
+  return { conversationID, reservationID, costUSD, date: body.date }
+}
+
+async function seedHold(key: string, scenario: Scenario) {
+  const hold = await reserve(key, "hold-" + scenario)
+  const { conversationID, reservationID, date } = hold
   // A retained aggregate with tokens but no price differs from no usage row.
   await runInDurableObject(settings(), async (_, { storage }) => {
     expect(await storage.get("reservation:" + conversationID)).toMatchObject(hold)
@@ -219,3 +225,147 @@ it("leaves missing Conversation state and usage absent", async () => {
   expect(records.filter(record => record.kind.startsWith("usage."))).toEqual([])
   expect(bundle.unknowns).toEqual({ unknownCostCount: 0, unresolvedHoldCount: 0, unreconciledFlag: false })
 })
+
+type Hold = Awaited<ReturnType<typeof reserve>>
+type PassiveExport = Awaited<ReturnType<typeof checkPassiveExport>>
+const amounts = { costUSD: 0.01, input: 2, output: 1 }
+const source = { sessionID, sourceID: "evt_answer", assistantMessageID: "answer", ...amounts }
+
+async function postUsage(path: "" | "/release" | "/reserve", body: object, status = 200) {
+  const response = await settings().fetch("https://settings/usage" + path, {
+    method: "POST", body: JSON.stringify(body),
+  })
+  const result = await response.json()
+  expect(response.status).toBe(status)
+  return result
+}
+
+async function storeTurn(key: string, hold: Hold, phase: "idle" | "settling" | "running", now: number) {
+  const { reservationID, date } = hold
+  const activeSession = phase === "running" ? "ses_successor" : sessionID
+  const turn = newTurn({ delivery: "queue", digest: reason, state: phase === "idle" ? "completed" : "running", acceptedAt: now })
+  const state: ConversationState = {
+    phase, pending: {}, seen: [],
+    turns: [{ ...turn, reservationID, sessionID: activeSession, startedAt: now, ...(phase === "idle" ? { finishedAt: now } : {}) }],
+  }
+  // Idle cleanup has a historical turn but no current session to replay.
+  if (phase !== "idle") {
+    state.turnID = turn.id
+    state.sessionID = activeSession
+    state.runStartedAt = now
+    state.budgetReservation = { reservationID, date, dispatched: true }
+  }
+  if (phase === "settling") state.settlementError = reason
+  await runInDurableObject(conversation(key), (_, { storage }) => storage.put("state", state))
+  return { state, identity: { turnID: turn.id, sessionID: activeSession, reservationID } }
+}
+
+function expectHeld(result: PassiveExport, hold: Hold, local: Awaited<ReturnType<typeof storeTurn>>) {
+  const paused = local.state.phase === "settling"
+  expect(result.bundle.complete).toBe(true)
+  expect(result.before.local.rows.get("state")).toStrictEqual(local.state)
+  expect(result.before.central.rows.get("reservation:" + hold.conversationID)).toMatchObject(hold)
+  const rows = (kind: string) => result.records.filter(record => record.kind === kind)
+  expect(rows("turn.lifecycle")).toMatchObject([{ payload: { ...local.identity, state: "running" } }])
+  expect(rows("usage.hold")).toMatchObject([{ payload: { ...hold, state: "held" } }])
+  const settlement = rows("usage.settlement")
+  expect(settlement).toMatchObject([{ payload: {
+    ...local.identity, state: paused ? "paused" : "hold", holdActive: true, holdDispatched: true,
+  } }])
+  if (paused) expect(settlement[0]?.redactions).toMatchObject([{ field: "settlement.reason", omitted: true }])
+  // The recorded usage has a price. A paused settlement still leaves one unresolved hold.
+  expect(result.bundle.unknowns).toEqual({ unknownCostCount: 0, unresolvedHoldCount: 1, unreconciledFlag: paused })
+}
+
+async function accountingBeforeCleanup(key: string, phase: "idle" | "settling") {
+  onTestFinished(() => { vi.useRealTimers() })
+  const now = vi.getRealSystemTime()
+  vi.setSystemTime(now)
+  await seedPolicy()
+  const hold = await reserve(key, "original")
+  const { conversationID, reservationID, date } = hold
+  expect(date).toBe(new Date(now).toISOString().slice(0, 10))
+  const owner = { conversationID, reservationID, date }
+  const retirement = { ...owner, released: true, reason: "released" }
+  expect(await postUsage("", { conversationID, date, ...source })).toMatchObject({ ok: true, ...amounts })
+  if (phase === "idle") {
+    expect(await postUsage("/release", owner)).toMatchObject({ ok: true, released: true, retirement })
+  }
+  const local = await storeTurn(key, hold, phase, now)
+  const result = await checkPassiveExport(key, now)
+  const rows = (kind: string) => result.records.filter(record => record.kind === kind)
+  const ledger = qualificationLedger(result.before.central.rows, owner, phase === "idle" ? "settled" : "reported", sessionID)
+  expect(ledger.costUSD).toBe(amounts.costUSD)
+  expect(result.bundle.complete).toBe(true)
+  expect(rows("usage.aggregate")).toMatchObject([{ payload: { conversationID, date, ...amounts, sourced: true } }])
+  expect(rows("usage.model_call")).toMatchObject([{ payload: {
+    conversationID, date, ...source, sourceKind: "native", operatorReceiptID: null,
+  } }])
+  expect(rows("usage.reconciliation")).toEqual([])
+  if (phase === "idle") {
+    expect(result.before.local.rows.get("state")).toStrictEqual(local.state)
+    expect(rows("turn.lifecycle")).toMatchObject([{ payload: { ...local.identity, state: "completed" } }])
+    expect(rows("usage.retirement")).toMatchObject([{ payload: { ...retirement, operatorReceiptID: null } }])
+    expect(rows("usage.hold")).toEqual([])
+    expect(rows("usage.settlement")).toEqual([])
+    expect(result.bundle.unknowns).toEqual({ unknownCostCount: 0, unresolvedHoldCount: 0, unreconciledFlag: false })
+  } else {
+    expectHeld(result, hold, local)
+    expect(rows("usage.retirement")).toEqual([])
+  }
+  const { before, ...prior } = result
+  return { now, hold, local, before, prior, bytes: canonicalJson(prior) }
+}
+
+async function cleanup(key: string, action: "reset" | "delete", status: 200 | 409) {
+  const method = action === "delete" ? "DELETE" : "POST"
+  await runInDurableObject(conversation(key), async instance => {
+    const response = await instance.fetch(new Request(`https://conversation/${action}`, { method }))
+    const body = await response.json()
+    expect(response.status).toBe(status)
+    if (status === 409) expect(body).toMatchObject({ ok: false, error: expect.stringContaining("unresolved work") })
+    else expect(body).toMatchObject({ ok: true })
+  })
+}
+
+for (const action of ["reset", "delete"] as const) {
+  it(`retains the original charge and retirement across ${action}, eviction and a successor hold`, async () => {
+    const key = "C1:accounting-" + action
+    const { now, hold, local, before, prior, bytes } = await accountingBeforeCleanup(key, "idle")
+    await cleanup(key, action, 200)
+    const cleared = await checkPassiveExport(key, now)
+    expect(cleared.before.local.rows.has("state")).toBe(false)
+    assertNoAccountingWrite(before.central.rows, cleared.before.central.rows)
+    expect(cleared.records).toStrictEqual(prior.records.filter(row => row.kind !== "turn.lifecycle"))
+    expect(cleared.bundle.complete).toBe(true)
+    expect(cleared.bundle.unknowns).toEqual(prior.bundle.unknowns)
+
+    const { conversationID, reservationID, costUSD } = hold
+    expect(await postUsage("/reserve", { conversationID, reservationID, costUSD }, 409)).toMatchObject({ code: "reservation_retired" })
+    assertNoAccountingWrite(before.central.rows, (await snapshot(key)).central.rows)
+    const successor = await reserve(key, "successor")
+    expect(successor.date).toBe(hold.date)
+    const next = await storeTurn(key, successor, "running", now)
+    expect(next.identity.turnID).not.toBe(local.identity.turnID)
+    const active = await checkPassiveExport(key, now)
+    expectHeld(active, successor, next)
+    const retained = new Map(active.before.central.rows)
+    retained.delete("reservation:" + conversationID)
+    assertNoAccountingWrite(before.central.rows, retained)
+    const added = new Set(["turn.lifecycle", "usage.hold", "usage.settlement"])
+    expect(active.records.filter(row => !added.has(row.kind))).toStrictEqual(cleared.records)
+    expect(canonicalJson(prior)).toBe(bytes)
+  })
+
+  it(`preserves the charged usage and paused hold across refused ${action} and eviction`, async () => {
+    const key = "C1:accounting-refused-" + action
+    const { now, hold, local, before, prior, bytes } = await accountingBeforeCleanup(key, "settling")
+    await cleanup(key, action, 409)
+    const result = await checkPassiveExport(key, now)
+    expectHeld(result, hold, local)
+    const { before: reopened, ...after } = result
+    assertNoAccountingWrite(before.central.rows, reopened.central.rows)
+    expect(after).toStrictEqual(prior)
+    expect(canonicalJson(prior)).toBe(bytes)
+  })
+}
