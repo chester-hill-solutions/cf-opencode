@@ -562,3 +562,102 @@ request order and connection reuse are confounded. Neither the remaining
 time nor the gap measures Worker CPU or turn latency. The original nine
 requests did not record edge codes or phases, so these observations cannot
 retroactively partition the 167.8 ms median.
+
+## Worker 586 qualification
+
+2026-12-28 UTC · sampled main `8d5428f5` after #1146, #1148 and #1154.
+Deployment `837eacca-5ace-4b39-a1d8-9e5bb8eae37d` routed 100% to
+`3a88377d-b5bd-4f82-91cc-108b33d6d463`. Downloaded Wasm matched main
+(`935ea3ed78ecce73573418366c94923c358ffefd24276f35f651b5191fbe4759`);
+base and evented both bound `sha256:06ae25b547096a4741f8e558d5329d7db404046ed29247fb07608f5834af2b9c`.
+Application snapshot: one active, zero starting. Version startup metadata
+(202 ms) does not measure a request or container start.
+
+### Public health
+
+15:03:21–24 UTC, five sequential curl processes, each making four sequential
+GETs to the production `/health` on one connection. All 20 returned `200 ok`,
+HTTP/2, YYZ. `num_connects` was 1 then 0/0/0. Compare the earlier 04:55
+YYZ run (three groups of four). Milliseconds, p50 / p95 using `measure.stats`
+(sorted index floor(q × n), capped at n−1); all health p95s are maxima.
+
+| Client phase | 583 n | 583 | 586 n | 586 |
+| --- | ---: | ---: | ---: | ---: |
+| DNS | — | — | 5 | 3.627 / 71.133 |
+| TCP after DNS | — | — | 5 | 17.672 / 21.561 |
+| TLS after TCP | — | — | 5 | 26.303 / 32.263 |
+| Through TLS | 3 | 41.595 / 44.236 | 5 | 47.747 / 117.696 |
+| First byte after TLS | 3 | 147.008 / 487.825 | 5 | 474.770 / 681.988 |
+| Fresh TTFB | 3 | 185.133 / 532.061 | 5 | 522.517 / 728.665 |
+| Fresh total | — | — | 5 | 522.569 / 728.787 |
+| Reused TTFB | 9 | 55.886 / 75.710 | 15 | 62.894 / 145.498 |
+| Reused total | — | — | 15 | 62.927 / 145.539 |
+
+Fresh TTFB by group: 614.064, 522.517, 728.665, 150.226, 512.271.
+Subtract setup per request before computing quantiles. Most of the observed
+difference came after TLS. Network, edge and application time remain mixed;
+first position and connection setup coincide. One short window per version
+cannot establish a regression or a cold start. Repeat across quiet windows
+and correlate the same requests with server timings before changing code.
+
+Aggregate queries from 15:03:16–30 returned zero matches by exact URL or
+probe IDs (`$metadata.requestId`); the narrower ray filter also found none.
+Two script-wide records in the narrower window had no established link to
+these probes and were excluded. CPU and wall time remain unknown.
+
+### Offline controls
+
+Linux x86_64, Bun 1.4.4, committed Wasm. Times include fixture work and
+assertions. Milliseconds p50 / p95 unless specified.
+
+| Scope | n | Result |
+| --- | ---: | ---: |
+| `blood-startup.ts` file read through first call, fresh processes | 15 | 308.253 / 310.193 |
+| Reused instance, per-process median of nine 2,000-call batches, µs/call | 15 | 1.272 / 1.354 |
+| `offline-turns.ts` 1 frame: connect / first text / settled (p50) | 30 | 0.029 / 0.148 / 0.503 |
+| Same, p95 | 30 | 0.059 / 0.205 / 0.695 |
+| 128 frames: connect / first text / settled (p50) | 30 | 0.032 / 0.160 / 18.673 |
+| Same, p95 | 30 | 0.061 / 0.206 / 19.586 |
+| `blood-endurance.ts 100` acquisition incl. refusals | 798 | 0.106 / 0.172 |
+| `blood-saturation.ts 4` verified 64 KiB snapshot stream | 32 | 1.078 / 2.437 |
+| Standalone encrypted checkpoint write | 30 | 78.724 / 85.406 |
+| SQLite reopen through verified restore | 30 | 128.888 / 143.507 |
+
+Fresh-process timing excludes process launch. SSE uses the same reader as
+the deployed benchmark, with mock transport, synthetic events and in-memory
+storage. Five warmup pairs then 30 alternating pairs, 64 bytes per frame;
+connect precedes the synthetic POST, first text and settlement start at POST.
+No model, dispatch service or real network. For restore, repeated the
+`tests/standalone-checkpoint.test.ts` success path in 30 independent
+`fixture` directories: time `writeStandaloneCheckpoint` separately, then
+reopen both stores, check archive version, decrypt, restore to a new SQLite
+database and verify checkpoint, nine file bytes and executable flag. Excludes
+fixture setup and cleanup. This does not verify a resumed runtime session.
+
+Four synthetic tenants competed for two slots: 400 completed, 397 refusals,
+four cancellations, one expired grant recovered, zero outstanding leases or
+reservations. 606,800 virtual metered ms including expiry (1,517 per completion)
+cannot be priced as deployed usage. One Slack deduplication burst accepted
+64/128 claims in 3.391 ms and rejected replay after reopen; slow SSE reader
+evicted. No Slack API delivery timing.
+
+### Remaining live gates
+
+Protected health returned 401 without credentials. No production operator
+credential or approved isolated synthetic tenant was available. Protected
+G1 has an independent reviewer and three application secrets but lacks
+the staging API token, approved SHA and billing/security approvals. Spend
+policy listing returned 403. No verified nonrefilling aggregate controls
+cover inference or all infrastructure including retries. No provisioning,
+paid inference, customer posts, restart, load test or policy changes.
+US$0 inference and US$0 new infrastructure purchases; marginal existing
+account charges unknown. Live cost per successful task is undefined (zero
+live tasks). G1 synthetic provider allowance stays US$0.
+
+Operator: supply a scoped synthetic-only target and credentials via the
+protected environment, with approved revision and billing/security reference.
+For paid trials first verify independent hard stops at US$15 inference and
+US$10 total infrastructure, including retries. Then time first and repeated
+short/long turns, passive idle reopen with session and workspace continuity,
+synthetic Slack delivery and settlement, and reconcile billed totals against
+successes. Keep competing-tenant load isolated from production.

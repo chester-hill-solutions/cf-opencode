@@ -1,5 +1,15 @@
 import { expect, test } from "bun:test"
 import { measureTurn, stats, turnCount } from "../bench/measure"
+import { offlineTurn } from "../bench/offline-turns"
+
+test("offline short and long turns deliver text, settle and release the subscriber", async () => {
+  for (const frames of [1, 128]) {
+    const marks = await offlineTurn(frames)
+    expect(marks.firstTextMs).toBeGreaterThanOrEqual(0)
+    expect(marks.settledMs).toBeGreaterThanOrEqual(marks.firstTextMs)
+  }
+  await expect(offlineTurn(129)).rejects.toThrow()
+})
 
 function event(type: string, text?: string, turnID = "current") {
   return `event: ${type}\ndata: ${JSON.stringify({ type, turnID, text })}\n\n`
